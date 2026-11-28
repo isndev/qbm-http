@@ -77,9 +77,8 @@ public:
     }
 
     void
-    send(std::string const &bytes, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
-        std::size_t                                  off = 0;
+    send(std::string const &bytes) {
+        std::size_t off = 0;
         qb::http::test::discard(qb::http::test::wait_until([&] { return off >= bytes.size(); }, 5s, "send",
                                                            [&] {
                                                                const int n = _sock.write(bytes.data() + off, bytes.size() - off);
@@ -94,9 +93,8 @@ public:
     /// Reads until @p done holds, the connection ends, or @p budget elapses.
     template <typename Pred>
     void
-    read_until(Pred &&done, std::chrono::milliseconds budget = 5000ms, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
-        char                                         buffer[4096];
+    read_until(Pred &&done, std::chrono::milliseconds budget = 5000ms) {
+        char buffer[4096];
         qb::http::test::discard(qb::http::test::wait_until([&] { return closed || done(); }, budget, "read_until",
                                                            [&] {
                                                                const int got = _sock.read(buffer, sizeof(buffer));
@@ -116,8 +114,7 @@ public:
     }
 
     void
-    read_to_close(std::chrono::milliseconds budget = 5000ms, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    read_to_close(std::chrono::milliseconds budget = 5000ms) {
         read_until([] { return false; }, budget);
     }
 
@@ -147,8 +144,7 @@ get(std::string const &target) {
 
 /// Waits (from the test thread) until the drain reported.
 [[nodiscard]] bool
-wait_for_report(std::chrono::milliseconds budget = 5000ms, std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
+wait_for_report(std::chrono::milliseconds budget = 5000ms) {
     return qb::http::test::wait_until([&] { return g_reports.load() != 0; }, budget, "wait_until", qb::http::test::fail_wait::nap{1ms});
 }
 

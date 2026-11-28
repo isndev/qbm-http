@@ -237,8 +237,7 @@ struct HandoffFixture {
     /// behind the close, so a bound of 2 s separates "the worker has not written yet" from "the dead
     /// path was never taken" -- the second stays a named failure.
     [[nodiscard]] bool
-    reached_null_registration(std::chrono::milliseconds budget = 2s, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    reached_null_registration(std::chrono::milliseconds budget = 2s) {
         return qb::http::test::wait_until([this] { return saw_null_registration.load(std::memory_order_acquire); }, budget,
                                           "reached_null_registration", qb::http::test::fail_wait::nap{1ms});
     }

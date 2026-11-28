@@ -84,7 +84,6 @@ finish_when_released(std::shared_ptr<Events> events) {
 template <typename Router>
 void
 install_routes(Router &r) {
-    // fail-wait: foreign ctx -- the context a router hands its handler, of a type each protocol names: no raw client's
     const auto events_route = [](auto ctx) {
         auto events = ctx->begin_sse();
         if (!events)
@@ -233,9 +232,8 @@ struct RawH1 {
         return sock.connect_v4("127.0.0.1", port) == 0 && sock.set_nonblocking(true) == 0;
     }
     [[nodiscard]] bool
-    send(std::string const &request, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
-        std::string_view                             data(request);
+    send(std::string const &request) {
+        std::string_view data(request);
         // Each look writes what the socket takes: all of it, or a socket that takes no more for now.
         return qb::http::test::wait_until(
             [&] {
@@ -290,8 +288,7 @@ struct RawH1 {
     }
     template <typename Pred>
     [[nodiscard]] bool
-    read_until(Pred &&pred, std::chrono::milliseconds budget = 5s, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    read_until(Pred &&pred, std::chrono::milliseconds budget = 5s) {
         return qb::http::test::wait_until([&] { return eof || pred(); }, budget, "read_until",
                                           [this] {
                                               if (!read_some())
@@ -310,8 +307,7 @@ struct RawH1 {
         chunks   = 0;
     }
     void
-    read_for(std::chrono::milliseconds window, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    read_for(std::chrono::milliseconds window) {
         qb::http::test::discard(qb::http::test::wait_until([this] { return eof; }, window, "read_for",
                                                            [this] {
                                                                if (!read_some())
@@ -682,9 +678,7 @@ protected:
         g_probe   = nullptr;
     }
     static bool
-    pump(std::function<bool()> const &done, std::chrono::milliseconds budget = 5s,
-         std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    pump(std::function<bool()> const &done, std::chrono::milliseconds budget = 5s) {
         return qb::http::test::expect_until(done, budget, "pump", qb::http::test::fail_wait::pass_or_sleep{1ms});
     }
 };

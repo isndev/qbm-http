@@ -12,7 +12,8 @@
  * `dev/agent/run-fail-wait.py` runs each case of a binary alone, one wait failed a run, and requires every injected
  * failure to end as one failed case. Only clang's AddressSanitizer sees that crash when the locals share the client's
  * block: GCC's marks a block's locals dead where the block ends, after its destructors ran, so the destructor's write
- * reads as one into live memory -- the battery's job builds with clang, and `run-fail-wait.py --wired` requires it.
+ * reads as one into live memory. So the runner first runs a canary built with the tests (`system/fail-wait/canary.cpp`,
+ * that very shape): a build that does not report it is BROKEN, whatever compiled it.
  *
  * What a wait is, and what holds that this is the one. A WAIT is a loop that passes time -- it turns the event loop,
  * sleeps, polls, compares the clock, or calls a function of the tests that does -- until a condition ends it. The kit's
@@ -21,28 +22,23 @@
  * fails. A test's own helpers (`ServerThread::pump_until`, the fixtures' `pump()`, the raw clients' `read_until()` and
  * `send()`, ...) call them and run no loop of their own: `dev/agent/run-fail-wait.py --lint` refuses, anywhere else
  * under qbm/http/tests, every such loop it can read, an occurrence of one of the three names that is no call of the
- * kit's, a call of `fail_wait::wait()` itself, a `wait_until()` whose result is dropped, and a helper that reaches the
- * kit without naming its caller. Two loops are no waits: a WINDOW, whose only condition is its bound (the time, a
- * count, the items of a range), which nothing leaves early and whose passes no state decides, always runs its whole
- * span; a loop in a destructor is the net of a case that has ended. What the lint reads is text, and that is its
- * limit -- its docstring lists what it cannot see (a wait with no loop of its own, such as a condition variable's
- * `wait_for` or a blocking `run_sync()`; a pass behind a function defined outside the tests, a pointer or a macro; a
- * loop on a socket made blocking; recursion and `goto`). So the claim is the lint's: every wait it can read is this
- * one, and the kit can fail each `wait_until()` / `expect_until()` it counts -- not the peers' waits, counted apart.
+ * kit's, a call of `fail_wait::wait()` itself, and a wait's result dropped. Two loops are no waits: a WINDOW, whose
+ * only condition is its bound (the time, a count, the items of a range), which nothing leaves early and whose passes no
+ * state decides, always runs its whole span; a loop in a destructor is the net of a case that has ended. What the lint
+ * reads is text, and that is its limit -- its docstring lists what it cannot see (a wait with no loop of its own, such
+ * as a condition variable's `wait_for` or a blocking `run_sync()`; a pass behind a function defined outside the tests,
+ * a pointer or a macro; a loop on a socket made blocking; recursion and `goto`). So the claim is the lint's: every wait
+ * it can read is this one, and the kit can fail each `wait_until()` / `expect_until()` it counts -- not the peers'
+ * waits, counted apart.
  *
  * The wait itself is one look a turn: it looks at its condition, gives up if its deadline has passed, turns, and looks
  * again -- never twice with no turn between, so a condition that does something (reads a socket, accepts a
  * connection) does it once a turn, and not once more after the deadline. A failure the kit injects looks once too,
  * then fails: such a condition does what it does at a deadline, once.
  *
- * Where a wait is reached from. The kit names a wait by its PLACE: the line that called the kit, and before it the
- * line every helper on the way was called from -- `ServerThread::pump_until()` called at line 40 of a case is not the
- * same place as at line 60. A helper that reaches the kit takes `std::source_location const where =
- * std::source_location::current()` and holds a `fail_wait::called_from const caller{where};` as its first statement,
- * for as long as it runs; a helper it calls does the same, so the place is the whole path, outermost first (the
- * case's line, then each helper's, `>` between them). `--lint` refuses a helper that reaches the kit without it. A
- * gtest entry (the body of a case, `SetUp()`, `TearDown()`) and a function the framework calls (an `override`, a
- * destructor) take no caller: they are where a path starts.
+ * Where a wait is reached from. The kit names a wait by its PLACE: the call stack it was reached through, read when
+ * it is reached (`fail_wait::place_of()`) -- `ServerThread::pump_until()` called at line 40 of a case is not the same
+ * place as at line 60, nor two calls on one line, nor two in one macro's arguments, and a helper says nothing for it.
  *
  * What a wait's result is for. `wait_until()` records nothing at its deadline and is `[[nodiscard]]`: its caller
  * asserts the result, returns it, or says why it reads none with `discard(wait_until(...), "why")` -- a window that
@@ -65,8 +61,8 @@
  * stretch being consecutive waits at one place (one path to one `wait_until()` or `expect_until()` call, reached again
  * and again: a helper writing a thousand frames from one line of a case), which the runner fails once, at its first
  * wait, in a case that reaches more waits than it fails one by one. Each is digits alone -- no sign, no space, `J` at
- * least 1. Unset, nothing changes: `fire()` reads a value computed once and returns false, `called_from` keeps
- * nothing, no listener is installed and nothing is printed. Anything else ends the process (exit 2) before the first
+ * least 1. Unset, nothing changes: `fire()` reads a value computed once and returns false, no stack is read, no
+ * listener is installed and nothing is printed. Anything else ends the process (exit 2) before the first
  * case, saying so -- a battery that misspelt its number must not read as one whose waits were never reached.
  *
  * Every line it prints starts with `[fail_wait] `, which is what the runner reads:
@@ -79,8 +75,7 @@
  *     past K: `K+j` names it again in a run whose stretches before it count the same), `[fail_wait] past wait <K>: <n>
  *     waits opened a stretch` under `K+J`, `[fail_wait] last wait <n> at <place>` (the wait the case ended at), then
  *     `[fail_wait] after <Suite.Case>: <n> waits reached, the loop turned for <ms> ms`. A place is
- *     `<file>:<line>:<column>` steps joined by `>`, outermost first, with no space: two calls on one line are two
- *     places, the calls of a loop one.
+ *     `<16 hex digits>@<file>:<line>:<column>`: the call stack hashed, then the kit's call, for the reader.
  *
  * It includes gtest and qb-io's `async.h`, and is included by every test file that waits.
  *
@@ -95,8 +90,11 @@
 #include <atomic>
 #include <chrono>
 #include <climits>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <source_location>
 #include <string>
@@ -107,6 +105,15 @@
 #include <gtest/gtest.h>
 
 #include <qb/io/async.h>
+
+// The call stack of a wait, read where the platform can (glibc, macOS): a wait's place (fail_wait::place_of()).
+#if !defined(_WIN32) && __has_include(<execinfo.h>) && __has_include(<dlfcn.h>)
+#include <dlfcn.h>
+#include <execinfo.h>
+#define QBM_HTTP_TEST_FAIL_WAIT_STACK 1
+#else
+#define QBM_HTTP_TEST_FAIL_WAIT_STACK 0
+#endif
 
 namespace qb::http::test::fail_wait {
 
@@ -169,7 +176,7 @@ asked() noexcept {
 
 /// A place a failable wait was reached from, and how often.
 struct site {
-    std::string place;  ///< `<file>:<line>:<column>` steps joined by `>`, outermost first
+    std::string place;  ///< `<16 hex digits>@<file>:<line>:<column>`: the call stack hashed, then the kit's call
     char const *helper; ///< the name its first wait gave
     int         count;
     int         first;   ///< the number of its first wait
@@ -201,83 +208,65 @@ leaf(char const *path) noexcept {
     return name;
 }
 
-/// A caller a `called_from` keeps, numbered so that it can tell its own entry from another's.
-struct caller_kept {
-    unsigned long long   serial;
-    std::source_location where;
-};
-
-/// The callers of the helpers running on this thread, outermost first: what a `called_from` keeps while it lives.
-inline std::vector<caller_kept> &
-callers() noexcept {
-    thread_local std::vector<caller_kept> kept;
-    return kept;
+#if QBM_HTTP_TEST_FAIL_WAIT_STACK
+/// The call stack this wait was reached through, into @p hash: every frame above this function's, as its module's
+/// name and its offset from that module's base -- the same from one run to the next whatever address the module was
+/// loaded at. Not inlined: the frame it skips is its own.
+[[gnu::noinline]] inline void
+mix_stack(std::uint64_t &hash, void (*mix)(std::uint64_t &, void const *, std::size_t)) {
+    void     *frames[64];
+    int const n = ::backtrace(frames, 64);
+    for (int i = 1; i < n; ++i) {
+        Dl_info     info{};
+        auto        offset = reinterpret_cast<std::uintptr_t>(frames[i]);
+        char const *module = "";
+        if (::dladdr(frames[i], &info) != 0 && info.dli_fbase != nullptr) {
+            offset -= reinterpret_cast<std::uintptr_t>(info.dli_fbase);
+            if (info.dli_fname != nullptr)
+                module = leaf(info.dli_fname);
+        }
+        mix(hash, module, std::strlen(module) + 1);
+        mix(hash, &offset, sizeof offset);
+    }
 }
-
-/// The number the next `called_from` of this thread takes.
-inline unsigned long long &
-callers_made() noexcept {
-    thread_local unsigned long long made = 0;
-    return made;
-}
+#endif
 
 /**
- * @brief The place a helper that reaches the kit was called from, kept for as long as the helper runs.
+ * @brief The place of a wait whose kit call is at @p where: the call stack it was reached through, hashed, then where
+ *        the kit was called, for the reader -- `<16 hex digits>@<file>:<line>:<column>`.
  *
- * A helper (`ServerThread::pump_until()`, a raw client's `write_all()`, a lambda a case calls from several lines)
- * takes `std::source_location const where = std::source_location::current()` and holds one of these first, so that
- * the waits it reaches are named by the line of its caller, not by its own line alone: two waits a case writes at two
- * lines through one helper are two places, and a case failed past `K` is failed at both. Unarmed, it keeps nothing.
- * The callers of a thread are a stack: a helper that suspends while another runs -- a coroutine -- would leave its
- * caller under the other's, so `--lint` refuses one in a coroutine, and one that leaves out of turn records a failure
- * here, its own entry taken out and the others kept.
+ * Every call path is a place of its own: one helper called from two lines of a case, from two calls on one line or in
+ * one macro's arguments, through a constructor, a virtual, a std::function or a template, inlined or not -- no helper
+ * says anything for it. The calls of a loop are one place where the loop is one loop in the binary (a build without
+ * optimisation, the sanitize preset's: an unrolled loop is as many places as copies, which splits a place, never
+ * merges two). Where no call stack can be read (`<execinfo.h>` or `<dlfcn.h>` missing: Windows, MSVC), the place is the
+ * kit's call alone, one place for every path to it -- the battery never runs there.
  */
-class called_from {
-public:
-    explicit called_from(std::source_location const where)
-        : _kept(asked().armed)
-        , _serial(_kept ? ++callers_made() : 0) {
-        if (_kept)
-            callers().push_back({_serial, where});
-    }
-    called_from(called_from const &)            = delete;
-    called_from &operator=(called_from const &) = delete;
-    ~called_from() {
-        if (!_kept)
-            return;
-        std::vector<caller_kept> &kept = callers();
-        if (!kept.empty() && kept.back().serial == _serial) {
-            kept.pop_back();
-            return;
+inline std::string
+place_of(std::source_location const &where) {
+    std::uint64_t hash = 14695981039346656037ull; // FNV-1a, 64 bits
+    auto const    mix  = [](std::uint64_t &h, void const *data, std::size_t size) {
+        for (auto const *b = static_cast<unsigned char const *>(data), *e = b + size; b != e; ++b) {
+            h ^= *b;
+            h *= 1099511628211ull;
         }
-        ADD_FAILURE() << "[fail_wait] called_from left out of turn: a helper that names its caller suspended while another ran";
-        kept.erase(std::remove_if(kept.begin(), kept.end(), [this](caller_kept const &c) { return c.serial == _serial; }), kept.end());
-    }
-
-private:
-    bool const               _kept;
-    unsigned long long const _serial;
-};
-
-/// One step of a place: `<file>:<line>:<column>` -- two calls on one line are two places, a loop's calls one.
-inline void
-step_of(std::string &out, std::source_location const &where) {
+    };
+#if QBM_HTTP_TEST_FAIL_WAIT_STACK
+    mix_stack(hash, mix);
+#else
+    std::uint_least32_t const line_column[2] = {where.line(), where.column()};
+    mix(hash, where.file_name(), std::strlen(where.file_name()));
+    mix(hash, line_column, sizeof line_column);
+#endif
+    char id[17];
+    std::snprintf(id, sizeof id, "%016llx", static_cast<unsigned long long>(hash));
+    std::string out = id;
+    out += '@';
     out += leaf(where.file_name());
     out += ':';
     out += std::to_string(where.line());
     out += ':';
     out += std::to_string(where.column());
-}
-
-/// The place of a wait whose kit call is at @p where: the callers kept on this thread, then @p where.
-inline std::string
-place_of(std::source_location const &where) {
-    std::string out;
-    for (caller_kept const &step : callers()) {
-        step_of(out, step.where);
-        out += '>';
-    }
-    step_of(out, where);
     return out;
 }
 
@@ -530,9 +519,8 @@ namespace qb::http::test {
  * loop by default (`fail_wait::one_pass`), a pass and a sleep (`pass_or_sleep`, `pass_then_sleep`, `sleep_then_pass`),
  * a sleep alone for what another thread does (`nap`), nothing when @p done itself blocks (`no_turn`), or the caller's.
  * @p done is looked at once a turn. It is the case's wait: off the thread the cases run on it records a failure
- * (`fail_wait::case_on_this_thread`). @p where is the line of this call, which the kit's lines name after the places
- * of the helpers on the way (`fail_wait::called_from`). Its result is the caller's to read: asserted, returned, or
- * dropped through `discard()` with the reason.
+ * (`fail_wait::case_on_this_thread`). @p where is the line of this call, which the kit's lines show after a place's
+ * hash. Its result is the caller's to read: asserted, returned, or dropped through `discard()` with the reason.
  */
 template <typename Done, typename Bound, typename Turn = fail_wait::one_pass>
 [[nodiscard]] bool

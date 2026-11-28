@@ -191,8 +191,7 @@ public:
 
     /// Connected to the server, the handshake complete.
     [[nodiscard]] ::testing::AssertionResult
-    connect(std::uint16_t port, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    connect(std::uint16_t port) {
         if (!ssl)
             return ::testing::AssertionFailure() << "no SSL object";
         if (tcp.connect_v4("127.0.0.1", port) != 0)
@@ -223,10 +222,9 @@ public:
 
     /// Writes `what` whole.
     [[nodiscard]] ::testing::AssertionResult
-    send(std::string_view what, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
-        std::size_t                                  sent = 0;
-        ::testing::AssertionResult                   out  = ::testing::AssertionFailure() << "the request was not written";
+    send(std::string_view what) {
+        std::size_t                sent = 0;
+        ::testing::AssertionResult out  = ::testing::AssertionFailure() << "the request was not written";
         // Each look writes what the stream takes: all of it, a failure, or a stream that takes no more for now.
         qb::http::test::discard(qb::http::test::wait_until(
                                     [&] {
@@ -256,10 +254,9 @@ public:
     /// budget ran out first.
     template <typename Done>
     [[nodiscard]] bool
-    read_until(Done &&done, std::chrono::milliseconds budget = 5000ms, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
-        char                                         buffer[16384];
-        bool                                         ended = false; // the stream ended: read_to_end() reads how
+    read_until(Done &&done, std::chrono::milliseconds budget = 5000ms) {
+        char buffer[16384];
+        bool ended = false; // the stream ended: read_to_end() reads how
         // Each look reads what the stream has: until `done`, its end, or a stream that has no more for now.
         return qb::http::test::wait_until(
                    [&] {
@@ -282,11 +279,10 @@ public:
 
     /// Reads the stream to its end: the application octets, how TLS ended, then what TCP still carried.
     [[nodiscard]] TlsEnd
-    read_to_end(std::chrono::milliseconds budget = 5000ms, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
-        TlsEnd                                       out;
-        const auto                                   deadline = steady::now() + budget;
-        char                                         buffer[16384];
+    read_to_end(std::chrono::milliseconds budget = 5000ms) {
+        TlsEnd     out;
+        const auto deadline = steady::now() + budget;
+        char       buffer[16384];
         enum class stream { open, over, reset } tls = stream::open;
         // Each look reads what the stream has: until its end, or a stream that has no more for now.
         qb::http::test::discard(qb::http::test::wait_until(
@@ -697,10 +693,9 @@ protected:
 
     /// Asks for `target`, reads until the first piece arrived, lets the server act, and reads the stream to its end.
     [[nodiscard]] TlsEnd
-    exchange(std::string_view target, bool connection_close = false, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
-        RawTlsClient                                 client;
-        TlsEnd                                       end;
+    exchange(std::string_view target, bool connection_close = false) {
+        RawTlsClient client;
+        TlsEnd       end;
         [&] {
             ASSERT_TRUE(client.connect(port));
             ASSERT_TRUE(client.send(request(target, connection_close)));
@@ -757,8 +752,7 @@ expect_whole(TlsEnd const &end) {
 /// What the server's thread published in `seen`, once it did (up to 5 s): a parked stream looks every 10 ms, so the
 /// client may read the end of the connection before the park sees it.
 [[nodiscard]] int
-published(std::atomic<int> const &seen, std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
+published(std::atomic<int> const &seen) {
     qb::http::test::discard(
         qb::http::test::wait_until([&] { return seen.load() != -1; }, 5s, "wait_until", qb::http::test::fail_wait::nap{1ms}),
         "the caller compares the value it returns, -1 when nothing was published");

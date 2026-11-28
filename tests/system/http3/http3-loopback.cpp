@@ -171,9 +171,7 @@ protected:
      * `QBM_HTTP_TEST_FAIL_WAIT_AT` the wait it names fails at once (fail_wait.h).
      */
     static bool
-    pump(const std::function<bool()> &done, std::chrono::milliseconds budget = 5s,
-         std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    pump(const std::function<bool()> &done, std::chrono::milliseconds budget = 5s) {
         return qb::http::test::expect_until(done, budget, "pump", qb::http::test::fail_wait::pass_or_sleep{1ms});
     }
 };
@@ -1603,9 +1601,8 @@ TEST_F(Http3LoopbackTest, BodyOverLimitRefusesTheStreamNotTheConnection) {
     auto               client = qb::http3::make_client(https_origin(port));
     client->set_verify_peer(false);
 
-    auto post = [&](std::size_t size, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
-        qb::http::Request                            request{qb::http::method::POST, qb::io::uri("/limited")};
+    auto post = [&](std::size_t size) {
+        qb::http::Request request{qb::http::method::POST, qb::io::uri("/limited")};
         request.body() = std::string(size, 'x');
         done           = false;
         response       = qb::http::Response{};
@@ -5458,8 +5455,7 @@ TEST_F(Http3LoopbackTest, StreamStateFollowsRequestsInFlightNotRequestsServed) {
     auto              client = qb::http3::make_client(https_origin(port));
     client->set_verify_peer(false);
 
-    auto exchange = [&](int count, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    auto exchange = [&](int count) {
         for (int i = 0; i < count; ++i) {
             done = false;
             got  = qb::http::status::INTERNAL_SERVER_ERROR;
@@ -6296,8 +6292,7 @@ TEST_F(Http3LoopbackTest, StaticFilesStreamABodyOverTheStreamThresholdAndMaxFile
     auto client = qb::http3::make_client(https_origin(port));
     client->set_verify_peer(false);
 
-    const auto get = [&](std::string const &path, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    const auto get = [&](std::string const &path) {
         // The callback owns what it writes: a late one, after a pump that timed out, writes into its own state.
         auto state = std::make_shared<std::optional<qb::http::Response>>();
         EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri(https_origin(port) + path)},
@@ -7172,9 +7167,8 @@ TEST_F(Http3LoopbackTest, ASubmissionCutShortEndsTheConnectionWhoseEngineItLeftB
         request.body() = pattern(size, salt);
         return request;
     };
-    const auto round = [&](int const count, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
-        static constexpr std::size_t                 sizes[] = {0, 16, 1000, 20000, 70000};
+    const auto round = [&](int const count) {
+        static constexpr std::size_t sizes[] = {0, 16, 1000, 20000, 70000};
         right = wrong = failed = 0;
         why.clear();
         for (int i = 0; i < count; ++i) {

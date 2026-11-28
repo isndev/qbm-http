@@ -3621,9 +3621,7 @@ enum class SilentCompletion { Post, RequestComplete, MemberDestructor };
 // transfers no new bytes. Two initially complete donors make the ordering of
 // their destruction observable without depending on the map's iteration order.
 void
-check_silent_completion_drain(SilentCompletion transition, bool observe_hooks = true,
-                              std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
+check_silent_completion_drain(SilentCompletion transition, bool observe_hooks = true) {
     qb::io::async::init();
     std::vector<std::shared_ptr<Context>> held(3);
     std::weak_ptr<Context>                silent;
@@ -4546,9 +4544,8 @@ protected:
 
     /// `first`, then `second` on the same connection once `first` is answered: the connection outlives a reset stream.
     [[nodiscard]] std::pair<qb::http::Response, qb::http::Response>
-    get_twice(std::string const &first, std::string const &second, std::source_location const where = std::source_location::current()) const {
-        qb::http::test::fail_wait::called_from const caller{where};
-        auto                                         client = qb::http2::make_client("https://localhost:" + std::to_string(_port));
+    get_twice(std::string const &first, std::string const &second) const {
+        auto client = qb::http2::make_client("https://localhost:" + std::to_string(_port));
         client->set_verify_peer(false);
         client->set_connect_timeout(5s);
         std::optional<qb::http::Response> r1, r2;
@@ -4568,8 +4565,7 @@ protected:
     }
 
     [[nodiscard]] qb::http::Response
-    get(std::string const &path, std::source_location const where = std::source_location::current()) const {
-        qb::http::test::fail_wait::called_from const caller{where};
+    get(std::string const &path) const {
         return get_twice(path, "").first;
     }
 };
@@ -4663,10 +4659,9 @@ TEST(Http2StaticFilesTest, ABodyOverTheStreamThresholdStreamsAndMaxFileSizeNoLon
     ASSERT_TRUE(server->ready());
     const auto port = server->port();
 
-    const auto get = [port](std::string const &path, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
-        std::optional<qb::http::Response>            response;
-        auto                                         client = qb::http2::make_client("https://localhost:" + std::to_string(port));
+    const auto get = [port](std::string const &path) {
+        std::optional<qb::http::Response> response;
+        auto                              client = qb::http2::make_client("https://localhost:" + std::to_string(port));
         client->set_verify_peer(false);
         client->set_connect_timeout(5s);
         qb::http::Request request;
@@ -4856,10 +4851,10 @@ TEST(Http2FallbackTimeout, ABodySentSlowlyButSteadilyOverTheHttp11FallbackIsServ
     ASSERT_EQ(sock.set_nonblocking(true), 0);
 
     std::string answer;
-    const auto  closed_within = [&](std::chrono::milliseconds window, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where}; // reads what comes; true once the connection ended
-        char                                         buffer[4096];
-        bool                                         closed = false;
+    const auto  closed_within = [&](std::chrono::milliseconds window) {
+        // reads what comes; true once the connection ended
+        char buffer[4096];
+        bool closed = false;
         return qb::http::test::wait_until([&] { return closed; }, window, "closed_within",
                                           [&] {
                                               const int n = sock.read(buffer, sizeof buffer);
@@ -4871,10 +4866,9 @@ TEST(Http2FallbackTimeout, ABodySentSlowlyButSteadilyOverTheHttp11FallbackIsServ
                                                   std::this_thread::sleep_for(std::chrono::milliseconds(1));
                                           });
     };
-    const auto send = [&](std::string const &bytes, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
-        std::size_t                                  sent   = 0;
-        bool                                         failed = false;
+    const auto send = [&](std::string const &bytes) {
+        std::size_t sent   = 0;
+        bool        failed = false;
         // Each look writes what the socket takes: all of it, a failure, or a socket that takes no more for now.
         return qb::http::test::wait_until(
                    [&] {
@@ -4925,9 +4919,8 @@ protected:
     }
 
     [[nodiscard]] static std::shared_ptr<qb::http2::Client>
-    connected_client(uint16_t port, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
-        auto                                         client = qb::http2::make_client("https://localhost:" + std::to_string(port));
+    connected_client(uint16_t port) {
+        auto client = qb::http2::make_client("https://localhost:" + std::to_string(port));
         client->set_verify_peer(false);
         client->set_connect_timeout(5s);
         client->set_request_timeout(90s); // a request ends with its response or with the connection, not on its own
@@ -5000,8 +4993,7 @@ TEST_F(Http2ClientCrossingTest, ARequestTheClientsOwnGoawayFailsNamesTheClientsR
         uint32_t               code;
     };
     // Each kind on a connection of its own, and judged on its own: a fatal assertion ends that kind, not the test.
-    const auto closes = [&](const kind &each, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    const auto closes = [&](const kind &each) {
         SCOPED_TRACE(each.reason);
         Http2PlannedPeer peer(each.plan);
         ASSERT_NE(peer.port(), 0);
@@ -5198,15 +5190,13 @@ protected:
 
     /// Reads what comes for at most @p window; true once the connection ended (a GOAWAY, or its close).
     [[nodiscard]] bool
-    ended_within(std::chrono::milliseconds window, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    ended_within(std::chrono::milliseconds window) {
         return raw.read_until([this] { return raw.eof || raw.goaway_seen; }, window);
     }
 
     /// Reads until stream @p id is answered whole or reset, or the connection ends; the answer's status, 0 for none.
     int
-    answer(std::uint32_t id, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    answer(std::uint32_t id) {
         qb::http::test::discard(
             raw.read_until([this, id] { return raw.streams[id].end_stream || raw.streams[id].reset; }, std::chrono::seconds(3)),
             "the status it returns says how it ended: 0 when nothing answered");
@@ -5215,9 +5205,7 @@ protected:
 
     /// The connection ends within 0.8 to 1.4 timeouts of @p since.
     void
-    expect_ended_a_timeout_after(Clock::time_point since, const char *what,
-                                 std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    expect_ended_a_timeout_after(Clock::time_point since, const char *what) {
         ASSERT_TRUE(ended_within(kTimeout * 3)) << what << ": the connection did not end";
         const auto after = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - since);
         EXPECT_GE(after, kTimeout * 8 / 10) << what;
@@ -5397,8 +5385,7 @@ protected:
     Raw                                                   raw;
 
     void
-    start(bool clear_on_cancel, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    start(bool clear_on_cancel) {
         ASSERT_TRUE(qb::http::test::certs_available()) << "the HTTP/2 client system suite REQUIRES the TLS test certificates";
         const std::string cert = qb::http::test::ssl_cert_path().string();
         const std::string key  = qb::http::test::ssl_key_path().string();
@@ -5415,8 +5402,7 @@ protected:
         ASSERT_TRUE(connected(raw));
     }
     [[nodiscard]] bool
-    connected(Raw &client, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    connected(Raw &client) {
         return client.connect(thread->port()) && client.read_until([&client] { return client.settings_acked; }, std::chrono::seconds(3));
     }
     [[nodiscard]] static bool
@@ -5878,8 +5864,7 @@ Session::Session(Server &server)
 
 /// Runs @p plan, and returns what was seen once the server's thread is joined.
 inline void
-run(Plan plan, Seen &seen, std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
+run(Plan plan, Seen &seen) {
     ASSERT_TRUE(qb::http::test::certs_available()) << "the HTTP/2 client system suite REQUIRES the TLS test certificates";
     const std::string cert = qb::http::test::ssl_cert_path().string();
     const std::string key  = qb::http::test::ssl_key_path().string();
@@ -6137,8 +6122,7 @@ public:
 
 template <typename S>
 void
-expect_the_inactivity_timer_alone_stopped(std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
+expect_the_inactivity_timer_alone_stopped() {
     ASSERT_TRUE(qb::http::test::certs_available()) << "the HTTP/2 client system suite REQUIRES the TLS test certificates";
     const std::string cert = qb::http::test::ssl_cert_path().string();
     const std::string key  = qb::http::test::ssl_key_path().string();
@@ -6342,8 +6326,7 @@ protected:
 
     /// The responses to @p paths, requested at once on the client's one connection.
     std::vector<std::optional<qb::http::Response>>
-    get_all(std::vector<const char *> const &paths, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    get_all(std::vector<const char *> const &paths) {
         // Shared with the callbacks: a request not answered here is answered by TearDown()'s close, once the case has returned.
         auto responses = std::make_shared<std::vector<std::optional<qb::http::Response>>>(paths.size());
         for (std::size_t i = 0; i < paths.size(); ++i) {
@@ -6418,9 +6401,8 @@ hang() {
 /// bounded by a watchdog that ends the process, saying so.
 template <typename Done>
 bool
-run_the_loop_until(Done &&done, char const *const what, std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
-    qb::http::test::watchdog                     bound(what, 10s);
+run_the_loop_until(Done &&done, char const *const what) {
+    qb::http::test::watchdog bound(what, 10s);
     return qb::http::test::expect_until(std::forward<Done>(done), 9s, what, [] { qb::io::async::run(EVRUN_NOWAIT); });
 }
 
@@ -6537,8 +6519,7 @@ struct NextConnection {
     Answer riding; ///< a request pushed once the next connection is up, never answered by the server: only that connection's end fails it
 
     void
-    ask(qb::http2::Client &client, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    ask(qb::http2::Client &client) {
         asked = client.connect([this, &client](bool ok, const std::string &) {
             answered = true;
             up       = ok;
@@ -6552,8 +6533,7 @@ struct NextConnection {
     /// The connection the callback saw come up is still the client's: a round trip on it -- by its answer every loop turn
     /// a close fed before it would need has run --, and the request that rides it is still unanswered.
     void
-    expect_left_open(qb::http2::Client &client, Answer &probe, std::source_location const where = std::source_location::current()) const {
-        qb::http::test::fail_wait::called_from const caller{where};
+    expect_left_open(qb::http2::Client &client, Answer &probe) const {
         ASSERT_TRUE(asked && up) << "the next connection did not come up inside the callback: the case proves nothing";
         ASSERT_TRUE(client.push_request(reconnect::get_test(), std::ref(probe)));
         EXPECT_TRUE(ServerThread::pump_until([&] { return probe.count != 0; }, 5s));
@@ -6590,8 +6570,7 @@ TEST_F(Http2ClientTest, ARequestPushedFromACallbackOfAConnectACloseRefusedIsNotF
 /// Runs the loop from inside a callback until the client's transport has ended -- the peer's end is read there; a
 /// transport still open after nine seconds is a failure of the case, recorded by the wait.
 inline bool
-run_the_loop_until_the_transport_ends(qb::http2::Client &client, std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
+run_the_loop_until_the_transport_ends(qb::http2::Client &client) {
     return run_the_loop_until([&] { return !client.transport().is_open(); }, "the loop a callback of a close runs until the peer's end");
 }
 
@@ -7663,8 +7642,7 @@ TEST_F(Http2ClientTest, ACallbackThatDropsTheLastReferenceEndsCleanlyWhoeverCall
             if (destroyed == 0) // the last reference -- not under the client's destructor (a case that failed)
                 client.reset();
         };
-        const auto connected = [&](std::source_location const where = std::source_location::current()) {
-            qb::http::test::fail_wait::called_from const caller{where};
+        const auto connected = [&]() {
             raw->connect([&](bool ok, const std::string &) { up = ok; });
             return ServerThread::pump_until([&] { return up; });
         };
@@ -7977,8 +7955,8 @@ TEST_F(Http2ClientTest, AFailedConnectWhoseCallbackThrowsStillAnswersTheRequests
     }));
     ASSERT_TRUE(client->push_request(reconnect::get_test(), std::ref(first)));
     ASSERT_TRUE(client->push_request(reconnect::get_test(), std::ref(second)));
-    const auto run = [](std::chrono::milliseconds const span, auto &&done, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where}; // what leaves the loop's own failure is not this case's
+    const auto run = [](std::chrono::milliseconds const span, auto &&done) {
+        // what leaves the loop's own failure is not this case's
         qb::http::test::discard(qb::http::test::wait_until(done, span, "run",
                                                            [] {
                                                                try {
@@ -8020,8 +7998,8 @@ TEST_F(Http2ClientTest, AGracefulGoawaysDrainWhoseCallbackThrowsStillEndsItsTran
             throw std::runtime_error("the callback of the request the drain's end fails throws");
         }));
     }));
-    const auto run = [](std::chrono::milliseconds const span, auto &&done, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where}; // what leaves the loop's own failure is not this case's
+    const auto run = [](std::chrono::milliseconds const span, auto &&done) {
+        // what leaves the loop's own failure is not this case's
         qb::http::test::discard(qb::http::test::wait_until(done, span, "run",
                                                            [] {
                                                                try {
@@ -8345,8 +8323,8 @@ TEST_F(Http2ClientTest, ALostAttemptWhoseConnectCallbackThrowsStillAnswersTheReq
         throw std::runtime_error("the callback of the connect() throws");
     }));
     ASSERT_TRUE(client->push_request(reconnect::get_test(), std::ref(waiting)));
-    const auto run = [](std::chrono::milliseconds const span, auto &&done, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where}; // what leaves the loop's own failure is not this case's
+    const auto run = [](std::chrono::milliseconds const span, auto &&done) {
+        // what leaves the loop's own failure is not this case's
         qb::http::test::discard(qb::http::test::wait_until(done, span, "run",
                                                            [] {
                                                                try {
@@ -8504,8 +8482,7 @@ TEST_F(Http2ClientTest, ATargetPastTheUrlLimitIsRefusedWhereItIsPushedAndOneAtTh
 /// wait it names fails at once, as a wait that reached its end does (fail_wait.h).
 template <typename Done>
 [[nodiscard]] bool
-loop_until(Done &&done, std::chrono::milliseconds const span = 5s, std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
+loop_until(Done &&done, std::chrono::milliseconds const span = 5s) {
     return qb::http::test::wait_until(std::forward<Done>(done), span, "loop_until");
 }
 
@@ -9458,8 +9435,7 @@ TEST_F(Http2ClientTest, TheTimeoutsOfAConnectionAreNeverAnsweredOnTheNextOne) {
     client->connect([&](bool ok, const std::string &) { up = ok; });
     ASSERT_TRUE(ServerThread::pump_until([&] { return up; }));
     const auto routed = _server->server().hang_routed(), cancelled = _server->server().hang_cancelled();
-    const auto first = [&](qb::http::Response response, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    const auto first = [&](qb::http::Response response) {
         if (response.status() == qb::http::status::REQUEST_TIMEOUT) {
             ++timed_out;
         } else if (response.status() == qb::http::status::SERVICE_UNAVAILABLE) {

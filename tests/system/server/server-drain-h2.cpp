@@ -67,8 +67,7 @@ reset_globals() {
 }
 
 [[nodiscard]] bool
-wait_for_report(std::chrono::milliseconds budget = 5000ms, std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
+wait_for_report(std::chrono::milliseconds budget = 5000ms) {
     return qb::http::test::wait_until([&] { return g_reports.load() != 0; }, budget, "wait_until", qb::http::test::fail_wait::nap{1ms});
 }
 
@@ -101,11 +100,10 @@ class H2RawClient {
     std::string              _received;
 
     void
-    send(Wire const &wire, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
-        std::size_t                                  off    = 0;
-        const auto                                   size   = wire.input.size();
-        bool                                         failed = false;
+    send(Wire const &wire) {
+        std::size_t off    = 0;
+        const auto  size   = wire.input.size();
+        bool        failed = false;
         qb::http::test::discard(qb::http::test::wait_until([&] { return failed || off >= size; }, 5s, "send",
                                                            [&] {
                                                                const int n = _sock.write(wire.input.cbegin() + off, size - off);
@@ -143,9 +141,8 @@ public:
     }
 
     bool
-    complete_handshake(std::chrono::milliseconds budget = 5000ms, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
-        int                                          status = 0;
+    complete_handshake(std::chrono::milliseconds budget = 5000ms) {
+        int status = 0;
         qb::http::test::discard(qb::http::test::wait_until(
                                     [&] {
                                         status = _sock.handshake_status();
@@ -166,27 +163,24 @@ public:
 
     /// The client preface and an empty SETTINGS.
     void
-    preface(std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
-        Wire                                         wire;
+    preface() {
+        Wire wire;
         qb::http::test::push_preface(wire);
         qb::http::test::push_frame(wire, h2::FrameType::SETTINGS, 0, 0, {});
         send(wire);
     }
 
     void
-    get(std::uint32_t stream_id, std::string const &path, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
-        Wire                                         wire;
+    get(std::uint32_t stream_id, std::string const &path) {
+        Wire wire;
         qb::http::test::push_frame(wire, h2::FrameType::HEADERS, h2::FLAG_END_HEADERS | h2::FLAG_END_STREAM, stream_id,
                                    qb::http::test::encode_hpack_headers(qb::http::test::default_request_headers(path)));
         send(wire);
     }
 
     void
-    ping_ack(std::vector<std::uint8_t> const &data, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
-        Wire                                         wire;
+    ping_ack(std::vector<std::uint8_t> const &data) {
+        Wire wire;
         qb::http::test::push_frame(wire, h2::FrameType::PING, h2::FLAG_ACK, 0, data);
         send(wire);
     }
@@ -194,9 +188,8 @@ public:
     /// Reads until @p done holds, the connection ends, or @p budget elapses.
     template <typename Pred>
     void
-    read_until(Pred &&done, std::chrono::milliseconds budget = 5000ms, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
-        char                                         buffer[16384];
+    read_until(Pred &&done, std::chrono::milliseconds budget = 5000ms) {
+        char buffer[16384];
         qb::http::test::discard(qb::http::test::wait_until([&] { return closed || done(); }, budget, "read_until",
                                                            [&] {
                                                                const int got = _sock.read(buffer, sizeof(buffer));
@@ -214,8 +207,7 @@ public:
     }
 
     void
-    read_to_close(std::chrono::milliseconds budget = 5000ms, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    read_to_close(std::chrono::milliseconds budget = 5000ms) {
         read_until([] { return false; }, budget);
     }
 
@@ -729,8 +721,7 @@ protected:
 
     template <typename Pred>
     [[nodiscard]] static bool
-    watch_until(Pred &&pred, std::chrono::milliseconds budget, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    watch_until(Pred &&pred, std::chrono::milliseconds budget) {
         return qb::http::test::wait_until(std::forward<Pred>(pred), budget, "watch_until", qb::http::test::fail_wait::nap{2ms});
     }
 
@@ -738,8 +729,7 @@ protected:
     /// watch runs from there. With @p octets, /large is then queued in the session's output; either way the client
     /// reads nothing from there, so that the PING of the drain's notice is never answered.
     void
-    connect(std::chrono::milliseconds linger, std::size_t octets = 0, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    connect(std::chrono::milliseconds linger, std::size_t octets = 0) {
         ASSERT_TRUE(qb::http::test::certs_available());
         const std::string cert = qb::http::test::ssl_cert_path().string();
         const std::string key  = qb::http::test::ssl_key_path().string();
@@ -773,8 +763,7 @@ protected:
 
     /// The drain, to its deadline's report (which a case may have asked to take its time).
     void
-    drain_to_the_deadline(std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    drain_to_the_deadline() {
         asked.drain = true;
         ASSERT_TRUE(watch_until([this] { return asked.outcome.load() >= 0; }, 5s)) << "the drain did not report";
         ASSERT_EQ(asked.outcome.load(), static_cast<int>(qb::http::drain_outcome::deadline));

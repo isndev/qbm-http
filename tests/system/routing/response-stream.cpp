@@ -1226,8 +1226,7 @@ public:
     }
 
     [[nodiscard]] bool
-    send(std::string_view data, std::chrono::milliseconds budget = 2s, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    send(std::string_view data, std::chrono::milliseconds budget = 2s) {
         // Each look writes what the socket takes: all of it, or a socket that takes no more for now.
         return qb::http::test::wait_until(
             [&] {
@@ -1268,8 +1267,7 @@ public:
 
     template <typename Pred>
     [[nodiscard]] bool
-    read_until(Pred &&pred, std::chrono::milliseconds budget = 5s, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    read_until(Pred &&pred, std::chrono::milliseconds budget = 5s) {
         return qb::http::test::wait_until([&] { return eof || pred(); }, budget, "read_until",
                                           [this] {
                                               if (!read_some())
@@ -1280,10 +1278,9 @@ public:
 
     /// Reads `n` body bytes past what `buffer` holds without keeping them; true when all came and every one is `fill`.
     [[nodiscard]] bool
-    count_body(std::size_t n, char fill, std::chrono::milliseconds budget, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
-        std::size_t                                  seen  = buffer.size();
-        bool                                         clean = buffer.find_first_not_of(fill) == std::string::npos;
+    count_body(std::size_t n, char fill, std::chrono::milliseconds budget) {
+        std::size_t seen  = buffer.size();
+        bool        clean = buffer.find_first_not_of(fill) == std::string::npos;
         buffer.clear();
         std::string piece;
         return qb::http::test::wait_until([&] { return eof || seen >= n; }, budget, "count_body",
@@ -1399,8 +1396,7 @@ get(std::string_view path, std::string_view version = "HTTP/1.1", std::string_vi
 
 template <typename Pred>
 [[nodiscard]] bool
-wait_for(Pred &&pred, std::chrono::milliseconds budget = 5s, std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
+wait_for(Pred &&pred, std::chrono::milliseconds budget = 5s) {
     return qb::http::test::wait_until(std::forward<Pred>(pred), budget, "wait_for", qb::http::test::fail_wait::nap{1ms});
 }
 

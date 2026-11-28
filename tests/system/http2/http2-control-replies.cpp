@@ -204,8 +204,7 @@ protected:
 // between two units of progress, its 1001st PING closed the connection.
 TEST_F(Http2ControlRepliesWireTest, AClientThatReadsMaySolicitRepliesPastTheThousandth) {
     // Each kind on a connection of its own, and judged on its own: a fatal assertion ends that kind, not the test.
-    const auto reads = [&](const bool settings, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    const auto reads = [&](const bool settings) {
         SCOPED_TRACE(settings ? "SETTINGS" : "PING");
         Http2RawClient client;
         ASSERT_TRUE(client.connect(port));
@@ -287,8 +286,7 @@ TEST_F(Http2ControlRepliesWireTest, AClientThatNeverReadsIsCutOnceAThousandRepli
          "Excessive frames on closed streams (HTTP/2 reset flood)"},
     };
     // Each flood on a connection of its own, and judged on its own: a fatal assertion ends that flood, not the test.
-    const auto never_reads = [&](const flood &each, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    const auto never_reads = [&](const flood &each) {
         SCOPED_TRACE(each.name);
         const soliciting       what  = each.what;
         const std::string_view reply = each.reply;

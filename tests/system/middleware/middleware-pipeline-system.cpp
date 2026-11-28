@@ -388,10 +388,8 @@ TEST_F(MiddlewarePipelineTest, CsrfMiddlewareReadsTheHostFieldOfAnHttp11Request)
         });
     });
     ASSERT_TRUE(server->ready());
-    auto status_of = [this](std::string const &target, std::string const &origin,
-                            std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
-        qb::io::tcp::socket                          sock;
+    auto status_of = [this](std::string const &target, std::string const &origin) {
+        qb::io::tcp::socket sock;
         EXPECT_EQ(sock.connect(qb::io::uri{"tcp://127.0.0.1:" + std::to_string(_port)}), 0);
         (void) sock.set_nonblocking(true);
         const std::string request = "POST " + target + " HTTP/1.1\r\nHost: localhost:" + std::to_string(_port) + "\r\nOrigin: " + origin

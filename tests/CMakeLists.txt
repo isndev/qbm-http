@@ -357,3 +357,6 @@ qhttp_test(system http2-client-static-exit system/http2/http2-client-static-exit
 if (TARGET qbm-http-test-system-http2-client-static-exit)
     target_include_directories(qbm-http-test-system-http2-client-static-exit PRIVATE "${QB_ROOT_DIR}/tests/io/shared")
 endif ()
+# Huly QB-1246: the fail-wait battery's canary, the shape it exists to see, built by this configure: the runner runs it
+# first and reads a build that does not report it as BROKEN (dev/agent/run-fail-wait.py, its label fail-wait-canary).
+qhttp_test(system fail-wait-canary system/fail-wait/canary.cpp EXTRA_LABELS fail-wait-canary)

@@ -51,9 +51,7 @@ constexpr const char  STRING_MESSAGE[] = "Here is my content test";
 /// reactor pass still makes progress on both server and client threads.
 template <typename F>
 bool
-pump_loop_until(const F &done, std::chrono::milliseconds budget = std::chrono::seconds(20),
-                std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
+pump_loop_until(const F &done, std::chrono::milliseconds budget = std::chrono::seconds(20)) {
     return qb::http::test::expect_until(done, budget, "pump_loop_until");
 }
 
@@ -61,9 +59,7 @@ pump_loop_until(const F &done, std::chrono::milliseconds budget = std::chrono::s
 /// only serves (`join_serving()`): the case's wait, which the kit fails, under the worker's `case_on_this_thread`.
 template <typename F>
 void
-worker_pump_until(const F &done, std::chrono::milliseconds budget = std::chrono::seconds(20),
-                  std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
+worker_pump_until(const F &done, std::chrono::milliseconds budget = std::chrono::seconds(20)) {
     qb::http::test::expect_until(done, budget, "worker_pump_until");
 }
 
@@ -385,9 +381,8 @@ std::string              CookieEchoClient::session_cookie_seen;
 // response header block (bounded), returning the accumulated bytes. For a worker
 // thread that runs the case's body while the case's thread serves: its wait is the case's.
 std::string
-raw_request_response(std::uint16_t port, const std::string &raw, std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
-    qb::io::tcp::socket                          sock;
+raw_request_response(std::uint16_t port, const std::string &raw) {
+    qb::io::tcp::socket sock;
     EXPECT_EQ(sock.connect(qb::io::uri{"tcp://127.0.0.1:" + std::to_string(port)}), 0);
     (void) sock.set_nonblocking(true);
     sock.write(raw.data(), static_cast<int>(raw.size()));

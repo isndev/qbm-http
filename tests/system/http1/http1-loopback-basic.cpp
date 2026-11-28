@@ -553,8 +553,7 @@ public:
 /// Runs @p plan on a server of type ServerT, and returns what was seen once its thread is joined.
 template <typename ServerT>
 void
-run(Plan plan, Seen &seen, std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
+run(Plan plan, Seen &seen) {
     g_seen = &seen;
     {
         ServerThread<ServerT> thread([plan](ServerT &srv) -> bool {
@@ -796,8 +795,7 @@ public:
 
 template <typename S>
 void
-run(Seen &seen, std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
+run(Seen &seen) {
     g_seen = &seen;
     {
         ServerThread<Server<S>> thread([](Server<S> &srv) -> bool {
@@ -1104,8 +1102,7 @@ public:
 
 template <typename S>
 void
-run(Seen &seen, std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
+run(Seen &seen) {
     g_seen = &seen;
     {
         ServerThread<Server<S>> thread([](Server<S> &srv) -> bool {
@@ -1130,9 +1127,8 @@ run(Seen &seen, std::source_location const where = std::source_location::current
 
 template <typename S>
 void
-expect_the_inactivity_timer_alone_stopped(std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
-    Seen                                         seen;
+expect_the_inactivity_timer_alone_stopped() {
+    Seen seen;
     ASSERT_NO_FATAL_FAILURE(run<S>(seen));
     EXPECT_EQ(seen.reason_after.load(), 0) << "the session whose transport was taken was disconnected";
     EXPECT_EQ(seen.server_unknown.load(), 0) << "the server was told of a session it no longer had";

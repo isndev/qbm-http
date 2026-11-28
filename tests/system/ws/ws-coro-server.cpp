@@ -232,10 +232,9 @@ class RefusingCoroServer : public qb::io::use<RefusingCoroServer<R>>::tcp::templ
 // The raw response to one upgrade request sent to a RefusingCoroServer<R>.
 template <Refusal R>
 std::string
-refused_upgrade_response(std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
-    WsServerThread<RefusingCoroServer<R>>        server{0};
-    qb::io::tcp::socket                          sock;
+refused_upgrade_response() {
+    WsServerThread<RefusingCoroServer<R>> server{0};
+    qb::io::tcp::socket                   sock;
     if (sock.connect(qb::io::uri{"tcp://localhost:" + std::to_string(server.port)}) != 0) {
         ADD_FAILURE() << "could not connect to the refusing server";
         return {};

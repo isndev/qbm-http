@@ -162,9 +162,7 @@ struct CommandResult {
 // the qb event loop pumping so the in-process server can answer it. On timeout
 // the Windows job is terminated; POSIX sends SIGTERM then SIGKILL.
 CommandResult
-run_command_while_pumping(std::string const &command, std::chrono::milliseconds timeout,
-                          std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
+run_command_while_pumping(std::string const &command, std::chrono::milliseconds timeout) {
 #ifdef _WIN32
     // The command is assembled from filesystem::path::string() and getenv(),
     // both native narrow strings on Windows. Decode it with the active Windows

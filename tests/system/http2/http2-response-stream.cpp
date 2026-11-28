@@ -182,10 +182,8 @@ bulk(std::shared_ptr<Stream> stream) {
 /// output held between the marks and drained a sip at a time is what the sibling cases are measured against.
 template <typename Stop>
 std::size_t
-sip(Http2RawClient &c, std::uint32_t b, std::size_t bytes, std::chrono::milliseconds pause, std::uint64_t &credited, Stop &&stop,
-    std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
-    const auto                                   before = c.stream(b).data_bytes;
+sip(Http2RawClient &c, std::uint32_t b, std::size_t bytes, std::chrono::milliseconds pause, std::uint64_t &credited, Stop &&stop) {
+    const auto before = c.stream(b).data_bytes;
     qb::http::test::discard(c.read_until([&] { return c.stream(b).data_bytes >= before + bytes || stop() || c.eof; }, 500ms),
                             "a read for its window: what it brought is what sip() returns");
     if (c.stream(b).data_bytes + (std::uint64_t{4} << 20) > credited) {
@@ -462,8 +460,7 @@ protected:
 
     template <typename Pred>
     [[nodiscard]] static bool
-    wait_for(Pred &&pred, std::chrono::milliseconds budget = 5s, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    wait_for(Pred &&pred, std::chrono::milliseconds budget = 5s) {
         return qb::http::test::wait_until(std::forward<Pred>(pred), budget, "wait_for", qb::http::test::fail_wait::nap{1ms});
     }
 };

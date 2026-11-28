@@ -548,10 +548,9 @@ public:
 // found the buffer empty and is abandoned (an abandoned receive releases its slot, QB-514).
 template <typename Receive>
 std::vector<std::string>
-drain_buffered(Receive receive, std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
-    std::vector<std::string>                     payloads;
-    bool                                         empty = false; // a receive found nothing buffered
+drain_buffered(Receive receive) {
+    std::vector<std::string> payloads;
+    bool                     empty = false; // a receive found nothing buffered
     // Each turn is one receive, given sixteen passes of the loop to complete.
     qb::http::test::discard(qb::http::test::wait_until([&] { return empty; }, std::chrono::seconds(30), "drain_buffered",
                                                        [&] {
@@ -585,8 +584,7 @@ deliver_text(Endpoint &endpoint, std::string const &text) {
 
 template <typename Endpoint, typename Receive>
 void
-expect_lowered_cap_applies(Endpoint &endpoint, Receive receive, std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
+expect_lowered_cap_applies(Endpoint &endpoint, Receive receive) {
     for (int i = 1; i <= 5; ++i)
         deliver_text(endpoint, "f" + std::to_string(i)); // buffered under the default cap
     endpoint.set_pending_cap(3);

@@ -215,8 +215,7 @@ public:
     }
 
     [[nodiscard]] bool
-    send(std::string_view data, std::chrono::milliseconds budget = 2s, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    send(std::string_view data, std::chrono::milliseconds budget = 2s) {
         // Each look writes what the socket takes: all of it, or a socket that takes no more for now.
         return qb::http::test::wait_until(
             [&] {
@@ -252,8 +251,7 @@ public:
 
     template <typename Pred>
     [[nodiscard]] bool
-    read_until(Pred &&pred, std::chrono::milliseconds budget = 20s, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    read_until(Pred &&pred, std::chrono::milliseconds budget = 20s) {
         return qb::http::test::wait_until([&] { return eof || pred(); }, budget, "read_until",
                                           [this] {
                                               if (!read_some())
@@ -336,8 +334,7 @@ request(std::string_view path, std::string_view probe, std::string_view extra = 
 
 template <typename Pred>
 [[nodiscard]] bool
-wait_for(Pred &&pred, std::chrono::milliseconds budget = 10s, std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
+wait_for(Pred &&pred, std::chrono::milliseconds budget = 10s) {
     return qb::http::test::wait_until(std::forward<Pred>(pred), budget, "wait_for", qb::http::test::fail_wait::nap{1ms});
 }
 
@@ -349,10 +346,8 @@ struct Exchange {
 
 template <typename Client = RawClient>
 Exchange
-exchange(std::uint16_t port, std::string const &wire, bool head_request = false,
-         std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
-    Client                                       c;
+exchange(std::uint16_t port, std::string const &wire, bool head_request = false) {
+    Client c;
     if (!c.connect(port) || !c.send(wire))
         return {};
     qb::http::test::discard(c.read_until([&] { return parse_response(c.buffer, head_request).complete; }),
@@ -478,8 +473,7 @@ stream_released(std::string const &probe) {
 /// Starts a download of huge.bin behind a client that reads nothing, and returns once it is parked mid-file, its
 /// stream recorded and alive. Under ASSERT_NO_FATAL_FAILURE.
 inline void
-park_download(RawClient &c, std::uint16_t port, std::string const &probe, std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
+park_download(RawClient &c, std::uint16_t port, std::string const &probe) {
     ASSERT_TRUE(c.connect(port, kClientRcv));
     ASSERT_TRUE(c.send(request("/static/huge.bin", probe)));
     ASSERT_TRUE(wait_for([] { return g_max_pending.load() >= kHighMark; })) << "the output never reached the mark";
@@ -492,10 +486,8 @@ park_download(RawClient &c, std::uint16_t port, std::string const &probe, std::s
 /// and (bytes + 64 KiB) / pause once the socket's buffers are full, the socket stalling at every pause. Returns the
 /// pauses made.
 inline int
-take_paced(RawClient &c, std::size_t bytes, std::chrono::milliseconds pause, std::chrono::milliseconds budget,
-           std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
-    int                                          pauses = 0;
+take_paced(RawClient &c, std::size_t bytes, std::chrono::milliseconds pause, std::chrono::milliseconds budget) {
+    int pauses = 0;
     qb::http::test::discard(
         qb::http::test::wait_until(
             [&] { return c.eof || parse_response(c.buffer, false).complete; }, budget, "take_paced",
@@ -984,10 +976,8 @@ TEST_F(StaticFilesStreamTest, AMinimumRateCutsAClientUnderItAndSparesTheSameClie
     // the floor is read: a floor never judged would spare all three.
     g_high_mark = kHighMark;
     write_huge();
-    const auto cut_leg = [&](qb::http::StaticFilesOptions opts, char const *probe,
-                             std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
-        auto                                         server = serve(std::move(opts), [](Router &router) { watch_stream(router); });
+    const auto cut_leg = [&](qb::http::StaticFilesOptions opts, char const *probe) {
+        auto server = serve(std::move(opts), [](Router &router) { watch_stream(router); });
         ASSERT_TRUE(server->ready());
         RawClient c;
         ASSERT_TRUE(c.connect(server->port(), kClientRcv));
@@ -1464,8 +1454,7 @@ with_compression(std::vector<std::string> encodings) {
 }
 /// `wire`, a whole request, sent on a fresh connection and its chunked response read to the last-chunk.
 [[nodiscard]] inline bool
-read_chunked(RawClient &c, std::uint16_t port, std::string const &wire, std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
+read_chunked(RawClient &c, std::uint16_t port, std::string const &wire) {
     if (!c.connect(port) || !c.send(wire))
         return false;
     return c.read_until([&] { return c.buffer.size() >= 5 && c.buffer.compare(c.buffer.size() - 5, 5, "0\r\n\r\n") == 0; }, 10s);

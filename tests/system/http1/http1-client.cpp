@@ -622,11 +622,10 @@ public:
 
     /// Writes all of @p wire, or throws: each look sends what the socket takes, one `send()` a look.
     void
-    send_all(std::string const &wire, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
-        std::size_t                                  sent   = 0;
-        bool                                         failed = false;
-        const bool                                   whole  = qb::http::test::wait_until(
+    send_all(std::string const &wire) {
+        std::size_t sent   = 0;
+        bool        failed = false;
+        const bool  whole  = qb::http::test::wait_until(
             [&] {
                 const auto n = ::send(_fd, wire.data() + sent, static_cast<int>(wire.size() - sent), 0);
                 if (n > 0)
@@ -641,12 +640,10 @@ public:
     }
 
     [[nodiscard]] std::string
-    read_until(std::string const &marker, std::chrono::milliseconds budget = std::chrono::seconds(5),
-               std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
-        std::string                                  out;
-        char                                         buffer[4096];
-        bool                                         ended = false;
+    read_until(std::string const &marker, std::chrono::milliseconds budget = std::chrono::seconds(5)) {
+        std::string out;
+        char        buffer[4096];
+        bool        ended = false;
         // Each turn waits up to 50 ms for the socket, in select().
         qb::http::test::discard(qb::http::test::wait_until([&] { return ended || out.find(marker) != std::string::npos; }, budget, "read_until",
                                                            [&] {
@@ -677,10 +674,9 @@ public:
     }
 
     [[nodiscard]] bool
-    closes_within(std::chrono::milliseconds budget, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
-        char                                         c;
-        std::optional<bool>                          closed; // set by the turn that found the socket readable
+    closes_within(std::chrono::milliseconds budget) {
+        char                c;
+        std::optional<bool> closed; // set by the turn that found the socket readable
         return qb::http::test::wait_until([&] { return closed.has_value(); }, budget, "closes_within",
                                           [&] {
                                               fd_set fds;
@@ -697,9 +693,7 @@ public:
 };
 
 qb::http::async::RedirectReply
-request_with_redirects(qb::http::Request req, qb::http::RedirectOptions options = {}, bool verify_peer = true,
-                       std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
+request_with_redirects(qb::http::Request req, qb::http::RedirectOptions options = {}, bool verify_peer = true) {
     struct Observation {
         qb::http::async::RedirectReply result;
         unsigned                       delivered = 0;
@@ -1149,9 +1143,8 @@ TEST(Http1ClientTest, AnAnsweredRequestLeavesNoTimerArmed) {
         int                         answers = 0; // declared before the clients: their destructors may still answer
         std::vector<std::ptrdiff_t> seen;        // the count as each callback reads it
         LoopbackHttp1Server         server;
-        const auto                  in_flight = [&](int queued, std::source_location const where = std::source_location::current()) {
-            qb::http::test::fail_wait::called_from const caller{where};
-            auto                                         client = qb::http1::make_client(server.url("/"));
+        const auto                  in_flight = [&](int queued) {
+            auto client = qb::http1::make_client(server.url("/"));
             for (int i = 0; i < 1 + queued; ++i) {
                 client->push_request(request(qb::http::method::GET, "/never"), [&](qb::http::Response) {
                     ++answers;
@@ -2698,15 +2691,14 @@ connect_twice(qb::http1::Client &client, qb::http1::ConnectResult &first, qb::ht
 /// run_sync(client->connect()), which returns at once, `false`, and nothing connects for it.
 void
 reconnection_turned_off_by_the_failure_ahead(char const *const target, qb::duration const timeout, qb::http::status const first_status,
-                                             char const *const from, std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
-    std::optional<LoopbackHttp1Server>           server{std::in_place};
-    Blocked                                      blocked;
-    int                                          answered = 0, failed = 0;
-    bool                                         connected = false;
-    qb::http::status                             first = qb::http::status::OK, status = qb::http::status::OK;
-    std::string                                  text;
-    auto                                         client = qb::http1::make_client(server->url(""));
+                                             char const *const from) {
+    std::optional<LoopbackHttp1Server> server{std::in_place};
+    Blocked                            blocked;
+    int                                answered = 0, failed = 0;
+    bool                               connected = false;
+    qb::http::status                   first = qb::http::status::OK, status = qb::http::status::OK;
+    std::string                        text;
+    auto                               client = qb::http1::make_client(server->url(""));
     client->connect([&](bool ok, std::string const &) { connected = ok; });
     ASSERT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return connected; }));
     client->set_request_timeout(timeout); // armed for the first as it is sent: at once, the client connected
@@ -4508,8 +4500,7 @@ Session::Session(Server &server)
 
 // The status of every response the peer reads before the connection ends, in order.
 std::string
-statuses(raw_socket &peer, std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
+statuses(raw_socket &peer) {
     const auto  all = peer.read_until("\r\n\r\n\r\n\r\n", std::chrono::seconds(3)); // never sent: everything until the close
     std::string out;
     for (auto at = all.find("HTTP/1.1 "); at != std::string::npos; at = all.find("HTTP/1.1 ", at + 1))
@@ -5064,8 +5055,7 @@ Session::Session(Server &server)
 
 // Everything the peer reads until the connection ends (the marker is never sent).
 std::string
-until_close(raw_socket &peer, std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
+until_close(raw_socket &peer) {
     return peer.read_until("\r\n\r\n\r\n\r\n", std::chrono::seconds(3));
 }
 
@@ -5082,10 +5072,9 @@ statuses(std::string const &all) {
 // What a connection that stays open answers, read until the statuses of @p expected are in: @p reads reads at most, of
 // three seconds each.
 std::string
-read_statuses(raw_socket &peer, std::string_view expected, int reads, std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
-    std::string                                  all;
-    int                                          made = 0;
+read_statuses(raw_socket &peer, std::string_view expected, int reads) {
+    std::string all;
+    int         made = 0;
     qb::http::test::discard(qb::http::test::wait_until([&] { return made == reads || statuses(all).size() >= expected.size(); },
                                                        std::chrono::seconds(3) * reads + std::chrono::seconds(2), "read_statuses",
                                                        [&] {

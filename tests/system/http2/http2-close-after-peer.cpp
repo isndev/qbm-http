@@ -112,8 +112,7 @@ parse_frames(std::vector<std::uint8_t> const &in, std::size_t at, Each &&each) {
 /// Waits, sleeping, until @p pred holds or @p budget elapses: what the test's thread does while another thread works.
 template <typename Pred>
 [[nodiscard]] bool
-watch_until(Pred &&pred, std::chrono::milliseconds budget, std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
+watch_until(Pred &&pred, std::chrono::milliseconds budget) {
     return qb::http::test::wait_until(std::forward<Pred>(pred), budget, "watch_until", qb::http::test::fail_wait::nap{1ms});
 }
 
@@ -121,8 +120,7 @@ watch_until(Pred &&pred, std::chrono::milliseconds budget, std::source_location 
 /// elapses. Unlike ServerThread::pump_until it fails nothing: the caller's assertion names what did not happen.
 template <typename Pred>
 [[nodiscard]] bool
-pump_until(Pred &&pred, std::chrono::milliseconds budget, std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
+pump_until(Pred &&pred, std::chrono::milliseconds budget) {
     return qb::http::test::wait_until(std::forward<Pred>(pred), budget, "pump_until",
                                       qb::http::test::fail_wait::pass_or_sleep{std::chrono::microseconds(200)});
 }
@@ -275,8 +273,7 @@ protected:
 
     /// A connection that served a request: the raw client's preface and SETTINGS, ours acknowledged, `/served` answered.
     static void
-    serving(Http2RawClient &client, std::uint16_t port, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    serving(Http2RawClient &client, std::uint16_t port) {
         ASSERT_TRUE(client.connect(port));
         ASSERT_TRUE(client.read_until([&] { return client.settings_acked; })) << "the server never acknowledged the SETTINGS";
         const auto served = client.request("/served");
@@ -286,16 +283,14 @@ protected:
 
     /// A HEADERS on stream 0, a connection error: the server answers GOAWAY(PROTOCOL_ERROR) and ends the connection.
     static void
-    connection_error(Http2RawClient &client, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    connection_error(Http2RawClient &client) {
         ASSERT_TRUE(client.frame(kHeaders, kEndStream | kEndHeaders, 0, {0x88}));
     }
 
     /// PING frames behind the connection error, which the server will never read: as many as the socket takes within
     /// 300 ms, 256 KiB at most. The client was still sending when the server ended the connection.
     static std::size_t
-    still_sending(Http2RawClient &client, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    still_sending(Http2RawClient &client) {
         client.write_budget = 300ms;
         std::size_t pushed  = 0;
         bool        refused = false; // the socket took no more within the budget of a write
@@ -314,8 +309,7 @@ protected:
 
     /// The server's loop closes no socket after its peer any more.
     [[nodiscard]] bool
-    loop_closes_nothing(std::chrono::milliseconds budget = 5s, std::source_location const where = std::source_location::current()) const {
-        qb::http::test::fail_wait::called_from const caller{where};
+    loop_closes_nothing(std::chrono::milliseconds budget = 5s) const {
         return watch_until([&] { return probe.closing_now.load() == 0; }, budget);
     }
 
@@ -660,9 +654,8 @@ protected:
     }
 
     [[nodiscard]] static std::shared_ptr<qb::http2::Client>
-    connected_client(std::uint16_t port, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
-        auto                                         client = qb::http2::make_client("https://localhost:" + std::to_string(port));
+    connected_client(std::uint16_t port) {
+        auto client = qb::http2::make_client("https://localhost:" + std::to_string(port));
         client->set_verify_peer(false); // self-signed test cert
         client->set_connect_timeout(5s);
         client->set_request_timeout(90s); // a request ends with its response or with the connection, not on its own
@@ -703,8 +696,7 @@ TEST_F(Http2ClientCloseAfterPeerTest, AServerThatWritesWithoutReadingIntoAConnec
         std::uint32_t        code; // the client's GOAWAY
     };
     // Each way on a connection of its own, and judged on its own: a fatal assertion ends that way, not the test.
-    const auto ends = [&](ending const &each, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    const auto ends = [&](ending const &each) {
         SCOPED_TRACE(each.name);
         ClosingPeer peer(each.provoke);
         ASSERT_NE(peer.port(), 0);
@@ -907,10 +899,9 @@ TEST_F(Http2ServerCloseAfterPeerTest, AFloodingConnectionIsClosedAtOnceAndNeverR
     ASSERT_EQ(sock.connect_v4("127.0.0.1", port), 0);
     ASSERT_EQ(sock.get_alpn_selected_protocol(), "h2");
     ASSERT_EQ(sock.set_nonblocking(true), 0);
-    const auto write_all = [&](std::vector<std::uint8_t> const &bytes, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
-        std::size_t                                  off    = 0;
-        bool                                         failed = false;
+    const auto write_all = [&](std::vector<std::uint8_t> const &bytes) {
+        std::size_t off    = 0;
+        bool        failed = false;
         return qb::http::test::wait_until([&] { return failed || off >= bytes.size(); }, 10s, "write_all",
                                           [&] {
                                               const int n = sock.write(bytes.data() + off, bytes.size() - off);
@@ -928,10 +919,9 @@ TEST_F(Http2ServerCloseAfterPeerTest, AFloodingConnectionIsClosedAtOnceAndNeverR
     std::size_t                  parsed = 0;
     std::optional<std::uint32_t> goaway;
     bool                         settings   = false; // the server's SETTINGS
-    const auto                   read_until = [&](auto &&done, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
-        const auto                                   deadline = std::chrono::steady_clock::now() + 10s;
-        char                                         buffer[16384];
+    const auto                   read_until = [&](auto &&done) {
+        const auto deadline = std::chrono::steady_clock::now() + 10s;
+        char       buffer[16384];
         return qb::http::test::wait_until(
                    [&] {
                        if (done())
@@ -1026,8 +1016,7 @@ TEST_F(Http2ClientCloseAfterPeerTest, AConnectionTheClientEndsForAFloodIsClosedA
             << "the server closed and the client's loop kept its socket";
     }
     // Each linger on a connection of its own, and judged on its own: a fatal assertion ends that one, not the test.
-    const auto floods = [&](std::optional<qb::duration> set, std::source_location const where = std::source_location::current()) {
-        qb::http::test::fail_wait::called_from const caller{where};
+    const auto floods = [&](std::optional<qb::duration> set) {
         SCOPED_TRACE(set ? "a flood, the client's linger set to 750 ms" : "a flood, the client's default linger");
         ClosingPeer peer(ClosingPeer::provoke::empty_data_flood);
         ASSERT_NE(peer.port(), 0);

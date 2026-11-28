@@ -168,11 +168,10 @@ struct RawUpload {
  * are still arriving: the close becomes a reset, and a reset can take the answer with it.
  */
 RawUpload
-raw_upload(std::uint16_t port, std::string const &head, std::size_t body_bytes, bool read_after_upload, std::chrono::milliseconds budget = 10s,
-           std::source_location const where = std::source_location::current()) {
-    qb::http::test::fail_wait::called_from const caller{where};
-    RawUpload                                    out;
-    qb::io::tcp::socket                          sock;
+raw_upload(std::uint16_t port, std::string const &head, std::size_t body_bytes, bool read_after_upload,
+           std::chrono::milliseconds budget = 10s) {
+    RawUpload           out;
+    qb::io::tcp::socket sock;
     if (sock.connect_v4("127.0.0.1", port) != 0) {
         ADD_FAILURE() << "the raw client could not connect";
         return out;
