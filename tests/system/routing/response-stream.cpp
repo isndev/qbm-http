@@ -2112,7 +2112,8 @@ TEST_F(ResponseStreamTest, ACompleteCancelledUnderAStreamedHeadEndsTheStreamAsCa
     EXPECT_FALSE(g_seen.producer_done.load()) << "the producer ran to its end under a cancelled context";
     // The connection is over: a request sent on it is not answered.
     c.buffer.erase(0, r.complete ? r.consumed : c.buffer.size());
-    (void) c.send(get("/plain"), 200ms);
+    qb::http::test::discard(c.send(get("/plain"), 200ms),
+                            "a request on a connection that is over: taken or refused, the case asserts it is not answered");
     EXPECT_FALSE(c.read_until([&] { return c.buffer.find("plain-body") != std::string::npos; }, 500ms))
         << "the connection of a cancelled streamed response served the next request";
 }

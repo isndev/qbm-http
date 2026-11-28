@@ -84,6 +84,7 @@ finish_when_released(std::shared_ptr<Events> events) {
 template <typename Router>
 void
 install_routes(Router &r) {
+    // fail-wait: foreign ctx -- the context a router hands its handler, of a type each protocol names: no raw client's
     const auto events_route = [](auto ctx) {
         auto events = ctx->begin_sse();
         if (!events)

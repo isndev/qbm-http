@@ -189,8 +189,10 @@ sip(Http2RawClient &c, std::uint32_t b, std::size_t bytes, std::chrono::millisec
     qb::http::test::discard(c.read_until([&] { return c.stream(b).data_bytes >= before + bytes || stop() || c.eof; }, 500ms),
                             "a read for its window: what it brought is what sip() returns");
     if (c.stream(b).data_bytes + (std::uint64_t{4} << 20) > credited) {
-        (void) c.window_update(0, 8u << 20);
-        (void) c.window_update(b, 8u << 20);
+        qb::http::test::discard(c.window_update(0, 8u << 20),
+                                "the windows re-credited: a write the server refuses once it closed is read by the next sip");
+        qb::http::test::discard(c.window_update(b, 8u << 20),
+                                "the windows re-credited: a write the server refuses once it closed is read by the next sip");
         credited += 8u << 20;
     }
     std::this_thread::sleep_for(pause);

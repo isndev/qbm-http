@@ -349,8 +349,10 @@ struct Exchange {
 
 template <typename Client = RawClient>
 Exchange
-exchange(std::uint16_t port, std::string const &wire, bool head_request = false) {
-    Client c;
+exchange(std::uint16_t port, std::string const &wire, bool head_request = false,
+         std::source_location const where = std::source_location::current()) {
+    qb::http::test::fail_wait::called_from const caller{where};
+    Client                                       c;
     if (!c.connect(port) || !c.send(wire))
         return {};
     qb::http::test::discard(c.read_until([&] { return parse_response(c.buffer, head_request).complete; }),

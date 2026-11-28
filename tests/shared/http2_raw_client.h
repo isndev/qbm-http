@@ -416,7 +416,8 @@ private:
         }
         _in.erase(_in.begin(), _in.begin() + static_cast<std::ptrdiff_t>(at));
         if (!_acks.empty()) { // the ACKs this read's frames asked for, in one write: the loop over them waits for nothing
-            (void) write_all(_acks);
+            qb::http::test::discard(write_all(_acks), "the ACKs this read's frames asked for: a write the closed connection refuses is kept in "
+                                                      "write_failed, and what the peer makes of a lost one is what the case reads");
             _acks.clear();
         }
         return true;

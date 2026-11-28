@@ -10,7 +10,9 @@
  * die first, and the client's destructor writes into them -- under ASan a stack-use-after-scope that ends the binary
  * with no summary and no later case. Such a case passes as long as nothing fails, so no green run can see it.
  * `dev/agent/run-fail-wait.py` runs each case of a binary alone, one wait failed a run, and requires every injected
- * failure to end as one failed case.
+ * failure to end as one failed case. Only clang's AddressSanitizer sees that crash when the locals share the client's
+ * block: GCC's marks a block's locals dead where the block ends, after its destructors ran, so the destructor's write
+ * reads as one into live memory -- the battery's job builds with clang, and `run-fail-wait.py --wired` requires it.
  *
  * What a wait is, and what holds that this is the one. A WAIT is a loop that passes time -- it turns the event loop,
  * sleeps, polls, compares the clock, or calls a function of the tests that does -- until a condition ends it. The kit's

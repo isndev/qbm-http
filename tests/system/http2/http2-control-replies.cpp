@@ -325,7 +325,8 @@ TEST_F(Http2ControlRepliesWireTest, AClientThatNeverReadsIsCutOnceAThousandRepli
         EXPECT_TRUE(client.write_failed) << "the flood stopped after " << solicited << " solicited without the connection breaking";
         // Now the client reads. A server that still serves answers one last request, after everything else it wrote.
         const std::uint32_t last = taking ? client.request("/served") : 0;
-        (void) client.read_until([&] { return client.eof || (last != 0 && client.stream(last).end_stream); }, kBudget);
+        qb::http::test::discard(client.read_until([&] { return client.eof || (last != 0 && client.stream(last).end_stream); }, kBudget),
+                                "the case asserts what the read brought right after: the end of the connection, and no reply");
         const std::size_t replies = read() - before;
         ASSERT_TRUE(client.eof) << "a client that never read drew " << replies << " replies of " << solicited
                                 << " solicited and the connection still serves: they queued in the server's output";

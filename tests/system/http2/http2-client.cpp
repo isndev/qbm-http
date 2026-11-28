@@ -5620,7 +5620,7 @@ TEST(Http2StreamSweepExtraction, NoTickRunsOnASessionExtractedUnderTheSweep) {
             if (!third && Clock::now() - begun > std::chrono::milliseconds(1400)) {
                 third = raw.request("/never") != 0; // a third, stamped a tick later: it outlives the sweep that extracts
             }
-            (void) raw.frame(Raw::DATA, 0, upload.first, std::vector<uint8_t>(1, 'x')); // the session's timeout keeps restarting
+            qb::http::test::discard(raw.frame(Raw::DATA, 0, upload.first, std::vector<uint8_t>(1, 'x')), "a refusal is the sweep's");
             raw.read_for(std::chrono::milliseconds(250));
         });
     ASSERT_TRUE(third);
@@ -9473,7 +9473,7 @@ TEST_F(Http2ClientTest, TheTimeoutsOfAConnectionAreNeverAnsweredOnTheNextOne) {
         reconnected = true;
         client->disconnect();
         client->connect([&](bool ok, const std::string &) { again = ok; });
-        (void) loop_until([&] { return again; }, 3s);
+        qb::http::test::discard(loop_until([&] { return again; }, 3s), "the case asserts the reconnection after its loop: ASSERT_TRUE(again)");
         client->set_request_timeout(10s);
         (void) client->push_request(hang(), std::ref(c));
         (void) client->push_request(hang(), std::ref(d));
@@ -9710,7 +9710,7 @@ TEST_F(Http2ClientTest, WhatAPushTakesBackIsGivenUpWithNoPassThatACallbackCouldR
         EXPECT_EQ(response.status(), qb::http::status::BAD_REQUEST) << response.body().as<std::string>();
         client->disconnect();
         client->connect([&](bool ok, const std::string &) { again = ok; });
-        (void) loop_until([&] { return again; }, 3s);
+        qb::http::test::discard(loop_until([&] { return again; }, 3s), "the case asserts the reconnection after its loop, Y's callback run");
         (void) client->push_request(reconnect::get_test(), std::ref(n1));
         (void) client->push_request(reconnect::get_test(), std::ref(n2));
     };

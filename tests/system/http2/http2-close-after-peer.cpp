@@ -262,7 +262,8 @@ protected:
     void
     TearDown() override {
         probe.drop_held = true;
-        static_cast<void>(watch_until([&] { return !probe.holding.load(); }, 5s)); // dropped on the thread it lives on
+        qb::http::test::discard(watch_until([&] { return !probe.holding.load(); }, 5s),
+                                "the held session is dropped on the thread it lives on when it can be; server.reset() ends it either way");
         server.reset();
     }
 
@@ -755,7 +756,8 @@ TEST_F(Http2ServerCloseAfterPeerTest, TheErrorGoawayReachesAClientThatWasStillSe
     // A reset the server's close sent, if it sent one, has arrived -- nothing on the client's side marks it -- and the one
     // a write into a closed socket draws: the client writes again, and waits as long.
     std::this_thread::sleep_for(300ms);
-    static_cast<void>(client.solicit(16));
+    qb::http::test::discard(client.solicit(16),
+                            "a write into the connection the server closed: it may fail, and what it draws is what the reads below look for");
     std::this_thread::sleep_for(300ms);
     EXPECT_TRUE(client.read_until([&] { return client.eof; }, 5s)) << "the server did not end the connection";
     EXPECT_EQ(goaways(client), 1u) << "the server's GOAWAY was lost (the client had pushed " << pushed << " octets behind its error)";
@@ -857,7 +859,9 @@ TEST_F(Http2ServerCloseAfterPeerTest, ASlowReaderBehindALargeResponseDoesNotHold
                                  "the release",
                                  [&] {
                                      const std::size_t burst = client.stream(large).data_bytes + (std::size_t{256} << 10);
-                                     static_cast<void>(client.read_until([&] { return client.stream(large).data_bytes >= burst; }, 50ms));
+                                     qb::http::test::discard(
+                                         client.read_until([&] { return client.stream(large).data_bytes >= burst; }, 50ms),
+                                         "a slow reader's read of one burst: the release is what the wait around it looks for");
                                      std::this_thread::sleep_for(250ms);
                                  });
     ASSERT_GT(probe.releases.load(), 0) << "a slow reader held the session of an error GOAWAY";

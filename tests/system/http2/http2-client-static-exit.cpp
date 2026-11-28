@@ -404,7 +404,9 @@ run_h2(h2 const state, site const where) {
                 setup_failed("connect() started nothing");
             if (!pump_until(nullptr, [] { return g.calls >= 1; }))
                 setup_failed("the peer never ended the connection");
-            static_cast<void>(pump_until(nullptr, [] { return g.calls >= 2; }, std::chrono::milliseconds(3000))); // the redial's own
+            qb::http::test::discard(pump_until(
+                                        nullptr, [] { return g.calls >= 2; }, std::chrono::milliseconds(3000)),
+                                    "the redial's own answer, which the case does not require: what it measures is the exit, either way");
             break;
         case h2::idle:
             h2_connect(client, peer);
