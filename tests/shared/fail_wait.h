@@ -39,6 +39,10 @@
  * Where a wait is reached from. The kit names a wait by its PLACE: the call stack it was reached through, read when
  * it is reached (`fail_wait::place_of()`) -- `ServerThread::pump_until()` called at line 40 of a case is not the same
  * place as at line 60, nor two calls on one line, nor two in one macro's arguments, and a helper says nothing for it.
+ * A wait run later is named by the pass that runs it, not by the line that asked for it: a callback the loop calls (a
+ * client's, a timer's), a coroutine once resumed -- two armed at two lines and run by one pass wait from one place.
+ * Where no call stack can be read (no `<execinfo.h>` or `<dlfcn.h>`: Windows, MSVC, a libc without them) the place
+ * is the kit's call alone, and the armed line says so (`places=kit-call`), which the runner refuses on POSIX.
  *
  * What a wait's result is for. `wait_until()` records nothing at its deadline and is `[[nodiscard]]`: its caller
  * asserts the result, returns it, or says why it reads none with `discard(wait_until(...), "why")` -- a window that
@@ -59,21 +63,27 @@
  * What the variable may say: `k`, the k-th failable wait of the process fails; `0`, none does -- the run a case gets
  * with the kit armed and nothing failed; `K+J`, past the K-th wait, the first wait of the J-th STRETCH fails -- a
  * stretch being consecutive waits at one place (one path to one `wait_until()` or `expect_until()` call, reached again
- * and again: a helper writing a thousand frames from one line of a case), which the runner fails once, at its first
- * wait, in a case that reaches more waits than it fails one by one. Each is digits alone -- no sign, no space, `J` at
- * least 1. Unset, nothing changes: `fire()` reads a value computed once and returns false, no stack is read, no
- * listener is installed and nothing is printed. Anything else ends the process (exit 2) before the first
- * case, saying so -- a battery that misspelt its number must not read as one whose waits were never reached.
+ * and again: a helper writing a thousand frames from one line of a case; or two callbacks one pass runs, which wait
+ * from one place), which the runner fails at its first wait and at its second, in a case that reaches more waits than
+ * it fails one by one; `K+J.I`, the I-th wait of that stretch (`K+J` is `K+J.1`). Each is digits alone -- no sign, no
+ * space, `J` and `I` at least 1. Unset, nothing changes: `fire()` reads a value computed once and returns false, no
+ * stack is read, no listener is installed and nothing is printed. Anything else ends the process (exit 2) before the
+ * first case, saying so -- a battery that misspelt its number must not read as one whose waits were never reached.
  *
  * Every line it prints starts with `[fail_wait] `, which is what the runner reads:
- *   - `[fail_wait] armed: wait <k> of this process fails` (or `no wait of this process fails`, or `past wait <K>, the
- *     first wait of stretch <J> fails`) -- on stdout, before the first case: a death test's child runs the binary
- *     again, and the death test matches what that child writes to stderr;
+ *   - `[fail_wait] armed: wait <k> of this process fails; places=<how>` (or `no wait of this process fails`, or `past
+ *     wait <K>, wait <I> of stretch <J> fails`; `<how>` is `stack`, or `kit-call` where no call stack is read) -- on
+ *     stdout, before the first case: a death test's child runs the binary again, and the death test matches what that
+ *     child writes to stderr;
  *   - `[fail_wait] injected: wait <k> (<helper>) at <place> fails, as at its deadline` -- the failure's message;
+ *   - `[fail_wait] deep: wait <k> (<helper>) at <place> was reached through 256 frames or more, ...` -- a failure the
+ *     case records, whatever the variable says: the kit reads no more frames, and two paths that part beyond them
+ *     would be one place;
  *   - after a case, on stderr: `[fail_wait] site <place> (<helper>): <n> waits, the first wait <k>, stretch <j> past
  *     wait <K>` for every place a wait was reached from (the stretch its first wait opened, 0 when that wait is not
  *     past K: `K+j` names it again in a run whose stretches before it count the same), `[fail_wait] past wait <K>: <n>
- *     waits opened a stretch` under `K+J`, `[fail_wait] last wait <n> at <place>` (the wait the case ended at), then
+ *     waits opened a stretch, stretch <J> held <m> waits` under `K+J`, `[fail_wait] last wait <n> at <place>` (the
+ *     wait the case ended at), then
  *     `[fail_wait] after <Suite.Case>: <n> waits reached, the loop turned for <ms> ms`. A place is
  *     `<16 hex digits>@<file>:<line>:<column>`: the call stack hashed, then the kit's call, for the reader.
  *
@@ -117,7 +127,7 @@
 
 namespace qb::http::test::fail_wait {
 
-/// The environment variable that arms the kit: `k`, `0` or `K+J` (see the file's header).
+/// The environment variable that arms the kit: `k`, `0`, `K+J` or `K+J.I` (see the file's header).
 inline constexpr char const *k_variable = "QBM_HTTP_TEST_FAIL_WAIT_AT";
 
 /// How long the loop is turned after every case once the kit is armed.
@@ -128,7 +138,8 @@ struct plan {
     bool armed   = false; ///< the variable is set: the listener is installed, the waits are counted
     int  at      = 0;     ///< `k`: the wait that fails, counted from 1 over the process; 0, none
     int  past    = 0;     ///< `K+J`: the wait past which stretches are counted
-    int  stretch = 0;     ///< `K+J`: the stretch whose first wait fails, counted from 1 past `past`; 0 unless that form
+    int  stretch = 0;     ///< `K+J`: the stretch one of whose waits fails, counted from 1 past `past`; 0 unless that form
+    int  nth     = 1;     ///< `K+J.I`: the wait of that stretch that fails, counted from 1 (`K+J`: its first)
 };
 
 /// Reads the digits at @p at into @p n, @p at moved past them: false when there are none, or more than an int holds.
@@ -142,7 +153,8 @@ digits(char const *&at, long long &n) noexcept {
     return true;
 }
 
-/// The variable, read once: `0`, `k` or `K+J`, digits alone. A value that is set and is none of them ends the process.
+/// The variable, read once: `0`, `k`, `K+J` or `K+J.I`, digits alone. A value that is set and is none of them ends the
+/// process.
 inline plan const &
 asked() noexcept {
     static plan const said = [] {
@@ -153,13 +165,18 @@ asked() noexcept {
         char const *at = value;
         long long   n  = 0;
         long long   j  = 0;
+        long long   i  = 1;
         bool        ok = digits(at, n);
         if (ok && *at == '+') {
             ++at;
             ok = digits(at, j) && j >= 1;
+            if (ok && *at == '.') {
+                ++at;
+                ok = digits(at, i) && i >= 1;
+            }
         }
         if (!ok || *at != '\0') {
-            std::fprintf(stderr, "[fail_wait] %s=\"%s\" names no wait (k, 0 or K+J): nothing runs\n", k_variable, value);
+            std::fprintf(stderr, "[fail_wait] %s=\"%s\" names no wait (k, 0, K+J or K+J.I): nothing runs\n", k_variable, value);
             std::fflush(stderr);
             std::_Exit(2);
         }
@@ -167,6 +184,7 @@ asked() noexcept {
         if (j != 0) {
             out.past    = static_cast<int>(n);
             out.stretch = static_cast<int>(j);
+            out.nth     = static_cast<int>(i);
         } else
             out.at = static_cast<int>(n);
         return out;
@@ -188,6 +206,8 @@ struct book {
     std::mutex        guard;
     int               reached   = 0; ///< failable waits reached so far, fired or not
     int               stretches = 0; ///< waits past `plan::past` whose place differs from the wait before them
+    int               run       = 0; ///< the wait reached last, counted from 1 among the consecutive waits at its place
+    int               held      = 0; ///< under `K+J`: the waits stretch J held
     std::string       last;          ///< the place of the last wait reached
     std::vector<site> sites;
 };
@@ -208,14 +228,22 @@ leaf(char const *path) noexcept {
     return name;
 }
 
+/// How a wait's place is read, which the armed line says: `stack`, its call stack; `kit-call`, the kit's call alone
+/// (no call stack to read here), one place for every path to one call -- which the battery refuses on POSIX.
+inline constexpr char const *k_places = QBM_HTTP_TEST_FAIL_WAIT_STACK ? "stack" : "kit-call";
+
+/// The frames of a wait's call stack the kit reads at most. A stack that fills them may hold more, and two paths that
+/// part beyond them would be one place: such a wait records a failure (`fire()`).
+inline constexpr int k_frames = 256;
+
 #if QBM_HTTP_TEST_FAIL_WAIT_STACK
 /// The call stack this wait was reached through, into @p hash: every frame above this function's, as its module's
 /// name and its offset from that module's base -- the same from one run to the next whatever address the module was
-/// loaded at. Not inlined: the frame it skips is its own.
-[[gnu::noinline]] inline void
+/// loaded at. Not inlined: the frame it skips is its own. Returns the frames read, `k_frames` when it may be more.
+[[gnu::noinline]] inline int
 mix_stack(std::uint64_t &hash, void (*mix)(std::uint64_t &, void const *, std::size_t)) {
-    void     *frames[64];
-    int const n = ::backtrace(frames, 64);
+    void     *frames[k_frames];
+    int const n = ::backtrace(frames, k_frames);
     for (int i = 1; i < n; ++i) {
         Dl_info     info{};
         auto        offset = reinterpret_cast<std::uintptr_t>(frames[i]);
@@ -228,22 +256,30 @@ mix_stack(std::uint64_t &hash, void (*mix)(std::uint64_t &, void const *, std::s
         mix(hash, module, std::strlen(module) + 1);
         mix(hash, &offset, sizeof offset);
     }
+    return n;
 }
 #endif
 
 /**
  * @brief The place of a wait whose kit call is at @p where: the call stack it was reached through, hashed, then where
- *        the kit was called, for the reader -- `<16 hex digits>@<file>:<line>:<column>`.
+ *        the kit was called, for the reader -- `<16 hex digits>@<file>:<line>:<column>`. @p deep, when given, is set
+ *        when that stack filled the `k_frames` the kit reads.
  *
- * Every call path is a place of its own: one helper called from two lines of a case, from two calls on one line or in
- * one macro's arguments, through a constructor, a virtual, a std::function or a template, inlined or not -- no helper
- * says anything for it. The calls of a loop are one place where the loop is one loop in the binary (a build without
- * optimisation, the sanitize preset's: an unrolled loop is as many places as copies, which splits a place, never
- * merges two). Where no call stack can be read (`<execinfo.h>` or `<dlfcn.h>` missing: Windows, MSVC), the place is the
- * kit's call alone, one place for every path to it -- the battery never runs there.
+ * Every call path the case runs on its own stack is a place of its own: one helper called from two lines of a case,
+ * from two calls on one line or in one macro's arguments, through a constructor, a virtual, a std::function called
+ * where it is called, or a template, inlined or not -- no helper says anything for it. Not a wait run LATER: a
+ * callback that the loop runs (a client's, a timer's, one a helper armed), or a coroutine past its first suspension,
+ * waits on the stack of the pass that runs it, not of the line that armed or started it -- two armed at two lines and
+ * run by one pass wait from one place. The runner fails the second wait of every stretch too, past the waits it fails
+ * one by one, and the lint refuses a coroutine that reaches a wait the kit can fail. The calls of a loop are one place
+ * where the loop is one loop in the binary (a build without optimisation, the sanitize preset's: an unrolled loop is as
+ * many places as copies, which splits a place, never merges two); a stack deeper than `k_frames` records a failure.
+ * Where no call stack can be read (`<execinfo.h>` or `<dlfcn.h>` missing: Windows, MSVC, a libc without them), the
+ * place is the kit's call alone, one place for every path to it, and the armed line says `places=kit-call`: the
+ * runner reads such a binary as BROKEN on POSIX.
  */
 inline std::string
-place_of(std::source_location const &where) {
+place_of(std::source_location const &where, bool *const deep = nullptr) {
     std::uint64_t hash = 14695981039346656037ull; // FNV-1a, 64 bits
     auto const    mix  = [](std::uint64_t &h, void const *data, std::size_t size) {
         for (auto const *b = static_cast<unsigned char const *>(data), *e = b + size; b != e; ++b) {
@@ -252,8 +288,12 @@ place_of(std::source_location const &where) {
         }
     };
 #if QBM_HTTP_TEST_FAIL_WAIT_STACK
-    mix_stack(hash, mix);
+    int const frames = mix_stack(hash, mix);
+    if (deep != nullptr)
+        *deep = frames >= k_frames;
 #else
+    if (deep != nullptr)
+        *deep = false;
     std::uint_least32_t const line_column[2] = {where.line(), where.column()};
     mix(hash, where.file_name(), std::strlen(where.file_name()));
     mix(hash, line_column, sizeof line_column);
@@ -276,20 +316,27 @@ fire(char const *const helper, std::source_location const &where) {
     plan const &said = asked();
     if (!said.armed)
         return false;
-    std::string const     place = place_of(where);
+    bool                  deep  = false;
+    std::string const     place = place_of(where, &deep);
     book                 &b     = kept();
     std::lock_guard const lock(b.guard);
     int const             k     = ++b.reached;
     bool const            opens = k == 1 || b.last != place;
     b.last                      = place;
+    b.run                       = opens ? 1 : b.run + 1;
     auto const known            = std::find_if(b.sites.begin(), b.sites.end(), [&](site const &s) { return s.place == place; });
     if (opens && k > said.past)
         ++b.stretches;
+    if (said.stretch != 0 && b.stretches == said.stretch)
+        ++b.held;
     if (known == b.sites.end())
         b.sites.push_back({place, helper, 1, k, k > said.past ? b.stretches : 0});
     else
         ++known->count;
-    if (said.stretch != 0 ? !(opens && k > said.past && b.stretches == said.stretch) : k != said.at)
+    if (deep)
+        ADD_FAILURE() << "[fail_wait] deep: wait " << k << " (" << helper << ") at " << place << " was reached through " << k_frames
+                      << " frames or more, all the kit reads: two paths that part beyond them would be one place";
+    if (said.stretch != 0 ? !(b.stretches == said.stretch && b.run == said.nth) : k != said.at)
         return false;
     ADD_FAILURE() << "[fail_wait] injected: wait " << k << " (" << helper << ") at " << place << " fails, as at its deadline";
     return true;
@@ -308,7 +355,8 @@ public:
             std::fprintf(stderr, "[fail_wait] site %s (%s): %d waits, the first wait %d, stretch %d past wait %d\n", s.place.c_str(), s.helper,
                          s.count, s.first, s.stretch, asked().past);
         if (asked().stretch != 0)
-            std::fprintf(stderr, "[fail_wait] past wait %d: %d waits opened a stretch\n", asked().past, b.stretches);
+            std::fprintf(stderr, "[fail_wait] past wait %d: %d waits opened a stretch, stretch %d held %d waits\n", asked().past, b.stretches,
+                         asked().stretch, b.held);
         if (b.reached > 0)
             std::fprintf(stderr, "[fail_wait] last wait %d at %s\n", b.reached, b.last.c_str());
         std::fprintf(stderr, "[fail_wait] after %s.%s: %d waits reached, the loop turned for %lld ms\n", info.test_suite_name(), info.name(),
@@ -324,11 +372,12 @@ inline bool const installed = [] {
         return false;
     ::testing::UnitTest::GetInstance()->listeners().Append(new after_case);
     if (said.stretch != 0)
-        std::fprintf(stdout, "[fail_wait] armed: past wait %d, the first wait of stretch %d fails\n", said.past, said.stretch);
+        std::fprintf(stdout, "[fail_wait] armed: past wait %d, wait %d of stretch %d fails; places=%s\n", said.past, said.nth, said.stretch,
+                     k_places);
     else if (said.at != 0)
-        std::fprintf(stdout, "[fail_wait] armed: wait %d of this process fails\n", said.at);
+        std::fprintf(stdout, "[fail_wait] armed: wait %d of this process fails; places=%s\n", said.at, k_places);
     else
-        std::fprintf(stdout, "[fail_wait] armed: no wait of this process fails\n");
+        std::fprintf(stdout, "[fail_wait] armed: no wait of this process fails; places=%s\n", k_places);
     std::fflush(stdout);
     return true;
 }();
