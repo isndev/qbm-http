@@ -113,6 +113,7 @@ parse_frames(std::vector<std::uint8_t> const &in, std::size_t at, Each &&each) {
 template <typename Pred>
 [[nodiscard]] bool
 watch_until(Pred &&pred, std::chrono::milliseconds budget) {
+    qb::http::test::fail_wait::flood const flooding{"a poll a case repeats while the server's thread works"};
     return qb::http::test::wait_until(std::forward<Pred>(pred), budget, "watch_until", qb::http::test::fail_wait::nap{1ms});
 }
 

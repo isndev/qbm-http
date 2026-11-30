@@ -346,6 +346,9 @@ private:
     write_all(std::vector<uint8_t> const &bytes) {
         std::size_t sent   = 0;
         bool        failed = false;
+        // A case floods with this write, hundreds of calls in a row from one place: the stretch is failed past --kmax
+        // at its first, second and last waits.
+        fail_wait::flood const flooding{"a write a case repeats to fill the socket"};
         // Each look writes what the socket takes: all of it, a failure, or a socket that takes no more for now.
         return wait_until(
                    [&] {
