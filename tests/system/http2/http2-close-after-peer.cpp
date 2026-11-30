@@ -113,7 +113,6 @@ parse_frames(std::vector<std::uint8_t> const &in, std::size_t at, Each &&each) {
 template <typename Pred>
 [[nodiscard]] bool
 watch_until(Pred &&pred, std::chrono::milliseconds budget) {
-    qb::http::test::fail_wait::flood const flooding{"a poll a case repeats while the server's thread works"};
     return qb::http::test::wait_until(std::forward<Pred>(pred), budget, "watch_until", qb::http::test::fail_wait::nap{1ms});
 }
 
@@ -138,6 +137,7 @@ struct ServerProbe {
     std::atomic<int>          closing_now{0};         ///< the loop's closing sockets, sampled every millisecond on its thread
     std::atomic<int>          closing_max{0};
     std::atomic<std::int64_t> session_linger{-1}; ///< the session's linger(), ns
+    std::atomic<std::int64_t> linger_asked{0};    ///< a linger() the case sets on its sessions, ns; 0 keeps the default
     std::atomic<bool>         queued{false};      ///< `/large` answered: its response is in the session's output
     std::atomic<bool>         holding{false};     ///< `/hold` holds the context of a stream under way
     std::atomic<std::int64_t> cancelled_at{0};    ///< when that context was seen cancelled, steady clock, ns
@@ -230,6 +230,8 @@ private:
 
 CloseSession::CloseSession(CloseServer &server)
     : session(server) {
+    if (const std::int64_t asked = server.probe().linger_asked.load(); asked > 0)
+        set_linger(std::chrono::nanoseconds(asked));
     server.probe().session_linger = linger().count();
 }
 
@@ -295,12 +297,13 @@ protected:
         client.write_budget = 300ms;
         std::size_t pushed  = 0;
         bool        refused = false; // the socket took no more within the budget of a write
-        // Each turn is one write of sixteen PING frames: 964 of them at most, each within its own budget.
+        // Each turn is one write of 256 PING frames: 61 of them at most, each within its own budget -- a write a wait
+        // (each wait of a stretch is failed by the fail-wait battery), so a few large ones rather than many small.
         // A deadline with neither a refusal nor 256 KiB taken is the case's failure: the server held a client that writes.
         qb::http::test::expect_until([&] { return refused || pushed >= std::size_t{256} << 10; }, 60s, "still sending",
                                      [&] {
-                                         if (client.solicit(16))
-                                             pushed += 16 * 17;
+                                         if (client.solicit(256))
+                                             pushed += 256 * 17;
                                          else
                                              refused = true;
                                      });
@@ -790,15 +793,22 @@ TEST_F(Http2ServerCloseAfterPeerTest, AnErrorGoawayLeavesThroughTheLoopUntilTheC
 
 // The same error to a client that never reads and keeps writing: the loop drops what it sends up to the byte budget,
 // then closes -- its writes fail, long before the session's linger(), and the server took no more than the budget and
-// what the socket buffers hold.
+// what the socket buffers hold. The session's linger is a minute, past the case's window of 30 s: only the budget can
+// end the connection within it (the 2 s default cut such a client too, and a loop with no budget passed), and the
+// client's writes must have carried at least that budget before they failed (a connection closed at once took what the
+// socket buffers hold).
 TEST_F(Http2ServerCloseAfterPeerTest, AClientThatNeverReadsIsRefusedWithinTheByteBudget) {
+    probe.linger_asked = std::chrono::nanoseconds(60s).count();
     Http2RawClient client;
     ASSERT_NO_FATAL_FAILURE(serving(client, port));
+    ASSERT_EQ(session_linger(), std::chrono::nanoseconds(60s)) << "the session did not take the case's linger";
     ASSERT_NO_FATAL_FAILURE(connection_error(client));
     // A write stops when the connection is broken, never because a loaded host is slow: one that stalls this long is
     // not refused, it is held.
-    client.write_budget             = 10s;
-    constexpr int         per_write = 900; // PING frames of 17 octets: one TLS record a write
+    client.write_budget = 10s;
+    // PING frames of 17 octets, 272 KiB a write: the loop drops up to its byte budget (16 MiB) before it closes, some 60
+    // writes -- a write a wait, and each wait of a stretch is failed by the fail-wait battery, so a few large ones.
+    constexpr int         per_write = 16384;
     constexpr std::size_t octets    = std::size_t{per_write} * 17;
     const auto            t0        = std::chrono::steady_clock::now();
     std::size_t           taken     = 0;
@@ -815,12 +825,16 @@ TEST_F(Http2ServerCloseAfterPeerTest, AClientThatNeverReadsIsRefusedWithinTheByt
                                                            taken += octets;
                                                        }),
                             "the case expects the refusal right after");
-    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0);
+    const auto        elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0);
+    const std::size_t budget  = qb::io::async::detail::closing_socket_byte_budget();
     EXPECT_TRUE(refused) << "a client that never reads was not refused: " << taken << " octets taken in " << elapsed.count() << " ms";
-    EXPECT_LT(elapsed.count(), (std::chrono::duration_cast<std::chrono::milliseconds>(session_linger()) + 3s).count())
-        << "the connection of a client that never reads was held " << elapsed.count() << " ms, past the session's linger()";
-    EXPECT_LE(taken + octets, kAcceptedBound) << "the server's loop read the client past its byte budget ("
-                                              << qb::io::async::detail::closing_socket_byte_budget() << ")";
+    EXPECT_LT(elapsed, std::chrono::duration_cast<std::chrono::milliseconds>(session_linger() / 4))
+        << "the connection of a client that never reads was held " << elapsed.count() << " ms, not cut at the byte budget";
+    // The loop cut it once it had dropped more than the budget, all of it the client's writes: those that went through,
+    // the one in flight, and what TLS adds to them (well under a write).
+    EXPECT_GE(taken + 2 * octets, budget) << "the connection was cut after " << taken << " octets, short of the byte budget (" << budget
+                                          << "): not by the budget";
+    EXPECT_LE(taken + octets, kAcceptedBound) << "the server's loop read the client past its byte budget (" << budget << ")";
     RecordProperty("octets_taken", std::to_string(taken));
     RecordProperty("refused_after_ms", std::to_string(elapsed.count()));
     client.close();

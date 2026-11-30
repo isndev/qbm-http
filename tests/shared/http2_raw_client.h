@@ -261,11 +261,20 @@ public:
 
     [[nodiscard]] bool
     goaway(std::uint32_t last_stream_id, std::uint32_t code) {
+        return goaways({last_stream_id}, code);
+    }
+
+    /// One GOAWAY a last-stream-id of @p last_stream_ids, in order and in ONE write: a case that sends a thousand of
+    /// them waits once, not a thousand times (each wait of a stretch is failed by the fail-wait battery).
+    [[nodiscard]] bool
+    goaways(std::vector<std::uint32_t> const &last_stream_ids, std::uint32_t code) {
         std::vector<uint8_t> out;
-        append_frame(out, GOAWAY, 0, 0,
-                     {static_cast<uint8_t>(last_stream_id >> 24), static_cast<uint8_t>(last_stream_id >> 16),
-                      static_cast<uint8_t>(last_stream_id >> 8), static_cast<uint8_t>(last_stream_id), static_cast<uint8_t>(code >> 24),
-                      static_cast<uint8_t>(code >> 16), static_cast<uint8_t>(code >> 8), static_cast<uint8_t>(code)});
+        out.reserve(last_stream_ids.size() * 17u);
+        for (const std::uint32_t last_stream_id : last_stream_ids)
+            append_frame(out, GOAWAY, 0, 0,
+                         {static_cast<uint8_t>(last_stream_id >> 24), static_cast<uint8_t>(last_stream_id >> 16),
+                          static_cast<uint8_t>(last_stream_id >> 8), static_cast<uint8_t>(last_stream_id), static_cast<uint8_t>(code >> 24),
+                          static_cast<uint8_t>(code >> 16), static_cast<uint8_t>(code >> 8), static_cast<uint8_t>(code)});
         return write_all(out);
     }
 
@@ -346,9 +355,6 @@ private:
     write_all(std::vector<uint8_t> const &bytes) {
         std::size_t sent   = 0;
         bool        failed = false;
-        // A case floods with this write, hundreds of calls in a row from one place: the stretch is failed past --kmax
-        // at its first, second and last waits.
-        fail_wait::flood const flooding{"a write a case repeats to fill the socket"};
         // Each look writes what the socket takes: all of it, a failure, or a socket that takes no more for now.
         return wait_until(
                    [&] {

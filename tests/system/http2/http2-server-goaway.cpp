@@ -316,12 +316,14 @@ TEST_F(Http2ServerGoawayWireTest, AClientsGoawaysAreLoggedAtEachPowerOfTwoOfThei
         ASSERT_TRUE(encoder.encode({{":method", "POST"}, {":scheme", "https"}, {":authority", "localhost"}, {":path", "/upload"}}, block));
         ASSERT_TRUE(client.frame(Http2RawClient::HEADERS, Http2RawClient::END_HEADERS, 1, block)); // an upload, its body to come
         ASSERT_TRUE(client.goaway(0x7FFFFFFFu, 0));
-        for (std::uint32_t lowered = 1; lowered <= 1000; ++lowered) {
-            ASSERT_TRUE(client.goaway(0x7FFFFFFFu - lowered, 0));
-        }
-        for (int repeated = 0; repeated < 1000; ++repeated) {
-            ASSERT_TRUE(client.goaway(0x7FFFFFFFu - 1000, 0));
-        }
+        // the thousand lowered, then the last one a thousand times: two writes
+        std::vector<std::uint32_t> lowered;
+        std::vector<std::uint32_t> repeated;
+        for (std::uint32_t by = 1; by <= 1000; ++by)
+            lowered.push_back(0x7FFFFFFFu - by);
+        repeated.assign(1000, 0x7FFFFFFFu - 1000);
+        ASSERT_TRUE(client.goaways(lowered, 0));
+        ASSERT_TRUE(client.goaways(repeated, 0));
         ASSERT_TRUE(client.solicit(1));
         ASSERT_TRUE(client.read_until([&] { return client.pongs == 1 || client.eof; }, 10s));
         EXPECT_FALSE(client.eof) << "a client that sent 2001 GOAWAYs, fewer than the burst, was cut";

@@ -45,15 +45,15 @@
  * alone. The kit counts, as a diagnostic no verdict depends on, the waits reached from the loop's dispatch (its
  * `ev_depth()` not 0) or inside a coroutine's resume (`fail_wait::deferred()`); it cannot see what `defer()` queued,
  * which qb-io runs after its dispatch returned. Where no call stack can be read (no `<execinfo.h>` or `<dlfcn.h>`:
- * Windows, MSVC, a libc without them; an unwinder that does not read 16 frames deeper when the stack is 16 frames
- * deeper, which the kit measures once armed) the place is the kit's call alone, and the armed line says so
+ * Windows, MSVC, a libc without them; an unwinder that does not read a stack 16 frames short of all the kit reads,
+ * which the kit measures once armed) the place is the kit's call alone, and the armed line says so
  * (`places=kit-call`), which the runner refuses on POSIX.
  *
- * A FLOOD is the one wait of a helper that a case repeats hundreds of times from one place -- a write that fills a
- * socket, a poll for another thread -- and the helper declares it (`fail_wait::flood`, around that wait alone): the
- * runner fails such a stretch at its first, second and last waits, not each. The scope holds its contract itself: the
- * first wait reached at its own depth is the flood's, a wait nested in it (what its turns run) is any other wait, and a
- * second wait from the flood's place at the scope's depth -- a loop, callbacks run there -- records a failure.
+ * No stretch is trusted to repeat one wait alike, whatever its helper says: whether the state a case holds stays the
+ * same from one wait of it to the next is its caller's, which no wait can see (a turn that arms a client between two
+ * writes changes it). So the runner fails every wait of a stretch past the ones it fails one by one, and a case that
+ * would repeat a helper's wait hundreds of times there writes what it can in one wait instead (one write of a thousand
+ * frames, not a thousand writes of one).
  *
  * What a wait's result is for. `wait_until()` records nothing at its deadline and is `[[nodiscard]]`: its caller
  * asserts the result, returns it, or says why it reads none with `discard(wait_until(...), "why")` -- a window that
@@ -77,12 +77,12 @@
  * reached again and again: a helper writing a thousand frames from one line of a case; or callbacks one pass runs,
  * which wait from one place), the first of them the wait right after K whatever its place; `K+J.I`, the I-th wait of
  * that stretch (`K+J` is `K+J.1`); `K@H+N` and `K@H+N.I`, the same of the N-th stretch past K at the place whose hash
- * is `H` (16 lowercase hex digits), which the stretches before it do not move; `K+0`, no wait fails, and the stretches
- * past K are listed after the case, each with its place, its rank there and its waits. The runner, in a case that
- * reaches more waits than it fails one by one, lists them so and asks for each by its place and rank: every wait of a
- * stretch, up to 256 (a stretch longer is CAPPED, which fails the battery), and of a flood every wait of which a scope
- * declared its first, second and last. Each is digits alone but the hash -- no sign, no space, `J`, `N` and `I` at
- * least 1 (`K+0` alone has a 0).
+ * is `H` (16 lowercase hex digits), which the stretches before it do not move; `K+0`, no wait fails. Under every form
+ * that names a K the stretches past it are listed after the case, as far as it went, each with its place, its rank
+ * there, its waits and the number of its first. The runner, in a case that reaches more waits than it fails one by one,
+ * asks for each stretch any of its runs listed by its place and rank -- every wait of it, up to wait 257: a stretch
+ * that holds it is CAPPED, which fails the battery -- until its runs list none new. Each is digits alone but the hash
+ * -- no sign, no space, `J`, `N` and `I` at least 1 (`K+0` alone has a 0).
  * Unset, nothing changes: `fire()` reads a value computed once and returns false, no stack is read, no listener is
  * installed and nothing is printed. Anything else ends the process (exit 2) before the first case, saying so -- a
  * battery that misspelt its number must not read as one whose waits were never reached.
@@ -97,15 +97,14 @@
  *   - `[fail_wait] deep: wait <k> (<helper>) at <place> was reached through 256 frames or more, ...` -- a failure the
  *     case records, whatever the variable says: the kit reads no more frames, and two paths that part beyond them
  *     would be one place; `[fail_wait] shallow: ...` the same for a stack read through fewer frames than the kit's own
- *     and its caller's two (measured once armed); `[fail_wait] flood: ...` a second wait from a flood scope's place at
- *     its depth;
+ *     and its caller's two (measured once armed);
  *   - after a case, on stderr: `[fail_wait] site <place> (<helper>): <n> waits, the first wait <k>, stretch <j> past
  *     wait <K>, <d> deferred` for every place a wait was reached from (the stretch its first wait opened, 0 when that
- *     wait is not past K), under `K+0` `[fail_wait] stretch <j> at <place> (stretch <n> there): <m> waits, <d>
- *     deferred, <f> flooded` for every stretch past K, `[fail_wait] past wait <K>: <n> waits opened a stretch, stretch
- *     <J> held <m> waits, <d> deferred, <f> flooded, at <place> (stretch <N> there)` under `K+J` or `K@H+N` (the
- *     stretch asked for, as far as the case went; `0` and `-` when it reached none), `[fail_wait] last wait <n> at
- *     <place>` (the wait the case ended at), then
+ *     wait is not past K), under `K+0`, `K+J` and `K@H+N` `[fail_wait] stretch <j> at <place> (stretch <n> there): <m>
+ *     waits from wait <k>, <d> deferred` for every stretch past K as far as the case went, `[fail_wait] past wait <K>:
+ *     <n> waits opened a stretch, stretch <J> held <m> waits, <d> deferred, at <place> (stretch <N> there)` under `K+J`
+ *     or `K@H+N` (the stretch asked for, as far as the case went; `0` and `-` when it reached none), `[fail_wait] last
+ *     wait <n> at <place>` (the wait the case ended at), then
  *     `[fail_wait] after <Suite.Case>: <n> waits reached, the loop turned for <ms> ms`. A place is
  *     `<16 hex digits>@<file>:<line>:<column>`: the call stack hashed, then the kit's call, for the reader.
  *
@@ -241,14 +240,14 @@ struct site {
     int         deferred; ///< its waits run from the loop's dispatch or a coroutine's resume (`fail_wait::deferred()`)
 };
 
-/// A stretch past `plan::past`, as `K+0` lists it.
+/// A stretch past `plan::past`, as every form that names a K lists it after the case.
 struct span {
     int         number;   ///< the stretch, counted from 1 past `plan::past`
     std::string place;    ///< its place
     int         there;    ///< the stretch it is among those past `plan::past` at its place, counted from 1
+    int         first;    ///< the number of its first wait
     int         held;     ///< its waits
     int         deferred; ///< ... those that were deferred (`fail_wait::deferred()`)
-    int         flooded;  ///< ... those that a `fail_wait::flood` declared
 };
 
 /// What the kit counts once armed: the waits reached, where from, and the stretches they make.
@@ -261,11 +260,10 @@ struct book {
     int               there     = 0; ///< ... the stretch it is among those at its place
     int               held      = 0; ///< ... the waits it held
     int               late      = 0; ///< ... those of them that were deferred
-    int               flooded   = 0; ///< ... those of them that a `fail_wait::flood` declared
     std::string       place;         ///< ... its place
     std::string       last;          ///< the place of the last wait reached
     std::vector<site> sites;
-    std::vector<span> spans; ///< under `K+0`: every stretch past `plan::past`
+    std::vector<span> spans; ///< under `K+0`, `K+J` and `K@H+N`: every stretch past `plan::past`, as far as the case went
 };
 
 inline book &
@@ -284,8 +282,9 @@ leaf(char const *path) noexcept {
     return name;
 }
 
-/// What the kit measures of itself once armed (`fail_wait::probe()`): whether this thread's call stack reads deeper
-/// than a recursion of 16 frames it makes -- an unwinder that stops a few frames up would name every path one place --,
+/// What the kit measures of itself once armed (`fail_wait::probe()`): whether this thread's call stack reads as deep as
+/// a recursion it makes to 16 frames short of `k_frames` -- an unwinder that stops above would name two paths that part
+/// below its stop one place --,
 /// and how many frames its own calls take above a wait's caller (`own`: from the frame that reads the stack to
 /// `wait_until()`'s), so that a wait read through fewer than `own + 2` frames is one whose caller was not read.
 struct self_measure {
@@ -319,76 +318,6 @@ deferred() noexcept {
     return (loop.raw != nullptr && ev::loop_ref(loop.raw).depth() != 0) || loop.inline_resumes != 0
            || (loop.scheduler != nullptr && loop.scheduler->is_draining_ready());
 }
-
-/// The kit's waits this thread is inside now: a wait reached while another one turns is NESTED in it -- run by that
-/// turn, a callback or a coroutine its pass runs.
-inline int &
-inside() noexcept {
-    thread_local int depth = 0;
-    return depth;
-}
-
-/**
- * @brief A FLOOD a helper declares: its one wait, which a case repeats from one place hundreds of times -- a write of
- *        frames until the socket takes no more, a poll for what another thread does --, the stretch that repeats it
- *        failed past `--kmax` at its first, second and last waits, not at each.
- *
- * Declared in the helper, right around its one wait, for as long as that wait runs: `fail_wait::flood const
- * flooding{"why"};` then the `wait_until()`. The scope holds its contract on the safe side. Only that wait is the
- * flood's: its first wait reached at the scope's own depth, the place it is reached from the flood's. A wait a turn of
- * it runs -- a callback, a coroutine -- is nested, never the flood's, and handled as any other. Another wait reached at
- * the scope's depth from the flood's place -- a loop inside the scope, callbacks it runs -- records a failure: a scope
- * holds one wait, the repeats are its caller's. A stretch the runner reads as a flood is one every wait of which a
- * scope declared.
- */
-class flood {
-public:
-    explicit flood(char const *const why) noexcept
-        : _why(why)
-        , _depth(inside())
-        , _outer(innermost()) {
-        innermost() = this;
-    }
-    flood(flood const &)            = delete;
-    flood &operator=(flood const &) = delete;
-    ~flood() {
-        innermost() = _outer;
-    }
-
-    /// The innermost scope of the calling thread, if any.
-    static flood *&
-    innermost() noexcept {
-        thread_local flood *top = nullptr;
-        return top;
-    }
-
-    /// A wait reached at @p place while this scope lives: whether it is the flood's one wait; @p again set when it is
-    /// another wait of the scope's depth from that place.
-    bool
-    take(std::string const &place, bool &again) {
-        again = false;
-        if (_depth != inside())
-            return false; // nested in a wait of the scope: what a turn runs
-        if (_waits++ == 0) {
-            _place = place;
-            return true;
-        }
-        again = place == _place;
-        return false;
-    }
-
-    char const *
-    why() const noexcept {
-        return _why;
-    }
-
-private:
-    char const *_why;
-    int         _depth;
-    flood      *_outer;
-    int         _waits = 0;
-    std::string _place;
-};
 
 /// The frames of a wait's call stack the kit reads at most. A stack that fills them may hold more, and two paths that
 /// part beyond them would be one place: such a wait records a failure (`fire()`).
@@ -429,8 +358,8 @@ mix_stack(std::uint64_t &hash, void (*mix)(std::uint64_t &, void const *, std::s
  * callback that the loop runs (a client's, a timer's, one a helper armed), or a coroutine past its first suspension,
  * waits on the stack of the pass that runs it, not of the line that armed or started it -- two armed at two lines and
  * run by one pass wait from one place (`deferred()` counts some of them, a diagnostic). Past the waits it fails one by
- * one, the runner fails every wait of a stretch, asked for by its place, up to 256, and a flood's first, second and
- * last (`flood`); and the lint refuses a coroutine that reaches a wait the kit can fail. The calls of a
+ * one, the runner fails every wait of a stretch, asked for by its place, up to 256; and the lint refuses a coroutine
+ * that reaches a wait the kit can fail. The calls of a
  * loop are one place where the loop is one loop in the binary (a build without optimisation, the sanitize preset's: an
  * unrolled loop is as many places as copies, which splits a place, never merges two); a stack deeper than `k_frames`
  * records a failure. Where no call stack can be read (`<execinfo.h>` or `<dlfcn.h>` missing: Windows, MSVC, a libc
@@ -482,11 +411,8 @@ fire(char const *const helper, std::source_location const &where) {
         m.probed = frames;
         return false;
     }
-    bool const            late    = deferred();
-    bool                  again   = false;
-    flood *const          scope   = flood::innermost();
-    bool const            flooded = scope != nullptr && scope->take(place, again);
-    book                 &b       = kept();
+    bool const            late = deferred();
+    book                 &b    = kept();
     std::lock_guard const lock(b.guard);
     int const             k     = ++b.reached;
     bool const            opens = k == 1 || b.last != place || k == said.past + 1; // the first wait past K opens stretch 1
@@ -511,14 +437,12 @@ fire(char const *const helper, std::source_location const &where) {
     if (b.mine != 0 && b.stretches == b.mine) {
         ++b.held;
         b.late += late ? 1 : 0;
-        b.flooded += flooded ? 1 : 0;
     }
-    if (said.listing && k > said.past) {
+    if (said.past > 0 && k > said.past) {
         if (opens)
-            b.spans.push_back(span{b.stretches, place, known->opened, 0, 0, 0});
+            b.spans.push_back(span{b.stretches, place, known->opened, k, 0, 0});
         ++b.spans.back().held;
         b.spans.back().deferred += late ? 1 : 0;
-        b.spans.back().flooded += flooded ? 1 : 0;
     }
     if (frames >= k_frames)
         ADD_FAILURE() << "[fail_wait] deep: wait " << k << " (" << helper << ") at " << place << " was reached through " << k_frames
@@ -526,9 +450,6 @@ fire(char const *const helper, std::source_location const &where) {
     else if (frames >= 0 && frames < (m.own > 0 ? m.own + 2 : 4))
         ADD_FAILURE() << "[fail_wait] shallow: wait " << k << " (" << helper << ") at " << place << " was read through " << frames
                       << " frames, fewer than the kit's own " << m.own << " and its caller's: every path to it would be one place";
-    if (again)
-        ADD_FAILURE() << "[fail_wait] flood: wait " << k << " (" << helper << ") at " << place << " is not the one wait of its flood scope ("
-                      << scope->why() << "): a scope holds one wait, its repeats are its caller's";
     if (said.stretch != 0 || said.where[0] != '\0' ? !(b.mine != 0 && b.stretches == b.mine && b.run == said.nth) : k != said.at)
         return false;
     ADD_FAILURE() << "[fail_wait] injected: wait " << k << " (" << helper << ") at " << place << " fails, as at its deadline";
@@ -549,12 +470,12 @@ public:
                          s.place.c_str(), s.helper, s.count, s.first, s.stretch, asked().past, s.deferred);
         if (asked().stretch != 0 || asked().where[0] != '\0')
             std::fprintf(stderr,
-                         "[fail_wait] past wait %d: %d waits opened a stretch, stretch %d held %d waits, %d deferred, %d flooded, at %s "
+                         "[fail_wait] past wait %d: %d waits opened a stretch, stretch %d held %d waits, %d deferred, at %s "
                          "(stretch %d there)\n",
-                         asked().past, b.stretches, b.mine, b.held, b.late, b.flooded, b.mine != 0 ? b.place.c_str() : "-", b.there);
+                         asked().past, b.stretches, b.mine, b.held, b.late, b.mine != 0 ? b.place.c_str() : "-", b.there);
         for (span const &r : b.spans)
-            std::fprintf(stderr, "[fail_wait] stretch %d at %s (stretch %d there): %d waits, %d deferred, %d flooded\n", r.number,
-                         r.place.c_str(), r.there, r.held, r.deferred, r.flooded);
+            std::fprintf(stderr, "[fail_wait] stretch %d at %s (stretch %d there): %d waits from wait %d, %d deferred\n", r.number,
+                         r.place.c_str(), r.there, r.held, r.first, r.deferred);
         if (b.reached > 0)
             std::fprintf(stderr, "[fail_wait] last wait %d at %s\n", b.reached, b.last.c_str());
         std::fprintf(stderr, "[fail_wait] after %s.%s: %d waits reached, the loop turned for %lld ms\n", info.test_suite_name(), info.name(),
@@ -720,16 +641,6 @@ wait(Done &done, std::chrono::steady_clock::time_point const until, char const *
         static_cast<void>(done());
         return false;
     }
-    struct within { // what the turns below run is nested in this wait (`inside()`)
-        within() noexcept {
-            ++inside();
-        }
-        ~within() {
-            --inside();
-        }
-        within(within const &)            = delete;
-        within &operator=(within const &) = delete;
-    } const nested;
     auto const began = std::chrono::steady_clock::now();
     for (;;) {
         if (done())
@@ -764,15 +675,17 @@ deeper(int const more) {
     return read + (keep - more);
 }
 
-/// Measures the kit once armed, on the thread that arms it (`self_measure`): whether a stack 16 frames deeper reads 16
-/// frames more, and how many frames a wait's place takes of the kit's own, from `wait()` -- which it calls, through
-/// `fire()`, as `wait_until()` would, one frame fewer -- to the reader.
+/// Measures the kit once armed, on the thread that arms it (`self_measure`): whether a stack made 16 frames short of
+/// all the kit reads (`k_frames`) reads that deep -- an unwinder that stops anywhere above would name two paths that
+/// part below its stop one place --, and how many frames a wait's place takes of the kit's own, from `wait()` -- which
+/// it calls, through `fire()`, as `wait_until()` would, one frame fewer -- to the reader.
 QB_NOINLINE inline void
 probe() {
     self_measure &m    = measured();
     int const     here = frames_here();
-    int const     deep = deeper(16);
-    m.reads            = here >= 3 && deep - here >= 16;
+    int const     more = k_frames - 16 - here > 16 ? k_frames - 16 - here : 16;
+    int const     deep = deeper(more);
+    m.reads            = here >= 3 && deep - here >= more;
     if (!m.reads)
         return;
     m.probing = true;
