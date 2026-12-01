@@ -979,6 +979,31 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Fixed
 
+- **A lifecycle hook may extract its own session from under a cancellation or a `POST_RESPONSE_SEND` (Huly
+  QB-1246).** A context's cancellation and its response's `POST_RESPONSE_SEND` run the application's hooks, and an
+  ownership transfer from such a hook -- `extractSession()`, a WebSocket upgrade's shape -- runs the session's
+  `on(event::extracted)`, which cancels the session's contexts and releases them. The sessions were calling into
+  those contexts at the time. The HTTP/2 session walked its context table in `on(event::disconnected)` and in
+  `on(event::extracted)` itself, and the extraction emptied the table under the walk; it held an iterator into the
+  table across the cancellation of an HTTP/1.1-fallback request a second one replaces; it ran a fallback response's
+  `POST_RESPONSE_SEND` through the table's own reference, which the extraction released (AddressSanitizer:
+  heap-use-after-free, four shapes). The HTTP/1.1 session called its context through the member its
+  `on(event::extracted)` resets -- a response's `POST_RESPONSE_SEND`, a disconnection, a disconnection during a
+  streamed response, an extraction run again from the hook --, which destroyed a context the session alone owned (a
+  handler that kept nothing of it; a streamed response, whose producer holds the stream, not the context) under its
+  own call. Each session now detaches a context from its table before it calls it -- one at a time on a disconnection
+  or an extraction, no iterator held across the call, as the reclamation of completed contexts does -- and holds it
+  across the call, and an HTTP/1.1-fallback request whose predecessor's hook took the session is not routed by the
+  session that gave its connection away. The edits keep every line of both headers where it was. Found by the
+  fail-wait battery (CI run 46542346469: the disconnection's walk under
+  `Http2StreamSweepExtraction.NoTickRunsOnASessionExtractedUnderTheSweep`, one wait failed); the same shapes are in
+  3.3.0. Proved by four cases of `tests/system/http2/http2-client.cpp` (`Http2CancelReentry`) and five of
+  `tests/system/http1/http1-extraction.cpp` (`Http1CancelReentry`): eight fail on the sessions as they were -- seven
+  under AddressSanitizer, the streamed one by its context's `REQUEST_COMPLETE` running inside the hook (the stream's
+  weak reference keeps the storage of the destroyed context, out of AddressSanitizer's sight) --, and each of the
+  nine fixed sites, reverted alone, fails its own case and no other. The fifth HTTP/1.1 case, a producer's
+  `abort()`, passed before: the stream holds its context across the session's call, and the case keeps that so.
+
 - **A WebSocket client delivers what it receives in the order it happened, whatever its "connected" callback does
   (Huly QB-1246).** A frame the server sends with its `101` reaches the client before it has been told it is
   connected: it waits for that, and was held aside until the "connected" callback RETURNED. When that callback pumped
