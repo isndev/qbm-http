@@ -334,8 +334,78 @@ public:
     /// wait itself (`paced_reader`).
     void
     read_step() {
+        static_cast<void>(flush_now());
         if (!read_some())
             idle();
+    }
+
+    /// One write of what the steps queued, never a wait: what the socket takes now leaves the queue, the rest waits
+    /// for the next step (or goes first in the next `write_all()`). `false` when the connection refused it.
+    bool
+    flush_now() {
+        if (_pending.empty())
+            return true;
+        const int n = _sock.write(reinterpret_cast<char const *>(_pending.data()), _pending.size());
+        if (n < 0) {
+            write_failed = true;
+            _pending.clear();
+            return false;
+        }
+        _pending.erase(_pending.begin(), _pending.begin() + n);
+        return true;
+    }
+
+    /// A frame for the turn of a case's own wait, queued and written at once (`flush_now()`), never a wait: a dripping
+    /// upload's piece, say. `false` when the connection refused it.
+    bool
+    frame_now(std::uint8_t type, std::uint8_t flags, std::uint32_t stream_id, std::vector<uint8_t> const &payload) {
+        append_frame(_pending, type, flags, stream_id, payload);
+        return flush_now();
+    }
+
+    /// WINDOW_UPDATEs as `window_updates()` sends them, for the turn of a case's own wait: queued and written at once,
+    /// never a wait. `false` when the connection refused them.
+    bool
+    window_updates_now(std::vector<std::pair<std::uint32_t, std::uint32_t>> const &updates) {
+        for (auto const &[stream_id, increment] : updates)
+            append_frame(_pending, WINDOW_UPDATE, 0, stream_id,
+                         {static_cast<uint8_t>(increment >> 24), static_cast<uint8_t>(increment >> 16), static_cast<uint8_t>(increment >> 8),
+                          static_cast<uint8_t>(increment)});
+        return flush_now();
+    }
+
+    /// A request as `request()` sends it, for the turn of a case's own wait: queued and written at once, never a wait.
+    /// Its stream id, 0 when the connection refused it.
+    std::uint32_t
+    request_now(std::string_view path, std::string_view method = "GET") {
+        auto const [stream_id, block] = next_header_block(path, method);
+        return frame_now(HEADERS, END_STREAM | END_HEADERS, stream_id, block) ? stream_id : 0;
+    }
+
+    /// The frames `solicit()` would send, for a case that writes them a step at a time (`write_some()`).
+    [[nodiscard]] std::vector<uint8_t>
+    solicited(int count, soliciting what = soliciting::pings, std::uint32_t closed_stream = 0) {
+        std::vector<uint8_t> out;
+        out.reserve(static_cast<std::size_t>(count) * 17u);
+        append_solicited(out, count, what, closed_stream);
+        return out;
+    }
+
+    /// One write of what is left of @p bytes from @p at, for the turn of a case's own wait (never a wait): the octets
+    /// the socket took, @p at moved past them; 0 when it takes none now; -1 when the connection refused them.
+    std::ptrdiff_t
+    write_some(std::vector<uint8_t> const &bytes, std::size_t &at) {
+        if (!flush_now())
+            return -1;
+        if (!_pending.empty())
+            return 0;
+        const int n = _sock.write(reinterpret_cast<char const *>(bytes.data() + at), bytes.size() - at);
+        if (n < 0) {
+            write_failed = true;
+            return -1;
+        }
+        at += static_cast<std::size_t>(n);
+        return n;
     }
 
     void
@@ -383,6 +453,11 @@ private:
 
     [[nodiscard]] bool
     write_all(std::vector<uint8_t> const &bytes) {
+        if (!_pending.empty()) { // what a step left queued goes first, in its order
+            std::vector<uint8_t> all = std::exchange(_pending, {});
+            all.insert(all.end(), bytes.begin(), bytes.end());
+            return write_all(all);
+        }
         std::size_t sent   = 0;
         bool        failed = false;
         // Each look writes what the socket takes: all of it, a failure, or a socket that takes no more for now.
@@ -433,10 +508,10 @@ private:
                 frames.push_back(std::move(f));
         }
         _in.erase(_in.begin(), _in.begin() + static_cast<std::ptrdiff_t>(at));
-        if (!_acks.empty()) { // the ACKs this read's frames asked for, in one write: the loop over them waits for nothing
-            qb::http::test::discard(write_all(_acks), "the ACKs this read's frames asked for: a write the closed connection refuses is kept in "
-                                                      "write_failed, and what the peer makes of a lost one is what the case reads");
-            _acks.clear();
+        if (!_acks.empty()) { // the ACKs this read's frames asked for, queued and written at once: no wait of their own,
+            _pending.insert(_pending.end(), _acks.begin(), _acks.end()); // so a read helper is one wait whatever the frames
+            _acks.clear();                                               // it brings (a refusal is kept in write_failed)
+            static_cast<void>(flush_now());
         }
         return true;
     }
@@ -515,7 +590,8 @@ private:
 
     qb::io::tcp::ssl::socket     _sock;
     std::vector<uint8_t>         _in;
-    std::vector<uint8_t>         _acks; ///< the ACKs a read's frames asked for, written when the read is taken in
+    std::vector<uint8_t>         _acks;    ///< the ACKs a read's frames asked for, written when the read is taken in
+    std::vector<uint8_t>         _pending; ///< what a step queued and the socket did not take yet (`flush_now()`)
     std::vector<uint8_t>         _block;
     std::uint32_t                _block_stream     = 0;
     bool                         _block_end_stream = false;
@@ -525,25 +601,33 @@ private:
 };
 
 /// A slow reader, for the turn of a case's own wait: each call one step -- a read, or the pause after a burst. It takes
-/// `burst` octets of `stream_id`, or what comes within `within`, then pauses `pause`; `last` and `prior` are what the
-/// last two bursts brought. It waits for nothing itself: the case waits once, around it, so its waits are the same in
-/// every run however many steps the server's timing takes (the fail-wait battery names a wait by its number, and a read
-/// that waited for each burst made the number of the case's waits the host's speed).
+/// `burst` octets of `stream_id` (of the connection, every octet, when it is 0), or what comes within `within`, then
+/// pauses `pause`; `last` and `prior` are what the last two bursts brought, `full` and `short_of` how many bursts took
+/// their `burst` and how many ran out of time. It waits for nothing itself: the case waits once, around it, so its
+/// waits are the same in every run however many steps the server's timing takes (the fail-wait battery names a wait by
+/// its number, and a read that waited for each burst made the number of the case's waits the host's speed).
 struct paced_reader {
     Http2RawClient                       &client;
     std::uint32_t                         stream_id;
     std::size_t                           burst;
     std::chrono::milliseconds             within;
     std::chrono::milliseconds             pause;
-    std::size_t                           last  = 0;
-    std::size_t                           prior = 0;
-    std::size_t                           mark  = 0;
+    std::size_t                           last     = 0;
+    std::size_t                           prior    = 0;
+    std::size_t                           mark     = 0;
+    int                                   full     = 0;
+    int                                   short_of = 0;
     std::chrono::steady_clock::time_point began{};
+
+    [[nodiscard]] std::size_t
+    taken() {
+        return stream_id == 0 ? client.octets_read : client.stream(stream_id).data_bytes;
+    }
 
     void
     operator()() {
         const auto        now = std::chrono::steady_clock::now();
-        const std::size_t has = client.stream(stream_id).data_bytes;
+        const std::size_t has = taken();
         if (began == std::chrono::steady_clock::time_point{}) {
             began = now;
             mark  = has;
@@ -554,9 +638,28 @@ struct paced_reader {
         }
         prior = last; // a burst taken, or its time up: the pause
         last  = has - mark;
+        ++(last >= burst ? full : short_of);
         std::this_thread::sleep_for(pause);
         began = std::chrono::steady_clock::now();
-        mark  = client.stream(stream_id).data_bytes;
+        mark  = taken();
+    }
+};
+
+/// When a step is due, every `period` from the first look: the turn of a case's own wait reads between two
+/// (`read_step()`) and does the step when it is due -- a piece of a dripping upload, say --, never waiting itself.
+struct every {
+    std::chrono::milliseconds             period;
+    std::chrono::steady_clock::time_point next{};
+
+    [[nodiscard]] bool
+    due() {
+        const auto now = std::chrono::steady_clock::now();
+        if (next == std::chrono::steady_clock::time_point{})
+            next = now + period;
+        if (now < next)
+            return false;
+        next = now + period;
+        return true;
     }
 };
 

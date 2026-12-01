@@ -354,7 +354,7 @@ namespace qb::http1 {
 
 A typical coroutine flow — connect once, then fire requests against the same connection:
 
-<!-- src: qbm/http/tests/system/http1/http1-client.cpp:807-818 -->
+<!-- src: qbm/http/tests/system/http1/http1-client.cpp:811-822 -->
 ```cpp
 #include <qbm/http/http.h>
 

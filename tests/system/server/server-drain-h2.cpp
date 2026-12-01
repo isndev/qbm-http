@@ -788,11 +788,10 @@ TEST_F(Http2ServerDrainDelivery, AClientThatTakesALittleAtATimeIsAbortedAtTheBou
     constexpr std::size_t kTake   = std::size_t{256} << 10;
     ASSERT_NO_FATAL_FAILURE(connect(kLinger, kLarge));
     ASSERT_NO_FATAL_FAILURE(drain_to_the_deadline());
-    qb::http::test::expect_until([this] { return asked.released_at.load() != 0; }, 3s, "the release",
-                                 [&] {
-                                     raw.read_octets(kTake, 100ms);
-                                     std::this_thread::sleep_for(250ms);
-                                 });
+    // kTake at most, in 100 ms, then a quarter of a second: one wait, each turn a read or the pause (`paced_reader`, its
+    // stream 0 every octet of the connection) -- a read of its own a quarter made the case's waits the host's pace.
+    qb::http::test::paced_reader little{raw, 0, kTake, 100ms, 250ms};
+    qb::http::test::expect_until([this] { return asked.released_at.load() != 0; }, 3s, "the release", [&] { little(); });
     ASSERT_NE(asked.released_at.load(), 0) << "the session outlived the bound of its last delivery: each write restarted it";
     EXPECT_LT(raw.streams[large].data_bytes, kLarge) << "the client took the whole response: the case proves nothing";
     const auto ended = between(asked.drain_at.load(), asked.released_at.load());

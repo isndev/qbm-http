@@ -41,6 +41,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -549,26 +550,27 @@ public:
 template <typename Receive>
 std::vector<std::string>
 drain_buffered(Receive receive) {
-    std::vector<std::string> payloads;
-    bool                     empty = false; // a receive found nothing buffered
-    // Each turn is one receive, given sixteen passes of the loop to complete.
+    std::vector<std::string>           payloads;
+    bool                               empty = false; // a receive found nothing buffered
+    std::optional<decltype(receive())> pending;       // the receive under way
+    int                                passes = 0;    // the loop's passes it was given, sixteen at most
+    // One wait, each turn one step: a receive started, or one pass of the loop given to it -- a wait of its own a receive
+    // made the number of the case's waits how the frames were buffered (the fail-wait battery holds them the same).
     qb::http::test::discard(qb::http::test::wait_until([&] { return empty; }, std::chrono::seconds(30), "drain_buffered",
                                                        [&] {
-                                                           auto pending = receive();
-                                                           pending.handle().resume();
-                                                           int turn = 0; // sixteen passes at most
-                                                           qb::http::test::discard(
-                                                               qb::http::test::wait_until([&] { return turn == 16 || pending.handle().done(); },
-                                                                                          std::chrono::seconds(5), "wait_until",
-                                                                                          [&turn] {
-                                                                                              qb::io::async::run(EVRUN_NOWAIT);
-                                                                                              ++turn;
-                                                                                          }),
-                                                               "sixteen passes at most: done() says how it ended, read right after");
-                                                           if (pending.handle().done())
-                                                               payloads.push_back(pending.await_resume().payload);
-                                                           else
+                                                           if (!pending) {
+                                                               pending.emplace(receive());
+                                                               pending->handle().resume();
+                                                               passes = 0;
+                                                           } else if (pending->handle().done()) {
+                                                               payloads.push_back(pending->await_resume().payload);
+                                                               pending.reset();
+                                                           } else if (passes == 16) {
                                                                empty = true;
+                                                           } else {
+                                                               qb::io::async::run(EVRUN_NOWAIT);
+                                                               ++passes;
+                                                           }
                                                        }),
                             "the caller compares the payloads it returns");
     return payloads;

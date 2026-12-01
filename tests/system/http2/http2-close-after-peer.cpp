@@ -325,20 +325,29 @@ protected:
     /// 300 ms, 256 KiB at most. The client was still sending when the server ended the connection.
     static std::size_t
     still_sending(Http2RawClient &client) {
-        client.write_budget = 300ms;
-        std::size_t pushed  = 0;
-        bool        refused = false; // the socket took no more within the budget of a write
-        // Each turn is one write of 256 PING frames: 61 of them at most, each within its own budget -- a write a wait
-        // (each wait of a stretch is failed by the fail-wait battery), so a few large ones rather than many small.
-        // A deadline with neither a refusal nor 256 KiB taken is the case's failure: the server held a client that writes.
+        const std::vector<uint8_t> pings   = client.solicited(256);
+        std::size_t                at      = 0;
+        std::size_t                pushed  = 0;
+        bool                       refused = false; // the socket refused, or took nothing for 300 ms
+        auto                       moved   = std::chrono::steady_clock::now();
+        // One wait, each turn one write of what the socket takes now (`write_some()`), never a wait of its own: a write a
+        // wait made the number of the case's waits how much the socket buffers held. `pushed` counts the writes of 256
+        // frames that went through whole, as a write a wait did. A deadline with neither a refusal nor 256 KiB taken is
+        // the case's failure: the server held a client that writes.
         qb::http::test::expect_until([&] { return refused || pushed >= std::size_t{256} << 10; }, 60s, "still sending",
                                      [&] {
-                                         if (client.solicit(256))
-                                             pushed += 256 * 17;
-                                         else
+                                         const auto n = client.write_some(pings, at);
+                                         if (at == pings.size()) {
+                                             at = 0;
+                                             pushed += pings.size();
+                                         }
+                                         if (n > 0)
+                                             moved = std::chrono::steady_clock::now();
+                                         else if (n < 0 || std::chrono::steady_clock::now() - moved >= 300ms)
                                              refused = true;
+                                         else
+                                             std::this_thread::sleep_for(1ms);
                                      });
-        client.write_budget = 2s;
         return pushed;
     }
 
@@ -839,21 +848,33 @@ TEST_F(Http2ServerCloseAfterPeerTest, AClientThatNeverReadsIsRefusedWithinTheByt
     client.write_budget = 10s;
     // PING frames of 17 octets, 272 KiB a write: the loop drops up to its byte budget (16 MiB) before it closes, some 60
     // writes -- a write a wait, and each wait of a stretch is failed by the fail-wait battery, so a few large ones.
-    constexpr int         per_write = 16384;
-    constexpr std::size_t octets    = std::size_t{per_write} * 17;
-    const auto            t0        = std::chrono::steady_clock::now();
-    std::size_t           taken     = 0;
-    bool                  refused   = false;
-    bool                  cut       = false; // a write did not go through: refused, or out of its budget
+    constexpr int              per_write = 16384;
+    constexpr std::size_t      octets    = std::size_t{per_write} * 17;
+    const std::vector<uint8_t> pings     = client.solicited(per_write);
+    const auto                 t0        = std::chrono::steady_clock::now();
+    std::size_t                at        = 0;
+    std::size_t                taken     = 0;
+    bool                       refused   = false;
+    bool                       cut       = false; // the writes stopped: refused, or nothing taken for a write's budget
+    auto                       moved     = t0;
+    // One wait, each turn one write of what the socket takes now (`write_some()`), never a wait of its own: a write a
+    // wait made the number of the case's waits how much the socket buffers held (VARIED on Linux). `taken` counts the
+    // writes of `octets` that went through whole, as a write a wait did: the one in flight is the bounds' allowance.
     qb::http::test::discard(qb::http::test::wait_until([&] { return cut || taken >= 2 * kAcceptedBound; }, t0 + 30s, "the refusal",
                                                        [&] {
-                                                           const auto write_began = std::chrono::steady_clock::now();
-                                                           if (!client.solicit(per_write)) {
-                                                               refused = std::chrono::steady_clock::now() - write_began < client.write_budget;
-                                                               cut     = true;
-                                                               return;
+                                                           const auto n = client.write_some(pings, at);
+                                                           if (at == pings.size()) {
+                                                               at = 0;
+                                                               taken += octets;
                                                            }
-                                                           taken += octets;
+                                                           if (n > 0)
+                                                               moved = std::chrono::steady_clock::now();
+                                                           else if (n < 0)
+                                                               refused = cut = true;
+                                                           else if (std::chrono::steady_clock::now() - moved >= client.write_budget)
+                                                               cut = true;
+                                                           else
+                                                               std::this_thread::sleep_for(1ms);
                                                        }),
                             "the case expects the refusal right after");
     const auto        elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0);

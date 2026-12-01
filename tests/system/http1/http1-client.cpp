@@ -639,36 +639,40 @@ public:
             throw std::runtime_error("send failed");
     }
 
+    /// One read for the turn of a wait, never a wait itself: up to 50 ms for the socket, in select(), then what came
+    /// appended to @p out; true when the connection ended.
+    bool
+    read_step(std::string &out) {
+        char   buffer[4096];
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(_fd, &fds);
+        timeval    tv{0, 50 * 1000};
+        const auto ready = ::select(static_cast<int>(_fd) + 1, &fds, nullptr, nullptr, &tv);
+        if (ready < 0 && errno == EINTR) {
+            return false;
+        }
+        if (ready < 0) {
+            throw std::runtime_error("select failed");
+        }
+        if (ready == 0) {
+            return false;
+        }
+        const auto n = ::recv(_fd, buffer, static_cast<int>(sizeof(buffer)), 0);
+        if (n <= 0) {
+            return true;
+        }
+        out.append(buffer, static_cast<std::size_t>(n));
+        return false;
+    }
+
     [[nodiscard]] std::string
     read_until(std::string const &marker, std::chrono::milliseconds budget = std::chrono::seconds(5)) {
         std::string out;
-        char        buffer[4096];
         bool        ended = false;
         // Each turn waits up to 50 ms for the socket, in select().
         qb::http::test::discard(qb::http::test::wait_until([&] { return ended || out.find(marker) != std::string::npos; }, budget, "read_until",
-                                                           [&] {
-                                                               fd_set fds;
-                                                               FD_ZERO(&fds);
-                                                               FD_SET(_fd, &fds);
-                                                               timeval    tv{0, 50 * 1000};
-                                                               const auto ready =
-                                                                   ::select(static_cast<int>(_fd) + 1, &fds, nullptr, nullptr, &tv);
-                                                               if (ready < 0 && errno == EINTR) {
-                                                                   return;
-                                                               }
-                                                               if (ready < 0) {
-                                                                   throw std::runtime_error("select failed");
-                                                               }
-                                                               if (ready == 0) {
-                                                                   return;
-                                                               }
-                                                               const auto n = ::recv(_fd, buffer, static_cast<int>(sizeof(buffer)), 0);
-                                                               if (n <= 0) {
-                                                                   ended = true;
-                                                                   return;
-                                                               }
-                                                               out.append(buffer, static_cast<std::size_t>(n));
-                                                           }),
+                                                           [&] { ended = read_step(out); }),
                                 "the caller reads what it returns");
         return out;
     }
@@ -5061,7 +5065,7 @@ until_close(raw_socket &peer) {
 
 // The status of every response in `all`, in order, whatever version its status line carries.
 std::string
-statuses(std::string const &all) {
+statuses_in(std::string const &all) {
     std::string out;
     for (auto at = all.find("HTTP/1."); at != std::string::npos; at = all.find("HTTP/1.", at + 1))
         if (at + 12 <= all.size() && all[at + 8] == ' ')
@@ -5069,18 +5073,17 @@ statuses(std::string const &all) {
     return out;
 }
 
-// What a connection that stays open answers, read until the statuses of @p expected are in: @p reads reads at most, of
-// three seconds each.
+// What a connection that stays open answers, read until the statuses of @p expected are in or the connection ends,
+// within @p reads times three seconds. One wait, each turn of it one read (`read_step()`): a read_until() a head made the
+// number of the case's waits how the answers were cut into reads, which the fail-wait battery refuses (it names a wait
+// by its number, the same in every run).
 std::string
 read_statuses(raw_socket &peer, std::string_view expected, int reads) {
     std::string all;
-    int         made = 0;
-    qb::http::test::discard(qb::http::test::wait_until([&] { return made == reads || statuses(all).size() >= expected.size(); },
+    bool        ended = false;
+    qb::http::test::discard(qb::http::test::wait_until([&] { return ended || statuses_in(all).size() >= expected.size(); },
                                                        std::chrono::seconds(3) * reads + std::chrono::seconds(2), "read_statuses",
-                                                       [&] {
-                                                           all += peer.read_until("\r\n\r\n", std::chrono::seconds(3));
-                                                           ++made;
-                                                       }),
+                                                       [&] { ended = peer.read_step(all); }),
                             "the caller counts the statuses in what it returns");
     return all;
 }
@@ -5107,14 +5110,14 @@ TEST(Http1ClientTest, AnHttp10RequestWithTransferEncodingIsServedThenItsConnecti
         raw_socket peer(thread.port());
         peer.send_all("POST /up HTTP/1.0\r\nHost: a\r\nConnection: keep-alive\r\nContent-Length: 3\r\n\r\nabc"
                       "GET /now HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
-        EXPECT_EQ(statuses(until_close(peer)), "200 200");
+        EXPECT_EQ(statuses_in(until_close(peer)), "200 200");
     }
     {
         const int  before = server->served.load();
         raw_socket peer(thread.port());
         peer.send_all(http10_chunked + "GET /now HTTP/1.1\r\nHost: a\r\n\r\n");
         const auto all = until_close(peer);
-        EXPECT_EQ(statuses(all), "200") << all;
+        EXPECT_EQ(statuses_in(all), "200") << all;
         EXPECT_NE(all.find("abc"), std::string::npos) << "the request is served, its body read: " << all;
         EXPECT_EQ(server->served.load() - before, 1) << "the request pipelined behind it was served";
         EXPECT_TRUE(peer.closes_within(std::chrono::seconds(1))) << "the connection stayed open";
@@ -5127,7 +5130,7 @@ TEST(Http1ClientTest, AnHttp10RequestWithTransferEncodingIsServedThenItsConnecti
         raw_socket peer(thread.port());
         peer.send_all("GET /persist HTTP/1.1\r\nHost: a\r\n\r\n" + chunked10 + "GET /now HTTP/1.1\r\nHost: a\r\n\r\n");
         const auto all = until_close(peer);
-        EXPECT_EQ(statuses(all), "200 200") << chunked10 << all;
+        EXPECT_EQ(statuses_in(all), "200 200") << chunked10 << all;
         EXPECT_EQ(server->served.load() - before, 2) << "the override kept the connection of an HTTP/1.0 message with Transfer-Encoding";
         EXPECT_TRUE(peer.closes_within(std::chrono::seconds(1))) << "the connection stayed open";
     }
@@ -5137,7 +5140,7 @@ TEST(Http1ClientTest, AnHttp10RequestWithTransferEncodingIsServedThenItsConnecti
         peer.send_all("GET /persist HTTP/1.1\r\nHost: a\r\n\r\nPOST /up HTTP/1.0\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc"
                       "GET /now HTTP/1.1\r\nHost: a\r\n\r\n");
         const std::string all = read_statuses(peer, "200 200 200", 6);
-        EXPECT_EQ(statuses(all), "200 200 200") << all;
+        EXPECT_EQ(statuses_in(all), "200 200 200") << all;
     }
 }
 
@@ -5173,7 +5176,7 @@ TEST(Http1ClientTest, TheKeepAliveOverrideNeverKeepsARequestThatSaysClose) {
         raw_socket peer(thread.port());
         peer.send_all("GET /persist HTTP/1.1\r\nHost: a\r\n\r\n" + closing + "GET /now HTTP/1.1\r\nHost: a\r\n\r\n");
         const auto all = until_close(peer);
-        EXPECT_EQ(statuses(all), "200 200") << closing << all;
+        EXPECT_EQ(statuses_in(all), "200 200") << closing << all;
         EXPECT_NE(lowercase(all).find("connection: close"), std::string::npos) << closing << all;
         EXPECT_EQ(server->served.load() - before, 2) << closing << "the request pipelined behind a request that said close was served";
         EXPECT_TRUE(peer.closes_within(std::chrono::seconds(1))) << closing << "the connection stayed open";
@@ -5189,7 +5192,7 @@ TEST(Http1ClientTest, TheKeepAliveOverrideNeverKeepsARequestThatSaysClose) {
         raw_socket peer(thread.port());
         peer.send_all("GET /persist HTTP/1.1\r\nHost: a\r\n\r\n" + kept + "GET /now HTTP/1.1\r\nHost: a\r\n\r\n");
         const std::string all = read_statuses(peer, "200 200 200", 6);
-        EXPECT_EQ(statuses(all), "200 200 200") << kept << all;
+        EXPECT_EQ(statuses_in(all), "200 200 200") << kept << all;
     }
 }
 
@@ -5221,7 +5224,7 @@ TEST(Http1ClientTest, ARequestThatSaysCloseEndsItsConnectionWhateverElseItsConne
         raw_socket peer(thread.port());
         peer.send_all(closing + "GET /now HTTP/1.1\r\nHost: a\r\n\r\n");
         const auto all = until_close(peer);
-        EXPECT_EQ(statuses(all), "200") << closing << all;
+        EXPECT_EQ(statuses_in(all), "200") << closing << all;
         EXPECT_NE(lowercase(all).find("connection: close"), std::string::npos) << closing << all;
         EXPECT_EQ(server->served.load() - before, 1) << closing << "the request pipelined behind a request that said close was served";
         EXPECT_TRUE(peer.closes_within(std::chrono::seconds(1))) << closing << "the connection stayed open";
@@ -5236,7 +5239,7 @@ TEST(Http1ClientTest, ARequestThatSaysCloseEndsItsConnectionWhateverElseItsConne
         raw_socket peer(thread.port());
         peer.send_all(kept + "GET /now HTTP/1.1\r\nHost: a\r\n\r\n");
         const std::string all = read_statuses(peer, "200 200", 4);
-        EXPECT_EQ(statuses(all), "200 200") << kept << all;
+        EXPECT_EQ(statuses_in(all), "200 200") << kept << all;
     }
 }
 

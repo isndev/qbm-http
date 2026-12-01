@@ -4851,20 +4851,18 @@ TEST(Http2FallbackTimeout, ABodySentSlowlyButSteadilyOverTheHttp11FallbackIsServ
     ASSERT_EQ(sock.set_nonblocking(true), 0);
 
     std::string answer;
-    const auto  closed_within = [&](std::chrono::milliseconds window) {
-        // reads what comes; true once the connection ended
-        char buffer[4096];
+    const auto  read_once = [&] { // one read, no wait: what comes is kept; true once the connection ended
+        char      buffer[4096];
+        const int n = sock.read(buffer, sizeof buffer);
+        if (n > 0)
+            answer.append(buffer, static_cast<std::size_t>(n));
+        else if (n == 0)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return n < 0;
+    };
+    const auto closed_within = [&](std::chrono::milliseconds window) { // reads what comes; true once the connection ended
         bool closed = false;
-        return qb::http::test::wait_until([&] { return closed; }, window, "closed_within",
-                                          [&] {
-                                              const int n = sock.read(buffer, sizeof buffer);
-                                              if (n < 0)
-                                                  closed = true;
-                                              else if (n > 0)
-                                                  answer.append(buffer, static_cast<std::size_t>(n));
-                                              else
-                                                  std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                                          });
+        return qb::http::test::wait_until([&] { return closed; }, window, "closed_within", [&] { closed = read_once(); });
     };
     const auto send = [&](std::string const &bytes) {
         std::size_t sent   = 0;
@@ -4893,9 +4891,9 @@ TEST(Http2FallbackTimeout, ABodySentSlowlyButSteadilyOverTheHttp11FallbackIsServ
         ASSERT_FALSE(closed_within(kTimeout / 4)) << "cut after " << piece << " pieces";
         ASSERT_TRUE(send("x"));
     }
-    bool ended = false; // each turn reads for 50 ms, or until the connection ended
+    bool ended = false; // each turn one read: a wait in the turn would be reached as many times as the host makes it turn
     qb::http::test::expect_until([&] { return ended || answer.find("\r\n\r\n") != std::string::npos; }, std::chrono::seconds(3), "the answer",
-                                 [&] { ended = closed_within(std::chrono::milliseconds(50)); });
+                                 [&] { ended = read_once(); });
     EXPECT_EQ(answer.rfind("HTTP/1.1 200 ", 0), 0u) << answer;
 }
 
@@ -5249,15 +5247,20 @@ TEST_F(Http2NativeTimeout, AHeaderBlockSentSlowlyStillEndsATimeoutAfterItsFirstH
     ASSERT_GE(block.second.size(), 16u) << "too short a block to dribble past the timeout";
     const auto first = Clock::now();
     ASSERT_TRUE(raw.frame(Raw::HEADERS, Raw::END_STREAM, block.first, slice(block.second, 0, 1)));
-    std::size_t at   = 1;
-    bool        over = false; // the connection ended, or took no more
-    // One octet a quarter of the timeout apart, never the last: each turn waits a quarter, then sends the next.
+    std::size_t           at   = 1;
+    bool                  over = false; // the connection ended, or took no more
+    qb::http::test::every quarter{kTimeout / 4};
+    // One octet a quarter of the timeout apart, never the last: one wait, each turn a read or, a quarter after the last,
+    // the next octet (a wait of its own a quarter made the case's waits the server's timing).
     qb::http::test::discard(
         qb::http::test::wait_until([&] { return over || at + 1 >= block.second.size(); },
                                    kTimeout / 4 * static_cast<int>(block.second.size()) + std::chrono::seconds(5), "a block dribbled",
                                    [&] {
-                                       if (ended_within(kTimeout / 4)
-                                           || !raw.frame(Raw::CONTINUATION, 0, block.first, slice(block.second, at, at + 1)))
+                                       if (raw.eof || raw.goaway_seen)
+                                           over = true;
+                                       else if (!quarter.due())
+                                           raw.read_step();
+                                       else if (!raw.frame_now(Raw::CONTINUATION, 0, block.first, slice(block.second, at, at + 1)))
                                            over = true;
                                        else
                                            ++at;
@@ -5284,13 +5287,19 @@ TEST_F(Http2NativeTimeout, EmptyDataFramesDoNotHoldTheConnection) {
     const auto block   = raw.next_header_block("/up");
     const auto headers = Clock::now();
     ASSERT_TRUE(raw.frame(Raw::HEADERS, Raw::END_HEADERS, block.first, block.second));
-    int  frames = 0;
-    bool over   = false; // the connection ended, or took no more
-    // A quarter of the timeout apart, three timeouts at most, nothing in them: each turn waits a quarter, then sends one.
+    int                   frames = 0;
+    bool                  over   = false; // the connection ended, or took no more
+    qb::http::test::every quarter{kTimeout / 4};
+    // A quarter of the timeout apart, three timeouts at most, nothing in them: one wait, each turn a read or, a quarter
+    // after the last, the next frame.
     qb::http::test::discard(qb::http::test::wait_until([&] { return over || frames == 12; }, kTimeout * 3 + std::chrono::seconds(5),
                                                        "empty DATA frames",
                                                        [&] {
-                                                           if (ended_within(kTimeout / 4) || !raw.frame(Raw::DATA, 0, block.first, {}))
+                                                           if (raw.eof || raw.goaway_seen)
+                                                               over = true;
+                                                           else if (!quarter.due())
+                                                               raw.read_step();
+                                                           else if (!raw.frame_now(Raw::DATA, 0, block.first, {}))
                                                                over = true;
                                                            else
                                                                ++frames;
@@ -5428,13 +5437,17 @@ TEST_F(Http2StreamSweep, ARequestItsHandlerDoesNotAnswerIsResetOnAConnectionThat
     const auto swept  = [&] {
         return raw.streams[never].reset || ended(raw);
     };
-    // Each turn reads for a quarter of the timeout, then sends the next piece: until the reset, twenty pieces at most.
+    qb::http::test::every quarter{kTimeout / 4};
+    // One wait: each turn a read or, a quarter of the timeout after the last, the next piece -- until the reset, twenty
+    // pieces at most.
     qb::http::test::discard(qb::http::test::wait_until([&] { return !taken || pieces == 20 || swept(); },
                                                        kTimeout * 5 + std::chrono::seconds(5), "the sweep",
                                                        [&] {
-                                                           if (raw.read_until(swept, kTimeout / 4))
+                                                           if (!quarter.due()) {
+                                                               raw.read_step();
                                                                return;
-                                                           taken = raw.frame(Raw::DATA, 0, upload.first, std::vector<uint8_t>(1, 'x'));
+                                                           }
+                                                           taken = raw.frame_now(Raw::DATA, 0, upload.first, std::vector<uint8_t>(1, 'x'));
                                                            ++pieces;
                                                        }),
                             "the case asserts what ended it right after");
@@ -5485,14 +5498,18 @@ TEST_F(Http2StreamSweep, AHookThatClearsTheProtocolsUnderTheSweepsResetEndsOnlyI
     // -- not the end of the connection -- and the hook runs under the sweep's reset.
     const auto upload = raw.next_header_block("/up");
     ASSERT_TRUE(raw.frame(Raw::HEADERS, Raw::END_HEADERS, upload.first, upload.second));
-    int  pieces = 0;
-    bool over   = false; // the connection ended: read so, or under a write
-    // Each turn reads for a quarter of the timeout, then sends the next piece: twenty pieces at most.
+    int                   pieces = 0;
+    bool                  over   = false; // the connection ended: read so, or under a write
+    qb::http::test::every quarter{kTimeout / 4};
+    // One wait: each turn a read or, a quarter of the timeout after the last, the next piece -- twenty pieces at most.
     qb::http::test::discard(qb::http::test::wait_until([&] { return over || pieces == 20; }, kTimeout * 5 + std::chrono::seconds(5),
                                                        "the swept upload",
                                                        [&] {
-                                                           if (raw.read_until([&] { return raw.eof; }, kTimeout / 4)
-                                                               || !raw.frame(Raw::DATA, 0, upload.first, std::vector<uint8_t>(1, 'x')))
+                                                           if (raw.eof)
+                                                               over = true;
+                                                           else if (!quarter.due())
+                                                               raw.read_step();
+                                                           else if (!raw.frame_now(Raw::DATA, 0, upload.first, std::vector<uint8_t>(1, 'x')))
                                                                over = true;
                                                            else
                                                                ++pieces;
@@ -5599,16 +5616,20 @@ TEST(Http2StreamSweepExtraction, NoTickRunsOnASessionExtractedUnderTheSweep) {
     ASSERT_NE(raw.request("/never"), 0u);
     const auto upload = raw.next_header_block("/up");
     ASSERT_TRUE(raw.frame(Raw::HEADERS, Raw::END_HEADERS, upload.first, upload.second));
-    bool third = false;
-    qb::http::test::expect_until(
-        [&] { return seen.done.load(); }, begun + std::chrono::seconds(12), "the sweep",
-        [&] {
-            if (!third && Clock::now() - begun > std::chrono::milliseconds(1400)) {
-                third = raw.request("/never") != 0; // a third, stamped a tick later: it outlives the sweep that extracts
-            }
-            qb::http::test::discard(raw.frame(Raw::DATA, 0, upload.first, std::vector<uint8_t>(1, 'x')), "a refusal is the sweep's");
-            raw.read_for(std::chrono::milliseconds(250));
-        });
+    bool                  third = false;
+    qb::http::test::every piece{std::chrono::milliseconds(250)};
+    // One wait: each turn a read or, every 250 ms, the next piece of the upload (a refusal is the sweep's) -- a write and
+    // a read of their own a piece made the case's waits the sweep's timing.
+    qb::http::test::expect_until([&] { return seen.done.load(); }, begun + std::chrono::seconds(12), "the sweep",
+                                 [&] {
+                                     if (!third && Clock::now() - begun > std::chrono::milliseconds(1400)) {
+                                         third = raw.request_now("/never") != 0; // a third, stamped a tick later: it outlives
+                                     } // the sweep that extracts
+                                     if (piece.due())
+                                         static_cast<void>(raw.frame_now(Raw::DATA, 0, upload.first, std::vector<uint8_t>(1, 'x')));
+                                     else
+                                         raw.read_step();
+                                 });
     ASSERT_TRUE(third);
     ASSERT_TRUE(seen.extracted.load()) << "no session was extracted under the sweep: the case proves nothing";
     ASSERT_TRUE(seen.done.load()) << "the observations did not run";

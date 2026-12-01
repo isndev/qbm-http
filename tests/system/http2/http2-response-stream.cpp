@@ -513,16 +513,21 @@ TEST_F(Http2StreamWireTest, TheStreamWindowBoundsTheServerAndAWindowUpdateResume
     EXPECT_GE(g.max_pending.load(), std::size_t{32} * 1024) << "the windows held the pieces: pending() counts them";
     EXPECT_FALSE(g.wait_verdict_seen) << "nothing is refused for a window: `wait` is for the hard cap";
     // Grant the window piece by piece: each update lets 16 KiB more go, and the connection's window too.
-    int  grants  = 0;
-    bool granted = true; // every WINDOW_UPDATE was written
+    int                   grants  = 0;
+    bool                  granted = true; // every WINDOW_UPDATE was written
+    qb::http::test::every grant{30ms};
+    // One wait, each turn a read or, 30 ms after the last, the next grant (never a write or a read of its own a grant,
+    // which made the number of the case's waits the server's pace).
     qb::http::test::discard(qb::http::test::wait_until([&] { return !granted || grants == 20 || c.stream(id).end_stream; }, 60s,
                                                        "the window, granted piece by piece",
                                                        [&] {
-                                                           granted = c.window_update(id, 16384) && c.window_update(0, 16384);
-                                                           if (!granted)
+                                                           if (!grant.due()) {
+                                                               c.read_step();
                                                                return;
-                                                           c.read_for(30ms);
-                                                           ++grants;
+                                                           }
+                                                           granted = c.window_updates_now({{id, 16384}, {0, 16384}});
+                                                           if (granted)
+                                                               ++grants;
                                                        }),
                             "the case asserts granted right after, then reads the end");
     ASSERT_TRUE(granted);
@@ -756,20 +761,12 @@ TEST_F(Http2StreamWireTest, AHealthyReaderTakingItsDownloadInBurstsFinishesUnder
     const auto started = std::chrono::steady_clock::now();
     const auto id      = c.request("/static/big.bin");
     ASSERT_NE(id, 0u);
-    int  bursts = 0;
-    bool came   = true; // every burst so far came within its five seconds
-    qb::http::test::expect_until(
-        [&] { return !came || c.stream(id).end_stream || c.stream(id).reset || c.eof; }, 100s, "the bursts",
-        [&] {
-            const auto before = c.stream(id).data_bytes;
-            came = c.read_until([&] { return c.stream(id).data_bytes >= before + (1u << 20) || c.stream(id).end_stream || c.stream(id).reset; },
-                                5s);
-            if (!came || c.stream(id).end_stream || c.stream(id).reset)
-                return;
-            std::this_thread::sleep_for(100ms);
-            ++bursts;
-        });
-    ASSERT_TRUE(came) << "burst " << bursts << " never came";
+    // 1 MiB a burst, five seconds to come, 100 ms between: one wait, each turn a read or the pause (`paced_reader`).
+    qb::http::test::paced_reader bursts_of{c, id, std::size_t{1} << 20, 5s, 100ms};
+    qb::http::test::expect_until([&] { return bursts_of.short_of != 0 || c.stream(id).end_stream || c.stream(id).reset || c.eof; }, 100s,
+                                 "the bursts", [&] { bursts_of(); });
+    const int bursts = bursts_of.full;
+    ASSERT_EQ(bursts_of.short_of, 0) << "burst " << bursts << " never came";
     const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
     EXPECT_FALSE(c.stream(id).reset) << "a healthy reader is not a stalled peer";
     EXPECT_TRUE(c.stream(id).end_stream);
