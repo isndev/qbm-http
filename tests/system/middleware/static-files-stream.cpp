@@ -481,27 +481,31 @@ park_download(RawClient &c, std::uint16_t port, std::string const &probe) {
     EXPECT_FALSE(stream_released(probe)) << "the producer must hold its stream while the download is parked";
 }
 
-/// A client that takes at least `bytes` of its download (a read pass takes up to 64 KiB more), then pauses `pause`,
-/// until the response is whole, the connection is over or `budget` has passed: a steady reader between bytes / pause
-/// and (bytes + 64 KiB) / pause once the socket's buffers are full, the socket stalling at every pause. Returns the
-/// pauses made.
+/// A client that takes at least `bytes` of its download (a read pass takes up to 64 KiB more), or what comes in 2 s,
+/// then pauses `pause`, until the response is whole, the connection is over or `budget` has passed: a steady reader
+/// between bytes / pause and (bytes + 64 KiB) / pause once the socket's buffers are full, the socket stalling at every
+/// pause. Returns the pauses made. One wait, each turn of it one step -- a read, or the pause after a piece: a read
+/// that waited for each piece made the number of the case's waits the server's timing, which the fail-wait battery
+/// refuses (it names a wait by its number, the same in every run).
 inline int
 take_paced(RawClient &c, std::size_t bytes, std::chrono::milliseconds pause, std::chrono::milliseconds budget) {
-    int pauses = 0;
-    qb::http::test::discard(
-        qb::http::test::wait_until(
-            [&] { return c.eof || parse_response(c.buffer, false).complete; }, budget, "take_paced",
-            [&] {
-                const auto before = c.buffer.size();
-                qb::http::test::discard(
-                    c.read_until([&] { return c.buffer.size() >= before + bytes || c.eof || parse_response(c.buffer, false).complete; }, 2s),
-                    "a read of one piece: the wait around it reads what came");
-                if (c.eof || parse_response(c.buffer, false).complete)
-                    return;
-                std::this_thread::sleep_for(pause);
-                ++pauses;
-            }),
-        "it returns the pauses: the caller asserts the response it took");
+    int         pauses = 0;
+    std::size_t mark   = c.buffer.size();
+    auto        began  = std::chrono::steady_clock::now();
+    qb::http::test::discard(qb::http::test::wait_until([&] { return c.eof || parse_response(c.buffer, false).complete; }, budget, "take_paced",
+                                                       [&] {
+                                                           if (c.buffer.size() < mark + bytes
+                                                               && std::chrono::steady_clock::now() - began < 2s) {
+                                                               if (!c.read_some())
+                                                                   std::this_thread::sleep_for(1ms);
+                                                               return;
+                                                           }
+                                                           std::this_thread::sleep_for(pause); // a piece taken, or its time up: the pause
+                                                           ++pauses;
+                                                           mark  = c.buffer.size();
+                                                           began = std::chrono::steady_clock::now();
+                                                       }),
+                            "it returns the pauses: the caller asserts the response it took");
     return pauses;
 }
 
