@@ -192,13 +192,23 @@ public:
     solicit(int count, soliciting what = soliciting::pings, std::uint32_t closed_stream = 0) {
         std::vector<uint8_t> out;
         out.reserve(static_cast<std::size_t>(count) * 17u);
-        for (int i = 0; i < count; ++i) {
-            if (what == soliciting::settings)
-                append_frame(out, SETTINGS, 0, 0, {});
-            else if (what == soliciting::data_on_a_closed_stream)
-                append_frame(out, DATA, 0, closed_stream, {'x'});
-            else
-                append_frame(out, PING, 0, 0, {0x51, 0x42, 0x31, 0x32, 0x37, 0x30, 0x00, 0x00});
+        append_solicited(out, count, what, closed_stream);
+        return write_all(out);
+    }
+
+    /// `rounds` rounds of `count` frames as `solicit()` sends them, each followed by a request for `path`, the whole in
+    /// ONE write: a flood the server cuts somewhere inside is then one wait of the case whatever round the connection
+    /// broke at -- a write a round made the number of the case's waits the server's timing, which the fail-wait battery
+    /// refuses (it names a wait by its number, the same in every run). `false` when the write did not finish within
+    /// `write_budget`, or the connection is broken.
+    [[nodiscard]] bool
+    solicit_rounds(int rounds, int count, soliciting what, std::uint32_t closed_stream, std::string_view path) {
+        std::vector<uint8_t> out;
+        out.reserve(static_cast<std::size_t>(rounds) * (static_cast<std::size_t>(count) * 17u + 32u));
+        for (int round = 0; round < rounds; ++round) {
+            append_solicited(out, count, what, closed_stream);
+            auto const [stream_id, block] = next_header_block(path, "GET");
+            append_frame(out, HEADERS, END_STREAM | END_HEADERS, stream_id, block);
         }
         return write_all(out);
     }
@@ -320,12 +330,32 @@ public:
         return streams[stream_id];
     }
 
+    /// One read, or the pause between two reads when nothing came: a step for the turn of a case's own wait, never a
+    /// wait itself (`paced_reader`).
+    void
+    read_step() {
+        if (!read_some())
+            idle();
+    }
+
     void
     close() {
         _sock.disconnect();
     }
 
 private:
+    void
+    append_solicited(std::vector<uint8_t> &out, int count, soliciting what, std::uint32_t closed_stream) {
+        for (int i = 0; i < count; ++i) {
+            if (what == soliciting::settings)
+                append_frame(out, SETTINGS, 0, 0, {});
+            else if (what == soliciting::data_on_a_closed_stream)
+                append_frame(out, DATA, 0, closed_stream, {'x'});
+            else
+                append_frame(out, PING, 0, 0, {0x51, 0x42, 0x31, 0x32, 0x37, 0x30, 0x00, 0x00});
+        }
+    }
+
     /// Between two reads that brought nothing (`idle_wait`).
     void
     idle() const {
@@ -492,6 +522,42 @@ private:
     std::uint32_t                _next_stream_id   = 1;
     qb::protocol::hpack::Encoder _encoder;
     qb::protocol::hpack::Decoder _decoder;
+};
+
+/// A slow reader, for the turn of a case's own wait: each call one step -- a read, or the pause after a burst. It takes
+/// `burst` octets of `stream_id`, or what comes within `within`, then pauses `pause`; `last` and `prior` are what the
+/// last two bursts brought. It waits for nothing itself: the case waits once, around it, so its waits are the same in
+/// every run however many steps the server's timing takes (the fail-wait battery names a wait by its number, and a read
+/// that waited for each burst made the number of the case's waits the host's speed).
+struct paced_reader {
+    Http2RawClient                       &client;
+    std::uint32_t                         stream_id;
+    std::size_t                           burst;
+    std::chrono::milliseconds             within;
+    std::chrono::milliseconds             pause;
+    std::size_t                           last  = 0;
+    std::size_t                           prior = 0;
+    std::size_t                           mark  = 0;
+    std::chrono::steady_clock::time_point began{};
+
+    void
+    operator()() {
+        const auto        now = std::chrono::steady_clock::now();
+        const std::size_t has = client.stream(stream_id).data_bytes;
+        if (began == std::chrono::steady_clock::time_point{}) {
+            began = now;
+            mark  = has;
+        }
+        if (has - mark < burst && now - began < within) {
+            client.read_step();
+            return;
+        }
+        prior = last; // a burst taken, or its time up: the pause
+        last  = has - mark;
+        std::this_thread::sleep_for(pause);
+        began = std::chrono::steady_clock::now();
+        mark  = client.stream(stream_id).data_bytes;
+    }
 };
 
 } // namespace qb::http::test

@@ -36,6 +36,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
 #include <memory>
 #include <optional>
 #include <string>
@@ -54,6 +55,11 @@
 #include <qbm/http/2/client.h>
 #include <qbm/http/http.h>
 
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#include <sys/types.h>
+#endif
+
 using namespace std::chrono_literals;
 using qb::http::test::Http2RawClient;
 using qb::http::test::ServerThread;
@@ -67,6 +73,31 @@ constexpr std::uint32_t kNoError = 0x0, kProtocolError = 0x1, kEnhanceYourCalm =
 /// The most a peer that writes into a connection this side ended may have handed its socket before its writes fail: the
 /// byte budget, and what the two socket buffers hold besides (10 MiB with Linux's default limits).
 constexpr std::size_t kAcceptedBound = std::size_t{64} << 20;
+
+/// The most the two socket buffers of a connection may hold between a writer and a reader on this host: what the system
+/// lets a sending and a receiving TCP socket grow to -- Linux's `tcp_wmem` and `tcp_rmem` maxima, macOS's
+/// `autosndbufmax` and `autorcvbufmax` --; 0 where it says nothing a test reads (Windows).
+[[nodiscard]] std::size_t
+socket_buffers_max() {
+#if defined(__linux__)
+    const auto most = [](char const *path) -> std::size_t {
+        std::ifstream in(path);
+        std::size_t   least = 0, usual = 0, max = 0;
+        return (in >> least >> usual >> max) ? max : 0;
+    };
+    const std::size_t sending = most("/proc/sys/net/ipv4/tcp_wmem"), receiving = most("/proc/sys/net/ipv4/tcp_rmem");
+#elif defined(__APPLE__)
+    const auto most = [](char const *name) -> std::size_t {
+        int         value  = 0;
+        std::size_t length = sizeof value;
+        return ::sysctlbyname(name, &value, &length, nullptr, 0) == 0 && value > 0 ? static_cast<std::size_t>(value) : 0;
+    };
+    const std::size_t sending = most("net.inet.tcp.autosndbufmax"), receiving = most("net.inet.tcp.autorcvbufmax");
+#else
+    const std::size_t sending = 0, receiving = 0;
+#endif
+    return sending != 0 && receiving != 0 ? sending + receiving : 0;
+}
 
 [[nodiscard]] std::int64_t
 now_ns() noexcept {
@@ -827,14 +858,18 @@ TEST_F(Http2ServerCloseAfterPeerTest, AClientThatNeverReadsIsRefusedWithinTheByt
                             "the case expects the refusal right after");
     const auto        elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0);
     const std::size_t budget  = qb::io::async::detail::closing_socket_byte_budget();
+    // Refused within the window, which the session's linger outlasts: only the budget ends the connection within it.
     EXPECT_TRUE(refused) << "a client that never reads was not refused: " << taken << " octets taken in " << elapsed.count() << " ms";
-    EXPECT_LT(elapsed, std::chrono::duration_cast<std::chrono::milliseconds>(session_linger() / 4))
-        << "the connection of a client that never reads was held " << elapsed.count() << " ms, not cut at the byte budget";
     // The loop cut it once it had dropped more than the budget, all of it the client's writes: those that went through,
     // the one in flight, and what TLS adds to them (well under a write).
     EXPECT_GE(taken + 2 * octets, budget) << "the connection was cut after " << taken << " octets, short of the byte budget (" << budget
                                           << "): not by the budget";
-    EXPECT_LE(taken + octets, kAcceptedBound) << "the server's loop read the client past its byte budget (" << budget << ")";
+    // And no later than that: the budget, the last pass of up to 64 KiB that crossed it, what the two socket buffers may
+    // hold besides at most, and the write in flight -- where the system says how much the buffers may hold.
+    const std::size_t buffers   = socket_buffers_max();
+    const std::size_t allowance = buffers != 0 ? buffers + (std::size_t{64} << 10) + octets : kAcceptedBound - budget;
+    EXPECT_LE(taken + octets, budget + allowance)
+        << "the server's loop read the client past its byte budget (" << budget << ") and what the socket buffers hold (" << buffers << ")";
     RecordProperty("octets_taken", std::to_string(taken));
     RecordProperty("refused_after_ms", std::to_string(elapsed.count()));
     client.close();
@@ -858,19 +893,14 @@ TEST_F(Http2ServerCloseAfterPeerTest, ASlowReaderBehindALargeResponseDoesNotHold
 
     const std::int64_t sent_at = now_ns();
     ASSERT_NO_FATAL_FAILURE(connection_error(client));
-    // 256 KiB every 250 ms, far below what loopback gives, until the server released the session
+    // 256 KiB every 250 ms, far below what loopback gives, until the server released the session: one wait, its turn a
+    // read or a pause (a read that waited for each burst counted the host's pace in the case's waits)
+    qb::http::test::paced_reader slow{client, large, std::size_t{256} << 10, 50ms, 250ms};
     qb::http::test::expect_until([&] { return probe.releases.load() != 0 || client.eof; },
                                  std::chrono::steady_clock::time_point(
                                      std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::nanoseconds(sent_at)))
                                      + 10s,
-                                 "the release",
-                                 [&] {
-                                     const std::size_t burst = client.stream(large).data_bytes + (std::size_t{256} << 10);
-                                     qb::http::test::discard(
-                                         client.read_until([&] { return client.stream(large).data_bytes >= burst; }, 50ms),
-                                         "a slow reader's read of one burst: the release is what the wait around it looks for");
-                                     std::this_thread::sleep_for(250ms);
-                                 });
+                                 "the release", [&] { slow(); });
     ASSERT_GT(probe.releases.load(), 0) << "a slow reader held the session of an error GOAWAY";
     const std::int64_t released_at = probe.released_at.load();
     EXPECT_LT(released_at - sent_at, session_linger().count())

@@ -238,7 +238,7 @@ TEST_F(Http2ControlRepliesWireTest, AClientThatReadsMaySolicitRepliesPastTheThou
 
 // A client that never reads. It asks first for a response its connection's buffers never take whole (kLargeBody), its
 // windows opened to it, and reads only the head of it: what the session writes from then on waits in its output behind
-// the rest of that body. Then rounds of 999 PINGs and one request, each round in the two writes of a client that reads
+// the rest of that body. Then rounds of 999 PINGs and one request, all of them in one write of a client that reads
 // nothing back -- then the same with SETTINGS, and with DATA frames of one octet on a closed stream, each of which draws
 // a reset (one octet each, so that they take no token of the bucket of the frames that make no progress). The request
 // is served, a stream the client opened; before the guard counted the replies queued, it forgave them, and the server
@@ -308,17 +308,13 @@ TEST_F(Http2ControlRepliesWireTest, AClientThatNeverReadsIsCutOnceAThousandRepli
             return what == soliciting::pings ? client.pongs : what == soliciting::settings ? client.settings_acks : client.resets;
         };
         ASSERT_FALSE(client.write_failed);
-        const std::size_t before    = read();
-        std::size_t       solicited = 0;
-        bool              taking    = true; // the server still takes what the client writes
-        // Each turn is one batch written, and a request: until a write the connection refuses, or the whole flood.
-        qb::http::test::discard(qb::http::test::wait_until([&] { return !taking || solicited * reply.size() >= kFlood; }, kBudget * 4,
-                                                           "the flood",
-                                                           [&] {
-                                                               taking = client.solicit(999, what, closed) && client.request("/served") != 0;
-                                                               solicited += 999;
-                                                           }),
-                                "the case expects the broken write right after");
+        const std::size_t before = read();
+        // The rounds of 999 and a request, as many as the flood holds, in one write: the connection refuses it partway,
+        // or takes the whole flood -- one wait whatever round the server cut at (a write a round made the number of the
+        // case's waits the server's timing).
+        const int         rounds    = static_cast<int>((kFlood + 999u * reply.size() - 1) / (999u * reply.size()));
+        const std::size_t solicited = static_cast<std::size_t>(rounds) * 999u;
+        const bool        taking    = client.solicit_rounds(rounds, 999, what, closed, "/served"); // the server took it all
         // The flood ends on a write the closed connection refuses: the session closed it at the verdict.
         EXPECT_TRUE(client.write_failed) << "the flood stopped after " << solicited << " solicited without the connection breaking";
         // Now the client reads. A server that still serves answers one last request, after everything else it wrote.
