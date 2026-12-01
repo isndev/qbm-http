@@ -9812,7 +9812,8 @@ TEST(Http2CancelReentry, ASessionExtractedByAHookUnderItsDisconnectionCancelsEac
         ASSERT_TRUE(raw.read_until([&] { return seen.held.load() == kHeld; }, std::chrono::seconds(5)));
         raw.close(); // the connection ends under three held requests: on(disconnected) cancels them
     }
-    ASSERT_TRUE(Thread::pump_until([&] { return seen.cancelled.load() == kHeld; }));
+    // Both counts: the extraction cancels the two other contexts before the hook that ran it counts its hand-out.
+    ASSERT_TRUE(Thread::pump_until([&] { return seen.cancelled.load() == kHeld && seen.handed.load() + seen.missed.load() == 1; }));
     EXPECT_EQ(seen.handed.load(), 1) << "the hook did not extract the session it was cancelled under: the case proves nothing";
     EXPECT_EQ(seen.missed.load(), 0);
     expect_serving(*thread);
