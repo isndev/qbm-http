@@ -938,14 +938,14 @@ public:
     void
     on(qb::http::Request &&request) {
         LOG_HTTP_INFO_PA(this->id(), "Received HTTP/1.1 request: " << request.method() << " " << request.uri().source());
-        // HTTP/1.1 uses stream_id 0 (not a valid HTTP/2 stream ID)
-        request.stream_id = constants::HTTP11_STREAM_ID;
-        // Check if context[0] already exists and cleanup if needed
-        auto it = _contexts.find(constants::HTTP11_STREAM_ID);
-        if (it != _contexts.end() && it->second) {
-            it->second->cancel("New HTTP/1.1 request replacing previous context");
-            _contexts.erase(it);
+        request.stream_id = constants::HTTP11_STREAM_ID;                 // HTTP/1.1 uses stream_id 0 (not a valid HTTP/2 stream ID)
+        auto it           = _contexts.find(constants::HTTP11_STREAM_ID); // a previous context is cancelled, then replaced
+        if (const auto previous = it != _contexts.end() ? std::move(it->second) : nullptr) {
+            _contexts.erase(it); // detached before it is cancelled: a hook its cancellation runs may extract the session
+            previous->cancel("New HTTP/1.1 request replacing previous context"); // and empty this table (Huly QB-1246)
         }
+        if (_connection_left) // the hook extracted the session, or its connection ended: the request is no longer its own
+            return;
         auto context = _contexts[constants::HTTP11_STREAM_ID] = router().route(this->shared_from_this(), std::move(request));
         if (!context) {
             LOG_HTTP_WARN_PA(this->id(), "HTTP/1.1 request not routed, disconnecting.");
@@ -1026,10 +1026,10 @@ public:
     on([[maybe_unused]] qb::io::async::event::eos &&event) {
         LOG_HTTP_DEBUG_PA(this->id(), "End of stream (eos) event.");
         if (_http1_protocol) {
-            auto it = _contexts.find(constants::HTTP11_STREAM_ID);
-            if (it != _contexts.end() && it->second) {
-                it->second->execute_hook(qb::http::HookPoint::POST_RESPONSE_SEND);
-                _contexts.clear();
+            const auto it = _contexts.find(constants::HTTP11_STREAM_ID);
+            if (const auto context = it != _contexts.end() ? it->second : nullptr) { // held across its hook, which may
+                context->execute_hook(qb::http::HookPoint::POST_RESPONSE_SEND);      // extract the session (Huly QB-1246)
+                _contexts.clear(); // the table's reference goes first: the context's release finds the table consistent
             }
             // The io closes after this delivery: the response was published with close_after_deliver().
         } else if (_http2_protocol) {
@@ -1042,15 +1042,15 @@ public:
     void
     on(qb::io::async::event::extracted &&) {
         LOG_HTTP_DEBUG_PA(this->id(), "HTTP/2 session extracted.");
-        // Stop the libev watcher immediately so this event loop stops monitoring
-        // the socket before it is moved to another io_handler.
-        this->stop();
+        this->stop(); // the watcher stops at once: this loop must not report the socket once another io_handler has it
         connection_left();
         cancel_all_streams(); // the producers are told first: the cancellation of a context then resets nothing (Huly QB-86)
-        for (auto &[stream_id, context] : _contexts) {
-            context->cancel("Session extracted");
+        while (!_contexts.empty()) {
+            const auto context = std::move(_contexts.begin()->second); // one at a time, detached before it is cancelled: a
+            _contexts.erase(_contexts.begin()); // hook it runs may extract the session again and empty this table (Huly QB-1246)
+            if (context)
+                context->cancel("Session extracted");
         }
-        _contexts.clear();
     }
 
     /**
@@ -1064,10 +1064,8 @@ public:
         on(qb::io::async::event::extracted{});
     }
 
-    /**
-     * @brief Handle disconnection event
-     * @param e Disconnection event
-     */
+    /// The connection ended: every stream's producer is told, then every context is cancelled -- one at a time, detached
+    /// first, as on(extracted) does: a hook its cancellation runs may extract the session (Huly QB-1246).
     void
     on(qb::io::async::event::disconnected &&e) {
         if (!e.reason) {
@@ -1077,10 +1075,12 @@ public:
         }
         connection_left();
         cancel_all_streams(); // the producers are told first (Huly QB-86)
-        for (auto &context : _contexts) {
-            context.second->cancel("Session disconnected");
+        while (!_contexts.empty()) {
+            const auto context = std::move(_contexts.begin()->second);
+            _contexts.erase(_contexts.begin());
+            if (context)
+                context->cancel("Session disconnected");
         }
-        _contexts.clear(); // Clear all stream contexts on disconnect
     }
 
     /**
