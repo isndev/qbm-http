@@ -45,9 +45,12 @@
 #include <atomic>
 #include <chrono>
 #include <coroutine>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -8815,4 +8818,890 @@ TEST_F(Http3LoopbackTest, ANotModifiedThatDeclaresALengthPastTheBodyLimitIsAnswe
     EXPECT_EQ(past, qb::http::status::BAD_GATEWAY);
     client->disconnect();
     server->close();
+}
+
+namespace http3_close_once_test {
+
+/// A QUIC backend that never connects, and whose close() throws the first time: what is under the close a client makes
+/// of a failed transport.
+class ThrowingCloseBackend final : public qb::io::quic::backend {
+public:
+    int close_calls = 0;
+
+    void
+    configure(qb::io::quic::settings const &) override {}
+    void
+    start_server(qb::io::endpoint const &, std::vector<std::string> const &, qb::io::quic::tls_config const &) override {}
+    void
+    start_client(qb::io::endpoint const &, qb::io::endpoint const &, std::vector<std::string> const &,
+                 qb::io::quic::tls_config const &) override {}
+    void
+    on_udp_datagram(qb::io::quic::packet_view) override {}
+    void
+    on_timeout(std::chrono::steady_clock::time_point) override {}
+    [[nodiscard]] std::chrono::steady_clock::time_point
+    next_timeout() const override {
+        return std::chrono::steady_clock::time_point::max();
+    }
+    [[nodiscard]] bool
+    wants_write() const noexcept override {
+        return false;
+    }
+    std::vector<qb::io::quic::packet>
+    drain_packets() override {
+        return {};
+    }
+    std::vector<qb::io::quic::backend_event>
+    drain_events() override {
+        return {};
+    }
+    [[nodiscard]] std::uint64_t
+    open_stream(qb::io::quic::stream_direction) override {
+        return 0;
+    }
+    [[nodiscard]] std::uint64_t
+    open_stream(std::uint64_t, qb::io::quic::stream_direction) override {
+        return 0;
+    }
+    void
+    send_stream_data(std::uint64_t, std::uint64_t, std::span<const std::byte>, bool) override {}
+    void
+    extend_stream_credit(std::uint64_t, std::uint64_t, std::uint64_t) override {}
+    void
+    reset_stream(std::uint64_t, std::uint64_t, std::uint64_t) override {}
+    void
+    stop_stream(std::uint64_t, std::uint64_t, std::uint64_t) override {}
+    void
+    send_datagram(std::uint64_t, std::span<const std::byte>) override {}
+    void
+    close_connection(std::uint64_t, std::uint64_t, std::string_view) override {}
+    void
+    close(std::uint64_t, std::string_view) override {
+        if (++close_calls == 1)
+            throw std::runtime_error("the backend's close threw");
+    }
+    [[nodiscard]] qb::io::quic::stats
+    current_stats() const noexcept override {
+        return {};
+    }
+};
+
+} // namespace http3_close_once_test
+
+/**
+ * @test The close of a failed transport is asked once, whatever goes on from it
+ * @brief Huly QB-1283, review 5, m5: Client::close_failed_transport() asked the endpoint's close() a second time when
+ *        the first threw -- written when a throw left that close half done, its socket open. The close always ends now,
+ *        then lets go on what a handler or its backend threw: asked once, and what goes on from it is logged. The
+ *        second ask closed the backend again.
+ */
+TEST_F(Http3LoopbackTest, TheCloseOfAFailedTransportIsAskedOnceWhateverGoesOnFromIt) {
+    auto  backend = std::make_unique<http3_close_once_test::ThrowingCloseBackend>();
+    auto *probe   = backend.get();
+    auto  client  = qb::http3::make_client(https_origin(next_port()));
+    client->set_backend(std::move(backend));
+    client->set_connect_timeout(50ms); // the backend never connects: the timeout fails the transport
+    int         failures = 0;
+    std::string why;
+    ASSERT_TRUE(client->connect([&](bool ok, std::string const &reason) {
+        if (!ok) {
+            ++failures;
+            why = reason;
+        }
+    }));
+    ASSERT_TRUE(pump([&] { return failures == 1; }));
+    EXPECT_EQ(why, "HTTP/3 connection timeout");
+    EXPECT_EQ(probe->close_calls, 1) << "the close of the failed transport was asked again";
+    EXPECT_FALSE(client->is_open()) << "the close did not end";
+}
+
+namespace http3_drain_close_hook_test {
+
+class CloseHookSession;
+/// A server whose `on(connection_closed)` -- the documented hook -- throws once it drains: any close before (a
+/// stateless retry's) goes as usual.
+class CloseHookServer : public qb::http3::use<CloseHookServer>::server<CloseHookSession> {
+public:
+    int closes = 0; ///< the closes it heard while draining
+
+    void
+    on(qb::io::async::quic::event::connection_closed const &) {
+        if (!this->draining())
+            return;
+        ++closes;
+        throw std::runtime_error("the server's on(connection_closed) threw");
+    }
+};
+class CloseHookSession : public qb::http3::use<CloseHookSession>::session<CloseHookServer> {
+public:
+    using Base = qb::http3::use<CloseHookSession>::session<CloseHookServer>;
+    explicit CloseHookSession(CloseHookServer &server)
+        : Base(server) {}
+};
+
+} // namespace http3_drain_close_hook_test
+
+/**
+ * @test A drain deadline whose close hears the server's on(connection_closed) throw closes the connection and reports
+ * @brief Huly QB-1283, review 5, m6: the deadline's timer is `noexcept` and its close of each connection still open is
+ *        the endpoint's outermost call: what the hook threw under it went on into that frame -- std::terminate(), the
+ *        process gone. Each step is contained there now, per connection: the process lives, the connection is closed,
+ *        the drain reports `deadline`. Run in a child process: the defect kills the process that has it.
+ */
+TEST_F(Http3LoopbackTest, ADrainDeadlineWhoseCloseHookThrowsClosesTheConnectionAndReports) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    const auto in_the_child = [] {
+        http3_drain_close_hook_test::CloseHookServer server;
+        std::shared_ptr<void>                        held;
+        server.router().get("/hold", [&](auto ctx) { held = ctx; });
+        server.router().compile();
+        const auto port = next_port();
+        if (!server.listen(qb::io::uri(https_origin(port)), cert_path(), key_path()))
+            std::_Exit(2);
+        auto client = qb::http3::make_client(https_origin(port));
+        client->set_verify_peer(false);
+        bool answered = false;
+        if (!client->push_request(qb::http::Request{qb::io::uri("/hold")}, [&](qb::http::Response) { answered = true; }))
+            std::_Exit(3);
+        if (!pump([&] { return held != nullptr; }))
+            std::_Exit(4);
+        auto outcome = qb::http::drain_outcome::drained;
+        int  reports = 0;
+        if (!server.drain(1ms, [&](qb::http::drain_outcome o) {
+                outcome = o;
+                ++reports;
+            }))
+            std::_Exit(5);
+        const bool reported = pump([&] { return reports == 1; });
+        const bool closed   = pump([&] { return answered && !client->is_connected(); });
+        std::fprintf(stderr, "reported=%d deadline=%d hook=%d closed=%d\n", reported ? 1 : 0,
+                     outcome == qb::http::drain_outcome::deadline ? 1 : 0, server.closes >= 1 ? 1 : 0, closed ? 1 : 0);
+        std::fflush(stderr);
+        std::_Exit(0); // nothing torn down: the verdict is the line above
+    };
+    EXPECT_EXIT(in_the_child(), ::testing::ExitedWithCode(0), "reported=1 deadline=1 hook=1 closed=1");
+}
+
+namespace http3_abort_close_hook_test {
+
+/// The native backend -- real packets, real TLS -- that delivers, once armed, the close of a connection in the drain of
+/// the call that armed it: a stream reset on it, or the next send on a given stream of it -- a close that call's own
+/// drain delivers, as any event a backend holds may come in any drain.
+class CloseInjectingBackend final : public qb::io::quic::backend {
+    std::unique_ptr<qb::io::quic::backend>   _native = qb::io::quic::make_native_backend();
+    std::vector<qb::io::quic::backend_event> _injected;
+    std::vector<qb::io::quic::backend_event> _injected_first; ///< delivered ahead of the drain's own events
+
+public:
+    int delivered_first = 0; ///< the events injected ahead that a drain delivered
+
+private:
+    void
+    inject_close(std::uint64_t connection_id) {
+        qb::io::quic::backend_event closed;
+        closed.type          = qb::io::quic::backend_event::kind::connection_closed;
+        closed.connection_id = close_another_connection ? kNoConnection : connection_id;
+        _injected.push_back(std::move(closed));
+        ++injected;
+    }
+
+public:
+    static constexpr std::uint64_t kNoStream     = ~std::uint64_t{0};
+    static constexpr std::uint64_t kNoConnection = ~std::uint64_t{0}; ///< an id no connection of the backend has
+
+    bool                       close_at_next_reset      = false;
+    std::uint64_t              close_at_next_send_on    = kNoStream; ///< the stream whose next send delivers the close
+    bool                       close_another_connection = false;     ///< the close delivered is of a connection the server never had
+    int                        injected                 = 0;         ///< the closes delivered so far
+    std::uint64_t              refuse_next_send_on = kNoStream; ///< the stream whose next send the backend refuses: it throws, taking nothing
+    std::uint64_t              drop_closes_of      = kNoStream; ///< the stream whose closes the endpoint never hears (its reset's own, say)
+    std::uint64_t              last_connection_id  = 0;         ///< the connection of the last send
+    std::vector<std::uint64_t> reset_streams;                   ///< the streams reset, in order
+
+    /// The peer's reset of its half of `stream` alone -- a close of one half (Huly QB-1283) -- delivered by the next
+    /// drain, on the connection of the last send.
+    void
+    inject_half_reset(std::uint64_t stream) {
+        qb::io::quic::backend_event closed;
+        closed.type          = qb::io::quic::backend_event::kind::stream_closed;
+        closed.connection_id = last_connection_id;
+        closed.stream_id     = stream;
+        closed.error_code    = 0x10c; // H3_REQUEST_CANCELLED
+        closed.stream_reason = qb::io::quic::stream_close_reason::reset;
+        closed.one_half      = true;
+        _injected_first.push_back(std::move(closed)); // ahead of the drain's own: as the peer's reset precedes its close
+    }
+
+    void
+    configure(qb::io::quic::settings const &config) override {
+        _native->configure(config);
+    }
+    void
+    start_server(qb::io::endpoint const &local, std::vector<std::string> const &alpn, qb::io::quic::tls_config const &tls) override {
+        _native->start_server(local, alpn, tls);
+    }
+    void
+    start_client(qb::io::endpoint const &local, qb::io::endpoint const &remote, std::vector<std::string> const &alpn,
+                 qb::io::quic::tls_config const &tls) override {
+        _native->start_client(local, remote, alpn, tls);
+    }
+    void
+    on_udp_datagram(qb::io::quic::packet_view packet) override {
+        _native->on_udp_datagram(packet);
+    }
+    void
+    on_timeout(std::chrono::steady_clock::time_point now) override {
+        _native->on_timeout(now);
+    }
+    std::chrono::steady_clock::time_point
+    next_timeout() const override {
+        return _native->next_timeout();
+    }
+    bool
+    wants_write() const noexcept override {
+        return _native->wants_write();
+    }
+    std::vector<qb::io::quic::packet>
+    drain_packets() override {
+        return _native->drain_packets();
+    }
+    std::vector<qb::io::quic::backend_event>
+    drain_events() override {
+        auto events = _native->drain_events();
+        if (drop_closes_of != kNoStream)
+            std::erase_if(events, [this](qb::io::quic::backend_event const &event) {
+                return event.type == qb::io::quic::backend_event::kind::stream_closed && event.stream_id == drop_closes_of;
+            });
+        for (auto &event : std::exchange(_injected, {}))
+            events.push_back(std::move(event));
+        if (!_injected_first.empty()) {
+            auto first = std::exchange(_injected_first, {});
+            delivered_first += static_cast<int>(first.size());
+            first.insert(first.end(), std::make_move_iterator(events.begin()), std::make_move_iterator(events.end()));
+            return first;
+        }
+        return events;
+    }
+    std::uint64_t
+    open_stream(qb::io::quic::stream_direction direction) override {
+        return _native->open_stream(direction);
+    }
+    std::uint64_t
+    open_stream(std::uint64_t id, qb::io::quic::stream_direction direction) override {
+        return _native->open_stream(id, direction);
+    }
+    void
+    send_stream_data(std::uint64_t id, std::uint64_t stream, std::span<const std::byte> bytes, bool fin) override {
+        last_connection_id = id;
+        if (stream == refuse_next_send_on) {
+            refuse_next_send_on = kNoStream;
+            throw std::runtime_error("the backend refused the send");
+        }
+        _native->send_stream_data(id, stream, bytes, fin);
+        if (stream == close_at_next_send_on) {
+            close_at_next_send_on = kNoStream;
+            inject_close(id);
+        }
+    }
+    void
+    extend_stream_credit(std::uint64_t id, std::uint64_t stream, std::uint64_t bytes) override {
+        _native->extend_stream_credit(id, stream, bytes);
+    }
+    void
+    reset_stream(std::uint64_t id, std::uint64_t stream, std::uint64_t code) override {
+        reset_streams.push_back(stream);
+        _native->reset_stream(id, stream, code);
+        if (std::exchange(close_at_next_reset, false))
+            inject_close(id);
+    }
+    void
+    stop_stream(std::uint64_t id, std::uint64_t stream, std::uint64_t code) override {
+        _native->stop_stream(id, stream, code);
+    }
+    void
+    send_datagram(std::uint64_t id, std::span<const std::byte> bytes) override {
+        _native->send_datagram(id, bytes);
+    }
+    void
+    close_connection(std::uint64_t id, std::uint64_t code, std::string_view reason) override {
+        _native->close_connection(id, code, reason);
+    }
+    void
+    close(std::uint64_t code, std::string_view reason) override {
+        _native->close(code, reason);
+    }
+    qb::io::quic::stats
+    current_stats() const noexcept override {
+        return _native->current_stats();
+    }
+    std::optional<qb::duration>
+    smoothed_rtt(std::uint64_t id) const noexcept override {
+        return _native->smoothed_rtt(id);
+    }
+    bool
+    set_accepting_connections(bool accepting) noexcept override {
+        return _native->set_accepting_connections(accepting);
+    }
+};
+
+class AbortHookSession;
+/// A server whose `on(connection_closed)` -- the documented hook -- throws once the test arms it.
+class AbortHookServer : public qb::http3::use<AbortHookServer>::server<AbortHookSession> {
+public:
+    bool throw_on_close = false;
+    bool throw_non_std  = false; ///< what it throws is no std::exception
+    int  closes         = 0;     ///< the closes it heard armed
+
+    void
+    on(qb::io::async::quic::event::connection_closed const &) {
+        if (!throw_on_close)
+            return;
+        ++closes;
+        if (throw_non_std)
+            throw 42;
+        throw std::runtime_error("the server's on(connection_closed) threw under a stream reset");
+    }
+};
+class AbortHookSession : public qb::http3::use<AbortHookSession>::session<AbortHookServer> {
+public:
+    using Base = qb::http3::use<AbortHookSession>::session<AbortHookServer>;
+    explicit AbortHookSession(AbortHookServer &server)
+        : Base(server) {}
+};
+
+} // namespace http3_abort_close_hook_test
+
+/**
+ * @test A streamed response abandoned while its reset delivers a close whose hook throws: the process lives
+ * @brief Huly QB-1283, the round-6 mutants (E149): `ResponseStream::abort()` from a producer's own turn -- no handler
+ *        of the endpoint under way -- reaches the session's `stream_abort()`, which is `noexcept`, and the stream's
+ *        reset is the endpoint's outermost call: what a handler under it throws -- here the documented
+ *        `on(connection_closed)`, for a close the reset's drain delivers -- went on into that frame, std::terminate().
+ *        The step is contained there (review 5, m6): the process lives, the abort returns. Run in a child process: the
+ *        defect kills the process that has it.
+ */
+TEST_F(Http3LoopbackTest, AStreamedResponseAbandonedWhileItsResetDeliversAThrowingCloseHookLeavesTheProcessAlive) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    const auto in_the_child = [] {
+        using http3_abort_close_hook_test::AbortHookServer;
+        using http3_abort_close_hook_test::AbortHookSession;
+        AbortHookServer server;
+        auto            backend = std::make_unique<http3_abort_close_hook_test::CloseInjectingBackend>();
+        auto           *probe   = backend.get();
+        server.set_backend(std::move(backend));
+        std::shared_ptr<qb::http::ResponseStream<AbortHookSession>> stream;
+        server.router().get("/stream", [&stream](auto ctx) {
+            ctx->response().status() = qb::http::status::OK;
+            stream                   = ctx->begin_stream();
+            (void) stream->write("a piece;");
+        });
+        server.router().compile();
+        const auto port = next_port();
+        if (!server.listen(qb::io::uri(https_origin(port)), cert_path(), key_path()))
+            std::_Exit(2);
+        auto client = qb::http3::make_client(https_origin(port));
+        client->set_verify_peer(false);
+        if (!client->push_request(qb::http::Request{qb::io::uri("/stream")}, [](qb::http::Response) {}))
+            std::_Exit(3);
+        if (!pump([&] { return stream != nullptr; }))
+            std::_Exit(4);
+        probe->close_at_next_reset = true;
+        server.throw_on_close      = true;
+        stream->abort(); // the producer's own turn: the reset is the endpoint's outermost call
+        std::fprintf(stderr, "aborted=%d hook=%d\n", stream->aborted() ? 1 : 0, server.closes);
+        std::fflush(stderr);
+        std::_Exit(0); // nothing torn down: the verdict is the line above
+    };
+    EXPECT_EXIT(in_the_child(), ::testing::ExitedWithCode(0), "aborted=1 hook=1");
+}
+
+/**
+ * @test A stream begun from the producer's own turn, whose head's send delivers a hook that throws: the exception goes
+ *       on from begin_stream(), the request is cancelled and its stream reset
+ * @brief Huly QB-1283, review 8 (d7): the head's sends are one call of the server's endpoint (review 7), the outermost
+ *        here -- the producer begins the stream after its handler returned --, so what a handler under them throws goes
+ *        on once the session holds its live stream; and the context, whose head may be on the wire, cancels the request
+ *        before that exception goes on. Without the call, the exception left mid-head: the session knew no stream and
+ *        nothing reset the one begun on the wire. With the stream cancelled before the context (round 9's first form),
+ *        the context's cancel found it cancelled and never aborted it. Either way the client waited for the rest. The
+ *        hook is the documented `on(connection_closed)`, for a connection the server never had: nothing of this one
+ *        closes.
+ */
+TEST_F(Http3LoopbackTest, AStreamBegunFromTheProducersTurnWhoseHeadsSendDeliversAThrowingHookIsResetAndItsRequestCancelled) {
+    using http3_abort_close_hook_test::AbortHookServer;
+    using http3_abort_close_hook_test::AbortHookSession;
+    int                                                  answered = 0; // before the client: its callback counts here
+    qb::http::status                                     status   = qb::http::status::OK;
+    std::shared_ptr<qb::http::Context<AbortHookSession>> held;
+    AbortHookServer                                      server;
+    auto                                                 backend = std::make_unique<http3_abort_close_hook_test::CloseInjectingBackend>();
+    auto                                                *probe   = backend.get();
+    server.set_backend(std::move(backend));
+    server.router().get("/later", [&held](auto ctx) {
+        ctx->response().status() = qb::http::status::OK;
+        held                     = ctx; // the response begins later, from the producer's own turn
+    });
+    server.router().compile();
+    const auto port = next_port();
+    ASSERT_TRUE(server.listen(qb::io::uri(https_origin(port)), cert_path(), key_path()));
+    auto client = qb::http3::make_client(https_origin(port));
+    client->set_verify_peer(false);
+    client->set_auto_reconnect(false);
+    client->set_request_timeout(30s); // past the bound below: a client that waits is the failure, not its timeout
+    ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri("/later")}, [&](qb::http::Response response) {
+        ++answered;
+        status = response.status();
+    }));
+    ASSERT_TRUE(pump([&] { return held != nullptr; }));
+
+    probe->close_another_connection = true;
+    probe->close_at_next_send_on    = 0; // the request's stream, the client's first: the head's send
+    server.throw_on_close           = true;
+    EXPECT_THROW(static_cast<void>(held->begin_stream()), std::runtime_error) << "what the hook threw was lost";
+    server.throw_on_close = false;
+    EXPECT_EQ(probe->injected, 1) << "the head's send delivered no close: the case proves nothing";
+    EXPECT_EQ(server.closes, 1);
+    EXPECT_TRUE(held->is_cancelled()) << "the request was left open after its head's send threw";
+    EXPECT_TRUE(pump([&] { return answered == 1; }, 2s)) << "the stream whose head left was never reset: the client waits";
+    EXPECT_EQ(status, qb::http::status::BAD_GATEWAY) << "the client read a whole response";
+
+    held.reset();
+    client->disconnect();
+    server.close();
+}
+
+namespace http3_head_failure_test {
+
+/// What a deferred head's case reads: the request served, then the head begun from the test's own turn under an armed
+/// backend, its exception, the context's state and what the client received.
+struct Outcome {
+    bool             threw     = false;
+    bool             completed = false;
+    bool             cancelled = false;
+    int              answered  = 0;
+    qb::http::status status    = qb::http::status::OK;
+};
+
+} // namespace http3_head_failure_test
+
+/// The loopback fixture, with the case that begins a held request's head from the test's own turn.
+class Http3HeadFailureTest : public Http3LoopbackTest {
+protected:
+    using Outcome = http3_head_failure_test::Outcome;
+
+    /// One request (`method` on /later), held by its handler and answered later: `arm` arms the backend and the hook
+    /// just before `begin_stream()` is called from the test's turn.
+    template <typename Arm>
+    static Outcome
+    begin_held_head(qb::http::method method, Arm arm) {
+        using http3_abort_close_hook_test::AbortHookServer;
+        using http3_abort_close_hook_test::AbortHookSession;
+        Outcome                                              out;
+        std::shared_ptr<qb::http::Context<AbortHookSession>> held;
+        AbortHookServer                                      server;
+        auto                                                 backend = std::make_unique<http3_abort_close_hook_test::CloseInjectingBackend>();
+        auto                                                *probe   = backend.get();
+        server.set_backend(std::move(backend));
+        const auto hold = [&held](auto ctx) {
+            ctx->response().status() = qb::http::status::OK;
+            held                     = ctx; // the response begins later, from the producer's own turn
+        };
+        if (method == qb::http::method::HEAD)
+            server.router().head("/later", hold);
+        else
+            server.router().get("/later", hold);
+        server.router().compile();
+        const auto port = next_port();
+        if (!server.listen(qb::io::uri(https_origin(port)), cert_path(), key_path()))
+            return out;
+        auto client = qb::http3::make_client(https_origin(port));
+        client->set_verify_peer(false);
+        client->set_auto_reconnect(false);
+        client->set_request_timeout(30s); // past the bound below: a client that waits is the failure, not its timeout
+        if (!client->push_request(qb::http::Request{method, qb::io::uri("/later")}, [&out](qb::http::Response response) {
+                ++out.answered;
+                out.status = response.status();
+            }))
+            return out;
+        if (!pump([&] { return held != nullptr; }))
+            return out;
+        arm(*probe, server);
+        try {
+            static_cast<void>(held->begin_stream());
+        } catch (std::runtime_error const &) {
+            out.threw = true;
+        }
+        server.throw_on_close = false;
+        out.completed         = held->is_completed() && !held->is_cancelled();
+        out.cancelled         = held->is_cancelled();
+        pump([&] { return out.answered == 1; }, 2s);
+        held.reset();
+        client->disconnect();
+        server.close();
+        return out;
+    }
+};
+
+/**
+ * @test A HEAD begun from the producer's turn, whose head's send delivers a hook that throws, is completed whole
+ * @brief Huly QB-1283, review 9 (m-5): the head is one call of the server's endpoint, so what a handler under its sends
+ *        throws goes on once the HEAD's response left whole. The request was then cancelled (round 9's first form, for
+ *        a failure whose head may not have left): the client had its whole response, the context's observers read a
+ *        cancellation. A head that left is completed, as begin_stream() completes one.
+ */
+TEST_F(Http3HeadFailureTest, AHeadBegunFromTheProducersTurnWhoseHeadsSendDeliversAThrowingHookIsCompletedWhole) {
+    const auto out = begin_held_head(qb::http::method::HEAD, [](auto &probe, auto &server) {
+        probe.close_another_connection = true;
+        probe.close_at_next_send_on    = 0; // the request's stream: the head's send delivers the close
+        server.throw_on_close          = true;
+    });
+    EXPECT_TRUE(out.threw) << "what the hook threw was lost";
+    EXPECT_TRUE(out.completed) << "a HEAD whose response left whole was not completed";
+    EXPECT_EQ(out.answered, 1) << "the client never had its response";
+    EXPECT_EQ(out.status, qb::http::status::OK);
+}
+
+/**
+ * @test A head the backend refuses to send is reset and its request cancelled by the session, HEAD or not
+ * @brief Huly QB-1283, review 9 (m-5): the head's own work threw -- the backend refused its send --, not a handler
+ *        under it. The session knew no live stream (it is live once the head is begun), so the cancel of the request
+ *        aborted nothing: the stream was submitted and never reset, and the client waited. The session resets it and
+ *        cancels the request before the exception goes on.
+ */
+TEST_F(Http3HeadFailureTest, AHeadTheBackendRefusesToSendIsResetAndItsRequestCancelledByTheSession) {
+    for (const auto method : {qb::http::method::GET, qb::http::method::HEAD}) {
+        // The reset's own close cancels the request too, when the server hears it: filtered, the session's cancel is
+        // the only one -- a HEAD was otherwise completed by begin_stream()'s fallback (review 10, E249).
+        for (const bool unheard : {false, true}) {
+            SCOPED_TRACE(std::string(method == qb::http::method::HEAD ? "HEAD" : "GET") + (unheard ? ", its reset's close unheard" : ""));
+            const auto out = begin_held_head(method, [unheard](auto &probe, auto &) {
+                probe.refuse_next_send_on = 0; // the request's stream: the head's own send is refused
+                if (unheard)
+                    probe.drop_closes_of = 0;
+            });
+            EXPECT_TRUE(out.threw) << "the refusal was lost";
+            EXPECT_TRUE(out.cancelled) << "the request was left open";
+            EXPECT_FALSE(out.completed) << "a response whose head never left was completed";
+            EXPECT_EQ(out.answered, 1) << "the stream whose head failed was never reset: the client waits";
+            EXPECT_NE(out.status, qb::http::status::OK) << "the client read a whole response";
+        }
+    }
+}
+
+namespace http3_half_reset_test {
+
+/// What a held request reads once the peer reset its half of the request's stream alone.
+struct Outcome {
+    bool        delivered = false; ///< the peer's half reset reached the server
+    bool        cancelled = false;
+    int         answered  = 0;
+    std::size_t resets    = 0; ///< the resets of the request's stream
+};
+
+} // namespace http3_half_reset_test
+
+/// The loopback fixture, with a request held by its handler whose peer resets its half alone (Huly QB-1283).
+class Http3HalfResetTest : public Http3LoopbackTest {
+protected:
+    using Session = http3_abort_close_hook_test::AbortHookSession;
+    using Context = qb::http::Context<Session>;
+
+    /// One GET on /held, held by its handler: `begin` -- what its producer did so far, from the test's turn -- runs,
+    /// then the peer's reset of its half alone arrives at the next drain.
+    template <typename Begin>
+    static http3_half_reset_test::Outcome
+    reset_peers_half(Begin begin) {
+        using http3_abort_close_hook_test::AbortHookServer;
+        http3_half_reset_test::Outcome out;
+        std::shared_ptr<Context>       held;
+        AbortHookServer                server;
+        auto                           backend = std::make_unique<http3_abort_close_hook_test::CloseInjectingBackend>();
+        auto                          *probe   = backend.get();
+        server.set_backend(std::move(backend));
+        server.router().get("/held", [&held](auto ctx) {
+            ctx->response().status() = qb::http::status::OK;
+            held                     = ctx; // answered later, or never
+        });
+        server.router().compile();
+        const auto port = next_port();
+        if (!server.listen(qb::io::uri(https_origin(port)), cert_path(), key_path()))
+            return out;
+        auto client = qb::http3::make_client(https_origin(port));
+        client->set_verify_peer(false);
+        client->set_auto_reconnect(false);
+        client->set_request_timeout(30s); // past the bound below: a client that waits is the failure, not its timeout
+        if (!client->push_request(qb::http::Request{qb::io::uri("/held")}, [&out](qb::http::Response) { ++out.answered; }))
+            return out;
+        if (!pump([&] { return held != nullptr; }))
+            return out;
+        auto stream = begin(*held);
+        probe->inject_half_reset(0);
+        pump([&] { return out.answered == 1 && probe->delivered_first == 1; }, 2s);
+        out.delivered = probe->delivered_first == 1;
+        out.cancelled = held->is_cancelled();
+        out.resets    = static_cast<std::size_t>(std::count(probe->reset_streams.begin(), probe->reset_streams.end(), std::uint64_t{0}));
+        stream.reset();
+        held.reset();
+        client->disconnect();
+        server.close();
+        return out;
+    }
+};
+
+/**
+ * @test A request still in its handler whose peer resets its half alone has our half reset too
+ * @brief Huly QB-1283 (found answering review 10): the server read every close as the exchange's end -- the request
+ *        cancelled, nghttp3's stream freed -- and left our sending half open at a close of one half: never finished nor
+ *        reset, the client waited for a response nobody would give, and the stream never closed (its slot never given
+ *        back). Every direction still open is terminated (RFC 9114 §4.1.1).
+ */
+TEST_F(Http3HalfResetTest, ARequestStillInItsHandlerWhosePeerResetsItsHalfAloneHasOurHalfResetToo) {
+    const auto out = reset_peers_half([](Context &) { return std::shared_ptr<qb::http::ResponseStream<Session>>{}; });
+    ASSERT_TRUE(out.delivered) << "the peer's half reset never reached the server: the case proves nothing";
+    EXPECT_TRUE(out.cancelled) << "the request whose peer cancelled went on";
+    EXPECT_EQ(out.resets, 1u) << "our half was left open";
+    EXPECT_EQ(out.answered, 1) << "the client waited for a response nobody would give";
+}
+
+/**
+ * @test A streamed response under way whose peer resets its half alone has our half reset too
+ * @brief Huly QB-1283: as above, the response's head and a first piece left: the producer is cancelled, and the rest of
+ *        the response, which nobody would send, is reset.
+ */
+TEST_F(Http3HalfResetTest, AStreamedResponseUnderWayWhosePeerResetsItsHalfAloneHasOurHalfResetToo) {
+    const auto out = reset_peers_half([](Context &ctx) {
+        auto stream = ctx.begin_stream();
+        if (stream)
+            static_cast<void>(stream->write("a first piece"));
+        return stream;
+    });
+    ASSERT_TRUE(out.delivered) << "the peer's half reset never reached the server: the case proves nothing";
+    EXPECT_TRUE(out.cancelled) << "the producer whose peer cancelled went on";
+    EXPECT_EQ(out.resets, 1u) << "our half was left open";
+    EXPECT_EQ(out.answered, 1) << "the client waited for the rest of a response nobody would send";
+}
+
+/**
+ * @test A response whose FIN went to QUIC is not reset when the peer resets its half afterwards
+ * @brief Huly QB-1283, the control of the two cases above: our half is finished -- what is left of it is QUIC's to
+ *        deliver --, and nothing of it is taken back.
+ */
+TEST_F(Http3HalfResetTest, AResponseWhoseFinWentIsNotResetWhenThePeerResetsItsHalfAfterwards) {
+    const auto out = reset_peers_half([](Context &ctx) {
+        auto stream = ctx.begin_stream();
+        if (stream) {
+            static_cast<void>(stream->write("whole"));
+            stream->end(); // its FIN goes to QUIC here
+        }
+        return stream;
+    });
+    ASSERT_TRUE(out.delivered) << "the peer's half reset never reached the server: the case proves nothing";
+    EXPECT_EQ(out.resets, 0u) << "a half whose FIN went was reset";
+    EXPECT_EQ(out.answered, 1) << "the client never had its response";
+}
+
+/**
+ * @test The final GOAWAY whose send delivers a close the server's hook throws for: the process lives
+ * @brief Huly QB-1283, the round-6 mutants (E148): the notice's timer is `noexcept`, and the final GOAWAY it sends is
+ *        the endpoint's outermost call there: what a handler under that send throws -- here the documented
+ *        `on(connection_closed)`, for a close the send's own drain delivers -- went on into that frame,
+ *        std::terminate(). The step is contained there, as the drain deadline's are (review 5, m6): the process lives.
+ *        The close the GOAWAY itself brings waits for the peer's acknowledgement (Huly QB-91), read in another frame:
+ *        the backend delivers this one under the send, on the server's control stream -- the GOAWAY's. Run in a child
+ *        process: the defect kills the process that has it.
+ */
+TEST_F(Http3LoopbackTest, AFinalGoawayWhoseSendDeliversAThrowingCloseHookLeavesTheProcessAlive) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    const auto in_the_child = [] {
+        http3_drain_close_hook_test::CloseHookServer server;
+        auto                                         backend = std::make_unique<http3_abort_close_hook_test::CloseInjectingBackend>();
+        auto                                        *probe   = backend.get();
+        server.set_backend(std::move(backend));
+        server.router().get("/ok", [](auto ctx) {
+            ctx->response().status() = qb::http::status::OK;
+            ctx->response().body()   = "ok";
+            ctx->complete();
+        });
+        server.router().compile();
+        const auto port = next_port();
+        if (!server.listen(qb::io::uri(https_origin(port)), cert_path(), key_path()))
+            std::_Exit(2);
+        auto client = qb::http3::make_client(https_origin(port));
+        client->set_verify_peer(false);
+        bool answered = false;
+        if (!client->push_request(qb::http::Request{qb::io::uri("/ok")}, [&](qb::http::Response) { answered = true; }))
+            std::_Exit(3);
+        if (!pump([&] { return answered; }))
+            std::_Exit(4);
+        if (!server.drain(30s)) // the notice leaves here; the final GOAWAY, from the notice's timer
+            std::_Exit(5);
+        probe->close_at_next_send_on = 3; // the server's control stream, the first it opens: the final GOAWAY's
+        const bool injected          = pump([&] { return probe->injected == 1; });
+        std::fprintf(stderr, "injected=%d hook=%d\n", injected ? 1 : 0, server.closes);
+        std::fflush(stderr);
+        std::_Exit(0); // nothing torn down: the verdict is the line above
+    };
+    EXPECT_EXIT(in_the_child(), ::testing::ExitedWithCode(0), "injected=1 hook=1");
+}
+
+/**
+ * @test A drain whose notice's send delivers a close the hook throws for notices every connection, arms its deadline
+ *       and reports
+ * @brief Huly QB-1283, review 6, m1: round 5 made the HTTP/3 connection's drain() one call of the endpoint, and from
+ *        the program's server.drain() that call was the outermost: what a handler under a notice's send threw -- here
+ *        the documented on(connection_closed), for a close that send delivers -- went on from the middle of the
+ *        notices. The connections after it were never noticed, the notice timer and the deadline never armed, and the
+ *        drain, begun, never reported; no later drain() could restart it. drain() is one call of the server's endpoint
+ *        now: the exception goes on once every notice is out and the deadline armed. Two connections, each holding a
+ *        request, so that only the deadline ends the drain. Run in a child process.
+ */
+TEST_F(Http3LoopbackTest, ADrainWhoseNoticeDeliversAThrowingCloseHookStillNoticesEveryConnectionAndReports) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    const auto in_the_child = [] {
+        http3_drain_close_hook_test::CloseHookServer server;
+        auto                                         backend = std::make_unique<http3_abort_close_hook_test::CloseInjectingBackend>();
+        auto                                        *probe   = backend.get();
+        server.set_backend(std::move(backend));
+        std::vector<std::shared_ptr<void>> held;
+        server.router().get("/hold", [&held](auto ctx) { held.push_back(ctx); });
+        server.router().compile();
+        const auto port = next_port();
+        if (!server.listen(qb::io::uri(https_origin(port)), cert_path(), key_path()))
+            std::_Exit(2);
+        auto first  = qb::http3::make_client(https_origin(port));
+        auto second = qb::http3::make_client(https_origin(port));
+        for (auto *client : {first.get(), second.get()}) {
+            client->set_verify_peer(false);
+            if (!client->push_request(qb::http::Request{qb::io::uri("/hold")}, [](qb::http::Response) {}))
+                std::_Exit(3);
+        }
+        if (!pump([&] { return held.size() == 2; }))
+            std::_Exit(4);
+        probe->close_at_next_send_on = 3; // the first notice's send, on its connection's control stream
+        auto       outcome           = qb::http::drain_outcome::drained;
+        int        reports           = 0;
+        const bool threw             = [&] {
+            try {
+                static_cast<void>(server.drain(300ms, [&](qb::http::drain_outcome o) {
+                    outcome = o;
+                    ++reports;
+                }));
+            } catch (std::exception const &) {
+                return true;
+            }
+            return false;
+        }();
+        const bool reported = pump([&] { return reports == 1; }, 3s);
+        std::fprintf(stderr, "threw=%d injected=%d reported=%d deadline=%d\n", threw ? 1 : 0, probe->injected, reported ? 1 : 0,
+                     outcome == qb::http::drain_outcome::deadline ? 1 : 0);
+        std::fflush(stderr);
+        std::_Exit(0); // nothing torn down: the verdict is the line above
+    };
+    EXPECT_EXIT(in_the_child(), ::testing::ExitedWithCode(0), "threw=1 injected=1 reported=1 deadline=1");
+}
+
+/**
+ * @test A drain deadline whose GOAWAY's send delivers a close the hook throws a non-std exception for: the process
+ *       lives
+ * @brief Huly QB-1283, review 6 (the round-6 mutants): the deadline's GOAWAY step and contained_step()'s `catch (...)`
+ *        had no witness -- E147's case throws a std::runtime_error under the close step. drain(0) reaches the deadline
+ *        at once; the GOAWAY it sends to the connection, never noticed, delivers a close, and the documented hook
+ *        throws something that is no std::exception. Uncontained, or caught as a std::exception alone, it went on into
+ *        drain_deadline_reached(), `noexcept`: std::terminate(). Run in a child process.
+ */
+TEST_F(Http3LoopbackTest, ADrainDeadlineWhoseGoawayDeliversANonStdThrowLeavesTheProcessAliveAndReports) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    const auto in_the_child = [] {
+        using http3_abort_close_hook_test::AbortHookServer;
+        AbortHookServer server;
+        auto            backend = std::make_unique<http3_abort_close_hook_test::CloseInjectingBackend>();
+        auto           *probe   = backend.get();
+        server.set_backend(std::move(backend));
+        server.router().get("/ok", [](auto ctx) {
+            ctx->response().status() = qb::http::status::OK;
+            ctx->response().body()   = "ok";
+            ctx->complete();
+        });
+        server.router().compile();
+        const auto port = next_port();
+        if (!server.listen(qb::io::uri(https_origin(port)), cert_path(), key_path()))
+            std::_Exit(2);
+        auto client = qb::http3::make_client(https_origin(port));
+        client->set_verify_peer(false);
+        bool answered = false;
+        if (!client->push_request(qb::http::Request{qb::io::uri("/ok")}, [&](qb::http::Response) { answered = true; }))
+            std::_Exit(3);
+        if (!pump([&] { return answered; }))
+            std::_Exit(4);
+        probe->close_at_next_send_on = 3; // the deadline's GOAWAY, on the connection's control stream
+        server.throw_on_close        = true;
+        server.throw_non_std         = true;
+        auto outcome                 = qb::http::drain_outcome::drained;
+        int  reports                 = 0;
+        static_cast<void>(server.drain(qb::duration::zero(), [&](qb::http::drain_outcome o) {
+            outcome = o;
+            ++reports;
+        }));
+        std::fprintf(stderr, "injected=%d hook=%d reported=%d deadline=%d\n", probe->injected, server.closes >= 1 ? 1 : 0, reports,
+                     outcome == qb::http::drain_outcome::deadline ? 1 : 0);
+        std::fflush(stderr);
+        std::_Exit(0); // nothing torn down: the verdict is the line above
+    };
+    EXPECT_EXIT(in_the_child(), ::testing::ExitedWithCode(0), "injected=1 hook=1 reported=1 deadline=1");
+}
+
+/**
+ * @test A graceful shutdown whose notice's send delivers a close the hook throws for still notices every connection
+ * @brief Huly QB-1283, review 6, m1, graceful_shutdown()'s form: called by the program, the notice of the first
+ *        connection was the endpoint's outermost call, and what the documented on(connection_closed) threw under its
+ *        send went on from the middle of the notices -- the next connection never noticed, the notice timer never
+ *        armed: it was never sent its final GOAWAY, and never closed. graceful_shutdown() is one call of the server's
+ *        endpoint now. Two idle connections; the first notice's send delivers a close (CloseInjectingBackend); the
+ *        other must close once its final GOAWAY is acknowledged. Run in a child process.
+ */
+TEST_F(Http3LoopbackTest, AGracefulShutdownWhoseNoticeDeliversAThrowingCloseHookStillNoticesEveryConnection) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    const auto in_the_child = [] {
+        using http3_abort_close_hook_test::AbortHookServer;
+        AbortHookServer server;
+        auto            backend = std::make_unique<http3_abort_close_hook_test::CloseInjectingBackend>();
+        auto           *probe   = backend.get();
+        server.set_backend(std::move(backend));
+        server.router().get("/ok", [](auto ctx) {
+            ctx->response().status() = qb::http::status::OK;
+            ctx->response().body()   = "ok";
+            ctx->complete();
+        });
+        server.router().compile();
+        const auto port = next_port();
+        if (!server.listen(qb::io::uri(https_origin(port)), cert_path(), key_path()))
+            std::_Exit(2);
+        auto first    = qb::http3::make_client(https_origin(port));
+        auto second   = qb::http3::make_client(https_origin(port));
+        int  answered = 0;
+        for (auto *client : {first.get(), second.get()}) {
+            client->set_verify_peer(false);
+            if (!client->push_request(qb::http::Request{qb::io::uri("/ok")}, [&](qb::http::Response) { ++answered; }))
+                std::_Exit(3);
+        }
+        if (!pump([&] { return answered == 2; }))
+            std::_Exit(4);
+        probe->close_at_next_send_on = 3; // the first notice's send, on its connection's control stream
+        server.throw_on_close        = true;
+        const bool threw             = [&] {
+            try {
+                server.graceful_shutdown();
+            } catch (std::exception const &) {
+                return true;
+            }
+            return false;
+        }();
+        // The connection whose close was delivered under its notice is the server's to forget; the other one must be
+        // sent its final GOAWAY and close: one client at least sees its connection end.
+        const bool closed = pump([&] { return !first->is_connected() || !second->is_connected(); }, 3s);
+        std::fprintf(stderr, "threw=%d injected=%d closed=%d\n", threw ? 1 : 0, probe->injected, closed ? 1 : 0);
+        std::fflush(stderr);
+        std::_Exit(0); // nothing torn down: the verdict is the line above
+    };
+    EXPECT_EXIT(in_the_child(), ::testing::ExitedWithCode(0), "threw=1 injected=1 closed=1");
 }

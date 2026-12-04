@@ -25,9 +25,11 @@
 #endif
 
 #include <algorithm>
+#include <exception>
 #include <filesystem>
 #include <memory>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -58,6 +60,29 @@ struct stream_key {
 
     friend bool operator==(stream_key const &, stream_key const &) = default;
 };
+
+/**
+ * @brief Runs @p step -- a call of the server's own QUIC endpoint made from a frame nothing may leave: a `noexcept`
+ *        timer, the drain deadline, a streamed response's abort -- and logs what goes on from it (Huly QB-1283, review
+ *        5, m6).
+ * @details The endpoint holds what a handler under its calls throws -- the documented `on(connection_closed)` hook
+ *          among them -- and lets it go on from its outermost call, once its own work is done: here, into a `noexcept`
+ *          frame, which ended the process. Logged at WARN, in the form of the clients' `detail::contained()`, and no
+ *          further: the frame goes on -- one connection's throw skips neither the others' closes nor the drain's
+ *          report.
+ * @param what What @p step does, in the line logged.
+ */
+template <typename Step>
+void
+contained_step([[maybe_unused]] char const *const what, Step &&step) noexcept {
+    try {
+        std::forward<Step>(step)();
+    } catch ([[maybe_unused]] std::exception const &e) {
+        LOG_HTTP_WARN("exception escaped an HTTP/3 server's " << what << "; contained: " << e.what());
+    } catch (...) {
+        LOG_HTTP_WARN("exception escaped an HTTP/3 server's " << what << "; contained");
+    }
+}
 
 /**
  * @brief Hash functor for @ref stream_key, suitable for unordered containers.
@@ -112,6 +137,21 @@ private:
     /// before `ResponseStream::end()` completes the context (and drop the session's reference to it, which may be the
     /// last); the hook is deferred to the tail of the turn instead (finish_streamed_response_sent).
     bool _stream_ending = false;
+    /// `_stream_ending` raised for an ending's sends and lowered on every way out of them, an exception's included:
+    /// what a handler under those sends throws is held by the endpoint's call around them, and goes on after it (Huly
+    /// QB-1283, review 6, m1).
+    struct ending_flag {
+        bool &flag;
+        explicit ending_flag(bool &f) noexcept
+            : flag(f) {
+            flag = true;
+        }
+        ending_flag(ending_flag const &)            = delete;
+        ending_flag &operator=(ending_flag const &) = delete;
+        ~ending_flag() noexcept {
+            flag = false;
+        }
+    };
 
     /// A live response stream ends with this session: its producer is told (a parked drain resumes false).
     void
@@ -331,17 +371,55 @@ public:
         auto &response     = ctx.response();
         response.stream_id = _stream_id;
         if (_request_method == qb::http::method::HEAD) {
-            _stream_ending = true;
-            *this << response;
-            _stream_ending = false;
+            // One call of the server's endpoint (Huly QB-1283, review 6, m1): what a handler under the head's sends
+            // throws goes on once the head is counted sent -- not from the middle of it, the ending flag left raised.
+            qb::io::async::quic::endpoint::call_scope call{*_server};
+            try {
+                const ending_flag ending{_stream_ending};
+                *this << response;
+            } catch (...) {
+                head_failed(ctx);
+                throw;
+            }
+            // The whole HEAD left, its FIN with it: what its hook's deferral fails at is not the head's -- reset behind
+            // the FIN and cancelled, a complete response was taken back (review 10).
             finish_streamed_response_sent();
+            call.finish();
             return true;
         }
-        if (!_server->begin_streamed_response(_connection_id, _stream_id, response))
-            return false;
-        _stream      = stream;
-        _stream_live = true;
-        return true;
+        // One call too (review 7): what a handler under the head's sends throws goes on once the session holds its live
+        // stream -- from the middle, the stream was begun on the wire and the session knew none.
+        qb::io::async::quic::endpoint::call_scope call{*_server};
+        bool                                      begun = false;
+        try {
+            begun = _server->begin_streamed_response(_connection_id, _stream_id, response);
+        } catch (...) {
+            head_failed(ctx);
+            throw;
+        }
+        if (begun) {
+            _stream      = stream;
+            _stream_live = true;
+        }
+        call.finish();
+        return begun;
+    }
+
+    /// The head's own work threw -- an allocation, a send the backend refused; a handler's throw under its sends is
+    /// held by the call --: whether it left is not known. The response is given up -- nghttp3's write of the stream
+    /// shut, then the stream reset (H3_REQUEST_CANCELLED) -- and the request cancelled here, before the exception goes
+    /// on: nobody else would, and the peer waited (Huly QB-1283, reviews 9 and 10). Contained: what threw first goes
+    /// on.
+    void
+    head_failed(ContextType &ctx) noexcept {
+        if (!_stream_gone) {
+            try {
+                _server->cancel_http3_response(_connection_id, _stream_id);
+            } catch (...) {
+                // the first exception goes on
+            }
+        }
+        ctx.cancel("the response head could not be sent");
     }
 
     /// Append a piece of a streamed body: handed to nghttp3 now, sent as the QUIC stream's credit allows.
@@ -389,16 +467,21 @@ public:
             return;
         _stream_live = false;
         _stream.reset();
-        const auto ctx   = stream.context();
-        _stream_ending   = true;
-        const bool ended = _server->end_streamed_response(_connection_id, _stream_id, ctx ? &ctx->response() : nullptr);
-        _stream_ending   = false;
+        const auto ctx = stream.context();
+        // One call of the server's endpoint (Huly QB-1283, review 6, m1): what a handler under the ending's sends
+        // throws goes on once this end is done -- the outcome counted, the context told --, not from the middle of it.
+        qb::io::async::quic::endpoint::call_scope call{*_server};
+        bool                                      ended = false;
+        {
+            const ending_flag ending{_stream_ending};
+            ended = _server->end_streamed_response(_connection_id, _stream_id, ctx ? &ctx->response() : nullptr);
+        }
         if (!ended) {
             if (ctx && !ctx->is_completed() && !ctx->is_cancelled())
                 ctx->cancel("the streamed response could not be ended: the stream was reset");
-            return;
-        }
-        finish_streamed_response_sent();
+        } else
+            finish_streamed_response_sent();
+        call.finish();
     }
 
     /// A streamed body cannot be completed correctly: the stream is reset (H3_REQUEST_CANCELLED), the connection serves
@@ -409,8 +492,8 @@ public:
             return;
         _stream_live = false;
         _stream.reset();
-        if (!_stream_gone)
-            _server->abandon_streamed_response(_connection_id, _stream_id);
+        if (!_stream_gone) // a reset of the endpoint, from a producer's turn: its outermost call (review 5, m6)
+            contained_step("streamed response's abort", [this] { _server->abandon_streamed_response(_connection_id, _stream_id); });
     }
 
     /// Server hook: the peer acknowledged bytes of this stream (Huly QB-86): a producer parked on `drain()` under the
@@ -482,6 +565,11 @@ private:
         if (it != _connections.end()) {
             return *it->second;
         }
+        // E7 opens this endpoint's own call_scope around the connection's drain: never the no-op of an owner that is
+        // no endpoint (Huly QB-1283, review 5, d13).
+        static_assert(
+            std::is_same_v<typename qb::protocol::http3::detail::owner_call_scope<server>::type, qb::io::async::quic::endpoint::call_scope>,
+            "the HTTP/3 server's connection drains under its endpoint's call_scope");
         auto  conn = std::make_unique<h3_connection>(*this, connection_id, h3_connection::role::server);
         auto &ref  = *conn;
         _connections.emplace(connection_id, std::move(conn));
@@ -607,7 +695,9 @@ private:
             if (it == _noticed_connections.end() || it->second > now)
                 continue;
             _noticed_connections.erase(it); // a previous send can close another peer or start another notice
-            send_final_goaway(connection_id);
+            // The GOAWAY's send, and the close it may bring, are calls of the endpoint from a timer: what goes on from
+            // one connection's is logged, and the others are still sent (review 5, m6).
+            contained_step("final GOAWAY", [this, connection_id] { send_final_goaway(connection_id); });
         }
         arm_notice_timer(now);
     }
@@ -639,12 +729,18 @@ private:
         _noticed_connections.clear();
         if (_notice_timer)
             _notice_timer->stop();
+        // Each step is a call of the endpoint from the deadline's timer: what a handler under it throws -- the
+        // on(connection_closed) hook -- is logged there, and the other connections are still closed, the drain still
+        // reported (review 5, m6: it went on into this noexcept frame and ended the process).
         for (auto connection_id : connection_ids) {
-            if (auto *conn = connection(connection_id); conn && _shutdown_connections.find(connection_id) == _shutdown_connections.end()) {
-                _shutdown_connections.insert(connection_id);
-                (void) conn->shutdown(); // the final GOAWAY the notice was waiting for
-            }
-            close_http3_connection(connection_id, NGHTTP3_H3_NO_ERROR, "HTTP/3 drain deadline");
+            contained_step("drain deadline's GOAWAY", [this, connection_id] {
+                if (auto *conn = connection(connection_id); conn && _shutdown_connections.find(connection_id) == _shutdown_connections.end()) {
+                    _shutdown_connections.insert(connection_id);
+                    (void) conn->shutdown(); // the final GOAWAY the notice was waiting for
+                }
+            });
+            contained_step("drain deadline's close",
+                           [this, connection_id] { close_http3_connection(connection_id, NGHTTP3_H3_NO_ERROR, "HTTP/3 drain deadline"); });
         }
         _drain_aborting = false;
         LOG_HTTP_WARN("HTTP/3 drain deadline reached: the connections still open are closed.");
@@ -747,12 +843,27 @@ protected:
 
     void
     dispatch(qb::io::async::quic::event::stream_closed const &ev) override {
+        // The peer reset its half of a request stream alone (a close of one half, Huly QB-1283): the exchange ends, and
+        // our half is given up too unless our response's FIN already went to QUIC -- every direction still open is
+        // terminated (RFC 9114 §4.1.1). Read here, before the stream's state goes with it. The reset that answers our
+        // own STOP_SENDING finds our half finished (a refused request's answer left whole) or reset (nghttp3's
+        // rejection).
+        bool give_up_ours = false;
+        if (ev.one_half && ev.reason == qb::io::quic::stream_close_reason::reset && (ev.id & 0x2) == 0) [[unlikely]] {
+            if (auto *conn = connection(ev.connection_id))
+                give_up_ours = !conn->output_finished(ev.id);
+        }
         stream_key key{ev.connection_id, ev.id};
         auto       it = _sessions.find(key);
         if (it != _sessions.end()) {
             it->second->cancel_context("HTTP/3 stream closed");
             _sessions.erase(it);
         }
+        // Left open, our half waited for a response nobody would finish -- an incomplete request nobody answers, a
+        // handler still working, a streamed response under way --: the peer waited, and the stream never closed, its
+        // slot never given back.
+        if (give_up_ours)
+            cancel_http3_response(ev.connection_id, ev.id);
         // nghttp3 frees a stream only when told, and the per-stream state of the HTTP/3 connection
         // (request, response, body copy) goes with it; until 3.2 nobody told it, and a long-lived
         // connection kept every request it had ever served.
@@ -914,7 +1025,11 @@ public:
      */
     void
     graceful_shutdown() {
+        // One call of the endpoint (Huly QB-1283, review 6, m1): what a handler under a notice's send throws goes on
+        // once every connection has its notice and the notice timer is armed -- not from the middle of the loop.
+        call_scope call{*this};
         begin_shutdown_notices(qb::duration::max());
+        call.finish();
     }
 
     /**
@@ -932,8 +1047,10 @@ public:
      * - @p on_drained runs once, on the server's loop: with `drain_outcome::drained` when no connection is left,
      *   or with `drain_outcome::deadline` when @p deadline came first -- then each connection still open is sent
      *   its final GOAWAY, unless it was, and closed, H3_NO_ERROR, abandoning its requests. With no connection
-     *   open the report comes before drain() returns; a deadline of zero or less ends the drain at once. Do not
-     *   destroy the server from @p on_drained.
+     *   open the report comes before drain() returns; a deadline of zero or less ends the drain at once -- the
+     *   deadline's own steps, run now, what a handler under them throws logged there as from the deadline's timer
+     *   (Huly QB-1283); with a later deadline, what a handler under a notice's send throws goes on from drain(). Do
+     *   not destroy the server from @p on_drained.
      *
      * Same contract as the HTTP/1.1 and HTTP/2 servers' drain().
      * @param deadline   How long the connections have, from now.
@@ -954,8 +1071,14 @@ public:
             drain_deadline_reached();
             return true;
         }
+        // One call of the endpoint (Huly QB-1283, review 6, m1): what a handler under a notice's send throws -- the
+        // documented on(connection_closed), for a close that send delivered -- goes on once every connection has its
+        // notice and the deadline is armed. From the middle of the notices, it left the later connections un-noticed,
+        // no timer and no deadline armed, and a drain begun that no later drain() could restart.
+        call_scope call{*this};
         begin_shutdown_notices(deadline);
         _drain.arm_deadline(deadline, [this]() noexcept { drain_deadline_reached(); });
+        call.finish();
         return true;
     }
 
@@ -1212,6 +1335,16 @@ public:
         }
         reset_http3_stream(connection_id, stream_id, NGHTTP3_H3_REQUEST_CANCELLED);
         return false;
+    }
+
+    /// Give up a response whatever it reached -- its head refused (Huly QB-1283, review 10): nghttp3's write of the
+    /// stream shut first, as abandon_streamed_response() shuts it -- what nghttp3 still held for it is never handed to
+    /// a reset stream --, then the stream reset, H3_REQUEST_CANCELLED; the connection serves on.
+    void
+    cancel_http3_response(std::uint64_t connection_id, std::uint64_t stream_id) {
+        if (auto *conn = connection(connection_id))
+            conn->shutdown_stream_write(stream_id);
+        reset_http3_stream(connection_id, stream_id, NGHTTP3_H3_REQUEST_CANCELLED);
     }
 
     /// Give up a streamed response (Huly QB-86): the stream is reset, H3_REQUEST_CANCELLED; the connection serves on.
