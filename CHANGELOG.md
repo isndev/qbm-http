@@ -979,6 +979,94 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Fixed
 
+- **A `LOG_HTTP_*` statement throws nothing of its own (Huly QB-1283, review 29).** The macros write through qb's
+  logger, which builds and queues a line without a throw since this release (qb's CHANGELOG); their `QB_STDOUT_LOGGING`
+  fallback now puts each statement in a `try`, as qb's own does -- a line that cannot be written is lost: the stream's
+  construction can allocate. With nanolog, only the evaluation of a field's own expression is the caller's. So the
+  HTTP/3 server's and the clients' contained-exception lines -- literals, `what()` -- need no guard of their own in
+  their `noexcept` frames.
+
+- **The HTTP/3 connection's output pump counts the bytes it sent before an exception goes on (Huly QB-1283).**
+  `drain()` hands nghttp3's frames to the QUIC endpoint, then tells nghttp3 how many bytes went
+  (`nghttp3_conn_add_write_offset`). What an endpoint handler threw under one of those sends left at once, between the
+  two: nghttp3 wrote the same bytes again, and on the QPACK encoder stream that is an instruction the peer reads
+  twice. `drain()` is now one call of the endpoint (`qb::io::async::quic::endpoint::call_scope`, new in qb): the
+  handler's exception is held until the loop has counted every byte, then goes on from the outermost call -- the
+  client's submission reads it as before, cut short. A stream reset the client cannot write (a cancellation, a
+  refusal, a timeout), which it swallows so that the pass behind it runs, is now logged at WARN: it may be what a
+  handler under the reset threw. The close of a failed transport is asked once -- the endpoint's close always ends now
+  -- and what goes on from it is logged (it was asked twice, and swallowed unsaid). The server's drain deadline, its
+  final GOAWAYs and a streamed response's abort run from `noexcept` frames and call the endpoint there: what a handler
+  under those calls throws -- the documented `on(connection_closed)` hook -- went on into the frame and ended the
+  process; each step is contained and logged, and one connection's throw skips neither the others' closes nor the
+  drain's report. `drain()` and `graceful_shutdown()`, called by the program, are each one call of the server's
+  endpoint: the HTTP/3 connection's own scope -- outermost there -- let what a handler threw under a notice's send go
+  on from the middle of the notices, the later connections never noticed, the notice timer and the deadline never
+  armed, and the drain, begun, never reported; it goes on now once every notice is out and the deadline armed. A
+  streamed response's end and a HEAD's head likewise go on after their own work -- the ending flag lowered on every
+  way out, `ResponseStream::end()` completing its context before the exception goes on (no test tells those two apart:
+  the close that carries such a throw cancels the context too). The head of a streamed response is one call too
+  (review 7): what a handler under its sends throws goes on once the session holds its live stream -- from the middle,
+  the stream was begun on the wire and the session knew none --, and what a handler under the head's sends throws goes
+  on once the head left: a HEAD's request is completed (its response whole at its head), another's cancelled, which
+  resets its live stream -- the peer never waits for the rest (the stream was cancelled before the context, whose
+  cancel then aborted nothing; and a HEAD was reported cancelled though its response had left whole: review 9). A head
+  whose own work throws -- an allocation, a send the backend refuses -- is ended by its session, HTTP/3 and HTTP/2
+  alike: the stream reset (`H3_REQUEST_CANCELLED`, `RST_STREAM CANCEL`) and the request cancelled before the exception
+  goes on (the HTTP/3 session knew no live stream yet, and nothing reset it: review 9); on HTTP/3 its nghttp3 write
+  is shut first (`cancel_http3_response()`, new on the server), as an abandoned streamed response's is, and a HEAD's
+  head that left whole is not taken back for what fails after it -- the deferral of its hook (review 10: reset behind
+  its FIN and cancelled, a complete response). A send the transport refuses -- it throws, nothing of it taken -- after
+  another vector of the same batch went no longer leaves those bytes uncounted: `drain()` tells nghttp3 what went
+  before the refusal goes on (review 10: a GET's HEADERS left again behind its refused FIN, read as a trailer section;
+  on the QPACK encoder's stream an instruction read twice). `drain(0)` runs the deadline's
+  own steps at once, what a handler under them throws logged there as from the deadline's timer; with a later
+  deadline, what a handler under a notice's send throws goes on from `drain()`. A `static_assert` holds both owners --
+  the client and the server -- to the endpoint's `call_scope`, so the drain cannot fall back to no scope unnoticed.
+  Witnesses in `qbm-http-test-system-http3-connection-direct`
+  (`WhatAHandlerUnderASendThrowsGoesOnOnceTheBytesAreCounted`, red when `drain()` opens no scope: the exception left
+  before the count) and `qbm-http-test-system-http3-loopback`
+  (`TheCloseOfAFailedTransportIsAskedOnceWhateverGoesOnFromIt`;
+  `ADrainDeadlineWhoseCloseHookThrowsClosesTheConnectionAndReports`, which ended the process before; and one for each
+  of the two other steps, whose call -- a final GOAWAY's send, a streamed response's reset -- delivers a close the
+  hook throws for: `AFinalGoawayWhoseSendDeliversAThrowingCloseHookLeavesTheProcessAlive` and
+  `AStreamedResponseAbandonedWhileItsResetDeliversAThrowingCloseHookLeavesTheProcessAlive`, each run in a child
+  process, which its step uncontained ends;
+  `ADrainDeadlineWhoseGoawayDeliversANonStdThrowLeavesTheProcessAliveAndReports` for the deadline's GOAWAY step and a
+  throw that is no `std::exception`; and
+  `ADrainWhoseNoticeDeliversAThrowingCloseHookStillNoticesEveryConnectionAndReports` and
+  `AGracefulShutdownWhoseNoticeDeliversAThrowingCloseHookStillNoticesEveryConnection`, red before: no report, the
+  other connection never closed; and
+  `AStreamBegunFromTheProducersTurnWhoseHeadsSendDeliversAThrowingHookIsResetAndItsRequestCancelled`, red without the
+  head's call and with the stream cancelled first: the client waited;
+  `AHeadBegunFromTheProducersTurnWhoseHeadsSendDeliversAThrowingHookIsCompletedWhole`, and
+  `AHeadTheBackendRefusesToSendIsResetAndItsRequestCancelledByTheSession`, HEAD and not, the reset's own close heard
+  and not, red before: the client waited; a HEAD whose close was not heard was completed); in
+  `qbm-http-test-system-http3-connection-direct`, `ASendTheTransportRefusesLeavesWhatWentBeforeItCountedNotWrittenAgain`
+  (red before: the HEADERS written twice); and in `qbm-http-test-system-http2-head-alloc-failure` (new: the binary fails
+  each allocation of a streamed head in turn), `EveryAllocationOfAStreamedHeadThatFailsLeavesTheClientAnswered`, GET
+  and HEAD.
+
+- **A streamed response whose preparation fails before its head left cancels its request (Huly QB-1283).**
+  `Context::begin_stream()` hands the completion to the stream from its first line; what its own preparation threw
+  before the head left -- an allocation of the preamble, the head's fields, the stream itself -- left the request with
+  nothing that would ever complete it: `complete()` ignored, no stream, the client waiting for ever, on every protocol.
+  The request is cancelled there -- its 503, as any cancelled request -- before the exception goes on. The cancel is
+  `noexcept`: an allocation that fails in it too ends the process (`std::terminate()`), qb's stance for an allocation
+  failure on a `noexcept` path (`push`, `send`). Found by the HTTP/2 head's allocation sweep
+  (`qbm-http-test-system-http2-head-alloc-failure`, its first allocation).
+
+- **An HTTP/3 request stream whose peer resets its half alone has the server's half reset too (Huly QB-1283).** The
+  server read every close of a stream as the exchange's end -- the request cancelled, nghttp3's stream freed -- and a
+  close of ONE half, the client's RESET_STREAM of its sending half alone (`event::stream_closed::one_half` in qb), left
+  the server's half open: never finished nor reset, the client waited for a response nobody would give, and the stream
+  never closed, its slot never given back. Every direction still open is terminated (RFC 9114 §4.1.1): unless the
+  response's FIN already went to QUIC, the server's half is given up -- nghttp3's write shut, the stream reset
+  `H3_REQUEST_CANCELLED`. The reset that answers the server's own STOP_SENDING finds its half finished (a refused
+  request's answer left whole) or reset (nghttp3's rejection); the client hands its request's FIN to QUIC with its
+  submission's drains (a body is submitted whole), so its half finishes on its own. Witnesses in
+  `qbm-http-test-system-http3-loopback` (`ARequestStillInItsHandlerWhosePeerResetsItsHalfAloneHasOurHalfResetToo`,
+  `AStreamedResponseUnderWayWhosePeerResetsItsHalfAloneHasOurHalfResetToo`, red before: the client waited).
 - **A WebSocket client delivers what it receives in the order it happened, whatever its "connected" callback does
   (Huly QB-1246).** A frame the server sends with its `101` reaches the client before it has been told it is
   connected: it waits for that, and was held aside until the "connected" callback RETURNED. When that callback pumped
@@ -2266,11 +2354,11 @@ All notable changes to the qbm-http module are documented here. The format is ba
   `GOAWAY(ENHANCE_YOUR_CALM)` -- from what the session's output still held when it closed, and took a loopback socket
   that the replies had filled, its client reading nothing, to take nothing more. macOS does not keep it full: a socket
   that refused part of a write takes more a millisecond later, its reader's receive buffer growing whatever `SO_RCVBUF`
-  that reader set (measured on GitHub's macOS 26 image, isndev/qbm-http run 43489561448). The write that followed the
+  that reader set (measured on GitHub's macOS 26 image, in this repository's CI). The write that followed the
   verdict could take the thousand replies and the `GOAWAY`: the session then closed at once with nothing queued, the
   bound kept, and the case read nothing -- red with OpenSSL 4.1.0 and 3.5.9 alike, under ThreadSanitizer in 17 runs of
-  30 with each (the PING and SETTINGS floods; runs 43490785398, 43499030693), in Release in 6 floods of 330, every red
-  one of that shape (instrumented, runs 43499003035, 43499016623). The client now first asks for a response of 32 MiB
+  30 with each (the PING and SETTINGS floods), in Release in 6 floods of 330, every red one of that shape
+  (instrumented). The client now first asks for a response of 32 MiB
   its connection's buffers never take whole, and reads only its head: every reply waits behind that body on every
   system, and the case reads the rest of it, exactly a thousand replies and the `GOAWAY`. The flood must also end on a
   write the closed connection refuses, within half the session's inactivity timeout, and the client must read no reply.

@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <exception>
+#include <type_traits>
 #include <utility>
 
 #include <nghttp3/nghttp3.h>
@@ -23,6 +24,11 @@
 namespace qb::http3 {
 
 using qb::http::detail::notify; // a user callback's call: contained while the client is being destroyed (Huly QB-1246)
+
+// E7 opens this client's own endpoint call_scope around its connection's drain: never the no-op of an owner that is no
+// endpoint (Huly QB-1283, review 5, d13).
+static_assert(std::is_same_v<qb::protocol::http3::detail::owner_call_scope<Client>::type, qb::io::async::quic::endpoint::call_scope>,
+              "the HTTP/3 client's connection drains under its endpoint's call_scope");
 
 namespace {
 // Endpoint dispatch continues after a derived callback returns. If user code
@@ -811,7 +817,9 @@ Client::cancel_request(request_id id, std::string const &reason) {
         reset_stream(0, stream_id, NGHTTP3_H3_REQUEST_CANCELLED);
     } catch (...) {
         // the reset could not be written: the stream ends with its connection. Thrown on, it left the pass below unrun:
-        // a request that waited for this stream stayed queued until the next push (Huly QB-1246)
+        // a request that waited for this stream stayed queued until the next push (Huly QB-1246). Logged, never lost
+        // without a word: it may be what a handler under the reset threw (Huly QB-1283)
+        qb::http::detail::contained("HTTP/3", [] { throw; }, "request stream's reset");
     }
     try {
         process_pending_requests(from::the_client);
@@ -997,7 +1005,8 @@ Client::withdraw(std::uint64_t request_id, std::uint64_t batch_id) noexcept {
         try {
             reset_stream(0, stream, NGHTTP3_H3_REQUEST_CANCELLED);
         } catch (...) {
-            // the reset could not be written: the stream ends with its connection
+            // the reset could not be written: the stream ends with its connection -- logged (Huly QB-1283)
+            qb::http::detail::contained("HTTP/3", [] { throw; }, "request stream's reset");
         }
     }
     for (auto &kept : _owed) {
@@ -1110,13 +1119,14 @@ Client::submit_pending(from who, std::uint64_t own_request, std::uint64_t own_ba
             cut_short = std::current_exception();
         }
         if (cut_short && !_deferred_close) {
-            // The engine hands its bytes to the transport, then is told how many went (drain()): an exception at the end
-            // of the send leaves between the two, and the engine writes them again. On the request's own stream that is
-            // nothing -- the stream was reset --, but the QPACK encoder's stream lives on: with a dynamic table in use the
-            // peer reads an instruction twice and ends the connection (H3_QPACK_ENCODER_STREAM_ERROR), or keeps another
-            // table than ours. Nothing here knows whether the transport took the bytes, so the connection ends, as nghttp3
-            // itself treats a callback's failure: by the close below, with this for its reason. It was kept: one cut, and 26
-            // of the next 30 requests failed against a peer that advertises a table (Huly QB-1246).
+            // A submission that threw stopped somewhere in the engine's own work -- a request nghttp3 holds, a header
+            // block encoded against the dynamic table, its frames partly handed to the transport -- and nothing here
+            // tells where. The connection ends, as nghttp3 itself treats a callback's failure: by the close below, with
+            // this for its reason. Kept, one cut made 26 of the next 30 requests fail against a peer that advertises a
+            // table (Huly QB-1246): the bytes the transport took before a send that threw went uncounted, and the
+            // engine wrote them again on the QPACK encoder's stream, which lives on past the request's -- the peer read
+            // an instruction twice (H3_QPACK_ENCODER_STREAM_ERROR) or kept another table than ours. drain() counts them
+            // now (a send throws only for a refusal, Huly QB-1283); what else an exception left half done is not known.
             _deferred_close.emplace("HTTP/3 submission cut short by an exception");
         }
         const bool thrown_at_its_own_call =
@@ -1202,7 +1212,8 @@ Client::submit_pending(from who, std::uint64_t own_request, std::uint64_t own_ba
                 try {
                     reset_stream(0, stream_id, NGHTTP3_H3_REQUEST_CANCELLED);
                 } catch (...) {
-                    // the reset could not be written: the stream ends with its connection
+                    // the reset could not be written: the stream ends with its connection -- logged (Huly QB-1283)
+                    qb::http::detail::contained("HTTP/3", [] { throw; }, "request stream's reset");
                 }
             }
             if (cut_short) {
@@ -1299,17 +1310,11 @@ Client::close_failed_transport(std::string_view reason) noexcept {
         }
     } guard(_closing_failed_attempt);
     // Nothing leaves this close: it ends a connection already given up, and what follows it -- the failure of what that
-    // connection carried -- must run. The endpoint's close stops where its drain threw (what cut a submission short may
-    // throw again there: an allocation that still fails), its socket left open and no later connect() possible; asked a
-    // second time, it finishes (Huly QB-1246).
-    for (int tries = 0; tries < 2; ++tries) {
-        try {
-            qb::io::async::quic::endpoint::close(0, reason);
-            return;
-        } catch (...) {
-            // again, once
-        }
-    }
+    // connection carried -- must run. The endpoint's close always ends -- its watchers stopped, its socket closed --
+    // and then lets go on what a handler under it threw, or what its backend threw (Huly QB-1283): asked once, logged
+    // here. It was asked twice when a throw left it half done, its socket open and no later connect() possible (Huly
+    // QB-1246).
+    qb::http::detail::contained("HTTP/3", [&] { qb::io::async::quic::endpoint::close(0, reason); }, "close of a failed transport");
 }
 
 std::exception_ptr
@@ -1496,7 +1501,9 @@ Client::request_timed_out(std::uint64_t request_id) noexcept {
             try {
                 reset_stream(0, stream_id, NGHTTP3_H3_REQUEST_CANCELLED);
             } catch (...) {
-                // the reset could not be written: the stream ends with its connection, and the pass below still runs
+                // the reset could not be written: the stream ends with its connection, and the pass below still runs --
+                // logged (Huly QB-1283)
+                qb::http::detail::contained("HTTP/3", [] { throw; }, "request stream's reset");
             }
             process_pending_requests();
         },
