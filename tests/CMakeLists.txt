@@ -304,9 +304,21 @@ if(QBM_HTTP_HAS_HTTP3)
     qhttp_test(system http3-interop    system/http3/http3-interop.cpp  REQUIRES quic ssl live EXTRA_LABELS http3 interop)
 endif()
 
-# HTTP/1.1 allocation failures (Huly QB-1186): the binary replaces the global operator new to fail one allocation
-# of a parse at a time, so it shares its binary with no other test.
-qhttp_test(unit http1-parse-alloc-failure unit/http1/http1-parse-alloc-failure.cpp EXTRA_LABELS http1)
+# Neither under clang's Thread-, Memory- or DataFlowSanitizer off Apple, nor its LeakSanitizer alone (Huly QB-1283,
+# review 52, M1; review 53, d6; review 55, m1): each runtime there is a static archive that defines every new/delete
+# form strong, each one a binary replaces a duplicate at its link -- the gate of qb's own three (qb/tests/io:
+# close-after-peer-alloc, uri-alloc, quic-native-alloc-failure). g++'s sanitizers and Apple's (shared runtimes), ASan
+# and every other build run both.
+if (NOT (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT APPLE
+         AND (QB_SANITIZE MATCHES "thread|memory|dataflow" OR (QB_SANITIZE MATCHES "leak" AND NOT QB_SANITIZE MATCHES "address"))))
+    # HTTP/1.1 allocation failures (Huly QB-1186): the binary replaces the global operator new to fail one allocation
+    # of a parse at a time, so it shares its binary with no other test.
+    qhttp_test(unit http1-parse-alloc-failure unit/http1/http1-parse-alloc-failure.cpp EXTRA_LABELS http1)
+
+    # A streamed response's head whose own work fails to allocate (QB-1283, review 10, E250): the binary replaces the
+    # global operator new to fail one server-thread allocation at a time, so it shares its binary with no other test.
+    qhttp_test(system http2-head-alloc-failure system/http2/http2-head-alloc-failure.cpp REQUIRES ssl live EXTRA_LABELS http2 ssl routing)
+endif ()
 
 # SSL resources are copied by qb_setup_test_resources() (qb/CMakeLists.txt); tests find them in CWD.
 qb_status_message("Configured qbm-http tests (tiered backbone: unit/system + 16 split-pending monoliths)")

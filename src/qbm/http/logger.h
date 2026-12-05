@@ -112,23 +112,32 @@
  * Informational levels are written to @c qb::io::cout(); @c ERROR and
  * @c CRITICAL are written to @c qb::io::cerr(). Each line is terminated with
  * @c std::endl. Unlike the nanolog backend, these macros are unconditional and
- * always evaluate @p X.
+ * always evaluate @p X. Each is a statement that never throws: a line that cannot
+ * be written -- the stream's construction allocates -- is lost, as with qb's own
+ * fallback (qb/io.h; Huly QB-1283).
  * @{
  */
-#define LOG_HTTP_TRACE(X) qb::io::cout() << QBM_HTTP_LOG_PREFIX << "TRACE: " << X << std::endl
-#define LOG_HTTP_DEBUG(X) qb::io::cout() << QBM_HTTP_LOG_PREFIX << "DEBUG: " << X << std::endl
-#define LOG_HTTP_VERBOSE(X) qb::io::cout() << QBM_HTTP_LOG_PREFIX << "VERBOSE: " << X << std::endl
-#define LOG_HTTP_INFO(X) qb::io::cout() << QBM_HTTP_LOG_PREFIX << "INFO: " << X << std::endl
-#define LOG_HTTP_WARN(X) qb::io::cout() << QBM_HTTP_LOG_PREFIX << "WARN: " << X << std::endl
-#define LOG_HTTP_ERROR(X) qb::io::cerr() << QBM_HTTP_LOG_PREFIX << "ERROR: " << X << std::endl
-#define LOG_HTTP_CRIT(X) qb::io::cerr() << QBM_HTTP_LOG_PREFIX << "CRITICAL: " << X << std::endl
+#define QBM_HTTP_STDOUT_LINE(STREAM, X) \
+    do {                                \
+        try {                           \
+            STREAM << X << std::endl;   \
+        } catch (...) {                 \
+        }                               \
+    } while (false)
+#define LOG_HTTP_TRACE(X) QBM_HTTP_STDOUT_LINE(qb::io::cout(), QBM_HTTP_LOG_PREFIX << "TRACE: " << X)
+#define LOG_HTTP_DEBUG(X) QBM_HTTP_STDOUT_LINE(qb::io::cout(), QBM_HTTP_LOG_PREFIX << "DEBUG: " << X)
+#define LOG_HTTP_VERBOSE(X) QBM_HTTP_STDOUT_LINE(qb::io::cout(), QBM_HTTP_LOG_PREFIX << "VERBOSE: " << X)
+#define LOG_HTTP_INFO(X) QBM_HTTP_STDOUT_LINE(qb::io::cout(), QBM_HTTP_LOG_PREFIX << "INFO: " << X)
+#define LOG_HTTP_WARN(X) QBM_HTTP_STDOUT_LINE(qb::io::cout(), QBM_HTTP_LOG_PREFIX << "WARN: " << X)
+#define LOG_HTTP_ERROR(X) QBM_HTTP_STDOUT_LINE(qb::io::cerr(), QBM_HTTP_LOG_PREFIX << "ERROR: " << X)
+#define LOG_HTTP_CRIT(X) QBM_HTTP_STDOUT_LINE(qb::io::cerr(), QBM_HTTP_LOG_PREFIX << "CRITICAL: " << X)
 
-#define LOG_HTTP_TRACE_PA(STREAM_ID, X) qb::io::cout() << QBM_HTTP_LOG_PREFIX << "S-" << STREAM_ID << " TRACE: " << X << std::endl
-#define LOG_HTTP_DEBUG_PA(STREAM_ID, X) qb::io::cout() << QBM_HTTP_LOG_PREFIX << "S-" << STREAM_ID << " DEBUG: " << X << std::endl
-#define LOG_HTTP_INFO_PA(STREAM_ID, X) qb::io::cout() << QBM_HTTP_LOG_PREFIX << "S-" << STREAM_ID << " INFO: " << X << std::endl
-#define LOG_HTTP_WARN_PA(STREAM_ID, X) qb::io::cout() << QBM_HTTP_LOG_PREFIX << "S-" << STREAM_ID << " WARN: " << X << std::endl
-#define LOG_HTTP_ERROR_PA(STREAM_ID, X) qb::io::cerr() << QBM_HTTP_LOG_PREFIX << "S-" << STREAM_ID << " ERROR: " << X << std::endl
-#define LOG_HTTP_CRIT_PA(STREAM_ID, X) qb::io::cerr() << QBM_HTTP_LOG_PREFIX << "S-" << STREAM_ID << " CRITICAL: " << X << std::endl
+#define LOG_HTTP_TRACE_PA(STREAM_ID, X) QBM_HTTP_STDOUT_LINE(qb::io::cout(), QBM_HTTP_LOG_PREFIX << "S-" << STREAM_ID << " TRACE: " << X)
+#define LOG_HTTP_DEBUG_PA(STREAM_ID, X) QBM_HTTP_STDOUT_LINE(qb::io::cout(), QBM_HTTP_LOG_PREFIX << "S-" << STREAM_ID << " DEBUG: " << X)
+#define LOG_HTTP_INFO_PA(STREAM_ID, X) QBM_HTTP_STDOUT_LINE(qb::io::cout(), QBM_HTTP_LOG_PREFIX << "S-" << STREAM_ID << " INFO: " << X)
+#define LOG_HTTP_WARN_PA(STREAM_ID, X) QBM_HTTP_STDOUT_LINE(qb::io::cout(), QBM_HTTP_LOG_PREFIX << "S-" << STREAM_ID << " WARN: " << X)
+#define LOG_HTTP_ERROR_PA(STREAM_ID, X) QBM_HTTP_STDOUT_LINE(qb::io::cerr(), QBM_HTTP_LOG_PREFIX << "S-" << STREAM_ID << " ERROR: " << X)
+#define LOG_HTTP_CRIT_PA(STREAM_ID, X) QBM_HTTP_STDOUT_LINE(qb::io::cerr(), QBM_HTTP_LOG_PREFIX << "S-" << STREAM_ID << " CRITICAL: " << X)
 
 /** @} */ // end of stdout/stderr logging backend
 
