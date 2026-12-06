@@ -96,6 +96,6 @@ once, and the only one that runs them against a live PostgreSQL **and** Redis in
 `ctest` counts `Skipped` as passed and still prints `100% tests passed`, so a green here is only
 worth something because the workflow asserts, separately: a registration floor taken before the build
 (with the four `http3` tests tied all-or-none to the capability the configure step reported, since
-`ubuntu-latest` has no ngtcp2 OpenSSL crypto helper and a maintainer's macOS box does), a non-zero
+`ubuntu-24.04` has no ngtcp2 OpenSSL crypto helper and a maintainer's macOS box does), a non-zero
 translation-unit count, an executable on disk for every registered test, an **executed** floor, and
 `skipped == 0`. A floor may only ever go **up**.

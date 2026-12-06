@@ -250,8 +250,8 @@ TEST_F(Http2ControlRepliesWireTest, AClientThatReadsMaySolicitRepliesPastTheThou
 //
 // Without the body ahead, the replies filled the socket themselves, and the case took a socket so filled to take
 // nothing more. macOS does not keep it so: a socket that refused part of a write takes more a millisecond later, its
-// reader's receive buffer growing whatever SO_RCVBUF that reader set (measured on the runner, isndev/qbm-http run
-// 43489561448). The write that followed the verdict took the thousand replies AND the GOAWAY, with OpenSSL 4.1.0 and
+// reader's receive buffer growing whatever SO_RCVBUF that reader set (measured on the macOS runner of this repository's
+// CI). The write that followed the verdict took the thousand replies AND the GOAWAY, with OpenSSL 4.1.0 and
 // 3.5.9 alike, and the session closed at once with nothing queued -- the bound kept, the connection ended, and nothing
 // left here to read (Huly QB-1270). The path a session takes then, closed at once with nothing queued, is
 // http2-close-after-peer's (AFloodingConnectionIsClosedAtOnceAndNeverReachesTheLoop); the replies a socket takes being
