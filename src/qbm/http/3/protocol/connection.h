@@ -716,6 +716,27 @@ make_response_headers(qb::http::Response const &response) {
     return make_response_headers(response, plan_trailers(response));
 }
 
+/// The scope of an owner that is not a QUIC endpoint (a test's transport double): nothing to hold.
+struct no_owner_call_scope {
+    template <typename Owner>
+    explicit no_owner_call_scope(Owner &) noexcept {}
+    void
+    finish() noexcept {}
+};
+
+/// The call scope of the owner of a connection: a QUIC endpoint's (`qb::io::async::quic::endpoint::call_scope`), which
+/// holds what a handler under its calls throws until the outermost one is done (Huly QB-1283), or none.
+template <typename Owner>
+struct owner_call_scope {
+    using type = no_owner_call_scope;
+};
+
+template <typename Owner>
+requires requires { typename Owner::call_scope; }
+struct owner_call_scope<Owner> {
+    using type = typename Owner::call_scope;
+};
+
 } // namespace detail
 
 /**
@@ -1887,6 +1908,14 @@ public:
         do_close_stream(stream_id, app_error_code);
     }
 
+    /// Whether our half of `stream_id` finished: its FIN was handed to QUIC (Huly QB-1283). None for a stream it keeps
+    /// no state for (gone, or never read).
+    [[nodiscard]] bool
+    output_finished(std::uint64_t stream_id) const noexcept {
+        const auto it = _streams.find(stream_id);
+        return it != _streams.end() && it->second->output_drained;
+    }
+
     /**
      * @brief Number of streams this connection still keeps state for.
      *
@@ -2135,6 +2164,20 @@ public:
         return true;
     }
 
+    /// Our half of `stream_id` given up whatever it reached -- a response whose head was refused, the half of a stream
+    /// the peer cancelled (Huly QB-1283, review 10): nghttp3's write of the stream is shut, nothing more of it handed
+    /// out, and a streamed response is ended, as abandon_streamed_response() ends one. The caller resets the QUIC
+    /// stream.
+    void
+    shutdown_stream_write(std::uint64_t stream_id) noexcept {
+        if (const auto it = _streams.find(stream_id); it != _streams.end() && it->second->tx_streaming) {
+            it->second->tx_streaming    = false;
+            it->second->tx_streamed_eof = true;
+        }
+        if (_conn)
+            nghttp3_conn_shutdown_stream_write(_conn, static_cast<int64_t>(stream_id));
+    }
+
     /// The bytes of a streamed response written and not yet acknowledged by the peer (Huly QB-86); 0 for any other stream.
     [[nodiscard]] std::uint64_t
     streamed_body_pending(std::uint64_t stream_id) const noexcept {
@@ -2247,9 +2290,33 @@ public:
      * the write offset, and, when a stream's output reaches FIN, notifies the
      * owner once via the optional @c on_http3_stream_output_drained hook. A write
      * error closes the connection through the owner.
+     *
+     * One call of the owner's QUIC endpoint (its @c call_scope, Huly QB-1283): what a handler under a send throws is
+     * held until the loop below has told nghttp3 how many bytes went (@c nghttp3_conn_add_write_offset), and goes on
+     * from here, when this is the outermost call. Thrown from the send, it left between the two, and nghttp3 wrote the
+     * same bytes again -- on the QPACK encoder stream, an instruction the peer reads twice. A send the transport
+     * refuses throws, nothing of it taken: what went before it in the batch is counted first (review 10).
      */
     void
     drain() {
+        typename detail::owner_call_scope<Owner>::type call{_owner}; // never touches *this: it may be destroyed below
+        drain_output();
+        call.finish();
+    }
+
+private:
+    /// What the transport took of a stream's batch, told to nghttp3 -- it hands out the rest next -- and counted on the
+    /// control stream (control_stream_acknowledged()).
+    void
+    went(int64_t stream_id, std::size_t accepted) noexcept {
+        (void) nghttp3_conn_add_write_offset(_conn, stream_id, accepted);
+        if (static_cast<std::uint64_t>(stream_id) == _control_stream_id)
+            _control_bytes_sent += accepted;
+    }
+
+    /// The body of drain(): the frames nghttp3 writes, handed to the owner.
+    void
+    drain_output() {
         nghttp3_vec                vec[16];
         std::vector<std::uint64_t> drained_streams;
         // An engine call: a stream close the transport delivers while the loop below is forwarding
@@ -2294,25 +2361,42 @@ public:
                 notify_drained();
                 return;
             }
-            std::size_t accepted = 0;
+            // The FIN rides on the batch's last bytes: nghttp3 offers a FIN again only with bytes it still holds -- one
+            // refused on its own, once its bytes were counted, would never leave (Huly QB-1283, review 10).
+            nghttp3_ssize last = -1;
             for (nghttp3_ssize i = 0; i < nvec; ++i) {
-                if (vec[i].len == 0) {
-                    continue;
+                if (vec[i].len != 0)
+                    last = i;
+            }
+            std::size_t accepted = 0;
+            try {
+                for (nghttp3_ssize i = 0; i < nvec; ++i) {
+                    if (vec[i].len == 0) {
+                        continue;
+                    }
+                    _owner.send_http3_stream_data(_connection_id, static_cast<std::uint64_t>(stream_id),
+                                                  std::string_view(reinterpret_cast<const char *>(vec[i].base), vec[i].len),
+                                                  fin != 0 && i == last);
+                    if (!*alive)
+                        return; // this connection was destroyed mid-send
+                    accepted += vec[i].len;
                 }
-                _owner.send_http3_stream_data(_connection_id, static_cast<std::uint64_t>(stream_id),
-                                              std::string_view(reinterpret_cast<const char *>(vec[i].base), vec[i].len), false);
-                if (!*alive)
-                    return; // this connection was destroyed mid-send
-                accepted += vec[i].len;
+                if (fin && last < 0) {
+                    _owner.send_http3_stream_data(_connection_id, static_cast<std::uint64_t>(stream_id), std::string_view{}, true);
+                    if (!*alive)
+                        return;
+                }
+            } catch (...) {
+                // A send the transport refused (it throws, nothing of it taken: Huly QB-1283): what the vectors before
+                // it handed over is counted, never written again -- a request's head read twice (the second as a
+                // trailer section), an instruction of the QPACK encoder's stream read twice (review 10). What it
+                // refused, and the FIN with it, nghttp3 offers again; nothing counted keeps the whole batch to be
+                // offered again.
+                if (*alive && accepted > 0)
+                    went(stream_id, accepted);
+                throw;
             }
-            if (fin) {
-                _owner.send_http3_stream_data(_connection_id, static_cast<std::uint64_t>(stream_id), std::string_view{}, true);
-                if (!*alive)
-                    return;
-            }
-            (void) nghttp3_conn_add_write_offset(_conn, stream_id, accepted);
-            if (static_cast<std::uint64_t>(stream_id) == _control_stream_id)
-                _control_bytes_sent += accepted;
+            went(stream_id, accepted);
             if (fin) {
                 auto &st = state_for(static_cast<std::uint64_t>(stream_id));
                 if (!st.output_drained) {

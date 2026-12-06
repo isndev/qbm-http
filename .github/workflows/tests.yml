@@ -88,11 +88,11 @@ concurrency:
 jobs:
   tests:
     name: qbm-http suite (superbuild against isndev/qb)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # a named image (Huly QB-1283), the organisation's runners' release: an input of the verdict, moved only by a change run green first; it stops the release float alone -- GitHub still rebuilds it weekly
     timeout-minutes: 90
 
     env:
-      # Pinned, and the reason is measured rather than inherited: the ubuntu-latest default
+      # Pinned, and the reason is measured rather than inherited: the ubuntu-24.04 default
       # compiler is GNU 13.3.0, which this project targets nowhere, and which hits
       # `internal compiler error: in build_special_member_call` on the coroutine ramps in the
       # qbm test tree. clang-22 is what the superproject's qbm-tests.yml pins for exactly that
@@ -177,7 +177,7 @@ jobs:
       # http3-connection-direct, http3-loopback, http3-response-stream (Huly QB-86),
       # http3-interop, all carrying the `http3` label -- in if(QBM_HTTP_HAS_HTTP3), and
       # CMakeLists.txt sets that only when QB_HAS_SSL AND QB_HAS_QUIC AND Nghttp3_FOUND.
-      # ubuntu-latest ships OpenSSL 3.0.13; qb's QUIC transport needs the ngtcp2 OpenSSL crypto
+      # ubuntu-24.04 ships OpenSSL 3.0.13; qb's QUIC transport needs the ngtcp2 OpenSSL crypto
       # helper, which needs OpenSSL >= 3.5: ci-install-linux-dependencies.sh reports
       # `libngtcp2-crypto-ossl-dev not available`, QUIC is auto-disabled. A macOS box registers the five.
       #

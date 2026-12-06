@@ -27,8 +27,8 @@
 namespace qb::http::detail {
 
 /**
- * @brief Runs @p fn; what it throws is logged at WARN under @p client and goes no further -- nor does what the log
- *        itself throws (a stdout logger's allocation): this is noexcept, and a throw here would end the process.
+ * @brief Runs @p fn; what it throws is logged at WARN under @p client and goes no further: this is noexcept, and a
+ *        throw here would end the process -- a log statement throws none of its own (Huly QB-1283, review 29).
  * @param client The client's name in the line logged: `"HTTP/1.1"`, `"HTTP/2"`, `"HTTP/3"`.
  * @param fn The call: a user callback, or what the line names.
  * @param what What @p fn runs, in the line logged.
@@ -39,17 +39,9 @@ contained([[maybe_unused]] char const *const client, Fn &&fn, [[maybe_unused]] c
     try {
         std::forward<Fn>(fn)();
     } catch ([[maybe_unused]] std::exception const &e) {
-        try {
-            LOG_HTTP_WARN("exception escaped an " << client << " client " << what << "; contained: " << e.what());
-        } catch (...) {
-            // the line could not be written: nothing more is said
-        }
+        LOG_HTTP_WARN("exception escaped an " << client << " client " << what << "; contained: " << e.what());
     } catch (...) {
-        try {
-            LOG_HTTP_WARN("exception escaped an " << client << " client " << what << "; contained");
-        } catch (...) {
-            // the line could not be written: nothing more is said
-        }
+        LOG_HTTP_WARN("exception escaped an " << client << " client " << what << "; contained");
     }
 }
 

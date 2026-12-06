@@ -110,9 +110,19 @@ allocated_block_size(void *p) noexcept {
 // allocator-independent — is asserted BEFORE that skip, so it still runs and still pins the defect
 // this file exists for; read the resulting `[ SKIPPED ]` as "Oracle 2 did not apply", not as
 // "nothing was checked". Keeping the test in the lane also keeps the parser under TSan's actual
-// instrumentation, which excluding the binary would forfeit.
+// instrumentation, which excluding the binary would forfeit. clang's MemorySanitizer runtime defines
+// the forms the same way (libclang_rt.msan_cxx; Huly QB-1283, review 53 d6): it takes this branch too,
+// and so do clang's DataFlowSanitizer (libclang_rt.dfsan) and its LeakSanitizer alone
+// (libclang_rt.lsan; review 55 m1) -- with Address- or HWAddressSanitizer, LeakSanitizer is theirs,
+// whose forms are weak.
 #if defined(__has_feature)
-#if __has_feature(thread_sanitizer)
+#if __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
+#define QB_TEST_TSAN_ACTIVE 1
+#endif
+#endif
+#if defined(__clang__) && defined(__has_feature)
+#if __has_feature(dataflow_sanitizer) \
+    || (__has_feature(leak_sanitizer) && !__has_feature(address_sanitizer) && !__has_feature(hwaddress_sanitizer))
 #define QB_TEST_TSAN_ACTIVE 1
 #endif
 #endif
