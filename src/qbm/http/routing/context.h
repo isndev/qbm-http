@@ -1519,7 +1519,10 @@ public:
      *             first piece back in the body and the hooks marked as run, so the completion does not run them again.
      *          4. The head leaves now, then the first piece. The response to a HEAD request is complete at its head:
      *             the context completes here, and the stream only counts what it is given.
-     *          Set the status and the headers before calling it: on the streaming path they are sent.
+     *          Set the status and the headers before calling it: on the streaming path they are sent. What its own
+     *          preparation throws before the head left -- an allocation -- cancels the request (its 503) before it goes
+     *          on: from the call only the stream or a cancellation completes the context, and nothing else would have
+     *          answered it (Huly QB-1283). What the head's sends throw is the session's to settle: see below.
      */
     [[nodiscard]] std::shared_ptr<ResponseStream<SessionType>>
     begin_stream() {
@@ -1527,8 +1530,28 @@ public:
             return live;
         if (_stream_begun || is_finalised_internal() || _lc.is_cancelled || _finalization_pending)
             return nullptr;
-        _stream_begun            = true;
-        _stream_completes        = true; // from here only the stream, or a cancellation, completes this context
+        _stream_begun     = true;
+        _stream_completes = true; // from here only the stream, or a cancellation, completes this context
+        try {
+            return begin_stream_internal();
+        } catch (...) {
+            if (!_streamed) [[unlikely]] {
+                // Nothing of the response is on the wire: the request is cancelled, as nothing else would end it -- the
+                // peer waited for ever (review 10, found by the HTTP/2 head's allocation sweep).
+                _stream_hooks_running = false;
+                _pending_filter.reset();
+                _stream_completes = false;
+                if (!is_cancelled())
+                    cancel("the response head could not be prepared");
+            }
+            throw;
+        }
+    }
+
+private:
+    /// The body of begin_stream(), from its decision on: what it throws before the head left, begin_stream() settles.
+    [[nodiscard]] std::shared_ptr<ResponseStream<SessionType>>
+    begin_stream_internal() {
         auto           session   = _session.lock();
         stream_framing framing   = stream_framing::buffered;
         std::size_t    declared  = 0;
@@ -1592,8 +1615,27 @@ public:
         if constexpr (streaming_session<SessionType>) {
             // From here the response belongs to the wire: the ordinary completion neither runs the hooks again nor
             // sends `_response`.
-            _streamed = true;
-            if (!session->stream_head(*this, stream)) {
+            _streamed      = true;
+            bool head_sent = false;
+            try {
+                head_sent = session->stream_head(*this, stream);
+            } catch (...) {
+                // The head's sends threw. The session's own work -- an allocation, a send the backend refused -- ended
+                // the stream and the request there (Huly QB-1283, review 9). Otherwise what threw is a handler's under
+                // the head's sends, which HTTP/3 lets go on once its work is done (one call of its endpoint): the head
+                // left. A HEAD's response is whole at its head: completed, as below; another's request is cancelled,
+                // which aborts its live stream -- reset, the peer never waits for the rest (reviews 7 to 9).
+                _stream_completes = false;
+                if (!is_cancelled()) {
+                    if (head_only) {
+                        stream->_written = preamble.size();
+                        complete(AsyncTaskResult::COMPLETE);
+                    } else
+                        cancel("the response head's send threw");
+                }
+                throw;
+            }
+            if (!head_sent) {
                 // The head could not be written (the session closed the connection): the request is over.
                 stream->cancel();
                 _stream_completes = false;
@@ -1615,6 +1657,7 @@ public:
         return stream;
     }
 
+public:
     /// The head of this response went to the wire at `begin_stream()`: the body follows through the stream, and the
     /// ordinary completion sends nothing more (Huly QB-86).
     [[nodiscard]] bool

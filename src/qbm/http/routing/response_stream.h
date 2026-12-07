@@ -437,8 +437,19 @@ public:
         stop_watch();
         if (_framing != stream_framing::buffered) {
             if (auto session = _session.lock()) {
-                if constexpr (streaming_session<SessionType>)
-                    session->stream_end(*this, _framing == stream_framing::chunked);
+                if constexpr (streaming_session<SessionType>) {
+                    try {
+                        session->stream_end(*this, _framing == stream_framing::chunked);
+                    } catch (...) {
+                        // What a handler under the session's ending threw -- HTTP/3: the QUIC endpoint lets it go on
+                        // from the outermost call, the producer's (Huly QB-1283) -- goes on once this end is done: the
+                        // waiters let go, the context completed (review 6, m1).
+                        drop_waiters();
+                        if (auto ctx = _ctx.lock())
+                            ctx->stream_finished_internal(_written);
+                        throw;
+                    }
+                }
             }
         }
         drop_waiters();

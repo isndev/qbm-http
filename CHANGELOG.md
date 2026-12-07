@@ -240,7 +240,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   cut short, and `Context::streamed_bytes()`, which `AccessLog` logs as its size.
   `qbm-http-test-system-response-stream` (42 cases, the two TLS ones over `ssl::DefaultSecureSession`) and
   `qbm-http-test-system-response-stream-huge-body` hold every decision over a raw loopback client that asserts the
-  bytes of the wire; two HTTP/2 cases in `qbm-http-test-system-http2-client` hold the buffered fallback. The HTTPS
+  bytes of the wire; two HTTP/2 cases in `qbm-http-test-system-http2-client-server` hold the buffered fallback. The HTTPS
   cases depend on qb's QB-1176.
 
 - **Client statistics snapshot cost instrument (Huly QB-248).** Two cells in each loopback bench,
@@ -274,7 +274,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   fails with a 502 whose error names the limit -- "HTTP/2 response body exceeds the client's limit of N bytes", where it
   read "exceeds configured limit" with no number. It had no setting: the constant was every response's bound. Only the
   stream ends, the connection serving its other requests on, so the rule of the HTTP/1.1 client -- a connection a bound
-  cut is closed at once -- has no counterpart here. Witnesses: `qbm-http-test-system-http2-client` (past a limit of
+  cut is closed at once -- has no counterpart here. Witnesses: `qbm-http-test-system-http2-client-server` (past a limit of
   1024, a declared and a streamed body each failing with the limit named while the other requests of the connection are
   answered, 1024 itself delivered; the default read back; 0 delivering what 1024 refused),
   `qbm-http-test-unit-http2-client-protocol` (the limit read from the io: past it, declared or delivered, the stream
@@ -675,7 +675,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   output bound under a client that does not read, the differential against a buffered server, the cap, a peer that
   leaves, a file that shrinks, a session that drops what it is given, HTTP/1.0, pipelining, chunked framing, every
   hook case, compression, a file renamed away and replaced under a download, and a parked download's producer,
-  stream and file released after the peer leaves, a cancel and an abort), a case each in `qbm-http-test-system-http2-client` and
+  stream and file released after the peer leaves, a cancel and an abort), a case each in `qbm-http-test-system-http2-client-server` and
   `qbm-http-test-system-http3-loopback` (the buffered path, the cap still enforced) and two in
   `qbm-http-test-unit-middleware-static-files`; 11 of the first 13 fail on the base. 44 mutants on the final code: 38 caught, 6 equivalent or unreachable, each explained in the commit.
 
@@ -787,7 +787,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
     its callback calls wait behind it too, and an empty batch pushed back from its own callback ends at its second
     push (a hundred calls, a hundred deep, where the case stops it); and the `false` of a coroutine `connect()` awaited
     during a close has its place in the order of the answers, behind the refusal owed before it (it came ahead).
-    On HTTP/2, in `qbm-http-test-system-http2-client`, the same set, fifteen cases, eleven
+    On HTTP/2, in `qbm-http-test-system-http2-client-callbacks`, the same set, fifteen cases, eleven
     red on the code before -- the four others pin what did not change --: a callback that pushes back at every refusal
     (another origin, the bound of the queue, a request past the server's limit of concurrent streams), two hundred
     deep inside the program's push before and one call a turn now; the same followed by an empty batch or a `connect()`
@@ -979,6 +979,94 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Fixed
 
+- **A `LOG_HTTP_*` statement throws nothing of its own (Huly QB-1283, review 29).** The macros write through qb's
+  logger, which builds and queues a line without a throw since this release (qb's CHANGELOG); their `QB_STDOUT_LOGGING`
+  fallback now puts each statement in a `try`, as qb's own does -- a line that cannot be written is lost: the stream's
+  construction can allocate. With nanolog, only the evaluation of a field's own expression is the caller's. So the
+  HTTP/3 server's and the clients' contained-exception lines -- literals, `what()` -- need no guard of their own in
+  their `noexcept` frames.
+
+- **The HTTP/3 connection's output pump counts the bytes it sent before an exception goes on (Huly QB-1283).**
+  `drain()` hands nghttp3's frames to the QUIC endpoint, then tells nghttp3 how many bytes went
+  (`nghttp3_conn_add_write_offset`). What an endpoint handler threw under one of those sends left at once, between the
+  two: nghttp3 wrote the same bytes again, and on the QPACK encoder stream that is an instruction the peer reads
+  twice. `drain()` is now one call of the endpoint (`qb::io::async::quic::endpoint::call_scope`, new in qb): the
+  handler's exception is held until the loop has counted every byte, then goes on from the outermost call -- the
+  client's submission reads it as before, cut short. A stream reset the client cannot write (a cancellation, a
+  refusal, a timeout), which it swallows so that the pass behind it runs, is now logged at WARN: it may be what a
+  handler under the reset threw. The close of a failed transport is asked once -- the endpoint's close always ends now
+  -- and what goes on from it is logged (it was asked twice, and swallowed unsaid). The server's drain deadline, its
+  final GOAWAYs and a streamed response's abort run from `noexcept` frames and call the endpoint there: what a handler
+  under those calls throws -- the documented `on(connection_closed)` hook -- went on into the frame and ended the
+  process; each step is contained and logged, and one connection's throw skips neither the others' closes nor the
+  drain's report. `drain()` and `graceful_shutdown()`, called by the program, are each one call of the server's
+  endpoint: the HTTP/3 connection's own scope -- outermost there -- let what a handler threw under a notice's send go
+  on from the middle of the notices, the later connections never noticed, the notice timer and the deadline never
+  armed, and the drain, begun, never reported; it goes on now once every notice is out and the deadline armed. A
+  streamed response's end and a HEAD's head likewise go on after their own work -- the ending flag lowered on every
+  way out, `ResponseStream::end()` completing its context before the exception goes on (no test tells those two apart:
+  the close that carries such a throw cancels the context too). The head of a streamed response is one call too
+  (review 7): what a handler under its sends throws goes on once the session holds its live stream -- from the middle,
+  the stream was begun on the wire and the session knew none --, and what a handler under the head's sends throws goes
+  on once the head left: a HEAD's request is completed (its response whole at its head), another's cancelled, which
+  resets its live stream -- the peer never waits for the rest (the stream was cancelled before the context, whose
+  cancel then aborted nothing; and a HEAD was reported cancelled though its response had left whole: review 9). A head
+  whose own work throws -- an allocation, a send the backend refuses -- is ended by its session, HTTP/3 and HTTP/2
+  alike: the stream reset (`H3_REQUEST_CANCELLED`, `RST_STREAM CANCEL`) and the request cancelled before the exception
+  goes on (the HTTP/3 session knew no live stream yet, and nothing reset it: review 9); on HTTP/3 its nghttp3 write
+  is shut first (`cancel_http3_response()`, new on the server), as an abandoned streamed response's is, and a HEAD's
+  head that left whole is not taken back for what fails after it -- the deferral of its hook (review 10: reset behind
+  its FIN and cancelled, a complete response). A send the transport refuses -- it throws, nothing of it taken -- after
+  another vector of the same batch went no longer leaves those bytes uncounted: `drain()` tells nghttp3 what went
+  before the refusal goes on (review 10: a GET's HEADERS left again behind its refused FIN, read as a trailer section;
+  on the QPACK encoder's stream an instruction read twice). `drain(0)` runs the deadline's
+  own steps at once, what a handler under them throws logged there as from the deadline's timer; with a later
+  deadline, what a handler under a notice's send throws goes on from `drain()`. A `static_assert` holds both owners --
+  the client and the server -- to the endpoint's `call_scope`, so the drain cannot fall back to no scope unnoticed.
+  Witnesses in `qbm-http-test-system-http3-connection-direct`
+  (`WhatAHandlerUnderASendThrowsGoesOnOnceTheBytesAreCounted`, red when `drain()` opens no scope: the exception left
+  before the count) and `qbm-http-test-system-http3-loopback`
+  (`TheCloseOfAFailedTransportIsAskedOnceWhateverGoesOnFromIt`;
+  `ADrainDeadlineWhoseCloseHookThrowsClosesTheConnectionAndReports`, which ended the process before; and one for each
+  of the two other steps, whose call -- a final GOAWAY's send, a streamed response's reset -- delivers a close the
+  hook throws for: `AFinalGoawayWhoseSendDeliversAThrowingCloseHookLeavesTheProcessAlive` and
+  `AStreamedResponseAbandonedWhileItsResetDeliversAThrowingCloseHookLeavesTheProcessAlive`, each run in a child
+  process, which its step uncontained ends;
+  `ADrainDeadlineWhoseGoawayDeliversANonStdThrowLeavesTheProcessAliveAndReports` for the deadline's GOAWAY step and a
+  throw that is no `std::exception`; and
+  `ADrainWhoseNoticeDeliversAThrowingCloseHookStillNoticesEveryConnectionAndReports` and
+  `AGracefulShutdownWhoseNoticeDeliversAThrowingCloseHookStillNoticesEveryConnection`, red before: no report, the
+  other connection never closed; and
+  `AStreamBegunFromTheProducersTurnWhoseHeadsSendDeliversAThrowingHookIsResetAndItsRequestCancelled`, red without the
+  head's call and with the stream cancelled first: the client waited;
+  `AHeadBegunFromTheProducersTurnWhoseHeadsSendDeliversAThrowingHookIsCompletedWhole`, and
+  `AHeadTheBackendRefusesToSendIsResetAndItsRequestCancelledByTheSession`, HEAD and not, the reset's own close heard
+  and not, red before: the client waited; a HEAD whose close was not heard was completed); in
+  `qbm-http-test-system-http3-connection-direct`, `ASendTheTransportRefusesLeavesWhatWentBeforeItCountedNotWrittenAgain`
+  (red before: the HEADERS written twice); and in `qbm-http-test-system-http2-head-alloc-failure` (new: the binary fails
+  each allocation of a streamed head in turn), `EveryAllocationOfAStreamedHeadThatFailsLeavesTheClientAnswered`, GET
+  and HEAD.
+
+- **A streamed response whose preparation fails before its head left cancels its request (Huly QB-1283).**
+  `Context::begin_stream()` hands the completion to the stream from its first line; what its own preparation threw
+  before the head left -- an allocation of the preamble, the head's fields, the stream itself -- left the request with
+  nothing that would ever complete it: `complete()` ignored, no stream, the client waiting for ever, on every protocol.
+  The request is cancelled there -- its 503, as any cancelled request -- before the exception goes on. The cancel is
+  `noexcept`: an allocation that fails in it too ends the process (`std::terminate()`), qb's stance for an allocation
+  failure on a `noexcept` path (`push`, `send`). Found by the HTTP/2 head's allocation sweep
+  (`qbm-http-test-system-http2-head-alloc-failure`, its first allocation).
+
+- **An HTTP/3 request stream whose peer resets its half alone has the server's half reset too (Huly QB-1283).** The
+  server read every close of a stream as the exchange's end -- the request cancelled, nghttp3's stream freed -- and a
+  close of ONE half, the client's RESET_STREAM of its sending half alone (`event::stream_closed::one_half` in qb), left
+  the server's half open: never finished nor reset, the client waited for a response nobody would give, and the stream
+  never closed, its slot never given back. Every direction still open is terminated (RFC 9114 §4.1.1): unless the
+  response's FIN already went to QUIC, the server's half is given up -- nghttp3's write shut, the stream reset
+  `H3_REQUEST_CANCELLED`. The reset that answers the server's own STOP_SENDING finds its half finished (a refused
+  request's answer left whole) or reset (nghttp3's rejection); the client hands its request's FIN to QUIC with its
+  submission's drains (a body is submitted whole), so its half finishes on its own. Witnesses in
+  `qbm-http-test-system-http3-loopback` (`ARequestStillInItsHandlerWhosePeerResetsItsHalfAloneHasOurHalfResetToo`,
+  `AStreamedResponseUnderWayWhosePeerResetsItsHalfAloneHasOurHalfResetToo`, red before: the client waited).
 - **A WebSocket client delivers what it receives in the order it happened, whatever its "connected" callback does
   (Huly QB-1246).** A frame the server sends with its `101` reaches the client before it has been told it is
   connected: it waits for that, and was held aside until the "connected" callback RETURNED. When that callback pumped
@@ -1116,8 +1204,9 @@ All notable changes to the qbm-http module are documented here. The format is ba
   A failure callback of `disconnect()`, or of a request's timeout, that dropped the last reference destroyed the client
   under the call that had called it, which went on writing into it. Both now hold the client to their end; a response,
   a failed connect and a lost connection already did, through the io's own dispatch.
-  Witnesses in `qbm-http-test-system-http2-client`, red on the code before each change: a request pushed from the
-  callback of a failed `connect()` (automatic reconnection off and on), from one a failure inside that callback did not
+  Witnesses in `qbm-http-test-system-http2-client-callbacks` and `-http2-client-throws`, red on the code before each
+  change: a request pushed from the callback of a failed `connect()` (automatic reconnection off and on), from one a
+  failure inside that callback did not
   close the pass of, and from one a `disconnect()` refused; the three closes, each leaving open the connection its
   callback saw come up; a `connect()` asked from a callback of a lost connection that runs the loop; ten callers of a
   callback that drops the last reference to a client owned apart from its control block; that `connect()` at its
@@ -1193,7 +1282,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   clients: the HTTP/3 engine's own bound counted the `?` between the path and the query, so a path and a query of
   `MAX_URL_LENGTH` together, which the two other clients send, were refused there. It measures what the serializer
   measures.
-  Witnesses, red on the code before, in `qbm-http-test-system-http1-client`, `-http2-client` and `-http3-loopback`: LF,
+  Witnesses, red on the code before, in `qbm-http-test-system-http1-client`, `-http2-client-throws` and `-http3-loopback`: LF,
   CR, 0x1F, DEL and SP, in the query and in the path, each refused where it is pushed and the next request served on
   the same connection -- on HTTP/2 and HTTP/3 with a request in flight, which is not failed; a path one octet past
   `MAX_URL_LENGTH`, refused where it is pushed, and one at the limit, sent, with a query and without. Mutants, the
@@ -1257,7 +1346,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   submits is contained too, and the pass goes on to what waits behind it.
   Do not throw from a callback all the same: under the loop the log is all that hears it, and in a build with no
   logger nothing does.
-  Witnesses, red on the code before, in `qbm-http-test-system-http2-client`, one an entry point of the loop: a response
+  Witnesses, red on the code before, in `qbm-http-test-system-http2-client-throws`, one an entry point of the loop: a response
   whose callback throws, a request's and a batch's -- the request behind it sent with no other push (it stalled); a
   RST_STREAM; a GOAWAY read from the connection, naming a stream below two requests; a `connect()` callback that throws
   as the connection comes up, and one that throws with the callback of a request when the handshake fails; a connect
@@ -1291,7 +1380,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   was never sent). On HTTP/2 a peer that answers nothing reads the frame: one `RST_STREAM`, on stream 1, `CANCEL`. On
   HTTP/3 the client's own reset is read with its code, `H3_REQUEST_CANCELLED`; and where a submission cut short ends
   the connection under the push, what that push had in flight hears nothing of the close (it held before: a pin).
-  The line logged is read by a case of `qbm-http-test-system-http2-client`, in a log of its own: the suites build with
+  The line logged is read by a case of `qbm-http-test-system-http2-client-throws`, in a log of its own: the suites build with
   `QB_WITH_LOGGING`, and no case read it (it held before, a pin).
   Mutants, the whole binary each, the unmutated tree first and the restored tree last. The containments, one removed
   at a time -- a request's callback, a `connect()`'s, a batch's, the retry hook, the refusal under the loop's pass, and
@@ -1337,7 +1426,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   itself. The other ways a request of this client leaves its registry with its stream open were read, none left
   open: what the protocol refuses -- a body past the client's limit or its `content-length`, a malformed response
   -- it resets itself; what a server reset or a GOAWAY ended, the server ended; a close ends the connection.
-  Witnesses, red on the code before, in `qbm-http-test-system-http2-client`: one stream allowed on both sides (a peer
+  Witnesses, red on the code before, in `qbm-http-test-system-http2-client-throws`: one stream allowed on both sides (a peer
   that advertises one, and answers only the second request), a request that times out and one that waits -- the peer
   reads `RST_STREAM` on stream 1 with `CANCEL`, and the request that waited is answered `200` before its own deadline
   (it timed out while pending, and nothing was reset); a batch of two that times out -- two resets, streams 1 and 3,
@@ -1751,7 +1840,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   `qbm-http-test-system-http1-client` (at a 1 s timeout: a body sent over 3 s is served
   in both framings; a request begun 0.75 s after a response and sent over 0.5 s is served; the controls: a header
   section dribbled from its first byte ends a timeout after it, a stalled body a timeout after its last read, an idle
-  connection a timeout after its last response) and `qbm-http-test-system-http2-client` (the same body over the ALPN
+  connection a timeout after its last response) and `qbm-http-test-system-http2-client-server` (the same body over the ALPN
   http/1.1 fallback is served).
 
 - **The HTTP/2 server's inactivity timeout restarts at a request's first `HEADERS` frame and at each `DATA` frame of
@@ -1774,7 +1863,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   request alive by acknowledging the server's window (what it does for a response is the next entry's). The sweep that
   enforces the bound runs from a timer of the session's own (the next entry): it ran on write activity alone. The
   protocol tells the session through a hook found by a requires-expression, as the HTTP/1.1
-  protocol does: `http2_request_progress()`. Witnesses: `qbm-http-test-system-http2-client` (at a 1 s session timeout:
+  protocol does: `http2_request_progress()`. Witnesses: `qbm-http-test-system-http2-client-server` (at a 1 s session timeout:
   a body sent over 3 s is served; a request begun 0.75 s after a response, its header block sent over 0.5 s, is served;
   a body that stalls ends a timeout after its last `DATA`, cut on the base before it stalled; empty `DATA` frames a
   quarter of the timeout apart end the connection a timeout after its `HEADERS`; the controls: a header block dribbled
@@ -1844,7 +1933,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   drain's last delivery -- the protocol not ok, its connection still active --, not swept, a late response refused
   and its stream left open; a graceful shutdown in progress, still swept, ended by the reset of its last stream; a
   protocol reset forgetting the block it was discarding and the last connection's DATA) and
-  `qbm-http-test-system-http2-client` (at a 1 s session timeout, a request its handler never answers reset between one
+  `qbm-http-test-system-http2-client-server` (at a 1 s session timeout, a request its handler never answers reset between one
   and two timeouts beside an upload that drips, on a connection the server writes nothing to -- never, on the code as
   it was --, the connection serving on; the same beside a response the server streams, nothing arriving from the
   client; a session extracted under the sweep, which no later tick touches and the public sweep leaves alone; and, the
@@ -1893,7 +1982,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   block -- the connection serves on, and the next request names the dropped block's entry by its index; a block left
   open after the sweep reset its stream, ended 11 s after the sweep that saw it, an octet of `CONTINUATION` changing
   nothing; a block refused at its `HEADERS`, one that ends in time leaving its clock to no other; the io told of a
-  block left open, and of no other) and `qbm-http-test-system-http2-client` (a refused block on a connection whose
+  block left open, and of no other) and `qbm-http-test-system-http2-client-server` (a refused block on a connection whose
   sweep had lapsed: the session's own tick sees it, and the connection ends at the block's bound -- the session
   disconnected when that sweep returns, and gone from the server a dispatch later).
 
@@ -1916,7 +2005,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   a session as one that still spoke HTTP and waited for it until its deadline. Nor is the protocol live to a session
   its connection left: an extraction leaves it installed and the session "connected", and a reset, a response or a
   sweep acted on streams whose connection another owner had. Witnesses:
-  `qbm-http-test-system-http2-client` (a reset, an abort and an end with a refused trailer section, each made outside
+  `qbm-http-test-system-http2-client-server` (a reset, an abort and an end with a refused trailer section, each made outside
   the read dispatch with a hook that clears the protocols -- heap-use-after-free on the code as it was --; the hook
   under the sweep's reset ending its own connection alone, the server serving the next; a protocol as large as the
   session's own installed after the clear, where the HTTP/2 one was and where the fallback's was, out of a reset and
@@ -1981,7 +2070,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   deriving from a server session an unqualified `inactivity_timer_t` names the session's (in a class template, whose
   base is dependent, it does not: `typename MySession::inactivity_timer_t` does). A `disconnect()` the application
   makes itself is qb-io's, unchanged. Witnesses: `qbm-http-test-system-http1-loopback-basic` and
-  `qbm-http-test-system-http2-client` (a session disconnected by a callback in the pass of its inactivity timeout,
+  `qbm-http-test-system-http2-client-server` (a session disconnected by a callback in the pass of its inactivity timeout,
   its response queued, and with nothing queued -- released first, its timer ticking after the release --; a session
   type's own timeout handler, not called; a disconnection, and a timeout, in the pass of the drain's deadline, a
   bare session's too; each reading the reason at the release and after it; a lingering session whose client keeps
@@ -2266,11 +2355,11 @@ All notable changes to the qbm-http module are documented here. The format is ba
   `GOAWAY(ENHANCE_YOUR_CALM)` -- from what the session's output still held when it closed, and took a loopback socket
   that the replies had filled, its client reading nothing, to take nothing more. macOS does not keep it full: a socket
   that refused part of a write takes more a millisecond later, its reader's receive buffer growing whatever `SO_RCVBUF`
-  that reader set (measured on GitHub's macOS 26 image, isndev/qbm-http run 43489561448). The write that followed the
+  that reader set (measured on GitHub's macOS 26 image, in this repository's CI). The write that followed the
   verdict could take the thousand replies and the `GOAWAY`: the session then closed at once with nothing queued, the
   bound kept, and the case read nothing -- red with OpenSSL 4.1.0 and 3.5.9 alike, under ThreadSanitizer in 17 runs of
-  30 with each (the PING and SETTINGS floods; runs 43490785398, 43499030693), in Release in 6 floods of 330, every red
-  one of that shape (instrumented, runs 43499003035, 43499016623). The client now first asks for a response of 32 MiB
+  30 with each (the PING and SETTINGS floods), in Release in 6 floods of 330, every red one of that shape
+  (instrumented). The client now first asks for a response of 32 MiB
   its connection's buffers never take whole, and reads only its head: every reply waits behind that body on every
   system, and the case reads the rest of it, exactly a thousand replies and the `GOAWAY`. The flood must also end on a
   write the closed connection refuses, within half the session's inactivity timeout, and the client must read no reply.
@@ -2961,7 +3050,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   `Content-Range`, `Content-Language`, `Content-Location`, `Content-Disposition`, `ETag`, `Last-Modified`,
   `Cache-Control` and `Expires` with the body, at the first cancellation: what a
   middleware writes after `next()` on the cancelled request is kept, and an answer already decided (a buffered stream
-  that ended) is left alone. `qbm-http-test-system-response-stream`, `qbm-http-test-system-http2-client` and
+  that ended) is left alone. `qbm-http-test-system-response-stream`, `qbm-http-test-system-http2-client-server` and
   `qbm-http-test-system-static-files-stream` hold each header, the body, the order against a middleware's own answer
   and the decided answer.
 
@@ -3338,7 +3427,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   (no handler behind a gate on a derived type). `qbm-http-test-system-http1-extraction` drives both session shapes on
   one loop and asserts the behaviour -- the context cancelled, the watcher stopped, the peer's next bytes reaching no
   handler of the stale session: red at 819add3 and 2d695d2 for both, red for the session with its own `on()` with the
-  friend fix alone, green with both; `Http2Extraction` in `qbm-http-test-system-http2-client` extracts an HTTP/2 session
+  friend fix alone, green with both; `Http2Extraction` in `qbm-http-test-system-http2-client-server` extracts an HTTP/2 session
   of that shape under a live stream: red at 12a8802 (the context not cancelled, the watcher still on), green with the
   fallback.
 

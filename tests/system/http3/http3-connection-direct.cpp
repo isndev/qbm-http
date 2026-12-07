@@ -47,13 +47,22 @@
 #include <utility>
 #include <vector>
 
+#include <map>
+#include <span>
+#include <stdexcept>
+#include <string_view>
+
+#include <qb/io/async/quic.h>
 #include <qb/system/container/unordered_map.h>
 #include <nghttp3/nghttp3.h>
 
 #include "../../shared/allocation_counter.h" // the bytes C++ allocates while a section is read (Huly QB-1203)
 
 // The heap in use, as glibc's mallinfo2() or Apple's malloc_zone_statistics() reports it: the measure of what a
-// stream's state keeps. Not where a sanitizer's allocator stands in for the system's, nor elsewhere.
+// stream's state keeps. Not where a sanitizer's allocator stands in for the system's -- AddressSanitizer's and
+// HWAddressSanitizer's, ThreadSanitizer's, MemorySanitizer's, DataFlowSanitizer's, LeakSanitizer's alone too
+// (QB-1283, review 55 m1: under clang 19's, glibc's count stood still and the case read 0 bytes kept; review 56 d7) --,
+// nor elsewhere.
 #if defined(__GLIBC__) || defined(__APPLE__)
 #if defined(__GLIBC__)
 #include <malloc.h>
@@ -61,11 +70,12 @@
 #include <malloc/malloc.h>
 #endif
 #define QBM_HTTP_TEST_HEAP_IN_USE 1
-#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_HWADDRESS__) || defined(__SANITIZE_THREAD__)
 #undef QBM_HTTP_TEST_HEAP_IN_USE
 #define QBM_HTTP_TEST_HEAP_IN_USE 0
 #elif defined(__has_feature)
-#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
+#if __has_feature(address_sanitizer) || __has_feature(hwaddress_sanitizer) || __has_feature(thread_sanitizer) \
+    || __has_feature(memory_sanitizer) || __has_feature(dataflow_sanitizer) || __has_feature(leak_sanitizer)
 #undef QBM_HTTP_TEST_HEAP_IN_USE
 #define QBM_HTTP_TEST_HEAP_IN_USE 0
 #endif
@@ -3202,6 +3212,217 @@ TEST(Http3ConnectionDirect, AnAuthorityPastTheValueLimitIsNeverSubmitted) {
     ASSERT_EQ(pair.server_owner.requests.size(), 1u) << "served";
     EXPECT_EQ(pair.server_owner.requests.front().uri().host(), authority(most));
     EXPECT_FALSE(pair.server_owner.close.has_value());
+}
+
+namespace http3_connection_direct_held_test {
+
+// A QUIC backend that records what the transport took, per stream, and -- asked -- queues an ack for each send: what
+// the endpoint's drain under that send delivers.
+class RecordingBackend final : public qb::io::quic::backend {
+public:
+    static constexpr std::uint64_t kNoStream = ~std::uint64_t{0};
+
+    std::map<std::uint64_t, std::string> taken;
+    std::map<std::uint64_t, int>         fins; ///< the FINs the transport took, per stream
+    bool                                 ack_each_send = false;
+    std::uint64_t                        refuse_fin_on = kNoStream; ///< the stream whose next FIN is refused: it throws, taking nothing
+
+    void
+    configure(qb::io::quic::settings const &) override {}
+    void
+    start_server(qb::io::endpoint const &, std::vector<std::string> const &, qb::io::quic::tls_config const &) override {}
+    void
+    start_client(qb::io::endpoint const &, qb::io::endpoint const &, std::vector<std::string> const &,
+                 qb::io::quic::tls_config const &) override {}
+    void
+    on_udp_datagram(qb::io::quic::packet_view) override {}
+    void
+    on_timeout(std::chrono::steady_clock::time_point) override {}
+    [[nodiscard]] std::chrono::steady_clock::time_point
+    next_timeout() const override {
+        return std::chrono::steady_clock::time_point::max();
+    }
+    [[nodiscard]] bool
+    wants_write() const noexcept override {
+        return false;
+    }
+    std::vector<qb::io::quic::packet>
+    drain_packets() override {
+        return {};
+    }
+    std::vector<qb::io::quic::backend_event>
+    drain_events() override {
+        return std::exchange(_events, {});
+    }
+    [[nodiscard]] std::uint64_t
+    open_stream(qb::io::quic::stream_direction) override {
+        return 0;
+    }
+    [[nodiscard]] std::uint64_t
+    open_stream(std::uint64_t, qb::io::quic::stream_direction) override {
+        return 0;
+    }
+    void
+    send_stream_data(std::uint64_t connection_id, std::uint64_t stream_id, std::span<const std::byte> data, bool fin) override {
+        if (fin && stream_id == refuse_fin_on) {
+            refuse_fin_on = kNoStream;
+            throw std::runtime_error("the transport refused the send");
+        }
+        taken[stream_id].append(reinterpret_cast<char const *>(data.data()), data.size());
+        fins[stream_id] += fin ? 1 : 0;
+        if (ack_each_send)
+            _events.push_back({qb::io::quic::backend_event::kind::stream_data_acked, connection_id, stream_id, data.size(), {}, {}});
+    }
+    void
+    extend_stream_credit(std::uint64_t, std::uint64_t, std::uint64_t) override {}
+    void
+    reset_stream(std::uint64_t, std::uint64_t, std::uint64_t) override {}
+    void
+    stop_stream(std::uint64_t, std::uint64_t, std::uint64_t) override {}
+    void
+    send_datagram(std::uint64_t, std::span<const std::byte>) override {}
+    void
+    close_connection(std::uint64_t, std::uint64_t, std::string_view) override {}
+    void
+    close(std::uint64_t, std::string_view) override {}
+    [[nodiscard]] qb::io::quic::stats
+    current_stats() const noexcept override {
+        return {};
+    }
+
+private:
+    std::vector<qb::io::quic::backend_event> _events;
+};
+
+// A client-role owner that is a QUIC endpoint, as qb::http3::Client is: its sends go through the endpoint, whose drain
+// under them delivers the ack the backend queued -- and the handler of that ack throws, once, when asked.
+struct EndpointClientOwner
+    : qb::io::async::quic::endpoint
+    , ClientOwner {
+    bool throw_at_next_ack = false;
+
+    explicit EndpointClientOwner(std::unique_ptr<qb::io::quic::backend> backend)
+        : qb::io::async::quic::endpoint(std::move(backend)) {}
+
+    void
+    send_http3_stream_data(std::uint64_t connection_id, std::uint64_t stream_id, std::string_view data, bool fin) {
+        qb::io::async::quic::endpoint::send_stream_data(connection_id, stream_id, data, fin);
+        ClientOwner::send_http3_stream_data(connection_id, stream_id, data, fin); // what reached the wire, for the pump
+    }
+
+protected:
+    void
+    dispatch(qb::io::async::quic::event::stream_data_acked const &) override {
+        if (std::exchange(throw_at_next_ack, false))
+            throw std::runtime_error("a handler under the send threw");
+    }
+};
+
+/// Started as qb::http3::Client is, a connection of its own: an endpoint no start returned on acts on no connection
+/// (Huly QB-1283, review 18, 4). The recording backend's start does nothing; the socket is a loopback one.
+inline bool
+started(EndpointClientOwner &owner) {
+    return static_cast<qb::io::async::quic::endpoint &>(owner).connect(qb::io::uri{"quic://127.0.0.1:4433"});
+}
+
+} // namespace http3_connection_direct_held_test
+
+/**
+ * @test What a handler under one of the connection's sends throws goes on once nghttp3 is told the bytes went
+ * @brief Huly QB-1283, review 4 (E7): the endpoint let the exception go on from the send, between the transport taking
+ *        the bytes and `nghttp3_conn_add_write_offset()`: nghttp3 wrote the same bytes again at the next drain -- on
+ *        the QPACK encoder stream, an instruction the peer reads twice. drain() is one call of the owner's endpoint
+ *        now: the send holds, the write offset is advanced, and the exception goes on from drain(). The same bytes
+ *        never leave twice, and the peer reads the request whole.
+ */
+TEST(Http3ConnectionDirect, WhatAHandlerUnderASendThrowsGoesOnOnceTheBytesAreCounted) {
+    using Owner      = http3_connection_direct_held_test::EndpointClientOwner;
+    using Connection = connection<Owner>;
+    auto  backend    = std::make_unique<http3_connection_direct_held_test::RecordingBackend>();
+    auto *transport  = backend.get();
+    Owner client_owner{std::move(backend)};
+    ASSERT_TRUE(http3_connection_direct_held_test::started(client_owner));
+    ServerOwner      server_owner;
+    Connection       client{client_owner, 1, Connection::role::client};
+    ServerConnection server{server_owner, 1, ServerConnection::role::server};
+    ASSERT_TRUE(client.ok());
+    ASSERT_TRUE(server.ok());
+    ASSERT_TRUE(client.bind_local_streams());
+    ASSERT_TRUE(server.bind_local_streams());
+    pump(client_owner, client, server_owner, server);
+
+    transport->ack_each_send       = true;
+    client_owner.throw_at_next_ack = true;
+    qb::http::Request request{qb::http::method::GET, qb::io::uri("https://example.test/held")};
+    EXPECT_THROW(static_cast<void>(client.submit_request(0, request)), std::runtime_error) << "the handler's exception was lost";
+    transport->ack_each_send = false;
+
+    const auto taken = transport->taken;
+    client.drain();
+    EXPECT_EQ(transport->taken, taken) << "nghttp3 wrote again bytes the transport had taken";
+    pump(client_owner, client, server_owner, server);
+    ASSERT_EQ(server_owner.requests.size(), 1u) << "the peer did not read the request whole";
+    EXPECT_EQ(server_owner.requests.front().uri().path(), "/held");
+    EXPECT_FALSE(server_owner.close.has_value()) << "the peer ended the connection";
+}
+
+/**
+ * @test A send the transport refuses leaves what went before it in the batch counted, never written again
+ * @brief Huly QB-1283, review 10: a send throws only when the transport refused it, nothing of it taken. drain() hands
+ *        a batch out a vector at a time and told nghttp3 the count after the whole batch: a refusal of its last bytes
+ *        after the request's head and the DATA frame's header left skipped that count, and nghttp3 wrote them again --
+ *        a second head read by the peer as a trailer section; on the QPACK encoder's stream an instruction read twice.
+ *        What went is counted before the refusal goes on, and what was refused -- its FIN with it -- leaves once.
+ */
+TEST(Http3ConnectionDirect, ASendTheTransportRefusesLeavesWhatWentBeforeItCountedNotWrittenAgain) {
+    using Owner      = http3_connection_direct_held_test::EndpointClientOwner;
+    using Connection = connection<Owner>;
+    auto  backend    = std::make_unique<http3_connection_direct_held_test::RecordingBackend>();
+    auto *transport  = backend.get();
+    Owner client_owner{std::move(backend)};
+    ASSERT_TRUE(http3_connection_direct_held_test::started(client_owner));
+    ServerOwner      server_owner;
+    Connection       client{client_owner, 1, Connection::role::client};
+    ServerConnection server{server_owner, 1, ServerConnection::role::server};
+    ASSERT_TRUE(client.ok());
+    ASSERT_TRUE(server.ok());
+    ASSERT_TRUE(client.bind_local_streams());
+    ASSERT_TRUE(server.bind_local_streams());
+    pump(client_owner, client, server_owner, server);
+
+    // What the stream carries when nothing is refused: the same request on another connection of the same shape.
+    const auto request = [] {
+        qb::http::Request r{qb::http::method::POST, qb::io::uri("https://example.test/refused")};
+        r.body() = "payload-bytes";
+        r.set_header("content-length", "13");
+        return r;
+    };
+    std::string whole;
+    {
+        auto  reference = std::make_unique<http3_connection_direct_held_test::RecordingBackend>();
+        auto *recorded  = reference.get();
+        Owner owner{std::move(reference)};
+        ASSERT_TRUE(http3_connection_direct_held_test::started(owner));
+        Connection connection{owner, 1, Connection::role::client};
+        ASSERT_TRUE(connection.bind_local_streams());
+        ASSERT_TRUE(connection.submit_request(0, request()));
+        whole = recorded->taken[0];
+        ASSERT_EQ(recorded->fins[0], 1);
+    }
+
+    transport->refuse_fin_on = 0; // the send of the body's last bytes, which carries the FIN, after the head's
+    EXPECT_THROW(static_cast<void>(client.submit_request(0, request())), std::runtime_error) << "the refusal was lost";
+    ASSERT_FALSE(transport->taken[0].empty()) << "nothing went before the refused send: the case proves nothing";
+    ASSERT_EQ(transport->fins[0], 0);
+
+    client.drain(); // what nghttp3 still holds for the stream: the refused bytes, and the FIN with them
+    EXPECT_EQ(transport->taken[0], whole) << "nghttp3 wrote again bytes the transport took before the send it refused";
+    EXPECT_EQ(transport->fins[0], 1) << "the refused FIN was not handed out again";
+    pump(client_owner, client, server_owner, server);
+    ASSERT_EQ(server_owner.requests.size(), 1u) << "the peer did not read the request whole";
+    EXPECT_EQ(server_owner.requests.front().uri().path(), "/refused");
+    EXPECT_EQ(server_owner.requests.front().body().template as<std::string>(), "payload-bytes");
+    EXPECT_FALSE(server_owner.close.has_value()) << "the peer ended the connection";
 }
 
 #endif // QBM_HTTP_HAS_HTTP3
