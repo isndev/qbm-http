@@ -94,8 +94,8 @@
 //   2  http2-client-server     the server's side: Http2ServerLifecycle (its lifecycle and drain),
 //                              Http2ClientGoawayTest, Http2ResponseStreamTest, Http2StaticFilesTest, Http2Extraction,
 //                              Http2FallbackTimeout, Http2NativeTimeout, Http2StreamSweep, Http2StreamSweepExtraction,
-//                              Http2RefusedBlock, Http2SessionReason, Http2FallbackIdentity, Http2ClientBodyLimit;
-//                              Http2ClientTest (2): the trailers
+//                              Http2RefusedBlock, Http2SessionReason, Http2FallbackIdentity, Http2ClientBodyLimit,
+//                              Http2CancelReentry; Http2ClientTest (2): the trailers
 //   3  http2-client-callbacks  Http2ClientTest (29): what a callback may do -- push, connect, run the loop -- and one
 //                              queue of the answers
 //   4  http2-client-throws     Http2ClientCrossingTest (5; 4 with no logger): what a server sends on a stream the client
@@ -9707,3 +9707,200 @@ TEST_F(Http2ClientTest, WhatTheClientContainsIsLoggedAtWarnInABuildWithALogger) 
 #endif // QB_HTTP2_CLIENT_CASES == 4
 } // namespace http2_client_callbacks_test
 #endif // QB_HTTP2_CLIENT_CASES == 3 || QB_HTTP2_CLIENT_CASES == 4
+
+#if QB_HTTP2_CLIENT_CASES == 2
+// A hook that extracts its session while that session is calling into its contexts (Huly QB-1246; the fail-wait
+// battery's CRASH on Http2StreamSweepExtraction's case, CI run 46542346469). A context's cancellation and a response's POST_RESPONSE_SEND
+// run the application's hooks, and an ownership transfer from such a hook runs the session's on(extracted): every
+// context cancelled, the context table emptied. The session was walking that table -- on(disconnected), on(extracted)
+// itself -- or held an iterator into it across the call, or called the context through the table's own reference
+// (AddressSanitizer: heap-use-after-free, a freed node or a freed context). One case per caller: every context is
+// cancelled once, the session is handed out once, and the server goes on serving.
+namespace http2_cancel_reentry_test {
+using Raw = qb::http::test::Http2RawClient;
+
+/// What a run observes, on the server's thread: the run's own.
+struct Seen {
+    std::atomic<int> held{0};      ///< requests whose handler kept their context
+    std::atomic<int> routed{0};    ///< requests for /answer that reached their handler (/serve is not counted)
+    std::atomic<int> cancelled{0}; ///< contexts whose cancellation ran the hook
+    std::atomic<int> answered{0};  ///< responses whose POST_RESPONSE_SEND ran the hook
+    std::atomic<int> handed{0};    ///< extractions that found the session
+    std::atomic<int> missed{0};    ///< extractions that did not
+};
+
+/// The call into the contexts under which the hook extracts the session.
+enum class Under { cancellation, response };
+
+class Server;
+class Session : public qb::http2::use<Session>::session<Server> {
+public:
+    explicit Session(Server &server)
+        : session(server) {}
+};
+class Server : public qb::http2::use<Server>::server<Session> {
+public:
+    std::vector<std::shared_ptr<qb::http::Context<Session>>> held;
+    std::deque<Session::transport_io_type>                   taken;
+    Seen                                                    *seen         = nullptr; ///< the run's, set before start()
+    Under                                                    under        = Under::cancellation;
+    int                                                      extract_at   = 0; ///< > 0: that many held, a timer extracts their session
+    bool                                                     extract_once = true;
+    Server() {
+        router().get("/hold", [this](auto ctx) { // never answered
+            const auto id = ctx->session()->id();
+            held.push_back(std::move(ctx));
+            if (++seen->held == extract_at)
+                qb::io::async::callback([this, id] { extract(id); }, std::chrono::milliseconds(10));
+        });
+        router().get("/answer", [this](auto ctx) {
+            ++seen->routed;
+            ctx->text("answered");
+        });
+        router().get("/serve", [](auto ctx) { ctx->text("served"); });
+        router().add_lifecycle_hook([this](auto &context, qb::http::HookPoint point) {
+            if (under == Under::cancellation) {
+                if (point != qb::http::HookPoint::POST_HANDLER_EXECUTION || !context.is_cancelled())
+                    return;
+                context.suppress_response();
+                ++seen->cancelled;
+            } else {
+                if (point != qb::http::HookPoint::POST_RESPONSE_SEND)
+                    return;
+                ++seen->answered;
+            }
+            if (!std::exchange(extract_once, false))
+                return;
+            if (const auto session = context.session())
+                extract(session->id());
+        });
+        router().compile();
+    }
+    void
+    extract(qb::uuid const &id) {
+        auto transfer = extractSession(id);
+        if (!transfer.second) {
+            ++seen->missed;
+            return;
+        }
+        ++seen->handed;
+        taken.push_back(std::move(transfer.first));
+    }
+};
+using Thread = qb::http::test::ServerThread<Server>;
+
+/// A server for one case, its hook set up before it listens.
+inline std::unique_ptr<Thread>
+serve(Seen &seen, Under under, int extract_at = 0) {
+    const std::string cert = qb::http::test::ssl_cert_path().string();
+    const std::string key  = qb::http::test::ssl_key_path().string();
+    return std::make_unique<Thread>([cert, key, &seen, under, extract_at](Server &srv) -> bool {
+        srv.seen       = &seen;
+        srv.under      = under;
+        srv.extract_at = extract_at;
+        srv.transport().init(qb::io::ssl::Context::server(cert, key).alpn({"h2", "http/1.1"}));
+        if (srv.transport().listen_v4(0, "127.0.0.1") != 0)
+            return false;
+        srv.start();
+        return true;
+    });
+}
+
+/// HTTP/1.1 over TLS (ALPN http/1.1: the HTTP/2 server's fallback), `bytes` written at once.
+inline bool
+h1_over_tls(qb::io::tcp::ssl::socket &sock, std::uint16_t port, std::string_view bytes) {
+    sock = qb::io::tcp::ssl::socket{qb::io::ssl::Context::client().alpn({"http/1.1"})};
+    sock.set_insecure();
+    if (sock.connect_v4("127.0.0.1", port) != 0 || sock.get_alpn_selected_protocol() != "http/1.1")
+        return false;
+    return sock.write(bytes.data(), bytes.size()) == static_cast<int>(bytes.size());
+}
+
+/// The server answers a new connection: what the extraction left behind did not wedge it. Its thread has then run
+/// everything the case's own connection brought.
+inline void
+expect_serving(Thread &thread) {
+    Raw next;
+    ASSERT_TRUE(next.connect(thread.port()) && next.read_until([&] { return next.settings_acked; }, std::chrono::seconds(3)));
+    const auto id = next.request("/serve");
+    ASSERT_NE(id, 0u);
+    ASSERT_TRUE(next.read_until([&] { return next.streams[id].end_stream; }, std::chrono::seconds(5)));
+    EXPECT_EQ(next.streams[id].status(), 200);
+}
+} // namespace http2_cancel_reentry_test
+
+TEST(Http2CancelReentry, ASessionExtractedByAHookUnderItsDisconnectionCancelsEachContextOnce) {
+    using namespace http2_cancel_reentry_test;
+    ASSERT_TRUE(qb::http::test::certs_available());
+    Seen       seen;
+    const auto thread = serve(seen, Under::cancellation);
+    ASSERT_TRUE(thread->ready());
+    constexpr int kHeld = 3;
+    {
+        Raw raw;
+        ASSERT_TRUE(raw.connect(thread->port()) && raw.read_until([&] { return raw.settings_acked; }, std::chrono::seconds(3)));
+        for (int i = 0; i < kHeld; ++i)
+            ASSERT_NE(raw.request("/hold"), 0u);
+        ASSERT_TRUE(raw.read_until([&] { return seen.held.load() == kHeld; }, std::chrono::seconds(5)));
+        raw.close(); // the connection ends under three held requests: on(disconnected) cancels them
+    }
+    ASSERT_TRUE(Thread::pump_until([&] { return seen.cancelled.load() == kHeld; }));
+    EXPECT_EQ(seen.handed.load(), 1) << "the hook did not extract the session it was cancelled under: the case proves nothing";
+    EXPECT_EQ(seen.missed.load(), 0);
+    expect_serving(*thread);
+    EXPECT_EQ(seen.cancelled.load(), kHeld) << "a context was cancelled twice";
+}
+
+TEST(Http2CancelReentry, ASessionExtractedAgainByAHookUnderItsExtractionCancelsEachContextOnce) {
+    using namespace http2_cancel_reentry_test;
+    ASSERT_TRUE(qb::http::test::certs_available());
+    constexpr int kHeld = 3;
+    Seen          seen;
+    const auto    thread = serve(seen, Under::cancellation, kHeld); // a timer extracts the session once three are held
+    ASSERT_TRUE(thread->ready());
+    Raw raw;
+    ASSERT_TRUE(raw.connect(thread->port()) && raw.read_until([&] { return raw.settings_acked; }, std::chrono::seconds(3)));
+    for (int i = 0; i < kHeld; ++i)
+        ASSERT_NE(raw.request("/hold"), 0u);
+    ASSERT_TRUE(Thread::pump_until([&] { return seen.cancelled.load() == kHeld && seen.handed.load() + seen.missed.load() == 2; }));
+    // The hook's extraction, run inside the timer's, takes the session; the timer's then finds it gone.
+    EXPECT_EQ(seen.handed.load(), 1);
+    EXPECT_EQ(seen.missed.load(), 1);
+    expect_serving(*thread);
+    EXPECT_EQ(seen.cancelled.load(), kHeld) << "a context was cancelled twice";
+}
+
+TEST(Http2CancelReentry, AFallbackSessionExtractedByItsResponsesPostSendHookIsHandedOutOnce) {
+    using namespace http2_cancel_reentry_test;
+    ASSERT_TRUE(qb::http::test::certs_available());
+    Seen       seen;
+    const auto thread = serve(seen, Under::response);
+    ASSERT_TRUE(thread->ready());
+    qb::io::tcp::ssl::socket sock;
+    ASSERT_TRUE(h1_over_tls(sock, thread->port(), "GET /answer HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"));
+    // The response delivered, on(eos) runs its POST_RESPONSE_SEND hook, which extracts the session.
+    ASSERT_TRUE(Thread::pump_until([&] { return seen.handed.load() + seen.missed.load() == 1; }));
+    EXPECT_EQ(seen.answered.load(), 1);
+    EXPECT_EQ(seen.handed.load(), 1);
+    expect_serving(*thread);
+}
+
+TEST(Http2CancelReentry, AFallbackSessionExtractedByTheHookOfTheRequestASecondOneReplacesRoutesItNot) {
+    using namespace http2_cancel_reentry_test;
+    ASSERT_TRUE(qb::http::test::certs_available());
+    Seen       seen;
+    const auto thread = serve(seen, Under::cancellation);
+    ASSERT_TRUE(thread->ready());
+    qb::io::tcp::ssl::socket sock;
+    // Two requests in one write: the second replaces the first, held, whose cancellation's hook extracts the session --
+    // the second is then the new owner's, not this session's to route.
+    ASSERT_TRUE(
+        h1_over_tls(sock, thread->port(), "GET /hold HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nGET /answer HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"));
+    ASSERT_TRUE(Thread::pump_until([&] { return seen.cancelled.load() == 1 && seen.handed.load() + seen.missed.load() == 1; }));
+    EXPECT_EQ(seen.held.load(), 1);
+    EXPECT_EQ(seen.handed.load(), 1);
+    expect_serving(*thread);
+    EXPECT_EQ(seen.routed.load(), 0) << "the session routed a request of the connection it had handed out";
+    EXPECT_EQ(seen.cancelled.load(), 1);
+}
+#endif // QB_HTTP2_CLIENT_CASES == 2

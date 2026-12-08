@@ -458,8 +458,8 @@ private:
         // possible() routes the next pipelined request and is already
         // protected inside start_request().
         try {
-            if (_context) {
-                _context->execute_hook(HookPoint::POST_RESPONSE_SEND);
+            if (const auto context = _context) { // held across its hooks: one may extract the session (Huly QB-1246)
+                context->execute_hook(HookPoint::POST_RESPONSE_SEND);
                 _context.reset();
             }
         } catch (const std::exception &e) {
@@ -491,8 +491,8 @@ private:
         if (_stream_live) // the transport leaves under a response it cut: whoever ends its stream must not say it is whole
             mark_cut_tls_stream();
         cancel_live_stream();
-        if (_context) {
-            _context->cancel(); // no-op when suppress_response() was already called
+        if (const auto context = _context) { // held across its cancellation: a hook may extract the session again (Huly QB-1246)
+            context->cancel();               // no-op when suppress_response() was already called
             _context.reset();
         }
         _pending_requests.clear();
@@ -538,12 +538,12 @@ private:
             // The connection ended under a streamed response: the producer is told and the context ends, whatever the
             // reason -- the message can no longer be completed (Huly QB-86).
             cancel_live_stream();
-            if (_context && !_context->is_completed())
-                _context->cancel("the connection ended during a streamed response");
+            if (const auto context = _context; context && !context->is_completed()) // held across it: a hook may extract
+                context->cancel("the connection ended during a streamed response"); // the session (Huly QB-1246)
         }
-        if (e.reason == DisconnectedReason::ByUser && _context && !_context->is_completed()) {
+        if (const auto context = _context; e.reason == DisconnectedReason::ByUser && context && !context->is_completed()) {
             LOG_HTTP_DEBUG_PA(this->id(), "Cancelling incomplete context due to user disconnection.");
-            _context->cancel();
+            context->cancel(); // held across it: a hook it runs may extract the session (Huly QB-1246)
         }
         _pending_requests.clear();
         _ready_response.reset();
