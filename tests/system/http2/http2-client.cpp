@@ -81,6 +81,33 @@
 #include "../../shared/tls_closing_peer.h"
 #include "../../shared/watchdog.h"
 
+// ONE source, FOUR binaries (Huly QB-1283, round 63). The cases of this file wait on purpose -- a reconnection run's
+// backoff, a server's inactivity timeout, a stream sweep's period --, and one binary ran them all in 104 to 116 s on
+// Windows (rounds 61 and 62), past the system tier's 120 s in Debug. Each binary registers one part of the cases
+// (`QB_HTTP2_CLIENT_CASES`, set by tests/CMakeLists.txt), each part at most half the tier's timeout; what several parts
+// share is compiled in each -- the server and the fixture above the cases, the reconnection helpers (`[[maybe_unused]]`:
+// a part may call none of them), the callbacks' helpers in parts 3 and 4 --; http2-client-parts holds that every case
+// is registered by exactly one binary, and it alone stops a part that lost its cases (the #error fires outside 1..4).
+// The suites, Http2ClientTest's 136 (135 with no logger) by theme (a filter on another binary runs none, exits 0):
+//   1  http2-client            Http2ClientTest (65): the client's requests, streams and batches, its reconnection
+//                              run, run_sync(connect())
+//   2  http2-client-server     the server's side: Http2ServerLifecycle (its lifecycle and drain),
+//                              Http2ClientGoawayTest, Http2ResponseStreamTest, Http2StaticFilesTest, Http2Extraction,
+//                              Http2FallbackTimeout, Http2NativeTimeout, Http2StreamSweep, Http2StreamSweepExtraction,
+//                              Http2RefusedBlock, Http2SessionReason, Http2FallbackIdentity, Http2ClientBodyLimit;
+//                              Http2ClientTest (2): the trailers
+//   3  http2-client-callbacks  Http2ClientTest (29): what a callback may do -- push, connect, run the loop -- and one
+//                              queue of the answers
+//   4  http2-client-throws     Http2ClientCrossingTest (5; 4 with no logger): what a server sends on a stream the client
+//                              reset; Http2ClientTest (40; 39 with no logger): what a callback throws and a push takes
+//                              back, timeouts and their streams, the fields that cannot be sent
+#ifndef QB_HTTP2_CLIENT_CASES
+#error "QB_HTTP2_CLIENT_CASES=<1|2|3|4> names the part of this file's cases a binary registers (qbm/http/tests/CMakeLists.txt)"
+#endif
+#if QB_HTTP2_CLIENT_CASES < 1 || QB_HTTP2_CLIENT_CASES > 4
+#error "QB_HTTP2_CLIENT_CASES is 1, 2, 3 or 4: another value registers no case of this file, and a binary of no case passes"
+#endif
+
 using namespace std::chrono_literals;
 
 namespace {
@@ -394,7 +421,7 @@ protected:
         return client;
     }
 };
-
+#if QB_HTTP2_CLIENT_CASES == 1 // http2-client: to the reconnection helpers
 // ---------------------------------------------------------------------------
 // Single request round-trips
 // ---------------------------------------------------------------------------
@@ -1519,13 +1546,13 @@ TEST_F(Http2ClientTest, FailedSendCallbackMayReleaseLastClientOwner) {
 // (the disconnected and dispose passes over what the first pass's callbacks
 // had just pushed back) -- the cases below pin each of those.
 // ---------------------------------------------------------------------------
-
+#endif // QB_HTTP2_CLIENT_CASES == 1 -- the reconnection helpers: parts 1, 3 and 4 call them
 namespace reconnect {
 
 // A second, independent server that advertises ONLY http/1.1 over ALPN: every h2 attempt against
 // it comes up at the TCP+TLS level and fails at the handshake, fast and the same way on every host
 // -- unlike a refused port, which Winsock takes ~2 s to report.
-std::unique_ptr<ServerThread>
+[[maybe_unused]] std::unique_ptr<ServerThread>
 make_http1_only_server() {
     const std::string cert = qb::http::test::ssl_cert_path().string();
     const std::string key  = qb::http::test::ssl_key_path().string();
@@ -1540,7 +1567,7 @@ make_http1_only_server() {
 }
 
 // The fixture's server shape, on a port the test chose (the "server comes back" case).
-std::unique_ptr<ServerThread>
+[[maybe_unused]] std::unique_ptr<ServerThread>
 make_h2_server_on(std::uint16_t port) {
     const std::string cert = qb::http::test::ssl_cert_path().string();
     const std::string key  = qb::http::test::ssl_key_path().string();
@@ -1554,12 +1581,12 @@ make_h2_server_on(std::uint16_t port) {
     });
 }
 
-std::uint16_t
+[[maybe_unused]] std::uint16_t
 port_of(ServerThread &srv) {
     return srv.port();
 }
 
-std::shared_ptr<qb::http2::Client>
+[[maybe_unused]] std::shared_ptr<qb::http2::Client>
 make_client_for(std::uint16_t port) {
     auto client = qb::http2::make_client("https://localhost:" + std::to_string(port));
     client->set_verify_peer(false);
@@ -1567,7 +1594,7 @@ make_client_for(std::uint16_t port) {
     return client;
 }
 
-qb::http::Request
+[[maybe_unused]] qb::http::Request
 get_test() {
     qb::http::Request request;
     request.method() = qb::http::Method::GET;
@@ -1581,13 +1608,13 @@ struct Failure {
     std::string                           body;
 };
 
-long long
+[[maybe_unused]] long long
 ms_between(const Failure &earlier, const Failure &later) {
     return std::chrono::duration_cast<std::chrono::milliseconds>(later.at - earlier.at).count();
 }
 
 } // namespace reconnect
-
+#if QB_HTTP2_CLIENT_CASES == 1 // http2-client, from run_sync(connect()) on
 namespace http2_run_sync_connect_test {
 
 /// What run_sync(client->connect()) gave, called from a callback of a close, and how long it blocked.
@@ -2826,9 +2853,9 @@ TEST_F(Http2ClientTest, JitterSpreadsTheWaitsOfARun) {
     const bool all_equal = std::all_of(waits_ms.begin(), waits_ms.end(), [&](long long w) { return w == waits_ms.front(); });
     EXPECT_FALSE(all_equal) << "eight draws of a uniform +-10 ms that all agree: the jitter is not applied";
 }
-
+#endif // QB_HTTP2_CLIENT_CASES == 1
 } // namespace
-
+#if QB_HTTP2_CLIENT_CASES == 2 // http2-client-server: to the crossing section
 namespace http2_server_lifecycle_test {
 using Context     = qb::http::Context<H2Session>;
 using SessionBase = qb::http2::use<H2Session>::session<H2Server>;
@@ -4872,7 +4899,7 @@ TEST(Http2FallbackTimeout, ABodySentSlowlyButSteadilyOverTheHttp11FallbackIsServ
     }
     EXPECT_EQ(answer.rfind("HTTP/1.1 200 ", 0), 0u) << answer;
 }
-
+#elif QB_HTTP2_CLIENT_CASES == 4 // http2-client-throws: the crossing section (its log helpers serve the part's last case)
 // ===========================================================================
 // What a server sends on a stream the client reset, over real TLS sockets, and what the client says when it closes a
 // connection itself (Huly QB-1270, the maintainer's « Oui, tout dans QB-1270 » of 2026-11-11). A legitimate server
@@ -5121,6 +5148,9 @@ TEST_F(Http2ClientCrossingTest, AServersGoawaysAreLoggedOnceByTheClient) {
 
 } // namespace http2_client_crossing_test
 
+#endif // QB_HTTP2_CLIENT_CASES == 4 (the crossing section)
+
+#if QB_HTTP2_CLIENT_CASES == 2 // http2-client-server, from the native timeout on
 // ===========================================================================
 // The HTTP/2 server's inactivity timeout restarts at what the client sends of a request (Huly QB-1248): a request's first
 // HEADERS -- its header block has the whole timeout from there, its CONTINUATION frames restart nothing -- and each DATA
@@ -6307,12 +6337,12 @@ TEST_F(Http2ClientBodyLimit, TheClientsBodyLimitIsTheConstantByDefaultAndNoneAtZ
         EXPECT_EQ(response->body().size(), 2048u);
     }
 }
-
+#endif // QB_HTTP2_CLIENT_CASES == 2
 // ---------------------------------------------------------------------------
 // The client's callbacks and its connections (Huly QB-1246): what a callback may do -- push, connect, run the loop --
 // and what the client then owes it. The cases of this section are in a namespace of their own, at the end of the file.
 // ---------------------------------------------------------------------------
-
+#if QB_HTTP2_CLIENT_CASES == 3 || QB_HTTP2_CLIENT_CASES == 4 // the callbacks' section: its helpers serve both parts
 namespace http2_client_callbacks_test {
 
 /// A GET the server routes and never answers.
@@ -6346,7 +6376,7 @@ struct Answer {
         body   = response.body().as<std::string>();
     }
 };
-
+#if QB_HTTP2_CLIENT_CASES == 3 // http2-client-callbacks
 // A request pushed from the callback of a connect() that failed is the next attempt's: it is not answered with the error
 // of the attempt that failed, which it never rode. The connect() callbacks were called before the client took its
 // requests out, so the pass that followed failed the request just pushed -- "Connection failed: TCP/SSL connection
@@ -6675,7 +6705,7 @@ elsewhere() {
     request.uri()    = qb::io::uri("https://other.invalid/");
     return request;
 }
-
+#endif // QB_HTTP2_CLIENT_CASES == 3 -- settle() and Told: parts 3 and 4
 /// Runs the loop for @p span: the client's turns, and what the connection brings.
 inline void
 settle(std::chrono::milliseconds const span = 50ms) {
@@ -6693,7 +6723,7 @@ struct Told : qb::http2::Client {
         ++destroyed;
     }
 };
-
+#if QB_HTTP2_CLIENT_CASES == 3 // http2-client-callbacks
 /// A callback that pushes its request back at every refusal -- it never gives up -- and then does one thing more.
 struct Relaunch {
     std::function<qb::http::Request()> request = elsewhere; ///< the request the client refuses
@@ -7737,7 +7767,7 @@ TEST_F(Http2ClientTest, ARunSyncOfACoroutinePushFromACallbackTheClientsTurnHears
     ASSERT_TRUE(ServerThread::pump_until([&] { return done; }));
     EXPECT_EQ(status, qb::http::status::BAD_REQUEST);
 }
-
+#elif QB_HTTP2_CLIENT_CASES == 4 // http2-client-throws
 // ---- What a callback throws, and a connect() asked while a transport closes (Huly QB-1246) ----
 
 /// A request the protocol refuses where it is sent, with no frame and no GOAWAY: a trailer section may not carry
@@ -9674,5 +9704,6 @@ TEST_F(Http2ClientTest, WhatTheClientContainsIsLoggedAtWarnInABuildWithALogger) 
         << log;
 }
 #endif // QB_WITH_LOGGING
-
+#endif // QB_HTTP2_CLIENT_CASES == 4
 } // namespace http2_client_callbacks_test
+#endif // QB_HTTP2_CLIENT_CASES == 3 || QB_HTTP2_CLIENT_CASES == 4

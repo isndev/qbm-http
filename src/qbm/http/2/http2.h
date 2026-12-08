@@ -680,25 +680,39 @@ public:
         if (!stream_can_answer(ctx))
             return false;
         const auto stream_id = static_cast<uint32_t>(ctx.request().stream_id);
-        if (_contexts.find(stream_id) == _contexts.end())
-            _contexts[stream_id] = ctx.shared_from_this(); // on(Request&&, stream_id)'s own assignment then stores the same object
-        auto &response     = ctx.response();
-        response.stream_id = stream_id;
-        const bool head    = stream_request_is_head(ctx);
-        bool       begun   = false;
-        {
-            const auto pass = this->protocol_pass(); // a refused head resets the stream (as reset_stream())
-            begun           = _http2_protocol->begin_streamed_response(stream_id, response, head);
+        try {
+            if (_contexts.find(stream_id) == _contexts.end())
+                _contexts[stream_id] = ctx.shared_from_this(); // on(Request&&, stream_id)'s own assignment then stores the same object
+            auto &response     = ctx.response();
+            response.stream_id = stream_id;
+            const bool head    = stream_request_is_head(ctx);
+            bool       begun   = false;
+            {
+                const auto pass = this->protocol_pass(); // a refused head resets the stream (as reset_stream())
+                begun           = _http2_protocol->begin_streamed_response(stream_id, response, head);
+            }
+            if (!begun) {
+                this->ready_to_write(); // the refusal's RST_STREAM, if any
+                return false;
+            }
+            if (!head)
+                _streams[stream_id] = stream;
+            this->ready_to_write();
+            this->updateTimeout();
+            return true;
+        } catch (...) {
+            // This session's own work threw -- an allocation --: whether the head was queued is not known. The stream
+            // is reset (RST_STREAM CANCEL) and the request cancelled here, before the exception goes on: nobody else
+            // would, and the peer waited (Huly QB-1283, review 9). The reset is contained: what threw first goes on.
+            _streams.erase(stream_id);
+            try {
+                (void) reset_stream(stream_id, qb::protocol::http2::ErrorCode::CANCEL);
+            } catch (...) {
+                // the first exception goes on
+            }
+            ctx.cancel("the response head could not be sent");
+            throw;
         }
-        if (!begun) {
-            this->ready_to_write(); // the refusal's RST_STREAM, if any
-            return false;
-        }
-        if (!head)
-            _streams[stream_id] = stream;
-        this->ready_to_write();
-        this->updateTimeout();
-        return true;
     }
 
     /// Append a piece of a streamed body: DATA frames as far as the windows go, the rest waits in the stream. Each

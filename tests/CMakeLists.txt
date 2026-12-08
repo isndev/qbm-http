@@ -241,7 +241,39 @@ qhttp_test(system response-stream      system/routing/response-stream.cpp      R
 # its ctest name stays a target name.
 qhttp_test(system response-stream-huge-body system/routing/response-stream.cpp REQUIRES live
            DEFINES QBM_TEST_RESPONSE_STREAM_HUGE_BODY EXTRA_LABELS http1 routing huge-body)
-qhttp_test(system http2-client         system/http2/http2-client.cpp         REQUIRES ssl live EXTRA_LABELS http2 ssl)
+# ONE source, FOUR binaries (Huly QB-1283, round 63): its cases wait on purpose, and one binary ran them in 104 to 116 s on
+# Windows, past the system tier's 120 s in Debug. QB_HTTP2_CLIENT_CASES names the part each registers (the file's head
+# says which, suite by suite), each part at most half the tier's timeout; http2-client-parts holds that every case of
+# the file is registered by exactly one of them -- a case in no part, or in two, fails it, and a part that lost its
+# cases fails it alone (the file's #error fires only outside 1..4). No --gtest_fail_if_no_test_selected: GoogleTest
+# 1.15.2 has no such flag, and a --gtest_ flag it does not know makes a binary print its help and run no case, exit 0.
+qhttp_test(system http2-client           system/http2/http2-client.cpp REQUIRES ssl live DEFINES QB_HTTP2_CLIENT_CASES=1
+           EXTRA_LABELS http2 ssl)
+qhttp_test(system http2-client-server    system/http2/http2-client.cpp REQUIRES ssl live DEFINES QB_HTTP2_CLIENT_CASES=2
+           EXTRA_LABELS http2 ssl)
+qhttp_test(system http2-client-callbacks system/http2/http2-client.cpp REQUIRES ssl live DEFINES QB_HTTP2_CLIENT_CASES=3
+           EXTRA_LABELS http2 ssl)
+qhttp_test(system http2-client-throws    system/http2/http2-client.cpp REQUIRES ssl live DEFINES QB_HTTP2_CLIENT_CASES=4
+           EXTRA_LABELS http2 ssl)
+if (TARGET qbm-http-test-system-http2-client)
+    set(_qhttp_h2_parts "")
+    foreach (_qhttp_h2_part http2-client http2-client-server http2-client-callbacks http2-client-throws)
+        list(APPEND _qhttp_h2_parts "$<TARGET_FILE:qbm-http-test-system-${_qhttp_h2_part}>")
+    endforeach ()
+    list(JOIN _qhttp_h2_parts "|" _qhttp_h2_parts)
+    # Registered by hand, as the huge-body entry above is: it runs a script over the four binaries, not one of them.
+    add_test(NAME qbm-http-test-system-http2-client-parts
+             COMMAND ${CMAKE_COMMAND} "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/system/http2/http2-client.cpp"
+                     "-DBINARIES=${_qhttp_h2_parts}" "-DLOGGING=${QB_WITH_LOGGING}"
+                     -P "${CMAKE_CURRENT_SOURCE_DIR}/system/http2/http2-client-parts.cmake"
+             WORKING_DIRECTORY "$<TARGET_FILE_DIR:qbm-http-test-system-http2-client>")
+    set_tests_properties(qbm-http-test-system-http2-client-parts PROPERTIES
+            LABELS "module:qbm-http;tier:system;http2;ssl;live"
+            PASS_REGULAR_EXPRESSION "http2-client-parts: [0-9]+ cases, each registered by exactly one binary"
+            TIMEOUT 120)
+    unset(_qhttp_h2_parts)
+    unset(_qhttp_h2_part)
+endif ()
 # The same over real TLS sockets: a server streams 100 MiB past the limit (Huly QB-1270), a binary labelled `huge-body`.
 qhttp_test(system http2-client-huge-body system/http2/http2-client-huge-body.cpp REQUIRES ssl live
            EXTRA_LABELS http2 ssl huge-body)
@@ -304,9 +336,21 @@ if(QBM_HTTP_HAS_HTTP3)
     qhttp_test(system http3-interop    system/http3/http3-interop.cpp  REQUIRES quic ssl live EXTRA_LABELS http3 interop)
 endif()
 
-# HTTP/1.1 allocation failures (Huly QB-1186): the binary replaces the global operator new to fail one allocation
-# of a parse at a time, so it shares its binary with no other test.
-qhttp_test(unit http1-parse-alloc-failure unit/http1/http1-parse-alloc-failure.cpp EXTRA_LABELS http1)
+# Neither under clang's Thread-, Memory- or DataFlowSanitizer off Apple, nor its LeakSanitizer alone (Huly QB-1283,
+# review 52, M1; review 53, d6; review 55, m1): each runtime there is a static archive that defines every new/delete
+# form strong, each one a binary replaces a duplicate at its link -- the gate of qb's own three (qb/tests/io:
+# close-after-peer-alloc, uri-alloc, quic-native-alloc-failure). g++'s sanitizers and Apple's (shared runtimes), ASan
+# and every other build run both.
+if (NOT (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT APPLE
+         AND (QB_SANITIZE MATCHES "thread|memory|dataflow" OR (QB_SANITIZE MATCHES "leak" AND NOT QB_SANITIZE MATCHES "address"))))
+    # HTTP/1.1 allocation failures (Huly QB-1186): the binary replaces the global operator new to fail one allocation
+    # of a parse at a time, so it shares its binary with no other test.
+    qhttp_test(unit http1-parse-alloc-failure unit/http1/http1-parse-alloc-failure.cpp EXTRA_LABELS http1)
+
+    # A streamed response's head whose own work fails to allocate (QB-1283, review 10, E250): the binary replaces the
+    # global operator new to fail one server-thread allocation at a time, so it shares its binary with no other test.
+    qhttp_test(system http2-head-alloc-failure system/http2/http2-head-alloc-failure.cpp REQUIRES ssl live EXTRA_LABELS http2 ssl routing)
+endif ()
 
 # SSL resources are copied by qb_setup_test_resources() (qb/CMakeLists.txt); tests find them in CWD.
 qb_status_message("Configured qbm-http tests (tiered backbone: unit/system + 16 split-pending monoliths)")
