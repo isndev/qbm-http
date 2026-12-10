@@ -5,8 +5,8 @@
  *
  * qb-io ends an object with `event::disconnected{reason, error_code}`, and reason 0 is the peer's end -- a FIN, and also
  * a read that failed (a reset: ECONNRESET), a write the socket refused and a watcher its loop killed (EBADF), each with
- * its error; a TLS stream whose peer closed it without its `close_notify` ends with reason 0 and no error at all. Two
- * conclusions were drawn from the reason alone.
+ * its error; a TLS stream whose peer closed it without its `close_notify` ends with reason 0 and qb-io's
+ * `qb::io::ssl::error::stream_truncated`, OpenSSL's reason its message. Two conclusions were drawn from the reason alone.
  *
  * The clients. A response with neither Content-Length nor Transfer-Encoding ends where its connection ends (RFC 9112
  * §6.3). RFC 9112 leaves it incomplete when the connection reports an error at its close (§8), and over TLS holds it
@@ -951,8 +951,8 @@ fetch(Client const client, Peer &peer, bool const kill = false, bool const ignor
     return outcome;
 }
 
-/// What qb-io told a raw client of the same peer: the reason, the error, the octets it read, and, over TLS, whether the
-/// peer's close_notify had been read when it was told.
+/// What qb-io told a raw client of the same peer: the reason, the error and qb-io's message of the end, and the octets
+/// it read before it was told.
 struct Told {
     int             events = 0;
     int             reason = -99;
@@ -1150,7 +1150,8 @@ TEST_P(CloseDelimitedPlain, FailsTheBodyAResetCut) {
 // The twin of the reset cases, on purpose: the reset reaches the client's socket before the client read any octet (the
 // driver holds its loop: the octets seen there, then the reset). Never a 200, never an empty 502 -- the reset named:
 // POSIX keeps the octets received before a reset, and the client parses the head first (macOS measured); Windows drops
-// them at the reset (the Windows agent's measurement on the first composition), and the client says `Connection lost: `.
+// them at the reset (measured on Windows: MSVC 19.51, Winsock, on the first composition), and the client says
+// `Connection lost: `.
 TEST_P(CloseDelimitedPlain, FailsNamingTheResetABodyWhoseResetArrivedBeforeAnyOctetWasRead) {
     qb::io::async::init();
     Peer              peer{false, End::reset_unread};
@@ -1176,8 +1177,10 @@ TEST_P(CloseDelimitedPlain, DeliversTheBodyWhoseEndOfStreamWasReadBeforeAReset) 
 // nothing tells that body from a cut one. macOS hands the octets, then ECONNRESET, never the end of stream (measured):
 // the request fails, naming the reset -- RFC 9112 §8 holds a message incomplete when the connection reports an error at
 // its close; 3.3.0 delivered it. Linux reads the end of stream before a socket error (`tcp_recvmsg`, by reading): the
-// body delivered -- printed, not pinned until a Linux run says so. Windows drops the unread octets at a reset (the
-// Windows agent's measurement): the request fails, `Connection lost: `. Never a third outcome.
+// body delivered -- printed, not pinned until a Linux run says so. Windows reads it as it reads a FIN alone -- the
+// octets, then the end of stream, no error -- and delivers the body (measured on Windows: MSVC 19.51, Winsock, 20 of 20
+// at the client's socket); only a reset with no FIN before it drops what was not read there (the twin above). Never a
+// third outcome.
 TEST_P(CloseDelimitedPlain, TellsTheBodyWhoseResetArrivedBeforeItsEndOfStreamWasReadAsThePlatformTellsIt) {
     qb::io::async::init();
     Peer          peer{false, End::fin_then_reset_unread};
@@ -1207,8 +1210,8 @@ INSTANTIATE_TEST_SUITE_P(Http1UncleanEnd, CloseDelimitedPlain,
 // A failure that was a failure already names the error it came with (Huly QB-1284): a declared-length body a reset cut
 // ("HTTP/1.1 response cut by a connection error: ...": the persistent client said "Connection lost", the one-shot verbs a
 // bare 502), and a request a reset ended before any response ("Connection lost: ..." where both said nothing of it). The
-// latter is also what a client meets where a reset destroys what it had not read yet -- Windows, measured by the Windows
-// agent on the first composition: the 56 octets a peer wrote before its reset were dropped, recv() answered
+// latter is also what a client meets where a reset destroys what it had not read yet -- Windows, measured there (MSVC
+// 19.51, Winsock) on the first composition: the 56 octets a peer wrote before its reset were dropped, recv() answered
 // WSAECONNRESET, and the one-shot verbs answered a bare 502 --; the peer here writes nothing, the one shape every
 // platform makes the same.
 namespace http1_unclean_end_test {
@@ -1270,8 +1273,8 @@ TEST_P(NamedError, AResponseTheProtocolRefusesFailsAsSuchNamingNoLimitAndNoTlsEn
         if (tls)
             continue;
 #else
-        if (tls && !qb::http::test::certs_available())
-            continue;
+        if (tls) // asserted, as every other TLS case of this file: a TLS half skipped in silence proves nothing (review XH-B, F12)
+            ASSERT_TRUE(qb::http::test::certs_available());
 #endif
         Peer          peer{tls, End::hold, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", "zz\r\nnot a chunk\r\n"};
         Outcome const outcome = fetch(GetParam(), peer);
