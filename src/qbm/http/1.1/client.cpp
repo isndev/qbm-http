@@ -1048,6 +1048,9 @@ Client::handle_timeout() {
         return;
     }
     if (_is_connecting && !_is_connected) {
+        // Read by nothing (Huly QB-1284): a connection's timeout is off until its connect completes, and the completion
+        // arms it in the call that sets this client connected or fails it; a retired connection's is disarmed by its
+        // disconnect(). The connect's deadline is qb-io's, failed through handle_connection_failure(), `unavailable`.
         handle_connection_failure("Connection timeout", qb::http::client_errc::unavailable);
         return;
     }
@@ -1078,6 +1081,8 @@ Client::handle_disconnected(int reason, std::string const &cut, std::error_code 
     auto cohort = detach_failure_cohort(!_auto_reconnect);
     // Retired before any callback, a cut response's included: what one pushes is for the next connection, never this one (QB-1248).
     retire_connection();
+    // `failure` is always set (Huly QB-1284): cut_of() names one for every end, and the connection's protocol, which its
+    // constructor installs, is never cleared -- the two other arms are read by nothing.
     const auto why = failure ? failure : system_error ? system_error : std::error_code(qb::http::client_errc::connection_closed);
     fail_retired_requests(cohort, error, qb::http::status::BAD_GATEWAY, ended, qb::http::status::SERVICE_UNAVAILABLE, from::the_loop, why,
                           qb::http::client_errc::unavailable);
