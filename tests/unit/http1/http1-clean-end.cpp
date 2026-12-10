@@ -162,6 +162,18 @@ TEST(Http1CleanEnd, TheRuleIsTheEndsReasonAndErrorAloneAndTheOptOutToleratesTheT
     EXPECT_EQ(protocol.cut_by(failure), named);
     EXPECT_EQ(protocol.cut_by(failure, true), named) << "the opt-out tolerates no other error";
     EXPECT_EQ(protocol.cut_of(failure).failure, http1_clean_end_test::tls_failure());
+    // qb-io's other two errors of a TLS stream that are no clean end (qb::io::ssl::error, "qb.ssl.stream"): an answer
+    // of OpenSSL's qb does not handle, and a stream its peer ended properly before the handshake completed. Errors both,
+    // and neither is the truncation the opt-out gives up: cut either way, named, the failure that error (Huly QB-1284).
+    for (const auto other : {qb::io::ssl::error::unexpected_result, qb::io::ssl::error::handshake_not_completed}) {
+        const auto end = peer_end(other);
+        SCOPED_TRACE(end.error_code.message());
+        EXPECT_FALSE(protocol.ends_cleanly(end)) << "taken for a clean end";
+        EXPECT_FALSE(protocol.ends_cleanly(end, true)) << "the opt-out tolerated it";
+        EXPECT_EQ(protocol.cut_by(end), "HTTP/1.1 response cut by a connection error: " + end.error_code.message());
+        EXPECT_EQ(protocol.cut_by(end, true), protocol.cut_by(end)) << "the opt-out changed what is named";
+        EXPECT_EQ(protocol.cut_of(end, true).failure, other);
+    }
     protocol.flush_eof();
     ASSERT_EQ(io.response_count, 1);
     EXPECT_EQ(io.last_response->body().as<std::string>(), "first-half;");
