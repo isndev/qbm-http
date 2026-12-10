@@ -283,6 +283,8 @@ ws.connect(qb::io::uri{"wss://localhost:9443/ws"}); // verify_peer defaults to t
 
 Server-side WSS follows the HTTPS server pattern: build the session on a secure transport (`qb::io::use<Self>::tcp::ssl::client<Server>` / `...ssl::server<Session>`), initialize it with a certificate/key pair as in [Enabling HTTPS (SSL/TLS)](./18-https-ssl-tls.md), then run the identical HTTP/1.1 upgrade flow — `switch_protocol<ws_protocol>` is transport-agnostic. <!-- src: qbm/http/tests/system/ws/ws-client-echo.cpp:275-378, src/qbm/http/ws/ws.h:1154,1946-1947 -->
 
+Over TLS, a server that skips `close_notify` after the closing handshake ends the transport with `qb::io::ssl::error::stream_truncated`, which an `on_disconnected` handler now reads in the event qb-io hands it whole -- harmless there: a WebSocket's end is judged by its Close frames, not by the TLS alert. The coroutine client and session say it in `CloseResult::clean`: both Close frames exchanged -- the peer's received, this side's written -- before the transport ended (RFC 6455 §7.1.4) (Huly QB-1284).
+
 ## Pitfalls
 
 - **The subsystem is SSL-gated, not just WSS.** Plaintext `ws://` still needs `QB_HAS_SSL`; `src/qbm/http/ws/ws.h` `#error`s without OpenSSL because the handshake hash and masking CSPRNG come from `qb::crypto`. Build with `QB_WITH_SSL=ON`. <!-- src: src/qbm/http/ws/ws.h:22-25 -->
