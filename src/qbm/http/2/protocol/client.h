@@ -478,7 +478,7 @@ public:
             // A body the stream is reset for: refuse_data() -- its octets count, and the WINDOW_UPDATE they make due
             // leaves with the reset. send_rst_stream() already closes/erases the stream context.
             if (body_size > response_body_limit()) {
-                refuse_data(stream, data_event.header.flags, ErrorCode::ENHANCE_YOUR_CALM, body_limit_error().c_str());
+                refuse_data(stream, data_event.header.flags, ErrorCode::ENHANCE_YOUR_CALM, body_limit_error().c_str(), true);
                 return;
             }
             if (stream.expected_content_length && body_size > *stream.expected_content_length) {
@@ -1866,12 +1866,12 @@ private:
      *        (Huly QB-1270). @p stream is erased past this call.
      */
     void
-    refuse_data(Http2ClientStream &stream, uint8_t flags, ErrorCode error_code, const char *reason) noexcept {
+    refuse_data(Http2ClientStream &stream, uint8_t flags, ErrorCode error_code, const char *reason, bool body_limit = false) noexcept {
         conditionally_send_connection_window_update();
         if ((flags & FLAG_END_STREAM) != 0) {
             stream.end_stream_received = true;
         }
-        send_rst_stream(stream.id, error_code, reason);
+        send_rst_stream(stream.id, error_code, reason, true, body_limit);
     }
 
     /**
@@ -2120,9 +2120,11 @@ private:
      * @param error_code Error code
      * @param debug_message Optional debug message
      * @param tell_the_handler false: the io handler is not told of the reset (cancel_request())
+     * @param body_limit true for the reset of a response body past the client's limit (Http2StreamErrorEvent::body_limit)
      */
     void
-    send_rst_stream(uint32_t stream_id, ErrorCode error_code, const std::string &debug_message = "", bool tell_the_handler = true) noexcept {
+    send_rst_stream(uint32_t stream_id, ErrorCode error_code, const std::string &debug_message = "", bool tell_the_handler = true,
+                    bool body_limit = false) noexcept {
         if (!this->ok() || stream_id == 0)
             return;
 
@@ -2161,7 +2163,9 @@ private:
                 _reset_streams.remember(stream_id, window_left);
             }
             if (notify_error) {
-                Http2StreamErrorEvent stream_error_event{stream_id, error_code, "RST_STREAM sent by client: " + debug_message};
+                Http2StreamErrorEvent stream_error_event{
+                    stream_id, error_code, "RST_STREAM sent by client: " + debug_message, true, body_limit
+                };
                 // Check if IO_Handler has the 'on' method for this event type
                 if constexpr (qb::has_on<IO_Handler, Http2StreamErrorEvent>) {
                     this->get_io_handler().on(stream_error_event);
@@ -2793,7 +2797,7 @@ private:
             // representation's length past the limit failed 502, and was answered 304 on HTTP/1.1 (Huly QB-1246).
             if (stream.expected_content_length && *stream.expected_content_length > response_body_limit()
                 && should_enforce_response_content_length(stream)) {
-                send_rst_stream(stream.id, ErrorCode::ENHANCE_YOUR_CALM, body_limit_error());
+                send_rst_stream(stream.id, ErrorCode::ENHANCE_YOUR_CALM, body_limit_error(), true, true);
                 return false;
             }
         }

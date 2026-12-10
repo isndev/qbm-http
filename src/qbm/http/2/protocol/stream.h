@@ -416,23 +416,33 @@ struct Http2ServerStream : public Http2StreamBase {
 };
 
 /**
- * @brief Event for stream-specific errors
+ * @brief Event for stream-specific errors: a stream the peer reset, one this endpoint reset, one a GOAWAY ended
+ * @details `sent` says who ended it, as Http2GoAwayEvent's does: true for a RST_STREAM this endpoint sent, false for the
+ *          peer's RST_STREAM and for a stream the peer's GOAWAY ended. `body_limit` marks this endpoint's reset of a
+ *          response body past its limit. The client fails its request with what they say: its own reset is `body_limit`
+ *          or `protocol`, the peer's `not_processed` for REFUSED_STREAM and `stream_reset` otherwise (Huly QB-1284).
  */
 struct Http2StreamErrorEvent {
-    uint32_t    stream_id;  ///< Stream identifier
-    ErrorCode   error_code; ///< Error code
-    std::string message;    ///< Error description
+    uint32_t    stream_id;          ///< Stream identifier
+    ErrorCode   error_code;         ///< Error code
+    std::string message;            ///< Error description
+    bool        sent       = false; ///< true: this endpoint reset the stream; false: the peer did (Huly QB-1284)
+    bool        body_limit = false; ///< this endpoint's reset of a response body past its limit (Huly QB-1284)
 
     /**
      * @brief Construct a stream error event
      * @param sid Stream identifier
      * @param ec Error code
      * @param msg Error message
+     * @param sent_here true for a reset this endpoint sent, false (the default) for the peer's
+     * @param past_the_body_limit true for this endpoint's reset of a body past its limit
      */
-    Http2StreamErrorEvent(uint32_t sid, ErrorCode ec, std::string msg = "")
+    Http2StreamErrorEvent(uint32_t sid, ErrorCode ec, std::string msg = "", bool sent_here = false, bool past_the_body_limit = false)
         : stream_id(sid)
         , error_code(ec)
-        , message(std::move(msg)) {}
+        , message(std::move(msg))
+        , sent(sent_here)
+        , body_limit(past_the_body_limit) {}
 };
 
 /**
