@@ -1026,6 +1026,19 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Fixed
 
+- **The HTTP/2 client keeps a request past the server's stream limit queued until a stream ends (Huly QB-1284).** A
+  request past the server's SETTINGS_MAX_CONCURRENT_STREAMS -- any server whose limit is under the client's own,
+  `set_max_concurrent_streams()`, 100 by default -- was refused where it was sent and answered 503 `unavailable`,
+  "Failed to send HTTP/2 request", by 3.3.0: RFC 9113 §5.1.2 forbids exceeding the limit, and does not say to fail the
+  request. It now waits in the queue the client already keeps for requests that wait -- its deadline (408 `timeout`),
+  the pending bound and the `unavailable` of a GOAWAY or a close apply to it unchanged -- and is sent once a stream
+  ends or the server raises its limit (a SETTINGS from 0 included); a SETTINGS that lowers the limit under the streams
+  open resets none and opens nothing until they fall under it. No other answer changes. The system test
+  `http2-client-failure` holds 51 requests against a server that allows 50, a limit lowered under the open streams, a
+  limit of 0 then raised, the deadline and the GOAWAY of a request that waits for a stream, the client's own limit the
+  bound; "Failed to send HTTP/2 request" is left to what the protocol refuses past those bounds -- a header list past
+  the server's SETTINGS_MAX_HEADER_LIST_SIZE, held by its own case.
+
 - **A response its connection's close delimits is complete only at a clean end, every connection error a failure
   carries is named, and a last response is told transmitted only once it was all written to the socket (Huly
   QB-1284).** qb-io ends a connection with `event::disconnected{reason, error_code}`, and reason 0 is the peer's end: a

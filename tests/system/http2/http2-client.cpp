@@ -1473,31 +1473,33 @@ TEST_F(Http2ClientTest, MaxConcurrentStreamsSerializesRequests) {
     client->disconnect();
 }
 
+// A send the client refuses where it is sent -- a field its encoder will not write: it used to be the request past the
+// server's limit of concurrent streams, which now waits for a stream (Huly QB-1284) -- answered through the callback,
+// which disconnects and pushes again.
 TEST_F(Http2ClientTest, FailedSendCallbackMayDisconnectAndQueueAnotherRequest) {
     int                warmup_calls      = 0;
     int                failed_send_calls = 0, followup_calls = 0;
     qb::http::Response followup_response;
     auto               client = make_test_client();
-    client->set_max_concurrent_streams(60); // above the server's advertised 50
     ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri("/api/users/400")}, [&](qb::http::Response response) {
         EXPECT_EQ(response.status(), qb::http::status::OK);
         ++warmup_calls;
     }));
     ASSERT_TRUE(ServerThread::pump_until([&] { return warmup_calls == 1; }));
 
-    for (int i = 0; i < 51; ++i) {
-        ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri("/api/hang")}, [&](qb::http::Response response) {
-            if (response.body().as<std::string>() != "Failed to send HTTP/2 request") {
-                return;
-            }
-            ++failed_send_calls;
-            client->disconnect();
-            EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri("/api/users/404")}, [&](qb::http::Response next) {
-                ++followup_calls;
-                followup_response = std::move(next);
-            }));
+    qb::http::Request refused{qb::io::uri("/api/hang")};
+    refused.set_header("X-Broken", "a\r\nb: c"); // a field no HTTP/1.1 peer could receive: refused where it is sent
+    ASSERT_TRUE(client->push_request(std::move(refused), [&](qb::http::Response response) {
+        if (response.status() != qb::http::status::BAD_REQUEST) {
+            return;
+        }
+        ++failed_send_calls;
+        client->disconnect();
+        EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri("/api/users/404")}, [&](qb::http::Response next) {
+            ++followup_calls;
+            followup_response = std::move(next);
         }));
-    }
+    }));
 
     ASSERT_TRUE(ServerThread::pump_until([&] { return failed_send_calls == 1 && followup_calls == 1; }))
         << "failed_send_calls=" << failed_send_calls << " followup_calls=" << followup_calls;
@@ -1514,19 +1516,19 @@ TEST_F(Http2ClientTest, FailedSendCallbackMayReleaseLastClientOwner) {
     bool                             alive_inside_callback = false;
     std::weak_ptr<qb::http2::Client> weak_client; // before the client, which answers what it still holds when it is destroyed
     auto                             client = make_test_client();
-    client->set_max_concurrent_streams(60);
-    weak_client = client;
+    weak_client                             = client;
     ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri("/api/users/400")}, [&](qb::http::Response response) {
         EXPECT_EQ(response.status(), qb::http::status::OK);
         ++warmup_calls;
     }));
     ASSERT_TRUE(ServerThread::pump_until([&] { return warmup_calls == 1; }));
 
-    for (int i = 0; i < 50; ++i) {
-        ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri("/api/hang")}, [](qb::http::Response) {}));
-    }
-    ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri("/api/hang")}, [&](qb::http::Response response) {
-        EXPECT_EQ(response.body().as<std::string>(), "Failed to send HTTP/2 request");
+    // Refused where it is sent: a field its encoder will not write (the request past the server's stream limit, which
+    // was this case's refusal, now waits for a stream: Huly QB-1284).
+    qb::http::Request refused{qb::io::uri("/api/hang")};
+    refused.set_header("X-Broken", "a\r\nb: c");
+    ASSERT_TRUE(client->push_request(std::move(refused), [&](qb::http::Response response) {
+        EXPECT_EQ(response.status(), qb::http::status::BAD_REQUEST);
         ++failed_send_calls;
         if (!weak_client.expired()) // not under the client's destructor (a case that failed): nothing left to drop
             client.reset();
@@ -6765,15 +6767,16 @@ struct Relaunch {
 
 // A callback that pushes its request back at every refusal is never called from inside its own push: the refusal of a
 // request pushed from a callback of the client is heard on the client's turn, one loop turn later. Three refusals the
-// client gives by itself -- a request for another origin, one past the bound of the queue, one the connection cannot
-// take (the server's limit of concurrent streams) -- and the exact count: one push, one answer, never two deep. Answered
+// client gives by itself -- a request for another origin, one past the bound of the queue, one refused where it is sent
+// (a field its encoder will not write; it was a request past the server's limit of concurrent streams, which now waits
+// for a stream: Huly QB-1284) -- and the exact count: one push, one answer, never two deep. Answered
 // inside the push, the callback was called from inside the call it had just made, one frame deeper at every refusal: as
 // deep as the case lets it go, all of it inside the push the program made (Huly QB-1246).
 TEST_F(Http2ClientTest, ARequestPushedBackAtEveryRefusalIsNeverAnsweredFromInsideItsOwnPush) {
-    for (const std::string_view refusal : {"another origin", "the bound of the queue", "a send the connection cannot take"}) {
+    for (const std::string_view refusal : {"another origin", "the bound of the queue", "a field refused where it is sent"}) {
         SCOPED_TRACE(refusal);
-        int      held = 0, warm = 0; // before the client: its callbacks count here
-        bool     up = false;
+        int      warm = 0; // before the client: its callbacks count here
+        bool     up   = false;
         Relaunch r;
         r.client = make_test_client();
         r.client->set_auto_reconnect(false);
@@ -6781,23 +6784,17 @@ TEST_F(Http2ClientTest, ARequestPushedBackAtEveryRefusalIsNeverAnsweredFromInsid
         if (refusal == "the bound of the queue") {
             r.client->set_max_pending_requests(0);
             r.request = reconnect::get_test;
-        } else if (refusal == "a send the connection cannot take") {
+        } else if (refusal == "a field refused where it is sent") {
             r.client->connect([&](bool ok, const std::string &) { up = ok; });
             ASSERT_TRUE(ServerThread::pump_until([&] { return up; }));
-            // A round trip first: the server's limit of concurrent streams comes with its SETTINGS.
-            r.client->push_request(reconnect::get_test(), [&](qb::http::Response) { ++warm; });
+            r.client->push_request(reconnect::get_test(), [&](qb::http::Response) { ++warm; }); // a round trip first
             ASSERT_TRUE(ServerThread::pump_until([&] { return warm == 1; }));
-            r.client->set_max_concurrent_streams(200); // the client would send more than the server takes
-            const auto before = _server->server().hang_routed();
-            for (int i = 0; i < 100 && r.client->get_active_request_count() == static_cast<std::size_t>(i); ++i)
-                r.client->push_request(hang(), [&](qb::http::Response) { ++held; }); // each takes a stream, to the server's limit
-            const auto streams = static_cast<int>(r.client->get_active_request_count());
-            ASSERT_GT(streams, 0);
-            ASSERT_LT(streams, 100) << "the server took every stream: nothing is refused";
-            ASSERT_EQ(held, 1) << "the request past the server's limit was not refused where it was pushed";
-            ASSERT_TRUE(ServerThread::pump_until([&] { return _server->server().hang_routed() == before + streams; }));
-            r.request = hang;
-            r.cap     = 40;
+            r.request = [] {
+                qb::http::Request request = hang();
+                request.set_header("X-Broken", "a\r\nb: c"); // a field no HTTP/1.1 peer could receive
+                return request;
+            };
+            r.cap = 40;
         }
         r.push();
         EXPECT_EQ(r.calls, 1) << "the push the program makes is refused inside it, and nothing else is heard there";
@@ -7438,48 +7435,43 @@ TEST_F(Http2ClientTest, ACallbackTheDestructorHearsThatRunsTheLoopEndsCleanly) {
 
 // A member of a batch has its own answer, whatever becomes of the batch, and is counted once (Huly QB-1246): its answer
 // is recorded in the batch when it is given, never kept for a turn. Here a batch of two is pushed from a callback of the
-// client: its first member takes the last stream the server allows and is in flight, its second is refused where it is
-// sent; the same callback then closes the client. The close answers the batch: the member in flight with the close's
-// text, the member refused with its own.
+// client: its first member is in flight, its second is refused where it is sent -- a field its encoder will not write
+// (it was a request past the server's limit of concurrent streams, which now waits for a stream: Huly QB-1284); the same
+// callback then closes the client. The close answers the batch: the member in flight with the close's text, the member
+// refused with its own.
 TEST_F(Http2ClientTest, ABatchMemberRefusedBeforeACloseKeepsItsOwnAnswerAndIsCountedOnce) {
-    int                             batch_calls = 0, held = 0, warm = 0; // before the client: its callbacks count here
+    int                             batch_calls = 0, warm = 0; // before the client: its callbacks count here
     std::vector<qb::http::Response> heard;
     auto                            client = make_test_client();
     client->set_auto_reconnect(false);
     client->set_request_timeout(qb::duration::zero());
-    // A round trip first: the server's limit of concurrent streams, 50, comes with its SETTINGS.
-    client->push_request(reconnect::get_test(), [&](qb::http::Response) { ++warm; });
+    client->push_request(reconnect::get_test(), [&](qb::http::Response) { ++warm; }); // connected first
     ASSERT_TRUE(ServerThread::pump_until([&] { return warm == 1; }));
-    client->set_max_concurrent_streams(200);
-    for (int i = 0; i < 49; ++i)
-        client->push_request(hang(), [&](qb::http::Response) { ++held; }); // all but one of the streams the server allows
-    ASSERT_EQ(client->get_active_request_count(), 49u);
-    ASSERT_EQ(held, 0);
     const auto [total_before, served_before, failed_before] = client->get_stats();
     client->push_request(elsewhere(), [&](qb::http::Response) { // a callback of the client
         std::vector<qb::http::Request> two;
-        two.push_back(hang()); // the fiftieth stream: in flight
-        two.push_back(hang()); // past the server's limit: refused where it is sent
+        two.push_back(hang()); // in flight
+        qb::http::Request refused = hang();
+        refused.set_header("X-Broken", "a\r\nb: c");
+        two.push_back(std::move(refused)); // refused where it is sent
         EXPECT_TRUE(client->push_requests(std::move(two), [&](std::vector<qb::http::Response> responses) {
             ++batch_calls;
             heard = std::move(responses);
         }));
-        EXPECT_EQ(client->get_active_request_count(), 50u) << "the first member is not in flight: the case proves nothing";
+        EXPECT_EQ(client->get_active_request_count(), 1u) << "the first member is not in flight: the case proves nothing";
         EXPECT_EQ(batch_calls, 0);
         client->disconnect();
     });
     settle();
     EXPECT_EQ(batch_calls, 1);
-    EXPECT_EQ(held, 49);
     ASSERT_EQ(heard.size(), 2u);
     EXPECT_EQ(heard[0].status(), qb::http::status::SERVICE_UNAVAILABLE);
     EXPECT_EQ(heard[0].body().as<std::string>(), "Connection closed");
-    EXPECT_EQ(heard[1].status(), qb::http::status::SERVICE_UNAVAILABLE);
-    EXPECT_EQ(heard[1].body().as<std::string>(), "Failed to send HTTP/2 request") << "the member refused before the close lost its own answer";
+    EXPECT_EQ(heard[1].status(), qb::http::status::BAD_REQUEST) << "the member refused before the close lost its own answer";
     const auto [total, served, failed] = client->get_stats();
     EXPECT_EQ(total - total_before, 3u);
     EXPECT_EQ(served, served_before);
-    EXPECT_EQ(failed - failed_before, 52u) << "the request for another origin, the two members and the 49 requests the close failed, each once";
+    EXPECT_EQ(failed - failed_before, 3u) << "the request for another origin and the two members, each once";
 }
 
 // The coroutine push_request() and push_requests() take the rule of the coroutine connect() (Huly QB-1246): awaited from

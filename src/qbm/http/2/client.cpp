@@ -1006,8 +1006,12 @@ Client::send_pending(from who, bool a_throw_is_kept) {
     // A failed send calls user code below. It can disconnect and queue fresh work,
     // so every iteration must recheck the connection whose protocol we use.
     std::string field_refusal; // set by the protocol when it refuses a request for a field (send_request(), Huly QB-1191)
+    // Bounded by the client's own limit and by the server's, SETTINGS_MAX_CONCURRENT_STREAMS (RFC 9113 §5.1.2): a request
+    // past either waits in this queue -- its deadline, the pending bound and the `unavailable` of a GOAWAY or a close
+    // apply to it unchanged -- until a stream ends or the server raises its limit (on(Http2StreamLimitEvent)). Past the
+    // server's, the protocol refused it and it was answered 503 `unavailable` (Huly QB-1284).
     while (is_connected() && _h2_protocol && !_received_graceful_goaway && !_pending_requests.empty()
-           && _active_requests.size() < _max_concurrent_streams) {
+           && _active_requests.size() < _max_concurrent_streams && !_h2_protocol->at_peer_stream_limit()) {
         if (_h2_protocol->stream_ids_exhausted()) [[unlikely]] {
             // This connection has opened its last stream (2^31-1, RFC 9113 §5.1.1): drain it like a
             // graceful GOAWAY -- the active requests finish on it, the pending ones wait for the
@@ -1039,9 +1043,9 @@ Client::send_pending(from who, bool a_throw_is_kept) {
             // A refusal: the client's own answer when a push brought us here, the loop's otherwise. A field HTTP/1.1
             // cannot write is the request's own fault: 400, naming it, as the two other clients answer -- nothing was
             // encoded or sent for it, and the connection serves on. Any other refusal is the connection's: 503 (Huly
-            // QB-1191: such a field was dropped, and the request sent without it). The 503 is a request the protocol refused
-            // to open a stream for -- past the server's SETTINGS_MAX_CONCURRENT_STREAMS, which the loop above does not
-            // read: never written, `unavailable` (Huly QB-1284).
+            // QB-1191: such a field was dropped, and the request sent without it). The 503 is what the protocol refuses past
+            // the loop's bounds -- a header list past the server's SETTINGS_MAX_HEADER_LIST_SIZE, its connection no
+            // longer ok or active, a GOAWAY it read --: never written, `unavailable` (Huly QB-1284).
             _failed_requests++;
             auto refusal = field_refusal.empty()
                                ? create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "Failed to send HTTP/2 request",
@@ -1671,6 +1675,16 @@ Client::on(const qb::protocol::http2::Http2GoAwayEvent &event) {
     }
     close_connection(error_msg, from::the_loop,
                      event.sent ? make_error_code(qb::http::client_errc::protocol) : make_error_code(qb::http::client_errc::connection_closed));
+}
+
+void
+Client::on(const qb::protocol::http2::Http2StreamLimitEvent &event) {
+    // A limit raised -- from 0 included -- sends what waited past it; one lowered under the streams open resets none and
+    // opens nothing until they fall under it: the pass's own bound (RFC 9113 §5.1.2, Huly QB-1284).
+    LOG_HTTP_DEBUG_PA(_client_id, "Server stream limit now " << event.max_concurrent_streams);
+    if (!_pending_requests.empty() && !_received_graceful_goaway) {
+        process_pending_requests();
+    }
 }
 
 void

@@ -759,6 +759,7 @@ public:
 
         // SETTINGS frame from server (not an ACK)
         LOG_HTTP_DEBUG_PA(0, "Client: Processing " << settings_event.payload.entries.size() << " settings from server");
+        const uint32_t stream_limit_before = _peer_max_concurrent_streams;
 
         for (const auto &setting_entry : settings_event.payload.entries) {
             Http2SettingIdentifier id    = setting_entry.identifier;
@@ -821,6 +822,14 @@ public:
             return;
         }
         LOG_HTTP_DEBUG_PA(0, "Client: SETTINGS ACK sent to server");
+        // The frame applied whole and acknowledged: a limit it changed is told now, so that what waits past it is sent
+        // under the frame's other settings, never mid-frame (Huly QB-1284).
+        if (_peer_max_concurrent_streams != stream_limit_before) {
+            Http2StreamLimitEvent limit{_peer_max_concurrent_streams};
+            if constexpr (qb::has_on<IO_Handler, Http2StreamLimitEvent>) {
+                this->get_io_handler().on(limit);
+            }
+        }
     }
 
     // Called by FramerBase (Http2Protocol)
@@ -1261,7 +1270,7 @@ public:
             return false;
         }
 
-        if (get_active_stream_count(false) >= _peer_max_concurrent_streams) {
+        if (at_peer_stream_limit()) {
             LOG_HTTP_WARN_PA(0, "Client: Cannot send request. Active streams: " << get_active_stream_count(false)
                                                                                 << ", Peer max: " << _peer_max_concurrent_streams);
             return false;
@@ -1412,6 +1421,17 @@ public:
     [[nodiscard]] bool
     stream_ids_exhausted() const noexcept {
         return _next_client_stream_id > MAX_CLIENT_STREAM_ID;
+    }
+
+    /**
+     * @brief Whether the server's SETTINGS_MAX_CONCURRENT_STREAMS is reached (RFC 9113 §5.1.2): send_request() opens no
+     *        stream past it. The persistent `qb::http2::Client` keeps a request queued until a stream ends or the server
+     *        raises its limit (Http2StreamLimitEvent) -- it answered it 503 `unavailable`, "Failed to send HTTP/2
+     *        request" (Huly QB-1284).
+     */
+    [[nodiscard]] bool
+    at_peer_stream_limit() const noexcept {
+        return get_active_stream_count(false) >= _peer_max_concurrent_streams;
     }
 
     /**

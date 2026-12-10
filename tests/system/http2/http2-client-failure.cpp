@@ -197,6 +197,33 @@ public:
         }
     }
 
+    /// Reads what the client writes for @p span -- a while for a frame that must not come --, then says how many
+    /// HEADERS frames it has written.
+    std::size_t
+    read_for(std::chrono::milliseconds const span) {
+        const auto end = steady::now() + span;
+        while (steady::now() < end && !_release) {
+            if (!read_some())
+                std::this_thread::sleep_for(1ms);
+        }
+        return headers();
+    }
+
+    /// The frames of @p type the client has written so far.
+    [[nodiscard]] std::size_t
+    count(std::uint8_t const type) const {
+        std::size_t n = 0;
+        for (auto const &frame : _frames)
+            n += frame.type == type ? 1 : 0;
+        return n;
+    }
+
+    /// The payload of a SETTINGS frame that sets SETTINGS_MAX_CONCURRENT_STREAMS to @p limit.
+    [[nodiscard]] static std::string
+    stream_limit(std::uint32_t const limit) {
+        return std::string("\x00\x03", 2) + be32(limit);
+    }
+
 private:
     [[nodiscard]] static std::string
     be32(std::uint32_t const value) {
@@ -893,43 +920,331 @@ TEST_F(Http2ClientFailure, APushAwaitedFromACallbackOfACloseFailsUnavailable) {
     EXPECT_EQ(batch[0].failure, client_errc::unavailable);
 }
 
-// A server that allows one stream at a time (SETTINGS_MAX_CONCURRENT_STREAMS = 1, RFC 9113 §5.1.2) and two requests
-// pushed on a connection that is up: the second, past the server's limit, is one the protocol refuses to open a stream
-// for -- never written: `unavailable`, 503, "Failed to send HTTP/2 request" -- while the first is answered. (The client
-// does not queue it for a stream to end: a behaviour of its own, held as it is here, not a value of this lot's.)
-TEST_F(Http2ClientFailure, ARequestPastTheServersStreamLimitFailsUnavailableNeverWritten) {
-    std::string one_stream("\x00\x03\x00\x00\x00\x01", 6); // SETTINGS_MAX_CONCURRENT_STREAMS = 1
-    Peer        peer{
-        [](Conn &conn) {
-            if (!conn.until_headers(1))
+// ------------------------------------------------------------------------------- the server's stream limit (Huly QB-1284)
+// RFC 9113 §5.1.2: a client opens no stream past the server's SETTINGS_MAX_CONCURRENT_STREAMS. A request past it waits in
+// the client's queue of requests that wait -- the one a request past the client's own limit waits in -- until a stream
+// ends or the server raises its limit. 3.3.0 answered it 503 `unavailable`, "Failed to send HTTP/2 request".
+namespace http2_client_failure_test {
+/// One answer per request: pushed in order, each recorded with the order it was answered in.
+struct Answers {
+    std::vector<int>             status;
+    std::vector<std::error_code> failure;
+    std::vector<int>             order;
+    int                          heard = 0;
+    explicit Answers(std::size_t const n)
+        : status(n, 0)
+        , failure(n)
+        , order(n, 0) {}
+    void
+    push(qb::http2::Client &client, std::string const &url, std::size_t const n) {
+        for (std::size_t i = 0; i < n; ++i)
+            EXPECT_TRUE(client.push_request(qb::http::Request{qb::io::uri{url + "/" + std::to_string(i)}}, [this, i](qb::http::Response r) {
+                status[i]  = r.status().code();
+                failure[i] = r.failure;
+                order[i]   = ++heard;
+            }));
+    }
+};
+} // namespace http2_client_failure_test
+
+// 51 requests against a server that allows 50 streams: the 51st waits, is sent once one stream has ended, and all 51 are
+// answered; nothing past the limit is ever open.
+TEST_F(Http2ClientFailure, ARequestPastTheServersStreamLimitWaitsForAStreamToEnd) {
+    std::atomic<std::size_t> headers_at_limit{0}, headers_after{0};
+    Peer                     peer{
+        [&](Conn &conn) {
+            if (!conn.until_headers(50))
                 return;
-            conn.ok_head(conn.stream(0), true);
-            if (!conn.until_headers(2))
+            headers_at_limit = conn.read_for(100ms);
+            conn.ok_head(conn.stream(0), true); // one stream ends
+            if (!conn.until_headers(51))
                 return;
-            conn.ok_head(conn.stream(1), true);
+            headers_after = conn.read_for(0ms);
+            for (std::size_t i = 1; i < 51; ++i)
+                conn.ok_head(conn.stream(i), true);
             conn.hold();
         },
-        one_stream
+        Conn::stream_limit(50)
     };
-    http2_client_failure_test::Outcome first, second;
+    http2_client_failure_test::Answers answers(51);
     {
         auto client = qb::http2::make_client(peer.url());
         client->set_verify_peer(false);
         client->set_auto_reconnect(false);
-        client->set_request_timeout(3s);
+        client->set_request_timeout(8s);
         bool up = false;
         EXPECT_TRUE(client->connect([&up](bool ok, std::string const &) { up = ok; }));
         ASSERT_TRUE(http2_client_failure_test::pump_until([&] { return up; })) << "the client never connected";
         static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 50ms)); // the server's SETTINGS read
-        EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri{peer.url("/first")}},
-                                         [&first](qb::http::Response response) { first.take(std::move(response)); }));
-        EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri{peer.url("/second")}},
-                                         [&second](qb::http::Response response) { second.take(std::move(response)); }));
-        EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return first.count > 0 && second.count > 0; }, 6s));
+        answers.push(*client, peer.url(""), 51);
+        EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return answers.heard == 51; }, 8s)) << answers.heard << " answered";
     }
     static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
-    EXPECT_EQ(first.status, 200) << first.text();
-    EXPECT_EQ(second.status, 503) << "the request past the server's limit: " << second.text();
-    EXPECT_EQ(second.failure, client_errc::unavailable) << second.text();
-    EXPECT_EQ(second.body, "Failed to send HTTP/2 request") << second.text();
+    EXPECT_EQ(headers_at_limit.load(), 50u) << "a stream was opened past the server's limit";
+    EXPECT_EQ(headers_after.load(), 51u);
+    for (std::size_t i = 0; i < 51; ++i) {
+        EXPECT_EQ(answers.status[i], 200) << "request " << i << ": " << answers.failure[i].message();
+        EXPECT_FALSE(answers.failure[i]) << "request " << i;
+    }
+    EXPECT_EQ(answers.order[0], 1) << "the stream that ended first was not answered first";
+    EXPECT_EQ(answers.order[50], 51) << "the request that waited was not answered last";
+}
+
+// A SETTINGS that lowers the limit under the streams open: nothing is reset, and nothing new is opened until the open ones
+// fall under it.
+TEST_F(Http2ClientFailure, ALimitLoweredUnderTheOpenStreamsResetsNothingAndOpensNothingUntilUnderIt) {
+    std::atomic<std::size_t> after_first{0}, after_second{0}, resets{0};
+    Peer                     peer{
+        [&](Conn &conn) {
+            if (!conn.until_headers(3))
+                return;
+            conn.frame(http2_client_failure_test::SETTINGS, 0, 0, Conn::stream_limit(1));
+            static_cast<void>(conn.read_for(50ms));
+            conn.ok_head(conn.stream(0), true); // two open, the limit 1: nothing new
+            after_first = conn.read_for(100ms);
+            conn.ok_head(conn.stream(1), true); // one open, the limit 1: nothing new
+            after_second = conn.read_for(100ms);
+            conn.ok_head(conn.stream(2), true); // none open: the fourth, then the fifth
+            if (!conn.until_headers(4))
+                return;
+            conn.ok_head(conn.stream(3), true);
+            if (!conn.until_headers(5))
+                return;
+            conn.ok_head(conn.stream(4), true);
+            resets = conn.count(http2_client_failure_test::RST_STREAM);
+            conn.hold();
+        },
+        Conn::stream_limit(3)
+    };
+    http2_client_failure_test::Answers answers(5);
+    {
+        auto client = qb::http2::make_client(peer.url());
+        client->set_verify_peer(false);
+        client->set_auto_reconnect(false);
+        client->set_request_timeout(8s);
+        bool up = false;
+        EXPECT_TRUE(client->connect([&up](bool ok, std::string const &) { up = ok; }));
+        ASSERT_TRUE(http2_client_failure_test::pump_until([&] { return up; })) << "the client never connected";
+        static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 50ms));
+        answers.push(*client, peer.url(""), 5);
+        EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return answers.heard == 5; }, 8s)) << answers.heard << " answered";
+    }
+    static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
+    EXPECT_EQ(after_first.load(), 3u) << "a stream was opened while two were open under a limit of 1";
+    EXPECT_EQ(after_second.load(), 3u) << "a stream was opened while one was open under a limit of 1";
+    EXPECT_EQ(resets.load(), 0u) << "the client reset a stream for the lowered limit";
+    for (std::size_t i = 0; i < 5; ++i)
+        EXPECT_EQ(answers.status[i], 200) << "request " << i;
+}
+
+// A limit of 0 then raised: nothing is opened under 0, and what waited is sent once the server raises it.
+TEST_F(Http2ClientFailure, ALimitOfZeroThenRaisedSendsWhatWaited) {
+    std::atomic<std::size_t> under_zero{99};
+    Peer                     peer{
+        [&](Conn &conn) {
+            under_zero = conn.read_for(200ms);
+            conn.frame(http2_client_failure_test::SETTINGS, 0, 0, Conn::stream_limit(2));
+            if (!conn.until_headers(2))
+                return;
+            conn.ok_head(conn.stream(0), true);
+            conn.ok_head(conn.stream(1), true);
+            conn.hold();
+        },
+        Conn::stream_limit(0)
+    };
+    http2_client_failure_test::Answers answers(2);
+    {
+        auto client = qb::http2::make_client(peer.url());
+        client->set_verify_peer(false);
+        client->set_auto_reconnect(false);
+        client->set_request_timeout(8s);
+        bool up = false;
+        EXPECT_TRUE(client->connect([&up](bool ok, std::string const &) { up = ok; }));
+        ASSERT_TRUE(http2_client_failure_test::pump_until([&] { return up; })) << "the client never connected";
+        answers.push(*client, peer.url(""), 2);
+        EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return answers.heard == 2; }, 8s)) << answers.heard << " answered";
+    }
+    static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
+    EXPECT_EQ(under_zero.load(), 0u) << "a stream was opened under a limit of 0";
+    EXPECT_EQ(answers.status[0], 200);
+    EXPECT_EQ(answers.status[1], 200);
+}
+
+// A request waiting for a stream keeps its deadline: under a limit of 0 it never gets one, and its deadline passes in the
+// queue -- `timeout`, 408, never written. (With a stream in flight under a limit of 1 the request in flight, older, times
+// out first and its reset frees the stream: the request that waited is then sent -- measured, 16 of 50.)
+TEST_F(Http2ClientFailure, ARequestWaitingForAStreamKeepsItsDeadline) {
+    std::atomic<std::size_t> seen{99};
+    Peer                     peer{
+        [&](Conn &conn) {
+            seen = conn.read_for(800ms);
+            conn.hold();
+        },
+        Conn::stream_limit(0)
+    };
+    http2_client_failure_test::Answers answers(1);
+    {
+        auto client = qb::http2::make_client(peer.url());
+        client->set_verify_peer(false);
+        client->set_auto_reconnect(false);
+        client->set_request_timeout(300ms);
+        bool up = false;
+        EXPECT_TRUE(client->connect([&up](bool ok, std::string const &) { up = ok; }));
+        ASSERT_TRUE(http2_client_failure_test::pump_until([&] { return up; })) << "the client never connected";
+        static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 50ms)); // the server's SETTINGS read
+        answers.push(*client, peer.url(""), 1);
+        EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return answers.heard == 1; }, 3s)) << "the request was never answered";
+        static_cast<void>(http2_client_failure_test::pump_until([&] { return seen.load() != 99; }, 2s));
+    }
+    static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
+    EXPECT_EQ(seen.load(), 0u) << "the request that waited was written";
+    EXPECT_EQ(answers.status[0], 408);
+    EXPECT_EQ(answers.failure[0], client_errc::timeout) << "its deadline while waiting for a stream";
+}
+
+// A GOAWAY while a request waits for a stream fails it `unavailable` (no reconnection), never written.
+TEST_F(Http2ClientFailure, ARequestWaitingForAStreamFailsUnavailableAtAGoaway) {
+    std::atomic<std::size_t> seen{0};
+    Peer                     peer{
+        [&](Conn &conn) {
+            if (!conn.until_headers(1))
+                return;
+            conn.goaway(conn.stream(0), 0x0); // NO_ERROR: stream 1 will be processed, nothing after it
+            conn.ok_head(conn.stream(0), true);
+            seen = conn.read_for(300ms);
+            conn.hold();
+        },
+        Conn::stream_limit(1)
+    };
+    http2_client_failure_test::Answers answers(2);
+    {
+        auto client = qb::http2::make_client(peer.url());
+        client->set_verify_peer(false);
+        client->set_auto_reconnect(false);
+        client->set_request_timeout(8s);
+        bool up = false;
+        EXPECT_TRUE(client->connect([&up](bool ok, std::string const &) { up = ok; }));
+        ASSERT_TRUE(http2_client_failure_test::pump_until([&] { return up; })) << "the client never connected";
+        static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 50ms));
+        answers.push(*client, peer.url(""), 2);
+        EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return answers.heard == 2; }, 8s)) << answers.heard << " answered";
+        static_cast<void>(http2_client_failure_test::pump_until([&] { return seen.load() != 0; }, 1s));
+    }
+    static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
+    EXPECT_EQ(seen.load(), 1u) << "the request that waited was written";
+    EXPECT_EQ(answers.status[0], 200);
+    EXPECT_EQ(answers.status[1], 503);
+    EXPECT_EQ(answers.failure[1], client_errc::unavailable) << "waiting at the GOAWAY";
+}
+
+// A request waiting for a stream counts against the pending bound -- one more past it is refused, 503 `unavailable` --,
+// and the application's disconnect() fails it `unavailable`, never written: the queue's other two rules, unchanged for a
+// request that waits for a STREAM.
+TEST_F(Http2ClientFailure, ARequestWaitingForAStreamCountsAgainstThePendingBoundAndFailsUnavailableAtAClose) {
+    std::atomic<std::size_t> seen{0};
+    Peer                     peer{
+        [&](Conn &conn) {
+            if (!conn.until_headers(1))
+                return;
+            seen = conn.read_for(200ms);
+            conn.hold();
+        },
+        Conn::stream_limit(1)
+    };
+    http2_client_failure_test::Answers answers(3);
+    {
+        auto client = qb::http2::make_client(peer.url());
+        client->set_verify_peer(false);
+        client->set_auto_reconnect(false);
+        client->set_request_timeout(8s);
+        client->set_max_pending_requests(2); // the request in flight and the one that waits for a stream
+        bool up = false;
+        EXPECT_TRUE(client->connect([&up](bool ok, std::string const &) { up = ok; }));
+        ASSERT_TRUE(http2_client_failure_test::pump_until([&] { return up; })) << "the client never connected";
+        static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 50ms));
+        answers.push(*client, peer.url(""), 2);
+        EXPECT_FALSE(client->push_request(qb::http::Request{qb::io::uri{peer.url("/2")}}, [&answers](qb::http::Response r) {
+            answers.status[2]  = r.status().code();
+            answers.failure[2] = r.failure;
+            answers.order[2]   = ++answers.heard;
+        })) << "the push past the pending bound is refused by its return value";
+        EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return answers.heard == 1; })) << "the push past the bound was not answered";
+        EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return seen.load() != 0; }, 2s));
+        client->disconnect();
+        EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return answers.heard == 3; }));
+    }
+    static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
+    EXPECT_EQ(seen.load(), 1u) << "the request that waited was written";
+    EXPECT_EQ(answers.status[2], 503) << "past the pending bound";
+    EXPECT_EQ(answers.failure[2], client_errc::unavailable);
+    EXPECT_EQ(answers.order[2], 1) << "the push past the bound is answered first, at once";
+    EXPECT_EQ(answers.failure[0], client_errc::connection_closed) << "in flight at the close";
+    EXPECT_EQ(answers.failure[1], client_errc::unavailable) << "waiting for a stream at the close";
+}
+
+// The client's own limit smaller than the server's stays the bound: one stream at a time under a limit of 1 against a
+// server that allows 50.
+TEST_F(Http2ClientFailure, TheClientsOwnLimitUnderTheServersStaysTheBound) {
+    std::atomic<std::size_t> at_once{0};
+    Peer                     peer{
+        [&](Conn &conn) {
+            for (std::size_t n = 1; n <= 3; ++n) {
+                if (!conn.until_headers(n))
+                    return;
+                static_cast<void>(conn.read_for(50ms));
+                at_once = std::max<std::size_t>(at_once.load(), conn.read_for(50ms) - (n - 1));
+                conn.ok_head(conn.stream(n - 1), true);
+            }
+            conn.hold();
+        },
+        Conn::stream_limit(50)
+    };
+    http2_client_failure_test::Answers answers(3);
+    {
+        auto client = qb::http2::make_client(peer.url());
+        client->set_verify_peer(false);
+        client->set_auto_reconnect(false);
+        client->set_max_concurrent_streams(1);
+        client->set_request_timeout(8s);
+        answers.push(*client, peer.url(""), 3);
+        EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return answers.heard == 3; }, 8s)) << answers.heard << " answered";
+    }
+    static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
+    EXPECT_EQ(at_once.load(), 1u) << "more than one stream open under the client's own limit of 1";
+    for (std::size_t i = 0; i < 3; ++i)
+        EXPECT_EQ(answers.status[i], 200) << "request " << i;
+}
+
+// What the protocol still refuses where a request is sent, past the client's checks: a header list past the server's
+// SETTINGS_MAX_HEADER_LIST_SIZE (RFC 9113 §6.5.2) -- never written, `unavailable`, 503 "Failed to send HTTP/2 request"
+// (Huly QB-1274's bound; the one cause of that answer a server gives, since a request past the stream limit waits).
+TEST_F(Http2ClientFailure, ARequestPastTheServersHeaderListSizeFailsUnavailableNeverWritten) {
+    std::atomic<std::size_t> seen{99};
+    Peer                     peer{
+        [&](Conn &conn) {
+            seen = conn.read_for(300ms);
+            conn.hold();
+        },
+        std::string("\x00\x06", 2) + std::string("\x00\x00\x01\x00", 4)
+    }; // SETTINGS_MAX_HEADER_LIST_SIZE = 256
+    http2_client_failure_test::Outcome outcome;
+    {
+        auto client = qb::http2::make_client(peer.url());
+        client->set_verify_peer(false);
+        client->set_auto_reconnect(false);
+        bool up = false;
+        EXPECT_TRUE(client->connect([&up](bool ok, std::string const &) { up = ok; }));
+        ASSERT_TRUE(http2_client_failure_test::pump_until([&] { return up; })) << "the client never connected";
+        static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 50ms)); // the server's SETTINGS read
+        qb::http::Request request{qb::io::uri{peer.url("/f")}};
+        request.set_header("X-Big", std::string(1024, 'h'));
+        EXPECT_TRUE(client->push_request(std::move(request), [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+        EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return outcome.count > 0; }));
+        static_cast<void>(http2_client_failure_test::pump_until([&] { return seen.load() != 99; }, 1s));
+    }
+    static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
+    EXPECT_EQ(seen.load(), 0u) << "the request was written";
+    EXPECT_EQ(outcome.status, 503) << outcome.text();
+    EXPECT_EQ(outcome.failure, client_errc::unavailable) << outcome.text();
+    EXPECT_EQ(outcome.body, "Failed to send HTTP/2 request") << outcome.text();
 }
