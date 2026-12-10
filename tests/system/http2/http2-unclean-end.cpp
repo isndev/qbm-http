@@ -101,7 +101,10 @@ reset(qb::io::tcp::ssl::socket &socket) {
 }
 
 /// A TLS server peer, ALPN h2, on its own thread: one connection, the client's preface answered with an empty SETTINGS,
-/// and once a HEADERS frame of the client's has arrived, the connection reset.
+/// and once a HEADERS frame of the client's AND its acknowledgement of that SETTINGS have arrived, the connection reset
+/// (or ended with a bare FIN). Ended before the acknowledgement, the client's write of it met the reset first
+/// ("Broken pipe"), or left octets unread at a FIN, which the peer's close turned into a reset (review XH-B's F1: 11 red
+/// in 1000 iterations): the case's premise -- everything the client writes read, then the end -- is observed, not timed.
 class ResettingH2Peer {
 public:
     /// @p bare: the peer ends with a FIN and no close_notify instead of a reset.
@@ -124,7 +127,8 @@ public:
     ResettingH2Peer &operator=(ResettingH2Peer const &) = delete;
 
     std::uint16_t     port = 0;
-    std::atomic<bool> headers_read{false}; ///< a HEADERS frame of the client's arrived before the reset
+    std::atomic<bool> headers_read{false};   ///< a HEADERS frame of the client's arrived before the reset
+    std::atomic<bool> settings_acked{false}; ///< the client's SETTINGS acknowledgement arrived before the reset
     std::atomic<bool> reset_sent{false};
 
 private:
@@ -147,14 +151,15 @@ private:
             static constexpr unsigned char settings[] = {0, 0, 0, 0x4, 0, 0, 0, 0, 0}; // an empty SETTINGS frame
             static_cast<void>(socket.write(settings, sizeof(settings)));
             std::string input;
-            while (!headers_read && !_release && steady::now() < deadline) {
+            while (!(headers_read && settings_acked) && !_release && steady::now() < deadline) {
                 char      buffer[4096];
                 const int n = socket.read(buffer, sizeof(buffer));
                 if (n > 0)
                     input.append(buffer, static_cast<std::size_t>(n));
                 else
                     std::this_thread::sleep_for(1ms);
-                headers_read = has_headers(input);
+                headers_read   = has_frame(input, 0x1, 0x0);
+                settings_acked = has_frame(input, 0x4, 0x1);
             }
             if (_bare) {
                 socket.quiet_shutdown(); // no close_notify: the client reads a TLS end its peer cut
@@ -167,16 +172,16 @@ private:
         }
     }
 
-    /// Whether @p input -- the client's preface, then its frames -- holds a HEADERS frame.
+    /// Whether @p input -- the client's preface, then its frames -- holds a frame of @p type whose flags hold @p flags.
     [[nodiscard]] static bool
-    has_headers(std::string const &input) {
+    has_frame(std::string const &input, unsigned char const type, unsigned char const flags) {
         constexpr std::size_t preface = 24;
         std::size_t           at      = preface;
         while (input.size() >= preface && at + 9 <= input.size()) {
             const auto length = (std::size_t{static_cast<unsigned char>(input[at])} << 16)
                                 | (std::size_t{static_cast<unsigned char>(input[at + 1])} << 8)
                                 | std::size_t{static_cast<unsigned char>(input[at + 2])};
-            if (static_cast<unsigned char>(input[at + 3]) == 0x1)
+            if (static_cast<unsigned char>(input[at + 3]) == type && (static_cast<unsigned char>(input[at + 4]) & flags) == flags)
                 return true;
             at += 9 + length;
         }
@@ -209,6 +214,7 @@ TEST(Http2UncleanEnd, TheClientNamesTheErrorItsConnectionEndedWith) {
         ASSERT_TRUE(http2_unclean_end_test::pump_until([&] { return answers != 0; }, 10s)) << "the client never answered";
     }
     ASSERT_TRUE(peer.headers_read) << "the case proves nothing: the request never reached the peer before its reset";
+    ASSERT_TRUE(peer.settings_acked) << "the case proves nothing: the peer ended before it read the client's acknowledgement";
     EXPECT_EQ(answers, 1);
     EXPECT_NE(body.find("Connection lost"), std::string::npos) << body;
     EXPECT_NE(body.find(http2_unclean_end_test::reset_error().message()), std::string::npos)
@@ -235,6 +241,7 @@ TEST(Http2UncleanEnd, TheClientNamesQbIosMessageWithTheError) {
         ASSERT_TRUE(http2_unclean_end_test::pump_until([&] { return answers != 0; }, 10s)) << "the client never answered";
     }
     ASSERT_TRUE(peer.headers_read) << "the case proves nothing: the request never reached the peer before its end";
+    ASSERT_TRUE(peer.settings_acked) << "the case proves nothing: the peer ended before it read the client's acknowledgement";
     EXPECT_NE(body.find("Connection lost"), std::string::npos) << body;
     EXPECT_NE(body.find(http2_unclean_end_test::unexpected_eof_reason()), std::string::npos) << "qb-io's message is not named: " << body;
 }
