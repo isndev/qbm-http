@@ -37,6 +37,7 @@
  */
 
 #include <array>
+#include <cctype>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -636,3 +637,214 @@ TEST_F(WsCoroClient, EchoesPeerCloseFrame) {
 }
 
 } // namespace
+
+// ---------------------------------------------------------------------------
+// close_async() says whether the close was CLEAN (RFC 6455 §7.1.4: the closing handshake completed -- the peer's Close
+// frame received -- before the transport ended), in `CloseResult::clean` (Huly QB-1284). `ok` keeps its meaning --
+// the connection is closed, no protocol error --: 3.3.0 told a reset before the peer's Close, and a FIN with no Close
+// frame, `ok` alone, as it told a clean close. A raw peer on its own thread answers the handshake, reads the client's
+// Close frame, then echoes it and closes, resets, closes with no Close frame, or holds the connection.
+// ---------------------------------------------------------------------------
+namespace ws_coro_close_clean_test {
+
+using steady = std::chrono::steady_clock;
+
+enum class Answer { echo_then_fin, reset, fin_without_close, hold };
+
+/// The peer: one connection, its handshake answered (101), then the client's Close frame read and @p answer given.
+class ClosingPeer {
+public:
+    explicit ClosingPeer(Answer const answer)
+        : _answer(answer) {
+        if (_listener.listen_v4(0, "127.0.0.1") != 0 || _listener.set_nonblocking(true) != 0)
+            return;
+        port    = _listener.local_endpoint().port();
+        _thread = std::thread([this] { serve(); });
+    }
+
+    ~ClosingPeer() {
+        release = true;
+        if (_thread.joinable())
+            _thread.join();
+    }
+
+    ClosingPeer(ClosingPeer const &)            = delete;
+    ClosingPeer &operator=(ClosingPeer const &) = delete;
+
+    std::uint16_t     port = 0;
+    std::atomic<bool> close_read{false}; ///< the client's Close frame arrived before the peer answered it
+    std::atomic<bool> release{false};
+
+private:
+    void
+    serve() {
+        const auto deadline = steady::now() + 10s;
+        while (!release && steady::now() < deadline) {
+            qb::io::tcp::socket socket = _listener.accept();
+            if (!socket.is_open()) {
+                std::this_thread::sleep_for(1ms);
+                continue;
+            }
+            static_cast<void>(socket.set_nonblocking(true));
+            std::string in = read_until(socket, deadline, [](std::string const &bytes) { return bytes.find("\r\n\r\n") != std::string::npos; });
+            std::string lower(in);
+            for (auto &c : lower)
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            auto at = lower.find("sec-websocket-key:");
+            if (at == std::string::npos)
+                return;
+            at += 18;
+            while (at < in.size() && (in[at] == ' ' || in[at] == '\t'))
+                ++at;
+            const auto        key      = in.substr(at, in.find("\r\n", at) - at);
+            const std::string accepted = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                                         "Sec-WebSocket-Accept: "
+                                         + qb::protocol::detail::compute_accept_key(key) + "\r\n\r\n";
+            write_all(socket, accepted, deadline);
+            // The client's first frame is its Close: FIN and opcode 8, masked.
+            in         = read_until(socket, deadline, [](std::string const &bytes) { return bytes.size() >= 2; });
+            close_read = in.size() >= 2 && (static_cast<unsigned char>(in[0]) & 0x0Fu) == 0x8u;
+            switch (_answer) {
+                case Answer::echo_then_fin: {
+                    static constexpr char close_frame[] = {static_cast<char>(0x88), 0x02, 0x03, static_cast<char>(0xE8)}; // 1000
+                    write_all(socket, std::string_view(close_frame, sizeof(close_frame)), deadline);
+                    static_cast<void>(socket.disconnect());
+                    break;
+                }
+                case Answer::reset: {
+                    struct linger hard{};
+                    hard.l_onoff  = 1;
+                    hard.l_linger = 0;
+                    static_cast<void>(socket.set_optval(SOL_SOCKET, SO_LINGER, hard));
+                    socket.close(QB_SD_NONE);
+                    break;
+                }
+                case Answer::fin_without_close:
+                    static_cast<void>(socket.disconnect());
+                    break;
+                case Answer::hold:
+                    while (!release && steady::now() < deadline)
+                        std::this_thread::sleep_for(1ms);
+                    static_cast<void>(socket.disconnect());
+                    break;
+            }
+            return;
+        }
+    }
+
+    template <typename Done>
+    [[nodiscard]] std::string
+    read_until(qb::io::tcp::socket &socket, steady::time_point deadline, Done &&done) {
+        std::string bytes;
+        while (!done(bytes) && !release && steady::now() < deadline) {
+            char      buffer[512];
+            const int n = socket.read(buffer, sizeof(buffer));
+            if (n > 0)
+                bytes.append(buffer, static_cast<std::size_t>(n));
+            else
+                std::this_thread::sleep_for(1ms);
+        }
+        return bytes;
+    }
+
+    void
+    write_all(qb::io::tcp::socket &socket, std::string_view bytes, steady::time_point deadline) {
+        for (std::size_t sent = 0; sent < bytes.size() && steady::now() < deadline;) {
+            const int n = socket.write(bytes.data() + sent, bytes.size() - sent);
+            if (n > 0)
+                sent += static_cast<std::size_t>(n);
+            else
+                std::this_thread::sleep_for(1ms);
+        }
+    }
+
+    Answer const          _answer;
+    qb::io::tcp::listener _listener;
+    std::thread           _thread; // last: started once every member it reads is built
+};
+
+/// What close_async() answered for the peer's @p answer -- after a disconnect() of the client's own when the peer
+/// holds, once close_async() has waited 300 ms unanswered.
+struct Closed {
+    bool                      connected   = false;
+    bool                      answered    = false; ///< close_async() completed
+    bool                      before_hold = false; ///< it completed before the client's own disconnect()
+    bool                      close_read  = false; ///< the peer read the client's Close frame
+    qb::http::ws::CloseResult result{};
+};
+
+inline Closed
+close_against(Answer const answer) {
+    Closed                    closed;
+    ClosingPeer               peer{answer};
+    qb::http::ws::coro_client ws;
+    const std::string         url     = "ws://127.0.0.1:" + std::to_string(peer.port) + "/";
+    auto                      connect = [&]() -> qb::io::async::task<bool> {
+        co_return (co_await ws.connect(std::string_view{url})).ok;
+    };
+    closed.connected = qb::http::ws::run_sync(connect());
+    if (!closed.connected)
+        return closed;
+    auto close = [&]() -> qb::io::async::task<void> {
+        closed.result   = co_await ws.close_async(qb::http::ws::CloseStatus::Normal, "bye");
+        closed.answered = true;
+    };
+    auto task = close();
+    task.handle().resume();
+    const auto pump = [&](std::chrono::milliseconds budget) {
+        for (const auto until = steady::now() + budget; !closed.answered && steady::now() < until;) {
+            qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT);
+            std::this_thread::sleep_for(1ms);
+        }
+    };
+    pump(answer == Answer::hold ? 300ms : 5s);
+    closed.before_hold = closed.answered;
+    if (!closed.answered) {
+        ws.disconnect();
+        pump(5s);
+    }
+    closed.close_read = peer.close_read;
+    peer.release      = true;
+    return closed;
+}
+
+} // namespace ws_coro_close_clean_test
+
+TEST(WsCoroClientClose, APeerThatEchoesTheCloseThenEndsTheTransportClosesCleanly) {
+    const auto closed = ws_coro_close_clean_test::close_against(ws_coro_close_clean_test::Answer::echo_then_fin);
+    ASSERT_TRUE(closed.connected);
+    ASSERT_TRUE(closed.close_read) << "the case proves nothing: the client's Close never reached the peer";
+    ASSERT_TRUE(closed.answered);
+    EXPECT_TRUE(closed.result.ok);
+    EXPECT_TRUE(closed.result.clean) << "a close whose handshake completed was not told clean";
+}
+
+TEST(WsCoroClientClose, APeerThatResetsBeforeItsCloseFrameDoesNotCloseCleanly) {
+    const auto closed = ws_coro_close_clean_test::close_against(ws_coro_close_clean_test::Answer::reset);
+    ASSERT_TRUE(closed.connected);
+    ASSERT_TRUE(closed.close_read) << "the case proves nothing: the client's Close never reached the peer";
+    ASSERT_TRUE(closed.answered);
+    EXPECT_TRUE(closed.result.ok) << "ok keeps its meaning: the connection is closed";
+    EXPECT_FALSE(closed.result.clean) << "a reset before the peer's Close frame was told a clean close";
+}
+
+TEST(WsCoroClientClose, APeerThatEndsTheTransportWithNoCloseFrameDoesNotCloseCleanly) {
+    const auto closed = ws_coro_close_clean_test::close_against(ws_coro_close_clean_test::Answer::fin_without_close);
+    ASSERT_TRUE(closed.connected);
+    ASSERT_TRUE(closed.close_read) << "the case proves nothing: the client's Close never reached the peer";
+    ASSERT_TRUE(closed.answered);
+    EXPECT_TRUE(closed.result.ok);
+    EXPECT_FALSE(closed.result.clean) << "a FIN with no Close frame was told a clean close";
+}
+
+// No answer, no completion: close_async() waits for the peer -- it has no deadline of its own (measured: unanswered
+// after 300 ms) -- and the client's own disconnect() completes it, not clean.
+TEST(WsCoroClientClose, ACloseThePeerNeverAnswersWaitsUntilTheClientsDisconnectWhichIsNoCleanClose) {
+    const auto closed = ws_coro_close_clean_test::close_against(ws_coro_close_clean_test::Answer::hold);
+    ASSERT_TRUE(closed.connected);
+    ASSERT_TRUE(closed.close_read) << "the case proves nothing: the client's Close never reached the peer";
+    EXPECT_FALSE(closed.before_hold) << "close_async() completed while the peer said nothing";
+    ASSERT_TRUE(closed.answered) << "the client's disconnect() did not complete close_async()";
+    EXPECT_TRUE(closed.result.ok);
+    EXPECT_FALSE(closed.result.clean);
+}

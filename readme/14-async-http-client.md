@@ -44,7 +44,7 @@ for informational responses.
 
 The legacy one-shot APIs (callback and coroutine) yield a `qb::http::async::Reply`, which pairs the request snapshot for that attempt with the server response. Normal preparation may add headers or compress the body; a failure may occur before transmission. The opt-in redirect overloads below return a separate `async::RedirectReply`.
 
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:1375-1378 -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:1382-1385 -->
 ```cpp
 namespace qb::http::async {
     struct Reply {
@@ -118,19 +118,19 @@ The HTTP/1.1 one-shot and persistent clients fill in these standard headers for 
 - **User-Agent** — defaults to `qb::http::default_user_agent` (`qb/<framework version>`, derived at compile time) if you do not set one.
 - **Accept-Encoding** — populated with supported codecs when compression is compiled in (`QB_HAS_COMPRESSION`); these HTTP/1.1 clients decompress `Content-Encoding` responses transparently.
 - **Content-Length** — computed from the body for requests that carry one.
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:1458-1464,1543-1553; qbm/http/src/qbm/http/1.1/client.cpp:149-174,455-480; qbm/http/src/qbm/http/headers.cpp:320-325 -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:1466-1472,1554-1564; qbm/http/src/qbm/http/1.1/client.cpp:149-174,455-480; qbm/http/src/qbm/http/headers.cpp:320-325 -->
 
 The HTTP/2 and HTTP/3 clients do not add `Accept-Encoding` or decode `Content-Encoding` responses for you. Set the negotiation header yourself, and decode a response explicitly when your application needs its plaintext body (`Body::uncompress` requires `QB_HAS_COMPRESSION`).
 <!-- src: qbm/http/src/qbm/http/2/client.cpp:565-585,1076-1091; qbm/http/src/qbm/http/3/client.cpp:669-688,1577-1586; qbm/http/src/qbm/http/body.h:307-328 -->
 
 For an HTTP/1.1 one-shot or persistent client built with `QB_HAS_COMPRESSION`, assign the **uncompressed** body and set `Content-Encoding: gzip`; the client compresses it once before sending. Do not call `request.body().compress("gzip")` first: that would add a second gzip layer while declaring only one. Without `QB_HAS_COMPRESSION`, these HTTP/1.1 clients remove `Content-Encoding` and send the body unchanged; do not rely on this path to send a precompressed request. For an HTTP/2 or HTTP/3 request, which does not have that HTTP/1.1 client compression step, compress the body yourself (when `QB_HAS_COMPRESSION` is available) before setting its `Content-Encoding`. See [Request and Response bodies](./02-body-deep-dive.md).
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:1508-1515; qbm/http/src/qbm/http/1.1/client.cpp:122-135 -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:1519-1526; qbm/http/src/qbm/http/1.1/client.cpp:122-135 -->
 
 ## One-shot callback client (HTTP/1.1)
 
 The callback form is the native non-blocking API. You provide a callable taking `qb::http::async::Reply&&`. Network responses and failures invoke it on the I/O thread; a locally rejected scheme or missing SSL capability invokes it on the calling thread before the helper returns.
 
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:1534-1554,1639-1654,1689-1694 -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:1545-1565,1685-1701,1741-1747 -->
 ```cpp
 template <typename _Func>
 std::enable_if_t<std::is_invocable_v<_Func, async::Reply&&>, void>
@@ -166,8 +166,8 @@ int main() {
 }
 ```
 
-Each supported one-shot request creates a heap-allocated session for one request/response and deletes it on completion or disposal — never stack-allocate or manually delete it. The transport selector compares URI schemes case-insensitively; qb-io also resolves default ports for portless mixed-case HTTP(S) URLs. An unsupported scheme is rejected locally with `BAD_REQUEST` (400); HTTPS when SSL is unavailable is rejected locally with `SERVICE_UNAVAILABLE` (503), without creating a session or opening a socket. Those local rejections can invoke a callback before the helper returns; the coroutine overload schedules its continuation normally. Other failures yield 503 when the connection cannot be opened, `GATEWAY_TIMEOUT` (504) on timeout, `BAD_REQUEST` (400) when the request cannot be compressed or serialized (an unknown `Content-Encoding`, a raw space or control byte in the URI's query), and `BAD_GATEWAY` (502) when the session is disposed before a complete response — the peer closes early, the response is not HTTP, a read limit is hit. A response delimited by the connection close (no `Content-Length`, no `Transfer-Encoding`) is complete at the peer's clean end of the connection and delivered then: an EOF with no error, and over TLS one that follows the server's `close_notify` (RFC 9112 §8, §9.8). Any other end cuts it -- a reset, the event loop's kill of the connection, a TLS close without `close_notify` -- and the answer is `BAD_GATEWAY` (502), its `text/plain` body naming what cut it (`HTTP/1.1 response cut by a connection error: Connection reset by peer`; Huly QB-1284). The callback fires exactly once, whatever ends the session.
-<!-- src: qbm/http/src/qbm/http/1.1/protocol/client.h:99-164; qbm/http/src/qbm/http/1.1/http.h:1579-1595 -->
+Each supported one-shot request creates a heap-allocated session for one request/response and deletes it on completion or disposal — never stack-allocate or manually delete it. The transport selector compares URI schemes case-insensitively; qb-io also resolves default ports for portless mixed-case HTTP(S) URLs. An unsupported scheme is rejected locally with `BAD_REQUEST` (400); HTTPS when SSL is unavailable is rejected locally with `SERVICE_UNAVAILABLE` (503), without creating a session or opening a socket. Those local rejections can invoke a callback before the helper returns; the coroutine overload schedules its continuation normally. Other failures yield 503 when the connection cannot be opened, `GATEWAY_TIMEOUT` (504) on timeout, `BAD_REQUEST` (400) when the request cannot be compressed or serialized (an unknown `Content-Encoding`, a raw space or control byte in the URI's query), and `BAD_GATEWAY` (502) when the session is disposed before a complete response — the peer closes early, the response is not HTTP, a read limit is hit. A response delimited by the connection close (no `Content-Length`, no `Transfer-Encoding`) is complete at the peer's clean end of the connection and delivered then: an EOF with no error, and over TLS one that follows the server's `close_notify` (RFC 9112 §8, §9.8). Any other end cuts it -- a reset, the event loop's kill of the connection, a TLS close without `close_notify` -- and the answer is `BAD_GATEWAY` (502), its `text/plain` body naming what cut it (`HTTP/1.1 response cut by a connection error: Connection reset by peer`; Huly QB-1284). A response of any framing a connection error cuts once its head was read is named the same way, and a request a connection error ends before any response is answered `Connection lost: ` and the error's message. Some servers end a close-delimited TLS response without `close_notify`: the last argument of every verb, `qb::http::tls_truncation::ignore()` (`tls_truncation::check()` by default), gives up that truncation check and delivers such a response as complete -- whoever can close the TCP connection can then cut the body unseen, which is what RFC 9112 §9.8 guards against; a reset, any other error and the loop's kill still fail it. The callback fires exactly once, whatever ends the session.
+<!-- src: qbm/http/src/qbm/http/1.1/protocol/client.h:102-192; qbm/http/src/qbm/http/1.1/http.h:1590-1606 -->
 
 For `REQUEST`, set `request.method()` yourself; the verb-named functions set it for you.
 
@@ -175,7 +175,7 @@ For `REQUEST`, set `request.method()` yourself; the verb-named functions set it 
 
 Every verb is also overloaded to return an awaiter. These overloads are thin wrappers over the callback API — they allocate no extra thread or event loop, they only bridge the callback into `co_await`. Overload resolution distinguishes them by arity: the 3-argument form (`request, func, timeout`) is callback-style; the 2-argument form (`request, timeout`) is coroutine-style.
 
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:1825-1830 -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:1889-1896 -->
 ```cpp
 namespace qb::http {
     [[nodiscard]] async::awaiter<async::Reply>
@@ -228,7 +228,7 @@ int main() {
 
 To skip TLS verification for a self-signed endpoint, pass the third argument:
 
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:1825-1830 -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:1889-1896 -->
 ```cpp
 auto reply = qb::http::run_sync(
     qb::http::GET(std::move(req), qb::duration::zero(), /*verify_peer=*/false));
@@ -243,6 +243,7 @@ namespace qb::http {
     struct RedirectOptions {
         std::size_t max_hops = 5;
         bool allow_cross_origin = false;
+        bool ignore_tls_truncation = false; // as the verbs' tls_truncation::ignore() (Huly QB-1284)
     };
 
     template <typename Completion>
@@ -254,7 +255,7 @@ namespace qb::http {
                            bool verify_peer, RedirectOptions options); // all four required
 }
 ```
-<!-- src: qbm/http/src/qbm/http/redirect.h:25-38,234-243 -->
+<!-- src: qbm/http/src/qbm/http/redirect.h:25-41,237-246 -->
 
 From inside a coroutine:
 
@@ -270,7 +271,7 @@ auto reply = co_await qb::http::GET(
 The callback takes `qb::http::async::RedirectReply&&`; it is stored by value, so a named callable is copied and a move-only callable must be moved. Final callback delivery is deferred until after the previous session's dispatch, including locally completed attempts. The coroutine form yields `async::RedirectReply`; destroying its awaiter prevents later attempts but does not cancel a session already started. Keep the originating listener running until completion: clearing or destroying it drops queued callbacks without invoking them and releases their captures. Exceptions from the final callback are contained by the listener's deferred drain.
 
 Before the first reply, setup exceptions propagate to the caller. A recoverable preparation or startup exception on a later hop returns the preceding completed reply. Startup ownership is guarded, including a session that deletes itself during an inline completion. This is not a general resource-exhaustion guarantee: failure to enqueue deferred work remains fatal at the existing noexcept callback boundary.
-<!-- src: qbm/http/src/qbm/http/redirect.h:92-162,174-200; qb/src/qb/io/async/listener.h:802-870,1158-1181,1618-1632 -->
+<!-- src: qbm/http/src/qbm/http/redirect.h:95-165,177-203; qb/src/qb/io/async/listener.h:802-870,1158-1181,1618-1632 -->
 
 `RedirectReply` derives from the unchanged `async::Reply` and adds `std::vector<Reply> hops`. Its inherited `request` and `response` are the terminal exchange. `hops` contains each exchange actually followed, in order, without repeating the terminal one; after at least one followed hop, `hops.front().request` is the first attempt's snapshot. Every snapshot has the legacy preparation state: it may include automatic headers and a compressed request body. It is not a pristine pre-preparation input copy.
 
@@ -283,14 +284,14 @@ Before the first reply, setup exceptions propagate to the caller. A recoverable 
 | Method and content | 301/302 turn POST into GET and drop content. 303 drops content and uses GET, except HEAD remains HEAD. 307/308 preserve method and logical body |
 | Timeout | The supplied connect/inactivity timeout applies separately to every attempt; zero disables it. It is not a whole-chain deadline |
 
-<!-- src: qbm/http/src/qbm/http/detail/redirect.cpp:233-270; qbm/http/src/qbm/http/redirect.h:128-150,174-200 -->
+<!-- src: qbm/http/src/qbm/http/detail/redirect.cpp:233-270; qbm/http/src/qbm/http/redirect.h:131-153,177-203 -->
 
 Location resolution preserves encoded octets, repeated/trailing slashes and an explicitly empty query. A relative Location is resolved against the preceding attempt. An absent fragment inherits the prior fragment; an explicit empty `#` clears it, and fragments stay out of the wire target. Missing or multiple Location values, invalid syntax or percent escapes, userinfo, scoped IPv6 and IPvFuture are not followed. A single empty Location is an empty URI reference and is still bounded by the hop cap. A forbidden target or next-attempt preparation failure returns the last completed reply through the usual one-shot response processing.
 
 Each attempt receives a fresh copy of the logical request body, so replay does not compress an already-compressed snapshot. Body-dropping rewrites clear trailers and body/framing metadata; preserved-body rewrites recalculate Content-Length, and Host is rebuilt for the destination. Cross-origin permission can therefore also permit replaying a retained body to the new origin.
 
 History retains complete request and response bodies. The cap bounds followed hops, not retained bytes: storage grows with actual followed exchanges rather than being reserved up front from `max_hops`. A very large cap permits a correspondingly large history.
-<!-- src: qbm/http/src/qbm/http/redirect.h:25-38,128-150,174-200; qbm/http/src/qbm/http/origin.h:106-192; qbm/http/src/qbm/http/detail/redirect.cpp:64-112,123-151,161-229,233-270 -->
+<!-- src: qbm/http/src/qbm/http/redirect.h:25-41,131-153,177-203; qbm/http/src/qbm/http/origin.h:106-192; qbm/http/src/qbm/http/detail/redirect.cpp:64-112,123-151,161-229,233-270 -->
 
 ## Persistent client capability matrix
 
@@ -319,7 +320,7 @@ When you make many requests to the *same origin*, the one-shot helpers reconnect
 
 The client must be owned by a `std::shared_ptr` — use `qb::http1::make_client`. Late transport completions cannot access a destroyed client. Destruction and an explicit `disconnect()` both report a pending connect's cancelled attempt to its observers, once: each hears `false`. A client with no shared owner cannot connect: its `connect()` returns `false` and never calls its callback.
 
-<!-- src: qbm/http/src/qbm/http/1.1/client.h:119-195,275-276 -->
+<!-- src: qbm/http/src/qbm/http/1.1/client.h:120-196,276-277 -->
 ```cpp
 namespace qb::http1 {
     std::shared_ptr<Client> make_client(std::string const& base_uri);
@@ -377,14 +378,14 @@ Notes specific to the persistent HTTP/1.1 client:
 - **Lazy connect.** You can `push_request` before `connect` completes; requests queue and flush once the connection is up.
 - **Connection reuse.** Two sequential requests share one connection — `get_stats()` and a server-side connection counter both confirm a single TCP connection per origin.
 - **TLS.** `https://` base URIs require `QB_HAS_SSL`.
-- **A response delimited by the connection close** (no `Content-Length`, no `Transfer-Encoding`) completes at the peer's clean end of the connection alone -- an EOF with no error, and over TLS after the server's `close_notify`; a reset, the event loop's kill of the connection or a TLS close without `close_notify` fails the request with `502`, its body naming what cut it (Huly QB-1284). Such a response never keeps its connection. <!-- src: qbm/http/src/qbm/http/1.1/client.cpp:184-204 -->
+- **A response delimited by the connection close** (no `Content-Length`, no `Transfer-Encoding`) completes at the peer's clean end of the connection alone -- an EOF with no error, and over TLS after the server's `close_notify`; a reset, the event loop's kill of the connection or a TLS close without `close_notify` fails the request with `502`, its body naming what cut it (Huly QB-1284). Such a response never keeps its connection. `set_ignore_tls_truncation(true)` gives up the truncation check alone, for a server that ends such a response without `close_notify` (off by default; a reset or an error still fails it), and a request a connection error ends with no cut to name fails `Connection lost: ` and the error's message. <!-- src: qbm/http/src/qbm/http/1.1/client.cpp:184-204 -->
 
 ### Reentry from a response or failure callback
 
 A closing response marks the client disconnected **before** its callback runs. The active response is delivered once; the queued remainder follows the normal reconnect policy, settled inside that close -- a connection asked for it with automatic reconnection on, each request failed with 503 with it off -- while the connection still reads retired, so a `connect()` awaited from one of those callbacks is answered at once (Huly QB-1246). A timeout or a lost connection, which keeps the queued remainder for automatic reconnection, settles it the same way, inside the close once the failed request's callback has run: a callback that turns automatic reconnection off -- a policy that gives up -- has it failed there, with 503 (Huly QB-1246). On disconnect, connect failure, or timeout, the old request and connect-callback cohort is detached before its notifications. A response a bound cut -- the body limit, qb-io's read cap -- fails the same way: its callback runs once the connection is retired, so a request it pushes is sent on a new connection -- or, with automatic reconnection off, refused at once with 503, as any work a disconnected client is given. Until 3.4 that one callback ran first, while the client still read connected: the request next in line -- one the callback pushed, or one already queued behind the cut one -- was written to the connection being closed and failed with it, 502 "Connection closed", whatever the reconnection policy (Huly QB-1248). A request submitted by one of those callbacks belongs to the next cycle and cannot be consumed by the old failure loop. Batch order, callback counts, and existing pending-request deadlines are preserved.
 
 If a callback requests `connect()`, the new attempt is accepted but starts only after the old callbacks and protocol/I/O dispatch have unwound. `is_connecting()` can therefore be true while `is_connected()` remains false. Work queued behind this explicit intent is admitted even with `set_auto_reconnect(false)`; without such an intent, a disconnected client with automatic reconnect disabled still rejects work with 503. A direct `disconnect()` outside callback dispatch releases the retired connection before returning. Callback exceptions remain contained, so one throwing old callback does not prevent the remaining old notifications.
-<!-- src: qbm/http/src/qbm/http/1.1/client.cpp:301-320,356-388,419-435,657-673,829-857,861-899,982-1051 -->
+<!-- src: qbm/http/src/qbm/http/1.1/client.cpp:301-320,356-388,419-435,657-673,829-857,861-899,982-1053 -->
 
 ## Persistent HTTP/2 client (`qb::http2::Client`)
 

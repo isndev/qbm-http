@@ -23,6 +23,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <tuple>
 #include <vector>
 
@@ -345,6 +346,25 @@ public:
     max_body_size() const noexcept {
         return _max_body_size;
     }
+    /**
+     * @brief Give up the truncation check on a close-delimited TLS response (Huly QB-1284). Off by default.
+     * @details A response with neither `Content-Length` nor `Transfer-Encoding` ends where its connection ends (RFC 9112
+     *          §6.3), and over TLS RFC 9112 §9.8 holds it complete only once the server's closure alert (`close_notify`) was
+     *          received: without the alert, whoever can close the TCP connection -- an on-path attacker, a middlebox -- cuts
+     *          the body unseen. This client fails such a response with a 502 by default. Some servers end a close-delimited
+     *          response without the alert; on with this, their TCP close ends the body as a clean end does. It gives up that
+     *          check ALONE: a reset, any error the connection ends with, the event loop's kill of the connection still fail
+     *          the request. Read when a connection ends.
+     */
+    void
+    set_ignore_tls_truncation(bool value) noexcept {
+        _truncation_ok = value;
+    }
+    /** @return Whether the truncation check on a close-delimited TLS response is given up (`set_ignore_tls_truncation()`). */
+    [[nodiscard]] bool
+    ignore_tls_truncation() const noexcept {
+        return _truncation_ok;
+    }
 
     /** @return Tuple of {total, successful, failed} request counts since construction. */
     [[nodiscard]] std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>
@@ -408,13 +428,14 @@ private:
     void handle_response(qb::http::Response response);
     void handle_switched_protocols(qb::http::Response response); // a 101: the connection retired, one not offered failed
     void handle_timeout();
-    void handle_disconnected(int reason, std::string const &cut = {});
+    void handle_disconnected(int reason, std::string const &cut = {}, std::error_code const &error = {});
     void fail_active_request(std::string const &error, qb::http::status status = qb::http::status::BAD_GATEWAY);
     void fail_all_requests(std::string const &error, qb::http::status status = qb::http::status::SERVICE_UNAVAILABLE);
     [[nodiscard]] bool               has_pending_work() const noexcept;
     [[nodiscard]] qb::http::Response create_error_response(qb::http::status status, std::string const &message);
 
     std::size_t _max_body_size = qb::http::protocol_limits::MAX_BODY_SIZE; ///< set_max_body_size(); 0: none (QB-1248)
+    bool        _truncation_ok = false; ///< set_ignore_tls_truncation(): a close-delimited TLS body needs no close_notify (QB-1284)
 };
 
 /** @brief Lowercase alias for `Client`. */

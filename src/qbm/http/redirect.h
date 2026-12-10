@@ -25,6 +25,9 @@ namespace qb::http {
 struct RedirectOptions {
     std::size_t max_hops           = 5;
     bool        allow_cross_origin = false;
+    /// Every hop gives up the truncation check on a close-delimited TLS response, as the one-shot verbs' parameter of that
+    /// name: one ended without the server's close_notify is delivered as complete (Huly QB-1284).
+    bool ignore_tls_truncation = false;
 };
 
 namespace async {
@@ -100,7 +103,7 @@ class redirect_state : public std::enable_shared_from_this<redirect_state<Comple
             new Session(flight_completion{this->shared_from_this(), _hops.size()}, request), cleanup
         };
         try {
-            session->connect(_timeout, _verify_peer);
+            session->connect(_timeout, _verify_peer, _options.ignore_tls_truncation);
         } catch (...) {
             // An inline answer already transferred ownership (possibly deleting
             // the session). Do not add a second synchronous error to that reply.

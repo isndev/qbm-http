@@ -1604,6 +1604,9 @@ Client::on(qb::io::async::event::disconnected const &event) {
     if (event.reason != 0) {
         error_msg += " (reason: " + std::to_string(event.reason) + ")";
     }
+    if (event.error_code) {
+        error_msg += ": " + event.error_code.message(); // a reset, a refused write, the loop's kill: named (Huly QB-1284)
+    }
 
     const bool stale   = _connector_pending && _transport_closing;
     _transport_closing = false;

@@ -124,10 +124,16 @@ struct IncomingFrame {
 };
 
 /**
- * @brief Outcome of `coro_client::close_async`.
+ * @brief Outcome of `coro_client::close_async` and `coro_session::close_async`.
+ * @details `ok` is false when the close failed -- a protocol error, a `connect()` that replaced the connection --, true
+ *          once the connection is closed, whatever closed it. `clean` says whether it was closed CLEANLY in RFC 6455's
+ *          sense (§7.1.4): the closing handshake completed -- the peer's Close frame received -- before the transport
+ *          ended. A transport that ended first -- a reset, a FIN with no Close frame -- is `ok` and not `clean`
+ *          (Huly QB-1284). 3.3.0 told those two ends `ok` alone, like a clean one.
  */
 struct CloseResult {
     bool ok{true};
+    bool clean{false}; ///< The peer's Close frame was received before the transport ended (RFC 6455 §7.1.4)
 };
 
 // -----------------------------------------------------------------------------
@@ -173,6 +179,7 @@ private:
     close_complete_fn         _close_complete;
     bool                      _disconnected{false};
     bool                      _close_sent{false};
+    bool                      _close_received{false}; ///< The peer's Close frame arrived on this connection (CloseResult::clean)
 
     // Bound when the caller asks for a per-operation receive cap, so that
     // unread frames cannot grow without bound if the consumer is slow.
@@ -340,11 +347,12 @@ public:
         // (RFC 6455 §5.5.1: respond with exactly one). Mark our close-state so a later
         // coroutine-initiated close() is a no-op, and just deliver the frame — matching the
         // callback `Client`, which likewise relies on the base echo.
-        _close_sent = true;
+        _close_sent     = true;
+        _close_received = true;
         deliver_frame(make_close_frame(event.size, event.data));
         if (_close_complete) {
             auto cb = std::exchange(_close_complete, {});
-            cb(CloseResult{true});
+            cb(CloseResult{true, true});
         }
     }
 
@@ -368,7 +376,7 @@ public:
         }
         if (_close_complete) {
             auto cb = std::exchange(_close_complete, {});
-            cb(CloseResult{true});
+            cb(CloseResult{true, _close_received}); // clean only after the peer's Close frame (RFC 6455 §7.1.4)
         }
     }
 
@@ -401,8 +409,9 @@ public:
                 cb(CloseResult{false});
             }
             _pending_frames.clear();
-            _disconnected = false;
-            _close_sent   = false;
+            _disconnected   = false;
+            _close_sent     = false;
+            _close_received = false;
             install_connect_complete(std::move(complete));
             base::connect(remote, timeout);
         });
@@ -463,7 +472,7 @@ public:
                                        "close awaiter is already pending");
             }
             if (_disconnected) {
-                complete(CloseResult{true});
+                complete(CloseResult{true, _close_received});
                 return;
             }
             MessageClose msg(status, reason);
@@ -606,6 +615,7 @@ private:
     bool                                                    _run_spawned{false};
     bool                                                    _disconnected{false};
     bool                                                    _close_sent{false};
+    bool                                                    _close_received{false}; ///< the peer's Close frame arrived (CloseResult::clean)
 
     Self &
     self() noexcept {
@@ -852,6 +862,7 @@ public:
         // may enqueue another Close.
         const bool echo = !_close_sent && !server_drain_active();
         _close_sent     = true;
+        _close_received = true;
         if (echo) {
             *this << event.ws;
         }
@@ -860,7 +871,7 @@ public:
 
         if (_close_complete) {
             auto cb = std::exchange(_close_complete, {});
-            cb(CloseResult{true});
+            cb(CloseResult{true, true});
         }
     }
 
@@ -875,7 +886,7 @@ public:
 
         if (_close_complete) {
             auto cb = std::exchange(_close_complete, {});
-            cb(CloseResult{true});
+            cb(CloseResult{true, _close_received}); // clean only after the peer's Close frame (RFC 6455 §7.1.4)
         }
     }
 
@@ -929,7 +940,7 @@ public:
                                        "close awaiter is already pending");
             }
             if (_disconnected) {
-                complete(CloseResult{true});
+                complete(CloseResult{true, _close_received});
                 return;
             }
             MessageClose msg(status, reason);

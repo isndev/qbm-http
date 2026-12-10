@@ -101,6 +101,8 @@ qhttp_test(unit http1-parse-limits     unit/http1/http1-parse-limits.cpp     EXT
 qhttp_test(unit http1-request-smuggling unit/http1/http1-request-smuggling.cpp EXTRA_LABELS http1)
 qhttp_test(unit http1-serialization unit/http1/http1-serialization.cpp EXTRA_LABELS http1)
 qhttp_test(unit http1-protocol-framing unit/http1/http1-protocol-framing.cpp EXTRA_LABELS http1)
+# What ends a close-delimited response cleanly, judged from the event and the TLS session alone (Huly QB-1284).
+qhttp_test(unit http1-clean-end unit/http1/http1-clean-end.cpp EXTRA_LABELS http1)
 # llhttp-link-names (Huly QB-1139): qbm-http's llhttp fork and Node's http_parser linked in one program each run their
 # own code. The fork links as qb_ + its upstream name; the stand-in defines the two C names the two parsers share
 # (http_should_keep_alive, http_errno_name) and is linked BEFORE qbm-http. Without the renaming the link holds two of
@@ -284,6 +286,8 @@ qhttp_test(system http2-client-coro system/http2/http2-client-coro.cpp REQUIRES 
 qhttp_test(system http2-response-stream system/http2/http2-response-stream.cpp REQUIRES ssl live EXTRA_LABELS http2 ssl routing) # Huly QB-86
 qhttp_test(system http2-control-replies system/http2/http2-control-replies.cpp REQUIRES ssl live EXTRA_LABELS http2 ssl) # Huly QB-1270: the PING/SETTINGS guard over real sockets
 qhttp_test(system http2-server-goaway system/http2/http2-server-goaway.cpp REQUIRES ssl live EXTRA_LABELS http2 ssl) # Huly QB-1270: the GOAWAY a connection error owes
+# The HTTP/2 client and server session name the error their connection ended with (Huly QB-1284).
+qhttp_test(system http2-unclean-end system/http2/http2-unclean-end.cpp REQUIRES ssl live EXTRA_LABELS http2 ssl)
 qhttp_test(system http2-close-after-peer system/http2/http2-close-after-peer.cpp REQUIRES ssl live EXTRA_LABELS http2 ssl) # Huly QB-1270: a connection this side ends closes after its peer, a flood at once
 qhttp_test(system sse-stream system/routing/sse-stream.cpp REQUIRES live EXTRA_LABELS routing) # Huly QB-86: SSE on h1 (h2 under ssl, h3 under http3 inside)
 qhttp_test(system make-server-factory-http1 system/server/make-server-factory.cpp REQUIRES live

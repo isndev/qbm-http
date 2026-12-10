@@ -38,6 +38,7 @@
 #include <deque>
 #include <optional>
 #include <string_view>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 #include "../coro.h"
@@ -76,9 +77,13 @@ struct eos {};
  * Contains the reason for disconnection from DisconnectedReason enum.
  * Applications can use this event to properly handle session termination,
  * such as logging, cleanup, or attempting reconnection when appropriate.
+ * A reason of 0 is `DisconnectedReason::ByUser` and also the peer's end of the connection (qb-io's reason for a peer
+ * that closed it, cleanly or not): `error_code` tells them apart -- empty for a clean end, the system's error for a reset,
+ * a write the socket refused, the event loop's kill of the connection (Huly QB-1284).
  */
 struct disconnected {
-    int reason; ///< Disconnection reason code
+    int             reason;       ///< Disconnection reason code
+    std::error_code error_code{}; ///< The error the connection ended with, as qb-io told it; empty when none (Huly QB-1284)
 };
 
 /**
@@ -516,12 +521,12 @@ private:
         if (_closing && e.reason == 0 && (!e.error_code || this->out().size() == 0))
             e.reason = _drain_cut ? DisconnectedReason::ServerDraining : DisconnectedReason::ResponseTransmitted;
         if constexpr (qb::has_on<Derived, event::disconnected>) {
-            static_cast<Derived &>(*this).on(event::disconnected{e.reason});
+            static_cast<Derived &>(*this).on(event::disconnected{e.reason, e.error_code});
         } else {
             static const auto reason = [](auto why) {
                 switch (why) {
                     case DisconnectedReason::ByUser:
-                        return "by user";
+                        return "by user, or by the peer";
                     case DisconnectedReason::ByTimeout:
                         return "by timeout";
                     case DisconnectedReason::ResponseTransmitted:
@@ -532,7 +537,9 @@ private:
                         return "unhandled reason";
                 }
             };
-            LOG_HTTP_INFO_PA(this->id(), "HTTP/1.1 session disconnected -> " << reason(e.reason));
+            // A connection that ended with an error is told by it, never "by user" (Huly QB-1284).
+            LOG_HTTP_INFO_PA(this->id(), "HTTP/1.1 session disconnected -> "
+                                             << (e.error_code ? "connection error: " + e.error_code.message() : std::string(reason(e.reason))));
         }
         if (_stream_live) {
             // The connection ended under a streamed response: the producer is told and the context ends, whatever the
@@ -1044,7 +1051,7 @@ class server
     void
     on(qb::io::async::event::disconnected &&event) {
         if constexpr (qb::has_on<Derived, event::disconnected>) {
-            static_cast<Derived &>(*this).on(event::disconnected{event.reason});
+            static_cast<Derived &>(*this).on(event::disconnected{event.reason, event.error_code});
         }
         LOG_HTTP_WARN("HTTP/1.1 server disconnected. Reason: " << event.reason);
     }
@@ -1412,6 +1419,7 @@ private:
     bool           _answered      = false;   ///< The callback ran; it never runs twice
     bool           _flushing_eof  = false;   ///< Inside the EOF delivery, which a disposal is already tearing down
     bool           _in_callback   = false;   ///< The callback is running: a loop torn down from it leaves the session alone
+    bool           _truncation_ok = false;   ///< connect(): a close-delimited TLS body needs no close_notify (Huly QB-1284)
 
     /// Run the callback, at most once.
     void
@@ -1480,10 +1488,13 @@ public:
 
     /**
      * @brief Connect to the request's server
-     * @param timeout Connection timeout (zero: none); @p verify_peer whether TLS verifies the server's certificate
+     * @param timeout Connection timeout (zero: none); @p verify_peer whether TLS verifies the server's certificate;
+     *        @p ignore_tls_truncation whether a close-delimited response over TLS may end without the server's close_notify
+     *        (the truncation check given up; a reset or an error still fails it; Huly QB-1284)
      */
     void
-    connect(qb::duration timeout = qb::duration::zero(), bool verify_peer = true) {
+    connect(qb::duration timeout = qb::duration::zero(), bool verify_peer = true, bool ignore_tls_truncation = false) {
+        _truncation_ok = ignore_tls_truncation;
         LOG_HTTP_INFO("HTTP/1.1 client connecting to " << _request.uri().source() << " with timeout " << qb::detail::to_ev_seconds(timeout)
                                                        << "s");
 
@@ -1577,7 +1588,7 @@ public:
      */
     void
     on(qb::io::async::event::disconnected const &event) {
-        if (!_answered && _http_protocol && _http_protocol->ends_cleanly(event)) {
+        if (!_answered && _http_protocol && _http_protocol->ends_cleanly(event, _truncation_ok)) {
             _flushing_eof = true;
             _http_protocol->flush_eof(); // dispatches to on(response) when a close-delimited body is pending
             _flushing_eof = false;
@@ -1587,9 +1598,9 @@ public:
             // A response a bound cut -- the body limit, the read cap -- comes from a server that is still sending what this
             // client refused: the peer to reset, closed at once (a linger of zero, read by the dispose() this handler runs
             // under), not handed to the loop to be read for linger() (Huly QB-1270).
-            if (_http_protocol && !_http_protocol->cut_by(event).empty())
+            if (_http_protocol && !_http_protocol->cut_by(event, _truncation_ok).empty())
                 this->set_linger(qb::duration::zero());
-            answer(_http_protocol ? _http_protocol->failed_response(event) : Response{qb::http::status::BAD_GATEWAY});
+            answer(_http_protocol ? _http_protocol->failed_response(event, _truncation_ok) : Response{qb::http::status::BAD_GATEWAY});
         } else {
             LOG_HTTP_DEBUG("HTTP/1.1 client disconnected. Reason: " << event.reason);
         }
@@ -1633,10 +1644,46 @@ using HTTPS = session<Func, qb::io::transport::stcp>;
  */
 [[nodiscard]] std::string host_header_value(const qb::io::uri &uri);
 
+/**
+ * @brief Whether a one-shot request gives up the truncation check on a close-delimited TLS response (Huly QB-1284): the
+ *        last parameter of every one-shot verb, `tls_truncation::check()` by default.
+ * @details A response with neither `Content-Length` nor `Transfer-Encoding` ends where its connection ends (RFC 9112 §6.3),
+ *          and over TLS RFC 9112 §9.8 holds it complete only once the server's closure alert (`close_notify`) was received:
+ *          without it, whoever can close the TCP connection -- an on-path attacker, a middlebox -- cuts the body unseen. The
+ *          verbs fail such a response with a 502 by default. Some servers end a close-delimited response without the alert:
+ *          `tls_truncation::ignore()` accepts their TCP close as the body's end, and gives up that check ALONE -- a reset,
+ *          any error the connection ends with, the event loop's kill of the connection still fail the request. Built by its
+ *          two factories only: a `{}` in that place stays the `RedirectOptions` of the redirect-following overloads.
+ */
+class tls_truncation {
+public:
+    /// The default: a close-delimited TLS response ended without the server's close_notify fails (502).
+    [[nodiscard]] static constexpr tls_truncation
+    check() noexcept {
+        return tls_truncation{false};
+    }
+    /// The check given up: such a response is delivered as complete.
+    [[nodiscard]] static constexpr tls_truncation
+    ignore() noexcept {
+        return tls_truncation{true};
+    }
+    /// Whether the check is given up.
+    [[nodiscard]] constexpr bool
+    ignored() const noexcept {
+        return _ignored;
+    }
+
+private:
+    explicit constexpr tls_truncation(bool ignored) noexcept
+        : _ignored(ignored) {}
+    bool _ignored;
+};
+
 namespace detail {
 template <typename _Func>
 void
-_execute_async_request_internal(Request request, _Func &&func, qb::duration timeout, const char *method_name_for_log, bool verify_peer = true) {
+_execute_async_request_internal(Request request, _Func &&func, qb::duration timeout, const char *method_name_for_log, bool verify_peer = true,
+                                bool ignore_tls_truncation = false) {
     if (!request.has_header("host")) {
         request.set_header("host", host_header_value(request.uri()));
     }
@@ -1655,12 +1702,12 @@ _execute_async_request_internal(Request request, _Func &&func, qb::duration time
     LOG_HTTP_DEBUG("Executing HTTP/1.1 " << method_name_for_log << " request: " << request.method() << " " << request.uri().source());
 #if QB_HAS_SSL
     if (is_https) {
-        (new async::HTTPS<_Func>(std::forward<_Func>(func), request))->connect(timeout, verify_peer);
+        (new async::HTTPS<_Func>(std::forward<_Func>(func), request))->connect(timeout, verify_peer, ignore_tls_truncation);
     } else {
-        (new async::HTTP<_Func>(std::forward<_Func>(func), request))->connect(timeout, verify_peer);
+        (new async::HTTP<_Func>(std::forward<_Func>(func), request))->connect(timeout, verify_peer, ignore_tls_truncation);
     }
 #else
-    (new async::HTTP<_Func>(std::forward<_Func>(func), request))->connect(timeout, verify_peer);
+    (new async::HTTP<_Func>(std::forward<_Func>(func), request))->connect(timeout, verify_peer, ignore_tls_truncation);
 #endif
 }
 } // namespace detail
@@ -1674,11 +1721,16 @@ _execute_async_request_internal(Request request, _Func &&func, qb::duration time
  * @param request The HTTP request object.
  * @param func The callback function to handle the response.
  * @param timeout Connect and inactivity timeout (a `qb::duration`); zero, the default, disables it.
+ * @param verify_peer Whether TLS verifies the server's certificate (every verb takes it).
+ * @param truncation `tls_truncation::check()` by default (every verb takes it): `tls_truncation::ignore()` gives up the
+ *        truncation check on a close-delimited TLS response (Huly QB-1284).
  */
 template <typename _Func>
 std::enable_if_t<std::is_invocable_v<_Func, async::Reply &&>, void>
-REQUEST(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(), bool verify_peer = true) {
-    detail::_execute_async_request_internal(std::move(request), std::forward<_Func>(func), timeout, "Generic", verify_peer);
+REQUEST(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(), bool verify_peer = true,
+        tls_truncation truncation = tls_truncation::check()) {
+    detail::_execute_async_request_internal(std::move(request), std::forward<_Func>(func), timeout, "Generic", verify_peer,
+                                            truncation.ignored());
 }
 
 /**
@@ -1690,9 +1742,10 @@ REQUEST(Request request, _Func &&func, qb::duration timeout = qb::duration::zero
  */
 template <typename _Func>
 std::enable_if_t<std::is_invocable_v<_Func, async::Reply &&>, void>
-GET(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(), bool verify_peer = true) {
+GET(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(), bool verify_peer = true,
+    tls_truncation truncation = tls_truncation::check()) {
     request.method() = qb::http::Method::GET;
-    detail::_execute_async_request_internal(std::move(request), std::forward<_Func>(func), timeout, "GET", verify_peer);
+    detail::_execute_async_request_internal(std::move(request), std::forward<_Func>(func), timeout, "GET", verify_peer, truncation.ignored());
 }
 
 /**
@@ -1704,9 +1757,10 @@ GET(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(), 
  */
 template <typename _Func>
 std::enable_if_t<std::is_invocable_v<_Func, async::Reply &&>, void>
-POST(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(), bool verify_peer = true) {
+POST(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(), bool verify_peer = true,
+     tls_truncation truncation = tls_truncation::check()) {
     request.method() = qb::http::Method::POST;
-    detail::_execute_async_request_internal(std::move(request), std::forward<_Func>(func), timeout, "POST", verify_peer);
+    detail::_execute_async_request_internal(std::move(request), std::forward<_Func>(func), timeout, "POST", verify_peer, truncation.ignored());
 }
 
 /**
@@ -1718,9 +1772,10 @@ POST(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(),
  */
 template <typename _Func>
 std::enable_if_t<std::is_invocable_v<_Func, async::Reply &&>, void>
-PUT(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(), bool verify_peer = true) {
+PUT(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(), bool verify_peer = true,
+    tls_truncation truncation = tls_truncation::check()) {
     request.method() = qb::http::Method::PUT;
-    detail::_execute_async_request_internal(std::move(request), std::forward<_Func>(func), timeout, "PUT", verify_peer);
+    detail::_execute_async_request_internal(std::move(request), std::forward<_Func>(func), timeout, "PUT", verify_peer, truncation.ignored());
 }
 
 /**
@@ -1732,9 +1787,11 @@ PUT(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(), 
  */
 template <typename _Func>
 std::enable_if_t<std::is_invocable_v<_Func, async::Reply &&>, void>
-DEL(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(), bool verify_peer = true) {
+DEL(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(), bool verify_peer = true,
+    tls_truncation truncation = tls_truncation::check()) {
     request.method() = qb::http::Method::DEL;
-    detail::_execute_async_request_internal(std::move(request), std::forward<_Func>(func), timeout, "DELETE", verify_peer);
+    detail::_execute_async_request_internal(std::move(request), std::forward<_Func>(func), timeout, "DELETE", verify_peer,
+                                            truncation.ignored());
 }
 
 /**
@@ -1746,9 +1803,10 @@ DEL(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(), 
  */
 template <typename _Func>
 std::enable_if_t<std::is_invocable_v<_Func, async::Reply &&>, void>
-HEAD(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(), bool verify_peer = true) {
+HEAD(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(), bool verify_peer = true,
+     tls_truncation truncation = tls_truncation::check()) {
     request.method() = qb::http::Method::HEAD;
-    detail::_execute_async_request_internal(std::move(request), std::forward<_Func>(func), timeout, "HEAD", verify_peer);
+    detail::_execute_async_request_internal(std::move(request), std::forward<_Func>(func), timeout, "HEAD", verify_peer, truncation.ignored());
 }
 
 /**
@@ -1760,9 +1818,11 @@ HEAD(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(),
  */
 template <typename _Func>
 std::enable_if_t<std::is_invocable_v<_Func, async::Reply &&>, void>
-OPTIONS(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(), bool verify_peer = true) {
+OPTIONS(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(), bool verify_peer = true,
+        tls_truncation truncation = tls_truncation::check()) {
     request.method() = qb::http::Method::OPTIONS;
-    detail::_execute_async_request_internal(std::move(request), std::forward<_Func>(func), timeout, "OPTIONS", verify_peer);
+    detail::_execute_async_request_internal(std::move(request), std::forward<_Func>(func), timeout, "OPTIONS", verify_peer,
+                                            truncation.ignored());
 }
 
 /**
@@ -1774,9 +1834,10 @@ OPTIONS(Request request, _Func &&func, qb::duration timeout = qb::duration::zero
  */
 template <typename _Func>
 std::enable_if_t<std::is_invocable_v<_Func, async::Reply &&>, void>
-PATCH(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(), bool verify_peer = true) {
+PATCH(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(), bool verify_peer = true,
+      tls_truncation truncation = tls_truncation::check()) {
     request.method() = qb::http::Method::PATCH;
-    detail::_execute_async_request_internal(std::move(request), std::forward<_Func>(func), timeout, "PATCH", verify_peer);
+    detail::_execute_async_request_internal(std::move(request), std::forward<_Func>(func), timeout, "PATCH", verify_peer, truncation.ignored());
 }
 
 // --- Coroutine HTTP/1.1 Client Functions ----------------------------------
@@ -1814,61 +1875,78 @@ _co_invoke(AsyncOp op, Request request, qb::duration timeout) {
  *
  * @param request  Fully-formed request (uri, method, headers, body).
  * @param timeout  Connect and inactivity timeout (a `qb::duration`); zero means "no timeout".
+ * @param verify_peer, truncation As the callback form's (every verb takes them).
  * @return An awaitable that yields `async::Reply` (original request + response).
  */
 [[nodiscard]] inline async::awaiter<async::Reply>
-REQUEST(Request request, qb::duration timeout = qb::duration::zero(), bool verify_peer = true) {
-    return detail::_co_invoke([verify_peer](Request r, auto cb, qb::duration t) { REQUEST(std::move(r), std::move(cb), t, verify_peer); },
-                              std::move(request), timeout);
+REQUEST(Request request, qb::duration timeout = qb::duration::zero(), bool verify_peer = true,
+        tls_truncation truncation = tls_truncation::check()) {
+    return detail::_co_invoke(
+        [verify_peer, truncation](Request r, auto cb, qb::duration t) { REQUEST(std::move(r), std::move(cb), t, verify_peer, truncation); },
+        std::move(request), timeout);
 }
 
 /// @brief Coroutine-style HTTP GET. See `REQUEST` for the contract.
 [[nodiscard]] inline async::awaiter<async::Reply>
-GET(Request request, qb::duration timeout = qb::duration::zero(), bool verify_peer = true) {
-    return detail::_co_invoke([verify_peer](Request r, auto cb, qb::duration t) { GET(std::move(r), std::move(cb), t, verify_peer); },
-                              std::move(request), timeout);
+GET(Request request, qb::duration timeout = qb::duration::zero(), bool verify_peer = true,
+    tls_truncation truncation = tls_truncation::check()) {
+    return detail::_co_invoke(
+        [verify_peer, truncation](Request r, auto cb, qb::duration t) { GET(std::move(r), std::move(cb), t, verify_peer, truncation); },
+        std::move(request), timeout);
 }
 
 /// @brief Coroutine-style HTTP POST. See `REQUEST` for the contract.
 [[nodiscard]] inline async::awaiter<async::Reply>
-POST(Request request, qb::duration timeout = qb::duration::zero(), bool verify_peer = true) {
-    return detail::_co_invoke([verify_peer](Request r, auto cb, qb::duration t) { POST(std::move(r), std::move(cb), t, verify_peer); },
-                              std::move(request), timeout);
+POST(Request request, qb::duration timeout = qb::duration::zero(), bool verify_peer = true,
+     tls_truncation truncation = tls_truncation::check()) {
+    return detail::_co_invoke(
+        [verify_peer, truncation](Request r, auto cb, qb::duration t) { POST(std::move(r), std::move(cb), t, verify_peer, truncation); },
+        std::move(request), timeout);
 }
 
 /// @brief Coroutine-style HTTP PUT. See `REQUEST` for the contract.
 [[nodiscard]] inline async::awaiter<async::Reply>
-PUT(Request request, qb::duration timeout = qb::duration::zero(), bool verify_peer = true) {
-    return detail::_co_invoke([verify_peer](Request r, auto cb, qb::duration t) { PUT(std::move(r), std::move(cb), t, verify_peer); },
-                              std::move(request), timeout);
+PUT(Request request, qb::duration timeout = qb::duration::zero(), bool verify_peer = true,
+    tls_truncation truncation = tls_truncation::check()) {
+    return detail::_co_invoke(
+        [verify_peer, truncation](Request r, auto cb, qb::duration t) { PUT(std::move(r), std::move(cb), t, verify_peer, truncation); },
+        std::move(request), timeout);
 }
 
 /// @brief Coroutine-style HTTP DELETE. See `REQUEST` for the contract.
 [[nodiscard]] inline async::awaiter<async::Reply>
-DEL(Request request, qb::duration timeout = qb::duration::zero(), bool verify_peer = true) {
-    return detail::_co_invoke([verify_peer](Request r, auto cb, qb::duration t) { DEL(std::move(r), std::move(cb), t, verify_peer); },
-                              std::move(request), timeout);
+DEL(Request request, qb::duration timeout = qb::duration::zero(), bool verify_peer = true,
+    tls_truncation truncation = tls_truncation::check()) {
+    return detail::_co_invoke(
+        [verify_peer, truncation](Request r, auto cb, qb::duration t) { DEL(std::move(r), std::move(cb), t, verify_peer, truncation); },
+        std::move(request), timeout);
 }
 
 /// @brief Coroutine-style HTTP HEAD. See `REQUEST` for the contract.
 [[nodiscard]] inline async::awaiter<async::Reply>
-HEAD(Request request, qb::duration timeout = qb::duration::zero(), bool verify_peer = true) {
-    return detail::_co_invoke([verify_peer](Request r, auto cb, qb::duration t) { HEAD(std::move(r), std::move(cb), t, verify_peer); },
-                              std::move(request), timeout);
+HEAD(Request request, qb::duration timeout = qb::duration::zero(), bool verify_peer = true,
+     tls_truncation truncation = tls_truncation::check()) {
+    return detail::_co_invoke(
+        [verify_peer, truncation](Request r, auto cb, qb::duration t) { HEAD(std::move(r), std::move(cb), t, verify_peer, truncation); },
+        std::move(request), timeout);
 }
 
 /// @brief Coroutine-style HTTP OPTIONS. See `REQUEST` for the contract.
 [[nodiscard]] inline async::awaiter<async::Reply>
-OPTIONS(Request request, qb::duration timeout = qb::duration::zero(), bool verify_peer = true) {
-    return detail::_co_invoke([verify_peer](Request r, auto cb, qb::duration t) { OPTIONS(std::move(r), std::move(cb), t, verify_peer); },
-                              std::move(request), timeout);
+OPTIONS(Request request, qb::duration timeout = qb::duration::zero(), bool verify_peer = true,
+        tls_truncation truncation = tls_truncation::check()) {
+    return detail::_co_invoke(
+        [verify_peer, truncation](Request r, auto cb, qb::duration t) { OPTIONS(std::move(r), std::move(cb), t, verify_peer, truncation); },
+        std::move(request), timeout);
 }
 
 /// @brief Coroutine-style HTTP PATCH. See `REQUEST` for the contract.
 [[nodiscard]] inline async::awaiter<async::Reply>
-PATCH(Request request, qb::duration timeout = qb::duration::zero(), bool verify_peer = true) {
-    return detail::_co_invoke([verify_peer](Request r, auto cb, qb::duration t) { PATCH(std::move(r), std::move(cb), t, verify_peer); },
-                              std::move(request), timeout);
+PATCH(Request request, qb::duration timeout = qb::duration::zero(), bool verify_peer = true,
+      tls_truncation truncation = tls_truncation::check()) {
+    return detail::_co_invoke(
+        [verify_peer, truncation](Request r, auto cb, qb::duration t) { PATCH(std::move(r), std::move(cb), t, verify_peer, truncation); },
+        std::move(request), timeout);
 }
 
 } // namespace qb::http

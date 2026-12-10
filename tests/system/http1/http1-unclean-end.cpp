@@ -9,8 +9,8 @@
  * conclusions were drawn from the reason alone.
  *
  * The clients. A response with neither Content-Length nor Transfer-Encoding ends where its connection ends (RFC 9112
- * §6.3). It is complete "unless an error was indicated by the underlying connection" (§8), and over TLS only once the
- * peer's closure alert was read (§9.8). The HTTP/1.1 clients delivered the body buffered so far as a complete 200 at any
+ * §6.3). RFC 9112 leaves it incomplete when the connection reports an error at its close (§8), and over TLS holds it
+ * complete only once the peer's closure alert was read (§9.8). The HTTP/1.1 clients delivered the body buffered so far as a complete 200 at any
  * end of reason 0. A peer on its own thread answers one request with the head of such a response and the first part of
  * its body, then ends the connection: a FIN (after its `close_notify` over TLS), a reset, a TLS close with no
  * `close_notify` -- or it holds the connection while the test closes the client's descriptor behind it under the poll
@@ -19,9 +19,18 @@
  * one-shot verb with a callback and the same verb awaited (`run_sync`, what `co_await qb::http::GET` runs). A raw qb-io
  * client reads the same ends first and records what qb-io tells: the precondition of the cases.
  *
+ * The clients run over the four HTTP/1.1 paths -- the persistent client, the one-shot verb, the same verb awaited, the
+ * redirect follower --, with the truncation check on (the default) and given up (`ignore_tls_truncation`: a TLS end
+ * without close_notify then ends the body, a reset or the loop's kill still cut it). Every reset waits until the client
+ * has read what the case says it read (`ReadWatcher`: its socket holds nothing unread): Windows drops, at a reset, what
+ * the application has not read yet. A failure that names its error is held on its own too: a declared-length body a
+ * reset cut, and a request a reset ended before any response.
+ *
  * The server. A session that answered its last request `Connection: close` reported `ResponseTransmitted` at the end of
  * reason 0 that follows, a reset under the delivery of that response included: a response never written was told as
- * transmitted.
+ * transmitted. `ResponseTransmitted` means the whole response was written to the socket; the case keeps a send buffer
+ * small enough that it cannot be, and asserts the session still had output queued. What the session's event carries
+ * (`error_code`) for a peer's FIN, a peer's reset and the application's disconnect(), and its default log line.
  *
  * @author qb - C++ Actor Framework
  * @copyright Copyright (c) 2011-2026 qb - isndev (cpp.actor)
@@ -34,9 +43,13 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -53,6 +66,7 @@
 #include <qb/io/tcp/listener.h>
 #include <qb/io/tcp/socket.h>
 #include <qbm/http/http.h>
+#include <qbm/http/redirect.h>
 
 #include "../../shared/loopback_server.h"
 
@@ -80,6 +94,8 @@ using steady = std::chrono::steady_clock;
 constexpr std::string_view HEAD = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n";
 /// The part of its body the peer writes before the connection ends.
 constexpr std::string_view PIECE = "first-half;";
+/// The head of a response that declares its length -- 64 octets, of which the peer writes PIECE alone.
+constexpr std::string_view DECLARED_HEAD = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 64\r\n\r\n";
 
 /// How the peer ends the connection once HEAD and PIECE are written.
 enum class End {
@@ -142,9 +158,10 @@ pump_until(Pred &&done, std::chrono::milliseconds const budget = 5s) {
  */
 class Peer {
 public:
-    Peer(bool const tls, End const end)
+    Peer(bool const tls, End const end, std::string_view const head = HEAD, std::string_view const piece = PIECE)
         : _tls(tls)
-        , _end(end) {
+        , _end(end)
+        , _response(std::string(head) + std::string(piece)) {
         if (_tls) {
 #if QB_HAS_SSL
             _tls_listener.init(qb::io::ssl::Context::server(qb::http::test::ssl_cert_path(), qb::http::test::ssl_key_path()));
@@ -181,6 +198,15 @@ public:
     std::atomic<bool>          ended{false};   ///< the connection was ended as told
     std::atomic<std::uint16_t> client_port{0}; ///< the client's own port on the connection
     std::atomic<bool>          release{false}; ///< the test is done: a held connection ends
+    /// The client has read everything the peer wrote (`ReadWatcher`): a reset waits for it -- Windows drops, at a
+    /// reset, what the application has not read yet, and the case's premise is that the client read the head.
+    std::atomic<bool> client_read{false};
+
+    /// Whether the peer's end waits for `client_read`: a reset after something written.
+    [[nodiscard]] bool
+    waits_for_read() const noexcept {
+        return (_end == End::reset || _end == End::notify_then_reset) && !_response.empty();
+    }
     /// `bare_half`: how the client ended the connection after the peer's half-close -- "fin" (an EOF), "reset" (the read
     /// failed), "none" (nothing until the deadline) -- and the octets it wrote into it first. Read once `ended` is true.
     std::string after;
@@ -239,8 +265,8 @@ private:
             else
                 std::this_thread::sleep_for(1ms);
         }
-        const std::string response = std::string(HEAD) + std::string(PIECE);
-        std::size_t       sent     = 0;
+        const std::string &response = _response;
+        std::size_t        sent     = 0;
         while (sent < response.size() && !release && steady::now() < deadline) {
             const int n = socket.write(response.data() + sent, response.size() - sent);
             if (n > 0)
@@ -249,6 +275,8 @@ private:
                 std::this_thread::sleep_for(1ms);
         }
         written = sent == response.size();
+        while (waits_for_read() && !client_read && !release && steady::now() < deadline)
+            std::this_thread::sleep_for(1ms);
         switch (_end) {
             case End::clean:
                 static_cast<void>(socket.disconnect()); // over TLS its close_notify first, then the FIN
@@ -349,6 +377,7 @@ private:
 
     bool const            _tls;
     End const             _end;
+    std::string const     _response; ///< what the peer writes before its end: a head and the part of a body
     qb::io::tcp::listener _listener;
 #if QB_HAS_SSL
     qb::io::tcp::ssl::listener _tls_listener;
@@ -382,6 +411,7 @@ enum class Client {
     persistent, ///< `qb::http1::Client`, a request pushed with a callback
     one_shot,   ///< `qb::http::GET(request, callback, timeout, verify_peer)`
     awaited,    ///< `qb::http::GET(request, timeout, verify_peer)` driven by `run_sync`, as a coroutine awaits it
+    redirected, ///< `qb::http::GET(request, callback, timeout, verify_peer, RedirectOptions)`, the redirect follower's hop
 };
 
 [[nodiscard]] inline const char *
@@ -393,6 +423,8 @@ name(Client client) {
             return "one_shot";
         case Client::awaited:
             return "awaited";
+        case Client::redirected:
+            return "redirected";
     }
     return "?";
 }
@@ -457,14 +489,89 @@ private:
     int       _found = -1;
 };
 
+/// The client's own socket of the peer's connection, found among the process's descriptors by its two ports (POSIX
+/// numbers; Windows handles, multiples of four); the invalid socket when none matches.
+[[nodiscard]] inline ::socket_type
+find_client_socket(std::uint16_t const client_port, std::uint16_t const peer_port) {
+#ifdef _WIN32
+    for (std::uintptr_t handle = 4; handle < 0x10000; handle += 4) {
+#else
+    for (int handle = 3; handle < 4096; ++handle) {
+#endif
+        const auto socket = static_cast<::socket_type>(handle);
+        if (qb::io::socket::local_endpoint(socket).port() == client_port && qb::io::socket::peer_endpoint(socket).port() == peer_port)
+            return socket;
+    }
+    return qb::io::inet::invalid_socket;
+}
+
+/// The octets @p socket holds that its application has not read (FIONREAD); -1 when it cannot say.
+[[nodiscard]] inline long
+unread_octets(::socket_type const socket) {
+#ifdef _WIN32
+    u_long unread = 0;
+    return ::ioctlsocket(socket, FIONREAD, &unread) == 0 ? static_cast<long>(unread) : -1;
+#else
+    int unread = 0;
+    return ::ioctl(socket, FIONREAD, &unread) == 0 ? unread : -1;
+#endif
+}
+
+/**
+ * @brief The fixture's handshake before a reset: on a timer of the client's loop, once the peer has written, finds the
+ *        client's socket and tells the peer (`Peer::client_read`) when it holds nothing unread -- the client read the
+ *        head and the part of the body. Constructed by a case whose peer waits for it (`Peer::waits_for_read()`).
+ */
+class ReadWatcher {
+public:
+    explicit ReadWatcher(Peer &peer)
+        : _peer(peer)
+        , _timer(qb::io::async::listener::current.loop()) {
+        _timer.set<ReadWatcher, &ReadWatcher::tick>(this);
+        _timer.start(0.002, 0.002);
+    }
+
+    ~ReadWatcher() {
+        _timer.stop();
+    }
+
+    ReadWatcher(ReadWatcher const &)            = delete;
+    ReadWatcher &operator=(ReadWatcher const &) = delete;
+
+private:
+    void
+    tick(ev::timer &, int) {
+        if (_peer.client_read || !_peer.written || _peer.client_port == 0)
+            return;
+        if (_found == qb::io::inet::invalid_socket)
+            _found = find_client_socket(_peer.client_port, _peer.port);
+        if (_found == qb::io::inet::invalid_socket || unread_octets(_found) != 0)
+            return; // the client reads it in a pass to come
+        _peer.client_read = true;
+        _timer.stop();
+    }
+
+    Peer         &_peer;
+    ev::timer     _timer;
+    ::socket_type _found = qb::io::inet::invalid_socket;
+};
+
+/// A ReadWatcher when @p peer's end waits for one.
+[[nodiscard]] inline std::unique_ptr<ReadWatcher>
+watch_reads(Peer &peer) {
+    return peer.waits_for_read() ? std::make_unique<ReadWatcher>(peer) : nullptr;
+}
+
 /// The persistent client's request, answered through its callback.
 inline Outcome
-fetch_persistent(Peer &peer, bool const kill) {
+fetch_persistent(Peer &peer, bool const kill, bool const ignore) {
     Outcome outcome; // declared before the client: its destructor answers a callback it still holds
     {
         auto client = qb::http1::make_client(peer.url());
         client->set_request_timeout(5s);
         client->set_verify_peer(false); // the test's self-signed identity
+        client->set_ignore_tls_truncation(ignore);
+        const auto              reads = watch_reads(peer);
         std::unique_ptr<Killer> killer;
         if (kill)
             killer = std::make_unique<Killer>(peer);
@@ -481,14 +588,15 @@ fetch_persistent(Peer &peer, bool const kill) {
 
 /// The one-shot verb, answered through its callback.
 inline Outcome
-fetch_one_shot(Peer &peer, bool const kill) {
+fetch_one_shot(Peer &peer, bool const kill, bool const ignore) {
     auto                    outcome = std::make_shared<Outcome>();
+    const auto              reads   = watch_reads(peer);
     std::unique_ptr<Killer> killer;
     if (kill)
         killer = std::make_unique<Killer>(peer);
     qb::http::GET(
         qb::http::Request{qb::io::uri{peer.url()}}, [outcome](qb::http::async::Reply &&reply) { outcome->take(std::move(reply.response)); }, 5s,
-        false);
+        false, ignore ? qb::http::tls_truncation::ignore() : qb::http::tls_truncation::check());
     EXPECT_TRUE(pump_until([&] { return outcome->count > 0; })) << "the one-shot verb never answered";
     if (killer) {
         EXPECT_TRUE(killer->read) << "the client's descriptor was not closed after it read the response: the case proves nothing";
@@ -499,12 +607,14 @@ fetch_one_shot(Peer &peer, bool const kill) {
 
 /// The one-shot verb awaited: `run_sync` drives the awaiter as a coroutine's `co_await` does.
 inline Outcome
-fetch_awaited(Peer &peer, bool const kill) {
+fetch_awaited(Peer &peer, bool const kill, bool const ignore) {
+    const auto              reads = watch_reads(peer);
     std::unique_ptr<Killer> killer;
     if (kill)
         killer = std::make_unique<Killer>(peer);
     Outcome outcome;
-    auto    reply = qb::http::run_sync(qb::http::GET(qb::http::Request{qb::io::uri{peer.url()}}, 5s, false));
+    auto    reply = qb::http::run_sync(qb::http::GET(qb::http::Request{qb::io::uri{peer.url()}}, 5s, false,
+                                                     ignore ? qb::http::tls_truncation::ignore() : qb::http::tls_truncation::check()));
     outcome.take(std::move(reply.response));
     if (killer) {
         EXPECT_TRUE(killer->read) << "the client's descriptor was not closed after it read the response: the case proves nothing";
@@ -513,15 +623,39 @@ fetch_awaited(Peer &peer, bool const kill) {
     return outcome;
 }
 
+/// The redirect follower: its hop is the one-shot session, its options `RedirectOptions` (the response is no redirect).
 inline Outcome
-fetch(Client const client, Peer &peer, bool const kill = false) {
+fetch_redirected(Peer &peer, bool const kill, bool const ignore) {
+    auto                    outcome = std::make_shared<Outcome>();
+    const auto              reads   = watch_reads(peer);
+    std::unique_ptr<Killer> killer;
+    if (kill)
+        killer = std::make_unique<Killer>(peer);
+    qb::http::RedirectOptions options;
+    options.ignore_tls_truncation = ignore;
+    qb::http::GET(
+        qb::http::Request{qb::io::uri{peer.url()}},
+        [outcome](qb::http::async::RedirectReply &&reply) { outcome->take(std::move(reply.response)); }, 5s, false, options);
+    EXPECT_TRUE(pump_until([&] { return outcome->count > 0; })) << "the redirect follower never answered";
+    if (killer) {
+        EXPECT_TRUE(killer->read) << "the client's descriptor was not closed after it read the response: the case proves nothing";
+    }
+    static_cast<void>(pump_until([] { return false; }, 50ms));
+    return *outcome;
+}
+
+/// @p ignore: the client gives up the truncation check on a close-delimited TLS response (`ignore_tls_truncation`).
+inline Outcome
+fetch(Client const client, Peer &peer, bool const kill = false, bool const ignore = false) {
     switch (client) {
         case Client::persistent:
-            return fetch_persistent(peer, kill);
+            return fetch_persistent(peer, kill, ignore);
         case Client::one_shot:
-            return fetch_one_shot(peer, kill);
+            return fetch_one_shot(peer, kill, ignore);
         case Client::awaited:
-            return fetch_awaited(peer, kill);
+            return fetch_awaited(peer, kill, ignore);
+        case Client::redirected:
+            return fetch_redirected(peer, kill, ignore);
     }
     return {};
 }
@@ -580,6 +714,7 @@ template <typename Transport>
 Told
 probe(Peer &peer) {
     Told                              told;
+    const auto                        reads = watch_reads(peer);
     std::unique_ptr<Probe<Transport>> client;
     bool                              connected = false;
     qb::io::async::tcp::connect<typename Transport::transport_io_type>(
@@ -675,12 +810,62 @@ TEST_P(CloseDelimitedPlain, DeliversTheBodyItsPeerEndedCleanly) {
 
 TEST_P(CloseDelimitedPlain, FailsTheBodyAResetCut) {
     qb::io::async::init();
-    Peer peer{false, End::reset};
-    http1_unclean_end_test::expect_cut(fetch(GetParam(), peer), http1_unclean_end_test::reset_error().message());
+    Peer          peer{false, End::reset};
+    Outcome const outcome = fetch(GetParam(), peer);
+    ASSERT_TRUE(peer.client_read) << "the case proves nothing: the peer reset before the client had read its head";
+    http1_unclean_end_test::expect_cut(outcome, http1_unclean_end_test::reset_error().message());
+    EXPECT_NE(outcome.body.find("HTTP/1.1 response cut by a connection error"), std::string::npos)
+        << "the head was read: the failure is the cut of a response, " << outcome.text();
     EXPECT_TRUE(peer.ended);
 }
 
-INSTANTIATE_TEST_SUITE_P(Http1UncleanEnd, CloseDelimitedPlain, ::testing::Values(Client::persistent, Client::one_shot, Client::awaited),
+INSTANTIATE_TEST_SUITE_P(Http1UncleanEnd, CloseDelimitedPlain,
+                         ::testing::Values(Client::persistent, Client::one_shot, Client::awaited, Client::redirected),
+                         http1_unclean_end_test::param_name);
+
+// ------------------------------------------------------------------------------------------------ the error named
+// A failure that was a failure already names the error it came with (Huly QB-1284): a declared-length body a reset cut
+// ("HTTP/1.1 response cut by a connection error: ...": the persistent client said "Connection lost", the one-shot verbs a
+// bare 502), and a request a reset ended before any response ("Connection lost: ..." where both said nothing of it). The
+// latter is also what a client meets where a reset destroys what it had not read yet -- Windows, measured by the Windows
+// agent on the first composition: the 56 octets a peer wrote before its reset were dropped, recv() answered
+// WSAECONNRESET, and the one-shot verbs answered a bare 502 --; the peer here writes nothing, the one shape every
+// platform makes the same.
+namespace http1_unclean_end_test {
+class NamedError : public ::testing::TestWithParam<Client> {};
+} // namespace http1_unclean_end_test
+
+using http1_unclean_end_test::NamedError;
+
+TEST_P(NamedError, ADeclaredLengthBodyAResetCutFailsNamingTheError) {
+    qb::io::async::init();
+    Peer          peer{false, End::reset, http1_unclean_end_test::DECLARED_HEAD};
+    Outcome const outcome = fetch(GetParam(), peer);
+    http1_unclean_end_test::expect_cut(outcome, http1_unclean_end_test::reset_error().message());
+    EXPECT_NE(outcome.body.find("HTTP/1.1 response cut by a connection error"), std::string::npos) << outcome.text();
+}
+
+TEST_P(NamedError, ARequestAResetEndedBeforeAnyResponseFailsNamingTheError) {
+    qb::io::async::init();
+    Peer          peer{false, End::reset, "", ""};
+    Outcome const outcome = fetch(GetParam(), peer);
+    http1_unclean_end_test::expect_cut(outcome, http1_unclean_end_test::reset_error().message());
+    EXPECT_NE(outcome.body.find("Connection lost: "), std::string::npos) << outcome.text();
+}
+
+#if QB_HAS_SSL
+TEST_P(NamedError, ATlsRequestAResetEndedBeforeAnyResponseFailsNamingTheError) {
+    ASSERT_TRUE(qb::http::test::certs_available());
+    qb::io::async::init();
+    Peer          peer{true, End::reset, "", ""};
+    Outcome const outcome = fetch(GetParam(), peer);
+    http1_unclean_end_test::expect_cut(outcome, http1_unclean_end_test::reset_error().message());
+    EXPECT_NE(outcome.body.find("Connection lost: "), std::string::npos) << outcome.text();
+}
+#endif
+
+INSTANTIATE_TEST_SUITE_P(Http1UncleanEnd, NamedError,
+                         ::testing::Values(Client::persistent, Client::one_shot, Client::awaited, Client::redirected),
                          http1_unclean_end_test::param_name);
 
 // ------------------------------------------------------------------------------------------------ the loop's kill
@@ -719,7 +904,21 @@ TEST_P(CloseDelimitedKilled, FailsTheBodyTheLoopsKillCut) {
     });
 }
 
-INSTANTIATE_TEST_SUITE_P(Http1UncleanEnd, CloseDelimitedKilled, ::testing::Values(Client::persistent, Client::one_shot, Client::awaited),
+#if QB_HAS_SSL
+// The loop's kill stays a cut over TLS with the truncation check given up: the opt-out relaxes the close_notify arm alone.
+TEST_P(CloseDelimitedKilled, FailsATlsBodyTheLoopsKillCutOnceTheCheckIsGivenUp) {
+    ASSERT_TRUE(qb::http::test::certs_available());
+    const Client client = GetParam();
+    http1_unclean_end_test::on_a_poll_loop([client] {
+        Peer          peer{true, End::kill};
+        Outcome const outcome = fetch(client, peer, true, true);
+        http1_unclean_end_test::expect_cut(outcome, std::error_code(EBADF, std::system_category()).message());
+    });
+}
+#endif
+
+INSTANTIATE_TEST_SUITE_P(Http1UncleanEnd, CloseDelimitedKilled,
+                         ::testing::Values(Client::persistent, Client::one_shot, Client::awaited, Client::redirected),
                          http1_unclean_end_test::param_name);
 #endif
 
@@ -832,12 +1031,33 @@ TEST_P(CloseDelimitedTls, DeliversTheBodyItsPeerEndedWithItsCloseNotifyThenARese
 TEST_P(CloseDelimitedTls, FailsTheBodyAResetCut) {
     ASSERT_TRUE(qb::http::test::certs_available());
     qb::io::async::init();
-    Peer peer{true, End::reset};
-    http1_unclean_end_test::expect_cut(fetch(GetParam(), peer), http1_unclean_end_test::reset_error().message());
+    Peer          peer{true, End::reset};
+    Outcome const outcome = fetch(GetParam(), peer);
+    ASSERT_TRUE(peer.client_read) << "the case proves nothing: the peer reset before the client had read its head";
+    http1_unclean_end_test::expect_cut(outcome, http1_unclean_end_test::reset_error().message());
+    EXPECT_NE(outcome.body.find("HTTP/1.1 response cut by a connection error"), std::string::npos)
+        << "the head was read: the failure is the cut of a response, " << outcome.text();
     EXPECT_TRUE(peer.ended);
 }
 
-INSTANTIATE_TEST_SUITE_P(Http1UncleanEnd, CloseDelimitedTls, ::testing::Values(Client::persistent, Client::one_shot, Client::awaited),
+// The opt-out (`ignore_tls_truncation`, off by default) gives up the close_notify arm ALONE (Huly QB-1284): a TLS end
+// without the alert ends the body as a FIN does; a reset still cuts it.
+TEST_P(CloseDelimitedTls, DeliversTheBodyAnEndWithoutCloseNotifyEndedOnceTheCheckIsGivenUp) {
+    ASSERT_TRUE(qb::http::test::certs_available());
+    qb::io::async::init();
+    Peer peer{true, End::bare};
+    http1_unclean_end_test::expect_complete(fetch(GetParam(), peer, false, true));
+}
+
+TEST_P(CloseDelimitedTls, StillFailsTheBodyAResetCutOnceTheCheckIsGivenUp) {
+    ASSERT_TRUE(qb::http::test::certs_available());
+    qb::io::async::init();
+    Peer peer{true, End::reset};
+    http1_unclean_end_test::expect_cut(fetch(GetParam(), peer, false, true), http1_unclean_end_test::reset_error().message());
+}
+
+INSTANTIATE_TEST_SUITE_P(Http1UncleanEnd, CloseDelimitedTls,
+                         ::testing::Values(Client::persistent, Client::one_shot, Client::awaited, Client::redirected),
                          http1_unclean_end_test::param_name);
 #endif // QB_HAS_SSL
 
@@ -859,11 +1079,15 @@ class LastResponseServer : public qb::http::use<LastResponseServer>::server<Last
 public:
     std::atomic<int>          reason{-1}; ///< what the session was told
     std::atomic<int>          told{0};
-    std::atomic<unsigned int> backend{0}; ///< the backend of the loop the server runs on (its thread's)
+    std::atomic<long long>    pending{-1}; ///< what the session still had queued when it was told (`out().size()`)
+    std::atomic<unsigned int> backend{0};  ///< the backend of the loop the server runs on (its thread's)
 
     LastResponseServer() {
         backend = qb::io::async::listener::current.backend();
         router().get("/large", [](auto ctx) {
+            // A send buffer far smaller than the body: the kernel cannot take the response whole before the peer's reset,
+            // on any platform (Windows grows a loopback socket's buffers by itself, and took 32 MiB at once).
+            static_cast<void>(ctx->session()->transport().set_optval(SOL_SOCKET, SO_SNDBUF, 16 * 1024));
             ctx->response().status() = qb::http::status::OK;
             ctx->response().body()   = std::string(std::size_t{32} << 20, 'x');
             ctx->response().set_header("Connection", "close");
@@ -883,16 +1107,18 @@ inline LastResponseSession::LastResponseSession(LastResponseServer &server)
 
 inline void
 LastResponseSession::on(qb::http::event::disconnected &&event) {
-    server().reason = event.reason;
+    server().reason  = event.reason;
+    server().pending = static_cast<long long>(this->out().size());
     ++server().told;
 }
 
 /// What the raw client read before it reset the connection, and what the session was told.
 struct AfterReset {
-    std::size_t read   = 0;     ///< the octets of the response it read
-    bool        eof    = false; ///< it read the server's end of the connection first
-    int         reason = -1;    ///< the reason the session was told
-    int         told   = 0;
+    std::size_t read    = 0;     ///< the octets of the response it read
+    bool        eof     = false; ///< it read the server's end of the connection first
+    int         reason  = -1;    ///< the reason the session was told
+    int         told    = 0;
+    long long   pending = -1; ///< what the session still had queued then: the response was not all written
 };
 
 /// A raw client asks @p path, reads @p at_least octets or up to the server's end of the connection, then resets it (a close
@@ -908,6 +1134,8 @@ reset_after(std::string const &path, std::size_t const at_least) {
     });
     EXPECT_TRUE(server.ready());
     qb::io::tcp::socket raw;
+    EXPECT_EQ(raw.init(), 0);
+    static_cast<void>(raw.set_optval(SOL_SOCKET, SO_RCVBUF, 16 * 1024)); // before the connect: the window it advertises
     EXPECT_EQ(raw.connect_v4("127.0.0.1", server.port()), 0);
     static_cast<void>(raw.set_nonblocking(true));
     const std::string request  = "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
@@ -939,8 +1167,9 @@ reset_after(std::string const &path, std::size_t const at_least) {
     auto &srv = server.server();
     while (srv.told == 0 && steady::now() < deadline)
         std::this_thread::sleep_for(1ms);
-    after.reason = srv.reason;
-    after.told   = srv.told;
+    after.reason  = srv.reason;
+    after.told    = srv.told;
+    after.pending = srv.pending;
     return after;
 }
 
@@ -951,7 +1180,8 @@ TEST(Http1UncleanEnd, ASessionWhosePeerResetsUnderTheDeliveryOfItsLastResponseIs
     std::cout << "[   TOLD   ] reset under the delivery: " << after.read << " octets read, reason " << after.reason << '\n';
     ASSERT_GE(after.read, 4096u) << "the case proves nothing: the response never began";
     ASSERT_FALSE(after.eof) << "the case proves nothing: the server delivered its 32 MiB response whole";
-    EXPECT_EQ(after.told, 1);
+    ASSERT_EQ(after.told, 1);
+    ASSERT_GT(after.pending, 0) << "the case proves nothing: the kernel took the whole response before the reset -- it was written";
     EXPECT_NE(after.reason, static_cast<int>(qb::http::DisconnectedReason::ResponseTransmitted))
         << "a response the peer's reset cut under its delivery was told as transmitted";
 }
@@ -1042,5 +1272,290 @@ TEST(Http1UncleanEnd, ASessionWhoseLoopKillsItsConnectionAfterItsLastResponseWas
     ASSERT_LT(killed.ms, 1000) << "the session ended at its linger's bound, not by the kill: the case proves nothing";
     EXPECT_EQ(killed.reason, static_cast<int>(qb::http::DisconnectedReason::ResponseTransmitted))
         << "a response written whole was not told as transmitted when the loop killed its connection after it";
+}
+#endif
+
+// ------------------------------------------------------------------------------------------------ the server's event
+// `qb::http::event::disconnected` carries the error the connection ended with (Huly QB-1284): reason 0 is
+// `DisconnectedReason::ByUser` and also the peer's end, and `error_code` tells a reset from a clean end. What a session
+// is told for a peer's FIN, a peer's reset, and the application's own disconnect().
+namespace http1_unclean_end_test {
+
+class TellingServer;
+
+/// Records the reason and the error its connection ended with, as the application is told them.
+class TellingSession : public qb::http::use<TellingSession>::session<TellingServer> {
+public:
+    explicit TellingSession(TellingServer &server);
+    void on(qb::http::event::disconnected &&event);
+};
+
+class TellingServer : public qb::http::use<TellingServer>::server<TellingSession> {
+public:
+    std::atomic<int> reason{-99};
+    std::atomic<int> error{-99}; ///< the event's error_code.value()
+    std::atomic<int> told{0};
+
+    TellingServer() {
+        router().get("/ping", [](auto ctx) {
+            ctx->response().status() = qb::http::status::OK;
+            ctx->response().body()   = "pong";
+            ctx->complete();
+        });
+        router().get("/disconnect", [](auto ctx) {
+            auto session = ctx->session();
+            ctx->suppress_response();
+            session->disconnect();
+        });
+        router().get("/disconnect-by-user", [](auto ctx) {
+            auto session = ctx->session();
+            ctx->suppress_response();
+            session->disconnect(qb::http::DisconnectedReason::ByUser);
+        });
+    }
+};
+
+inline TellingSession::TellingSession(TellingServer &server)
+    : session(server) {}
+
+inline void
+TellingSession::on(qb::http::event::disconnected &&event) {
+    server().reason = event.reason;
+    server().error  = event.error_code.value();
+    ++server().told;
+}
+
+/// How the connection ends once the session served a request (the session is live and idle).
+enum class Ending { fin, reset, disconnect, disconnect_by_user };
+
+struct SessionTold {
+    int reason = -99;
+    int error  = -99;
+    int told   = 0;
+};
+
+/// Writes @p bytes whole on the non-blocking @p socket, under @p deadline.
+inline void
+write_all(qb::io::tcp::socket &socket, std::string_view bytes, steady::time_point deadline) {
+    for (std::size_t sent = 0; sent < bytes.size() && steady::now() < deadline;) {
+        const int n = socket.write(bytes.data() + sent, bytes.size() - sent);
+        if (n > 0)
+            sent += static_cast<std::size_t>(n);
+        else
+            std::this_thread::sleep_for(1ms);
+    }
+}
+
+inline SessionTold
+session_told(Ending const how) {
+    SessionTold                                 told;
+    qb::http::test::ServerThread<TellingServer> server([](TellingServer &srv) {
+        if (srv.transport().listen_v4(0, "127.0.0.1") != 0)
+            return false;
+        srv.start();
+        return true;
+    });
+    EXPECT_TRUE(server.ready());
+    qb::io::tcp::socket raw;
+    EXPECT_EQ(raw.connect_v4("127.0.0.1", server.port()), 0);
+    static_cast<void>(raw.set_nonblocking(true));
+    const auto deadline = steady::now() + 10s;
+    write_all(raw, "GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", deadline);
+    for (std::string in; in.find("pong") == std::string::npos && steady::now() < deadline;) {
+        char      buffer[512];
+        const int n = raw.read(buffer, sizeof(buffer));
+        if (n > 0)
+            in.append(buffer, static_cast<std::size_t>(n));
+        else
+            std::this_thread::sleep_for(1ms);
+    }
+    switch (how) {
+        case Ending::fin:
+            static_cast<void>(raw.disconnect());
+            break;
+        case Ending::reset: {
+            struct linger hard{};
+            hard.l_onoff  = 1;
+            hard.l_linger = 0;
+            static_cast<void>(raw.set_optval(SOL_SOCKET, SO_LINGER, hard));
+            raw.close(QB_SD_NONE);
+            break;
+        }
+        case Ending::disconnect:
+            write_all(raw, "GET /disconnect HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", deadline);
+            break;
+        case Ending::disconnect_by_user:
+            write_all(raw, "GET /disconnect-by-user HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", deadline);
+            break;
+    }
+    auto &srv = server.server();
+    while (srv.told == 0 && steady::now() < deadline)
+        std::this_thread::sleep_for(1ms);
+    told.reason = srv.reason;
+    told.error  = srv.error;
+    told.told   = srv.told;
+    raw.close();
+    return told;
+}
+
+} // namespace http1_unclean_end_test
+
+TEST(Http1UncleanEnd, ASessionIsToldAPeersFinAsReasonZeroWithNoError) {
+    const auto told = http1_unclean_end_test::session_told(http1_unclean_end_test::Ending::fin);
+    std::cout << "[   TOLD   ] the peer's FIN: reason " << told.reason << ", error " << told.error << '\n';
+    EXPECT_EQ(told.told, 1);
+    EXPECT_EQ(told.reason, 0);
+    EXPECT_EQ(told.error, 0) << "a clean end was told with an error";
+}
+
+TEST(Http1UncleanEnd, ASessionIsToldAPeersResetWithItsError) {
+    const auto told = http1_unclean_end_test::session_told(http1_unclean_end_test::Ending::reset);
+    std::cout << "[   TOLD   ] the peer's reset: reason " << told.reason << ", error " << told.error << '\n';
+    EXPECT_EQ(told.told, 1);
+    EXPECT_EQ(told.reason, 0) << "a reset is the peer's end";
+    EXPECT_EQ(told.error, http1_unclean_end_test::reset_error().value()) << "the session was not told the reset's error";
+}
+
+// What the application's own disconnect() is told: qb-io's reason 1, user_initiated -- which is also
+// `DisconnectedReason::ByTimeout`'s value --, whether it passes none or `DisconnectedReason::ByUser` (0, which qb-io
+// reads as "no reason" and replaces); no error either way.
+TEST(Http1UncleanEnd, ASessionIsToldTheApplicationsDisconnectWithNoError) {
+    const auto plain   = http1_unclean_end_test::session_told(http1_unclean_end_test::Ending::disconnect);
+    const auto by_user = http1_unclean_end_test::session_told(http1_unclean_end_test::Ending::disconnect_by_user);
+    std::cout << "[   TOLD   ] disconnect(): reason " << plain.reason << ", error " << plain.error << "; disconnect(ByUser): reason "
+              << by_user.reason << ", error " << by_user.error << '\n';
+    EXPECT_EQ(plain.told, 1);
+    EXPECT_EQ(plain.reason, static_cast<int>(qb::io::async::event::disconnect_reason::user_initiated));
+    EXPECT_EQ(plain.error, 0);
+    EXPECT_EQ(by_user.told, 1);
+    // qb-io's disconnect() turns a reason of 0 into user_initiated (io.h): ByUser is never told for the application's
+    // own end, only for the peer's (measured).
+    EXPECT_EQ(by_user.reason, static_cast<int>(qb::io::async::event::disconnect_reason::user_initiated));
+    EXPECT_EQ(by_user.error, 0) << "the application's own end was told with an error";
+}
+
+#ifdef QB_WITH_LOGGING
+namespace http1_unclean_end_test {
+
+class QuietServer;
+
+/// A session with no handler of `qb::http::event::disconnected`: the base logs its end (INFO). It counts its own
+/// destruction on its server, which follows that line.
+class QuietSession : public qb::http::use<QuietSession>::session<QuietServer> {
+public:
+    explicit QuietSession(QuietServer &server);
+    ~QuietSession();
+
+private:
+    QuietServer &_owner;
+};
+
+class QuietServer : public qb::http::use<QuietServer>::server<QuietSession> {
+public:
+    std::atomic<int> destroyed{0};
+
+    QuietServer() {
+        router().get("/ping", [](auto ctx) {
+            ctx->response().status() = qb::http::status::OK;
+            ctx->response().body()   = "pong";
+            ctx->complete();
+        });
+    }
+};
+
+inline QuietSession::QuietSession(QuietServer &server)
+    : session(server)
+    , _owner(server) {}
+
+inline QuietSession::~QuietSession() {
+    ++_owner.destroyed;
+}
+
+/// The current threshold of the process's log: the lowest level it writes.
+[[nodiscard]] inline qb::io::log::Level
+log_level() {
+    for (const auto level : {qb::io::log::Level::DEBUG, qb::io::log::Level::VERBOSE, qb::io::log::Level::INFO, qb::io::log::Level::WARN})
+        if (nanolog::is_logged(level))
+            return level;
+    return qb::io::log::Level::CRIT;
+}
+
+/// What the process logged while @p body ran, INFO lines included: a log of its own (the capture of
+/// http2-server-goaway.cpp), then the process's own file and threshold again.
+[[nodiscard]] inline std::string
+log_of(const std::function<void()> &body) {
+    const auto      dir = std::filesystem::temp_directory_path() / ("qbm-http-h1-unclean-" + std::to_string(std::random_device{}()));
+    std::error_code ec;
+    EXPECT_TRUE(std::filesystem::create_directory(dir, ec)) << ec.message();
+    const auto base  = dir / "capture";
+    const auto level = log_level();
+    qb::io::log::init(base.string(), 64);
+    qb::io::log::setLevel(qb::io::log::Level::INFO);
+    EXPECT_TRUE(nanolog::is_logged(qb::io::log::Level::INFO));
+    body();
+    qb::io::log::init("./qb", 512);
+    qb::io::log::setLevel(level);
+    std::string content;
+    {
+        std::ifstream      in(base.string() + ".1.log", std::ios::binary);
+        std::ostringstream bytes;
+        bytes << in.rdbuf();
+        content = bytes.str();
+    }
+    std::filesystem::remove_all(dir, ec);
+    return content;
+}
+
+/// The default log line of a session whose peer ended its connection, after a request it served.
+[[nodiscard]] inline std::string
+default_line_for(Ending const how) {
+    const auto log = log_of([how] {
+        qb::http::test::ServerThread<QuietServer> server([](QuietServer &srv) {
+            if (srv.transport().listen_v4(0, "127.0.0.1") != 0)
+                return false;
+            srv.start();
+            return true;
+        });
+        ASSERT_TRUE(server.ready());
+        qb::io::tcp::socket raw;
+        ASSERT_EQ(raw.connect_v4("127.0.0.1", server.port()), 0);
+        static_cast<void>(raw.set_nonblocking(true));
+        const auto deadline = steady::now() + 10s;
+        write_all(raw, "GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", deadline);
+        for (std::string in; in.find("pong") == std::string::npos && steady::now() < deadline;) {
+            char      buffer[512];
+            const int n = raw.read(buffer, sizeof(buffer));
+            if (n > 0)
+                in.append(buffer, static_cast<std::size_t>(n));
+            else
+                std::this_thread::sleep_for(1ms);
+        }
+        if (how == Ending::reset) {
+            struct linger hard{};
+            hard.l_onoff  = 1;
+            hard.l_linger = 0;
+            static_cast<void>(raw.set_optval(SOL_SOCKET, SO_LINGER, hard));
+            raw.close(QB_SD_NONE);
+        } else {
+            static_cast<void>(raw.disconnect());
+        }
+        // The session's end is logged on the server's thread: its destruction follows the line.
+        while (server.server().destroyed == 0 && steady::now() < deadline)
+            std::this_thread::sleep_for(1ms);
+    });
+    const auto at  = log.find("HTTP/1.1 session disconnected");
+    return at == std::string::npos ? std::string{} : log.substr(at, log.find('\n', at) - at);
+}
+
+} // namespace http1_unclean_end_test
+
+TEST(Http1UncleanEnd, ASessionsDefaultLogLineTellsAResetByItsErrorAndNotAsByUser) {
+    const auto reset = http1_unclean_end_test::default_line_for(http1_unclean_end_test::Ending::reset);
+    const auto fin   = http1_unclean_end_test::default_line_for(http1_unclean_end_test::Ending::fin);
+    std::cout << "[  LOGGED  ] reset: \"" << reset << "\"; FIN: \"" << fin << "\"\n";
+    EXPECT_NE(reset.find("-> connection error: " + http1_unclean_end_test::reset_error().message()), std::string::npos)
+        << "the line for a reset does not name its error: " << reset;
+    EXPECT_EQ(reset.find("by user"), std::string::npos) << reset;
+    EXPECT_NE(fin.find("-> by user, or by the peer"), std::string::npos) << fin;
 }
 #endif

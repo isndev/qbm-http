@@ -1082,7 +1082,10 @@ public:
     /// first, as on(extracted) does: a hook its cancellation runs may extract the session (Huly QB-1246).
     void
     on(qb::io::async::event::disconnected &&e) {
-        if (!e.reason) {
+        if (e.error_code) {
+            // A reset, a refused write, the loop's kill -- the last is no peer's doing: told by its error (Huly QB-1284).
+            LOG_HTTP_WARN_PA(this->id(), "Disconnected: " << e.error_code.message() << " (reason code " << e.reason << ")");
+        } else if (!e.reason) {
             LOG_HTTP_WARN_PA(this->id(), "Disconnected by peer.");
         } else {
             LOG_HTTP_INFO_PA(this->id(), "Disconnected. Reason code: " << e.reason);
@@ -1299,7 +1302,7 @@ class server
     void
     on(qb::io::async::event::disconnected &&event) {
         if constexpr (qb::has_on<Derived, qb::http::event::disconnected>) {
-            static_cast<Derived &>(*this).on(qb::http::event::disconnected{event.reason});
+            static_cast<Derived &>(*this).on(qb::http::event::disconnected{event.reason, event.error_code});
         }
         LOG_HTTP_WARN("HTTP/2 server disconnected. Reason: " << event.reason);
     }

@@ -191,16 +191,16 @@ public:
         // handle_response, completing the request, so handle_disconnected below then finds nothing to fail. No-op otherwise.
         // Only the peer's CLEAN close ends such a body (ends_cleanly()): any other end -- a cap qb-io enforced, a protocol error,
         // a reset, the loop's kill, a TLS close with no close_notify -- cut it, and the request fails below (Huly QB-1066, QB-1284).
-        if (_http_protocol && _http_protocol->ends_cleanly(event)) {
+        if (_http_protocol && _http_protocol->ends_cleanly(event, _owner._truncation_ok)) {
             _http_protocol->flush_eof();
         }
-        const auto cut = _http_protocol ? _http_protocol->cut_by(event) : std::string{};
+        const auto cut = _http_protocol ? _http_protocol->cut_by(event, _owner._truncation_ok) : std::string{};
         if (!cut.empty()) {
             // The server is still sending what this client refused: the peer to reset. Closed at once -- a linger of zero,
             // read by the dispose() this handler runs under -- not handed to the loop to be read for linger() (Huly QB-1270).
             this->set_linger(qb::duration::zero());
         }
-        _owner.handle_disconnected(event.reason, cut); // a cut names its bound, the body limit or the read cap, once retired (QB-1248)
+        _owner.handle_disconnected(event.reason, cut, event.error_code); // a cut names its bound or its end, once retired (QB-1248)
     }
 
     void
@@ -1036,12 +1036,14 @@ Client::handle_timeout() {
 }
 
 void
-Client::handle_disconnected(int reason, std::string const &cut) {
+Client::handle_disconnected(int reason, std::string const &cut, std::error_code const &system_error) {
     if (_deferred_connection_reset) {
         return;
     }
+    // A connection that ended with an error is named by it (Huly QB-1284): "Connection lost: Connection reset by peer".
     auto       self_guard = weak_from_this().lock();
-    const auto error      = !cut.empty() ? cut : std::string(_intentional_disconnect || reason != 0 ? "Connection closed" : "Connection lost");
+    const auto lost       = std::string(_intentional_disconnect || reason != 0 ? "Connection closed" : "Connection lost");
+    const auto error      = !cut.empty() ? cut : system_error ? lost + ": " + system_error.message() : lost;
     auto       cohort     = detach_failure_cohort(!_auto_reconnect);
     // Retired before any callback, a cut response's included: what one pushes is for the next connection, never this one (QB-1248).
     retire_connection();
