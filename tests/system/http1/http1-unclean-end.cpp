@@ -1633,6 +1633,7 @@ inline std::atomic<int> tls_told{0};
 inline std::atomic<int> tls_reason{-99};
 inline std::string      tls_category; ///< written on the server's thread before `tls_told`, read after it
 inline std::string      tls_message;
+inline std::error_code  tls_error; ///< the event's error itself, written and read as `tls_category` is
 
 class TlsTellingSession : public qb::http::use<TlsTellingSession>::ssl::session<TlsTellingServer> {
 public:
@@ -1646,6 +1647,7 @@ public:
         tls_reason   = event.reason;
         tls_category = event.error_code ? event.error_code.category().name() : "";
         tls_message  = event.message;
+        tls_error    = event.error_code;
         ++tls_told;
     }
 };
@@ -1675,6 +1677,21 @@ with_a_tls_server(std::function<void(std::uint16_t)> const &client) {
 
 // The server side of qb-io's table (Huly QB-1284): a client that refuses the handshake (it verifies the test's
 // self-signed certificate) ends the session with OpenSSL's error, and the event carries qb-io's message with it.
+//
+// Under Windows the session is told the client's reset instead, unless it read the client's alert before that reset
+// reached its socket. The client ends at once -- its alert written, then the close of a failed handshake -- with the
+// rest of the server's flight unread in its socket: such an end resets the connection, and Winsock drops at a reset
+// what the receiver has not read yet, the alert. The session's handshake then meets SSL_ERROR_SYSCALL with
+// WSAECONNRESET and nothing in OpenSSL's queue: a socket error, told as the system's own, with no message -- which
+// holds qb-io to keeping that error across the close its failed handshake makes (a shutdown() that succeeds clears the
+// thread's error under Windows, and what was left told the peer's clean end).
+// Measured on Windows 11, loopback. This case, qb-io keeping the error: the reset, 2000 of 2000, and 2000 of 2000 with
+// every core busy. The order alone decides: an OpenSSL client that refuses the same way with 360 octets of the flight
+// unread, then ends 5 ms or 20 ms after its alert, or once it read its socket empty, leaves the session OpenSSL's
+// error (179 of 180); ending 20 to 1000 microseconds after, 5 times of 360. Raw sockets: 7 octets written, then a
+// close with 4096 unread -- the read fails with WSAECONNRESET and hands none of the 7, 20 of 20; the 7 and the end of
+// stream, 20 of 20, once the 4096 were read first. Not measured: no packet was captured -- that the alert leaves the
+// client before its reset is read from what the two sockets hand, never seen on the wire.
 TEST(Http1UncleanEnd, ATlsSessionWhoseClientRefusesTheHandshakeIsToldOpenSslsError) {
     ASSERT_TRUE(qb::http::test::certs_available());
     http1_unclean_end_test::with_a_tls_server([](std::uint16_t port) {
@@ -1685,6 +1702,16 @@ TEST(Http1UncleanEnd, ATlsSessionWhoseClientRefusesTheHandshakeIsToldOpenSslsErr
               << http1_unclean_end_test::tls_category << ", \"" << http1_unclean_end_test::tls_message << "\"\n";
     ASSERT_EQ(http1_unclean_end_test::tls_told, 1);
     EXPECT_EQ(http1_unclean_end_test::tls_reason, 0);
+#ifdef _WIN32
+    if (http1_unclean_end_test::tls_category != "qb.ssl") {
+        // The reset reached the session's socket before it had read the alert: the socket's error, and no message.
+        EXPECT_EQ(http1_unclean_end_test::tls_error, http1_unclean_end_test::reset_error())
+            << "the session was told neither OpenSSL's error nor the reset its handshake met";
+        EXPECT_TRUE(http1_unclean_end_test::tls_message.empty())
+            << "a socket error carries no message of qb-io's: " << http1_unclean_end_test::tls_message;
+        return;
+    }
+#endif
     EXPECT_EQ(http1_unclean_end_test::tls_category, "qb.ssl");
     EXPECT_FALSE(http1_unclean_end_test::tls_message.empty()) << "the session's event does not carry qb-io's message";
 }
