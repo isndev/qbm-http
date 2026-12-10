@@ -24,7 +24,7 @@
  */
 #include "client.h"
 #include <algorithm>
-#include <charconv> // For std::from_chars - faster than std::stoi, no exceptions
+#include <charconv> // std::from_chars (faster than std::stoi, no exceptions); std::to_chars: an error code in hexadecimal
 #include <limits>
 #include <random>
 #include <sstream>
@@ -111,6 +111,67 @@ struct failure_pass_scope {
         }
     }
 };
+
+/// @p value in hexadecimal digits, lower case.
+[[nodiscard]] std::string
+hex(std::uint32_t const value) {
+    char       digits[8];
+    const auto end = std::to_chars(digits, digits + sizeof(digits), value, 16).ptr;
+    return std::string(digits, end);
+}
+
+/// An HTTP/2 error code for people: its RFC 9113 §7 name and its value -- what a peer's RST_STREAM or GOAWAY said, named in
+/// the text of the request it fails (Huly QB-1284).
+[[nodiscard]] std::string
+error_code_text(qb::protocol::http2::ErrorCode const code) {
+    using qb::protocol::http2::ErrorCode;
+    const char *name = "unknown";
+    switch (code) {
+        case ErrorCode::NO_ERROR:
+            name = "NO_ERROR";
+            break;
+        case ErrorCode::PROTOCOL_ERROR:
+            name = "PROTOCOL_ERROR";
+            break;
+        case ErrorCode::INTERNAL_ERROR:
+            name = "INTERNAL_ERROR";
+            break;
+        case ErrorCode::FLOW_CONTROL_ERROR:
+            name = "FLOW_CONTROL_ERROR";
+            break;
+        case ErrorCode::SETTINGS_TIMEOUT:
+            name = "SETTINGS_TIMEOUT";
+            break;
+        case ErrorCode::STREAM_CLOSED:
+            name = "STREAM_CLOSED";
+            break;
+        case ErrorCode::FRAME_SIZE_ERROR:
+            name = "FRAME_SIZE_ERROR";
+            break;
+        case ErrorCode::REFUSED_STREAM:
+            name = "REFUSED_STREAM";
+            break;
+        case ErrorCode::CANCEL:
+            name = "CANCEL";
+            break;
+        case ErrorCode::COMPRESSION_ERROR:
+            name = "COMPRESSION_ERROR";
+            break;
+        case ErrorCode::CONNECT_ERROR:
+            name = "CONNECT_ERROR";
+            break;
+        case ErrorCode::ENHANCE_YOUR_CALM:
+            name = "ENHANCE_YOUR_CALM";
+            break;
+        case ErrorCode::INADEQUATE_SECURITY:
+            name = "INADEQUATE_SECURITY";
+            break;
+        case ErrorCode::HTTP_1_1_REQUIRED:
+            name = "HTTP_1_1_REQUIRED";
+            break;
+    }
+    return std::string(name) + " (0x" + hex(static_cast<std::uint32_t>(code)) + ")";
+}
 } // namespace
 
 Client::Client(const std::string &base_uri)
@@ -143,7 +204,9 @@ Client::~Client() {
         qb::http::detail::contained("HTTP/2", [&] { call_now(answer); });
     }
     try {
-        fail_all_requests("Client destroyed"); // what a callback throws, or fails to allocate, is contained where it is called
+        fail_all_requests(
+            "Client destroyed",
+            qb::http::client_errc::connection_closed); // what a callback throws, or fails to allocate, is contained where it is called
         if (_is_connected || _is_connecting) {
             disconnect();
         }
@@ -426,11 +489,11 @@ Client::disconnect() {
     // What this close ends is answered by the client itself, as a cancellation is: the program asked for it. Inside the
     // call only with no callback of this client on the stack and nothing owed; on the client's turn otherwise (Huly
     // QB-1246). A close the connection brings -- a GOAWAY, an error, its end -- is the loop's.
-    close_connection("Connection closed", from::the_client);
+    close_connection("Connection closed", from::the_client, qb::http::client_errc::connection_closed);
 }
 
 void
-Client::close_connection(const std::string &error_message, from who) {
+Client::close_connection(const std::string &error_message, from who, std::error_code const &in_flight) {
     const bool was_connecting = _is_connecting;
     // An explicit disconnect() of a live connection announces the close (RFC 9113 §6.8): the
     // protocol queues GOAWAY(NO_ERROR) and stops, and the io delivers it -- after what it still
@@ -497,7 +560,7 @@ Client::close_connection(const std::string &error_message, from who) {
             }
         }
         try {
-            fail_detached(std::move(ended), error_message, who);
+            fail_detached(std::move(ended), error_message, who, in_flight);
         } catch (...) {
             keep();
         }
@@ -537,9 +600,9 @@ Client::close_connection(const std::string &error_message, from who) {
 }
 
 void
-Client::run_failure_pass(const std::string &error_message) {
+Client::run_failure_pass(const std::string &error_message, std::error_code const &in_flight) {
     const failure_pass_scope pass{_in_failure_pass, _auto_reconnect};
-    fail_all_requests(error_message);
+    fail_all_requests(error_message, in_flight);
 }
 
 void
@@ -569,17 +632,19 @@ Client::prepare_request(qb::http::Request &request) {
     // control byte in `:path`: the protocol sent its own GOAWAY from under the send, and every request on the connection
     // failed for the fault of one. The second, made absolute below, named another resource, and was sent (Huly QB-1246).
     if (const char *why = qb::http::detail::unsendable_target(request.uri())) {
-        return create_error_response(qb::http::status::BAD_REQUEST, std::string("HTTP/2 request URI cannot be sent: ") + why);
+        return create_error_response(qb::http::status::BAD_REQUEST, std::string("HTTP/2 request URI cannot be sent: ") + why,
+                                     qb::http::client_errc::refused);
     }
     ensure_absolute_uri(request);
     if (request.uri().host().empty()) {
-        return create_error_response(qb::http::status::BAD_REQUEST, "HTTP/2 request URI is missing a host");
+        return create_error_response(qb::http::status::BAD_REQUEST, "HTTP/2 request URI is missing a host", qb::http::client_errc::refused);
     }
     if (!qb::http::origin::scheme_eq(request.uri().scheme(), "https")) {
-        return create_error_response(qb::http::status::BAD_REQUEST, "HTTP/2 request URI must use https");
+        return create_error_response(qb::http::status::BAD_REQUEST, "HTTP/2 request URI must use https", qb::http::client_errc::refused);
     }
     if (!qb::http::origin::same(request.uri(), _base_uri)) {
-        return create_error_response(qb::http::status::BAD_REQUEST, "HTTP/2 persistent client only accepts same-origin requests");
+        return create_error_response(qb::http::status::BAD_REQUEST, "HTTP/2 persistent client only accepts same-origin requests",
+                                     qb::http::client_errc::refused);
     }
     return std::nullopt;
 }
@@ -601,8 +666,11 @@ Client::push_request(qb::http::Request request, ResponseCallback callback) {
             return false;
         }
         const destroy_answer answering{_destroy_answers};
-        notify(_destroying, "HTTP/2",
-               [&] { call_now([&] { callback(create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "Client destroyed")); }); });
+        notify(_destroying, "HTTP/2", [&] {
+            call_now([&] {
+                callback(create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "Client destroyed", qb::http::client_errc::unavailable));
+            });
+        });
         return true;
     }
 
@@ -616,11 +684,9 @@ Client::push_request(qb::http::Request request, ResponseCallback callback) {
     // client cannot grow the pending queue without limit (DoS guard; matches http1/http3).
     if (_pending_requests.size() + _active_requests.size() >= _max_pending_requests) {
         ++_failed_requests;
-        answer_by_itself(
-            [callback = std::move(callback),
-             response = create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/2 client pending request limit reached")]() mutable {
-                callback(std::move(response));
-            });
+        answer_by_itself([callback = std::move(callback),
+                          response = create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/2 client pending request limit reached",
+                                                           qb::http::client_errc::unavailable)]() mutable { callback(std::move(response)); });
         return false;
     }
 
@@ -698,7 +764,8 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
             std::vector<qb::http::Response> refused;
             refused.reserve(requests.size());
             for (std::size_t i = 0; i < requests.size(); ++i) {
-                refused.push_back(create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "Client destroyed"));
+                refused.push_back(
+                    create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "Client destroyed", qb::http::client_errc::unavailable));
             }
             call_now([&] { callback(std::move(refused)); });
         });
@@ -741,8 +808,8 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
         // HTTP/1 and HTTP/3 (Huly QB-499) admit member by member (Huly QB-1063).
         if (_pending_requests.size() + _active_requests.size() >= _max_pending_requests) {
             ++_failed_requests;
-            batch_context->responses[i] =
-                create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/2 client pending request limit reached");
+            batch_context->responses[i] = create_error_response(
+                qb::http::status::SERVICE_UNAVAILABLE, "HTTP/2 client pending request limit reached", qb::http::client_errc::unavailable);
             ++batch_context->completed_count;
             admitted_all = false;
             continue;
@@ -829,7 +896,8 @@ Client::withdraw(std::uint64_t request_id, std::uint64_t batch_id) noexcept {
         }
         const auto pass = this->protocol_pass(); // a member function of the protocol, outside the read loop (send_pending())
         if (_h2_protocol->cancel_request(stream_id, false)) {
-            (void) fail_request(stream_id, "Stream error: RST_STREAM sent by client: request given up by the client");
+            (void) fail_request(stream_id, "Stream error: RST_STREAM sent by client: request given up by the client",
+                                qb::http::status::BAD_GATEWAY, qb::http::client_errc::cancelled);
         }
     }
     for (auto &kept : _owed) {
@@ -965,8 +1033,10 @@ Client::send_pending(from who, bool a_throw_is_kept) {
             // QB-1191: such a field was dropped, and the request sent without it).
             _failed_requests++;
             auto refusal = field_refusal.empty()
-                               ? create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "Failed to send HTTP/2 request")
-                               : create_error_response(qb::http::status::BAD_REQUEST, "HTTP/2 " + std::exchange(field_refusal, std::string{}));
+                               ? create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "Failed to send HTTP/2 request",
+                                                       qb::http::client_errc::unavailable)
+                               : create_error_response(qb::http::status::BAD_REQUEST, "HTTP/2 " + std::exchange(field_refusal, std::string{}),
+                                                       qb::http::client_errc::refused);
             try {
                 give(*context, std::move(refusal), who);
             } catch (...) {
@@ -1059,7 +1129,8 @@ Client::handle_connection_failure(const std::string &error_message) {
         for (auto &callback : callbacks) {
             tell_connect(callback, false, error_message, from::the_loop);
         }
-        fail_detached(std::move(failed), "Connection failed: " + error_message);
+        // No request is in flight on a connection that failed to come up: every one this fails was never written.
+        fail_detached(std::move(failed), "Connection failed: " + error_message, from::the_loop, qb::http::client_errc::unavailable);
     }
 
     // Reconnect only if failure callbacks queued fresh work.
@@ -1098,7 +1169,7 @@ Client::complete_request(uint32_t stream_id, qb::http::Response response) {
 }
 
 bool
-Client::fail_request(uint32_t stream_id, const std::string &error_message, qb::http::status status) {
+Client::fail_request(uint32_t stream_id, const std::string &error_message, qb::http::status status, std::error_code const &failure) {
     auto it = _active_requests.find(stream_id);
     if (it == _active_requests.end() || !it->second || it->second->stream_id != stream_id) {
         it = std::find_if(_active_requests.begin(), _active_requests.end(),
@@ -1116,7 +1187,7 @@ Client::fail_request(uint32_t stream_id, const std::string &error_message, qb::h
 
     _failed_requests++;
 
-    give(*context, create_error_response(status, error_message));
+    give(*context, create_error_response(status, error_message, failure));
 
     finish_graceful_goaway_if_drained();
     arm_request_timeout();
@@ -1142,7 +1213,9 @@ Client::fail_active_requests_after_goaway(uint32_t last_stream_id, const std::st
     for (auto &[request_id, context] : requests_to_fail) {
         (void) request_id;
         ++_failed_requests;
-        give(*context, create_error_response(qb::http::status::SERVICE_UNAVAILABLE, error_message));
+        // Above the GOAWAY's last stream identifier: the server processed none of them, they may be sent again (RFC 9113
+        // §6.8) -- `not_processed`, told from a request that may have been processed (Huly QB-1284).
+        give(*context, create_error_response(qb::http::status::SERVICE_UNAVAILABLE, error_message, qb::http::client_errc::not_processed));
     }
     arm_request_timeout();
 }
@@ -1177,7 +1250,8 @@ Client::finish_graceful_goaway_if_drained() {
 
     if (!_pending_requests.empty()) { // the loop's failures: what a callback of one throws is contained where it is called
         fail_all_requests(stream_ids_exhausted ? "HTTP/2 connection used its last stream identifier and automatic reconnection is disabled"
-                                               : "Server sent GOAWAY and automatic reconnection is disabled");
+                                               : "Server sent GOAWAY and automatic reconnection is disabled",
+                          qb::http::client_errc::connection_closed);
     }
 
     if (_transport_ended != owned) { // not the next connection's, come up while a callback above ran the loop
@@ -1186,8 +1260,8 @@ Client::finish_graceful_goaway_if_drained() {
 }
 
 void
-Client::fail_all_requests(const std::string &error_message) {
-    fail_detached(detach_requests(), error_message);
+Client::fail_all_requests(const std::string &error_message, std::error_code const &in_flight) {
+    fail_detached(detach_requests(), error_message, from::the_loop, in_flight);
 }
 
 Client::DetachedRequests
@@ -1203,7 +1277,7 @@ Client::detach_requests() {
 }
 
 void
-Client::fail_detached(DetachedRequests detached, const std::string &error_message, from who) {
+Client::fail_detached(DetachedRequests detached, const std::string &error_message, from who, std::error_code const &in_flight) {
     if (!detached.active.empty() || !detached.pending.empty() || !detached.batches.empty()) { // said once, and only when there is some
         LOG_HTTP_WARN_PA(_client_id, "Failing all requests: " << error_message);
     }
@@ -1225,11 +1299,19 @@ Client::fail_detached(DetachedRequests detached, const std::string &error_messag
             }
         }
     };
+    // Written on its stream, a request fails with @p in_flight; queued, never written, `unavailable` -- a batch's members
+    // too, each with its own: the one in flight is answered here, the rest below (Huly QB-1284).
+    const std::error_code never_written = qb::http::client_errc::unavailable;
     for (auto &[stream_id, context] : active_requests_to_fail) {
         (void) stream_id;
         _failed_requests++;
         if (context->batch_id == 0) {
-            answer([&] { give(*context, create_error_response(qb::http::status::SERVICE_UNAVAILABLE, error_message), who); });
+            answer([&] { give(*context, create_error_response(qb::http::status::SERVICE_UNAVAILABLE, error_message, in_flight), who); });
+        } else if (const auto batch = active_batches_to_fail.find(context->batch_id);
+                   batch != active_batches_to_fail.end() && batch->second && context->batch_index < batch->second->responses.size()
+                   && batch->second->responses[context->batch_index].status().code() == 0) {
+            batch->second->responses[context->batch_index] =
+                create_error_response(qb::http::status::SERVICE_UNAVAILABLE, error_message, in_flight);
         }
     }
 
@@ -1240,7 +1322,7 @@ Client::fail_detached(DetachedRequests detached, const std::string &error_messag
 
         _failed_requests++;
         if (context->batch_id == 0) {
-            answer([&] { give(*context, create_error_response(qb::http::status::SERVICE_UNAVAILABLE, error_message), who); });
+            answer([&] { give(*context, create_error_response(qb::http::status::SERVICE_UNAVAILABLE, error_message, never_written), who); });
         }
     }
 
@@ -1252,7 +1334,8 @@ Client::fail_detached(DetachedRequests detached, const std::string &error_messag
                 // answered before this pass keep their own.
                 for (size_t i = 0; i < batch_context->responses.size(); ++i) {
                     if (batch_context->responses[i].status().code() == 0) {
-                        batch_context->responses[i] = create_error_response(qb::http::status::SERVICE_UNAVAILABLE, error_message);
+                        batch_context->responses[i] =
+                            create_error_response(qb::http::status::SERVICE_UNAVAILABLE, error_message, never_written);
                     }
                 }
                 tell_batch(std::move(batch_context->callback), std::move(batch_context->responses), who, batch_id);
@@ -1315,14 +1398,15 @@ Client::check_request_timeouts() {
             const auto pass = this->protocol_pass(); // a member function of the protocol, outside the read loop (send_pending())
             (void) _h2_protocol->cancel_request(stream_id, false);
         }
-        fail_request(stream_id, "Request timeout", qb::http::status::REQUEST_TIMEOUT);
+        fail_request(stream_id, "Request timeout", qb::http::status::REQUEST_TIMEOUT, qb::http::client_errc::timeout);
     }
 
     for (auto &context : timed_out_pending) {
         LOG_HTTP_WARN_PA(_client_id, "Pending request timed out");
         _failed_requests++;
 
-        give(*context, create_error_response(qb::http::status::REQUEST_TIMEOUT, "Request timeout while pending"));
+        give(*context,
+             create_error_response(qb::http::status::REQUEST_TIMEOUT, "Request timeout while pending", qb::http::client_errc::timeout));
     }
 
     if (!timed_out_requests.empty()) {
@@ -1406,7 +1490,8 @@ Client::attempt_reconnection() {
     if (_reconnect_policy.max_attempts >= 0 && _reconnect_attempts >= _reconnect_policy.max_attempts) {
         LOG_HTTP_WARN_PA(_client_id, "Reconnection attempts exhausted (" << _reconnect_attempts << " of " << _reconnect_policy.max_attempts
                                                                          << "); giving up until the next connect()");
-        fail_all_requests("Reconnection attempts exhausted (" + std::to_string(_reconnect_attempts) + ")");
+        fail_all_requests("Reconnection attempts exhausted (" + std::to_string(_reconnect_attempts) + ")",
+                          qb::http::client_errc::connection_closed);
         return;
     }
 
@@ -1454,9 +1539,10 @@ Client::fire_scheduled_reconnection() {
 }
 
 qb::http::Response
-Client::create_error_response(qb::http::status status, const std::string &message) {
+Client::create_error_response(qb::http::status status, const std::string &message, std::error_code const &failure) {
     qb::http::Response response;
     response.status() = status;
+    response.failure  = failure;
     response.body()   = message;
     response.add_header("content-type", "text/plain");
     response.add_header("content-length", std::to_string(message.length()));
@@ -1512,7 +1598,18 @@ Client::on(const qb::protocol::http2::Http2StreamErrorEvent &event) {
     // flight yet.
     // There was no pass: a request queued behind waited for the next push or response, and under a stream limit of 1,
     // once every request in flight ended so, it heard its own 408 at its deadline without having been sent (Huly QB-1246).
-    if (fail_request(event.stream_id, "Stream error: " + event.message) && !_received_graceful_goaway) {
+    // Who ended the stream says what the request fails with (Huly QB-1284): the client's own reset -- a body past its
+    // limit, a response it refused, a request it gave up --, or the server's: REFUSED_STREAM says it processed none of
+    // the request (RFC 9113 §8.7), any other code that it may have.
+    namespace h2       = qb::protocol::http2;
+    const auto failure = event.sent ? event.body_limit                            ? make_error_code(qb::http::client_errc::body_limit)
+                                      : event.error_code == h2::ErrorCode::CANCEL ? make_error_code(qb::http::client_errc::cancelled)
+                                                                                  : make_error_code(qb::http::client_errc::protocol)
+                         : event.error_code == h2::ErrorCode::REFUSED_STREAM ? make_error_code(qb::http::client_errc::not_processed)
+                                                                             : make_error_code(qb::http::client_errc::stream_reset);
+    if (fail_request(event.stream_id, "Stream error: " + event.message + " (" + error_code_text(event.error_code) + ")",
+                     qb::http::status::BAD_GATEWAY, failure)
+        && !_received_graceful_goaway) {
         process_pending_requests();
     }
 }
@@ -1524,6 +1621,9 @@ Client::on(const qb::protocol::http2::Http2GoAwayEvent &event) {
     // taken for the server's -- « Server sent GOAWAY: GOAWAY sent by client: ... » -- then told by a prefix of the debug
     // data, which a server's debug data could carry too (Huly QB-1270).
     std::string error_msg = (event.sent ? "GOAWAY sent by client: " : "Server sent GOAWAY: ") + event.debug_data;
+    if (!event.sent && event.error_code != qb::protocol::http2::ErrorCode::NO_ERROR) {
+        error_msg += " (" + error_code_text(event.error_code) + ")"; // the server's error, named for what it ends (QB-1284)
+    }
     // A server's NO_ERROR GOAWAY once this connection drains -- one it lowers each time -- is logged by the protocol at each
     // power of two of their count, not here each time (Huly QB-1270).
     if (event.sent || event.error_code != qb::protocol::http2::ErrorCode::NO_ERROR || !_received_graceful_goaway) {
@@ -1535,6 +1635,12 @@ Client::on(const qb::protocol::http2::Http2GoAwayEvent &event) {
         finish_graceful_goaway_if_drained(); // reached whatever a callback of a request this GOAWAY fails throws: give()
         return;
     }
+    // A GOAWAY carrying an error. The server's: what it did not process -- above its last stream identifier -- fails
+    // `not_processed` first; what it may have processed ends with the connection, `connection_closed`, the GOAWAY's
+    // error named in the text. The client's own, for an error of the server's it found: `protocol` (Huly QB-1284).
+    if (!event.sent) {
+        fail_active_requests_after_goaway(event.last_stream_id, error_msg);
+    }
 
     // A connection this client ends for a flood -- its own GOAWAY(ENHANCE_YOUR_CALM): the queued-reply count, the frames
     // that make no progress -- is closed at once: qb-io would otherwise hand the descriptor to the loop, which reads the
@@ -1545,7 +1651,8 @@ Client::on(const qb::protocol::http2::Http2GoAwayEvent &event) {
         _linger_before_flood = this->linger();
         this->set_linger(qb::duration::zero());
     }
-    close_connection(error_msg); // the `disconnected` it raises decides on the reconnection
+    close_connection(error_msg, from::the_loop,
+                     event.sent ? make_error_code(qb::http::client_errc::protocol) : make_error_code(qb::http::client_errc::connection_closed));
 }
 
 void
@@ -1565,8 +1672,8 @@ Client::on(const qb::protocol::http2::Http2ConnectionErrorEvent &event) {
     std::string error_msg = "Connection error: " + event.message;
     // One failure pass, now, with this message; the `disconnected` the close raises keeps what the
     // callbacks re-queued and decides on the reconnection -- after this transport is disposed,
-    // never from inside the protocol handler that raised the error.
-    close_connection(error_msg);
+    // never from inside the protocol handler that raised the error. The client refused what the server sent: `protocol`.
+    close_connection(error_msg, from::the_loop, qb::http::client_errc::protocol);
 }
 
 void
@@ -1609,8 +1716,10 @@ Client::on(qb::io::async::event::disconnected const &event) {
         error_msg += ": " + qb::http::detail::error_text(event.error_code, event.message);
     }
 
-    const bool stale   = _connector_pending && _transport_closing;
-    _transport_closing = false;
+    // What rode the transport fails with the error qb-io told for its end, `connection_closed` with none (Huly QB-1284).
+    const std::error_code in_flight = event.error_code ? event.error_code : make_error_code(qb::http::client_errc::connection_closed);
+    const bool            stale     = _connector_pending && _transport_closing;
+    _transport_closing              = false;
     if (stale) {
         // The transport that dropped is the PREVIOUS one: a newer attempt is already in flight
         // (a connect() made from a callback while the old transport was closing) and the pending
@@ -1619,7 +1728,7 @@ Client::on(qb::io::async::event::disconnected const &event) {
         _transport_started                   = false;
         _preserve_pending_on_next_disconnect = false;
         if (!_active_requests.empty()) {
-            fail_all_requests(error_msg);
+            fail_all_requests(error_msg, in_flight);
         }
         return;
     }
@@ -1652,10 +1761,10 @@ Client::on(qb::io::async::event::disconnected const &event) {
         if (_preserve_pending_on_next_disconnect) {
             _preserve_pending_on_next_disconnect = false;
             if (!_active_requests.empty()) {
-                run_failure_pass(error_msg);
+                run_failure_pass(error_msg, in_flight);
             }
         } else {
-            run_failure_pass(error_msg);
+            run_failure_pass(error_msg, in_flight);
         }
     }
 
@@ -1765,6 +1874,7 @@ Client::push_request(qb::http::Request request) {
                 qb::http::Response error_response;
                 error_response.status() = qb::http::status::SERVICE_UNAVAILABLE;
                 error_response.body()   = "HTTP/2 client no longer available";
+                error_response.failure  = qb::http::client_errc::unavailable;
                 error_response.add_header("content-type", "text/plain");
                 error_response.add_header("content-length", std::to_string(error_response.body().raw().size()));
                 complete(std::move(error_response));
@@ -1777,10 +1887,9 @@ Client::push_request(qb::http::Request request) {
                 // with none. An answer the client gives by itself, as a refusal: kept for the client's turn (Huly QB-1246).
                 ++self->_total_requests;
                 ++self->_failed_requests;
-                self->answer_by_itself([complete, response = self->create_error_response(qb::http::status::SERVICE_UNAVAILABLE,
-                                                                                         "HTTP/2 connection is closing")]() mutable {
-                    complete(std::move(response));
-                });
+                self->answer_by_itself([complete, response = self->create_error_response(
+                                                      qb::http::status::SERVICE_UNAVAILABLE, "HTTP/2 connection is closing",
+                                                      qb::http::client_errc::unavailable)]() mutable { complete(std::move(response)); });
                 return;
             }
             self->push_request(std::move(req),
@@ -1804,7 +1913,8 @@ Client::push_requests(std::vector<qb::http::Request> requests) {
                 std::vector<qb::http::Response> closing;
                 closing.reserve(reqs.size());
                 for (std::size_t i = 0; i < reqs.size(); ++i) {
-                    closing.push_back(self->create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/2 connection is closing"));
+                    closing.push_back(self->create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/2 connection is closing",
+                                                                  qb::http::client_errc::unavailable));
                 }
                 self->answer_by_itself([complete, closing = std::move(closing)]() mutable { complete(std::move(closing)); });
                 return;

@@ -660,7 +660,7 @@ private:
      * @param stream_id Stream ID of the request
      * @param error_message Error description
      */
-    bool fail_request(uint32_t stream_id, const std::string &error_message, qb::http::status status = qb::http::status::BAD_GATEWAY);
+    bool fail_request(uint32_t stream_id, const std::string &error_message, qb::http::status status, std::error_code const &failure);
 
     /**
      * @brief Fail active streams that the peer explicitly did not process in GOAWAY.
@@ -676,7 +676,7 @@ private:
      * @brief Fail all active requests
      * @param error_message Error description
      */
-    void fail_all_requests(const std::string &error_message);
+    void fail_all_requests(const std::string &error_message, std::error_code const &in_flight);
     /// The outstanding work, out of the client: what a failure answers once the registries no longer hold it.
     struct DetachedRequests {
         qb::unordered_map<uint32_t, std::unique_ptr<RequestContext>>      active;
@@ -688,7 +688,9 @@ private:
     [[nodiscard]] DetachedRequests detach_requests();
     /// Answers what detach_requests() took, each with @p error_message. fail_all_requests() is the two, one after the other.
     /// Every one is answered whatever a callback throws; under a call of the program the first exception goes on last.
-    void fail_detached(DetachedRequests detached, const std::string &error_message, from who = from::the_loop);
+    /// A request in flight -- written on its stream -- fails with @p in_flight, a queued one, never written, with
+    /// `client_errc::unavailable`; a batch's members each with theirs (Huly QB-1284).
+    void fail_detached(DetachedRequests detached, const std::string &error_message, from who, std::error_code const &in_flight);
     /// Takes back, unanswered, what a call of the program pushed and an exception is leaving that call with: the request
     /// @p request_id, or every member of the batch @p batch_id and the batch with its callback -- queued, in flight (its
     /// answer is dropped when it comes) or answered already with that answer still owed. Never throws.
@@ -758,12 +760,12 @@ private:
      *        reconnection decision the transport's `disconnected` event makes. The body of
      *        `disconnect()`, without the run reset an explicit disconnect implies.
      */
-    void close_connection(const std::string &error_message, from who = from::the_loop);
+    void close_connection(const std::string &error_message, from who, std::error_code const &in_flight);
     /**
      * @brief Fail the outstanding work as a failure pass: a request pushed from one of its
      *        callbacks queues (auto-reconnect on) instead of connecting on its own.
      */
-    void run_failure_pass(const std::string &error_message);
+    void run_failure_pass(const std::string &error_message, std::error_code const &in_flight);
 
     /**
      * @brief Create error response
@@ -771,7 +773,9 @@ private:
      * @param message Error message
      * @return Error response object
      */
-    qb::http::Response create_error_response(qb::http::status status, const std::string &message);
+    /// A response the client makes itself, `Response::failure` @p failure: a required argument of every function that
+    /// makes one, so that no site can leave it out (Huly QB-1284).
+    qb::http::Response create_error_response(qb::http::status status, const std::string &message, std::error_code const &failure);
 };
 using client = Client;
 

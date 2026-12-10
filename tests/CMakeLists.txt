@@ -289,6 +289,7 @@ qhttp_test(system http2-control-replies system/http2/http2-control-replies.cpp R
 qhttp_test(system http2-server-goaway system/http2/http2-server-goaway.cpp REQUIRES ssl live EXTRA_LABELS http2 ssl) # Huly QB-1270: the GOAWAY a connection error owes
 # The HTTP/2 client and server session name the error their connection ended with (Huly QB-1284).
 qhttp_test(system http2-unclean-end system/http2/http2-unclean-end.cpp REQUIRES ssl live EXTRA_LABELS http2 ssl)
+qhttp_test(system http2-client-failure system/http2/http2-client-failure.cpp REQUIRES ssl live EXTRA_LABELS http2 ssl) # Huly QB-1284: the failure each client-made response carries
 qhttp_test(system http2-close-after-peer system/http2/http2-close-after-peer.cpp REQUIRES ssl live EXTRA_LABELS http2 ssl) # Huly QB-1270: a connection this side ends closes after its peer, a flood at once
 qhttp_test(system sse-stream system/routing/sse-stream.cpp REQUIRES live EXTRA_LABELS routing) # Huly QB-86: SSE on h1 (h2 under ssl, h3 under http3 inside)
 qhttp_test(system make-server-factory-http1 system/server/make-server-factory.cpp REQUIRES live

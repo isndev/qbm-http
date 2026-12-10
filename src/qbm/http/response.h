@@ -31,28 +31,46 @@ namespace qb::http {
 /**
  * @brief Why an HTTP client made a response itself instead of receiving one from a server -- `Response::failure`
  *        (Huly QB-1284). A connection error is not one of these: the failure is then the error qb-io told -- the
- *        system's (`std::errc::connection_reset`, ...), over TLS `qb::io::ssl::error::stream_truncated` or OpenSSL's.
+ *        system's (`std::errc::connection_reset`, ...), over TLS `qb::io::ssl::error::stream_truncated` or OpenSSL's --,
+ *        and the request may have been processed. Each value says what the application may do; the status is the
+ *        protocol's, named per client where they differ. Values are appended, never renumbered.
  */
 enum class client_errc {
-    /// 400: the client refused the request before writing it -- a scheme other than http or https, a request-target it
-    /// cannot send, a URI with no host, another origin than the persistent client's, a body it cannot code (an unknown
-    /// `Content-Encoding`), a field its serializer refuses; a redirect to a scheme other than http or https
+    /// The client refused the request before writing it: send it again only changed. 400 -- a scheme other than http or
+    /// https, a request-target it cannot send, a URI with no host, another origin than the persistent client's, a body it
+    /// cannot code (an unknown `Content-Encoding`), a field its serializer refuses; a redirect to a scheme other than
+    /// http or https
     refused = 1,
-    /// 503: the request was never written -- no connection could be made, a persistent client not connected (automatic
-    /// reconnection off) or gone (a push awaited after its destruction), its pending limit reached, its connection
-    /// closing, a request queued behind the active one when that connection ended; https in a build without TLS
+    /// The request was never written: safe to send again. 503 -- no connection could be made, a persistent client not
+    /// connected (automatic reconnection off) or gone (a push awaited after its destruction), its pending limit
+    /// reached, its connection closing, a request queued behind the one in flight when that connection ended; https in
+    /// a build without TLS
     unavailable,
-    /// the request's deadline passed: 504 once it was written, 408 while it waited in the persistent client's queue
+    /// The request's deadline passed: it may have been processed. HTTP/1.1: 504 once written, 408 while queued; HTTP/2:
+    /// 408
     timeout,
-    body_limit, ///< 502: the response body exceeded the client's limit
-    read_cap,   ///< 502: the response exceeded the connection's read buffer cap, QB_MAX_READ_BUFFER_SIZE
-    /// the connection ended before the response completed with no error of its own: 502 -- a FIN before the response
-    /// began or inside a body its length or its chunks frame --; 503 for the application's own `disconnect()`
+    /// The response body exceeded the client's limit -- on HTTP/2 the client reset the stream for it: 502
+    body_limit,
+    /// The response exceeded the connection's read buffer cap, QB_MAX_READ_BUFFER_SIZE (HTTP/1.1): 502
+    read_cap,
+    /// The connection ended before the response completed with no error of its own: the request may have been
+    /// processed. HTTP/1.1: 502 -- a FIN before the response began or inside a body its length or its chunks frame --,
+    /// 503 for the application's own `disconnect()`; HTTP/2: 503 -- its end, `disconnect()`, the client's destruction,
+    /// and a GOAWAY carrying an error for a stream at or below its last identifier, that error named in the text
     connection_closed,
-    /// 502: the client cannot take the server's response -- one its protocol refused (a malformed head or framing,
-    /// while the request was still being written included), a protocol switch the request did not offer, a
-    /// `Content-Encoding` it cannot decode
+    /// The client cannot take the server's response: 502 -- one its protocol refused (a malformed head or framing, while
+    /// the request was still being written included; on HTTP/2 the stream the client reset for it), a protocol switch
+    /// the request did not offer, a `Content-Encoding` it cannot decode; HTTP/2: 503 for the connection the client
+    /// ended for an error of the server's
     protocol,
+    /// The server says it did not process the request: safe to send again. HTTP/2: 502 for RST_STREAM(REFUSED_STREAM)
+    /// (RFC 9113 §8.7), 503 for a stream above a GOAWAY's last stream identifier (§6.8)
+    not_processed,
+    /// The server reset the request's stream with another code, named in the text: the request may have been
+    /// processed. HTTP/2: 502
+    stream_reset,
+    /// The application gave the request up. HTTP/2: 502, a request a push that threw takes back (its answer unheard)
+    cancelled,
 };
 
 /// The category of `client_errc`: "qb.http.client".
@@ -80,6 +98,12 @@ client_category() noexcept {
                     return "connection closed before the response completed";
                 case client_errc::protocol:
                     return "response refused by the client";
+                case client_errc::not_processed:
+                    return "request not processed by the server";
+                case client_errc::stream_reset:
+                    return "request's stream reset by the server";
+                case client_errc::cancelled:
+                    return "request cancelled";
             }
             return "unknown HTTP client error";
         }
@@ -126,7 +150,7 @@ public:
      *        `client_errc`. Its status and body stay for people -- the body's text is
      *        the platform's message, which varies with the system and, on Windows, the locale: test this value.
      *        Set by the HTTP/1.1 clients (`qb::http1::Client`, the one-shot verbs, awaited or not, the redirect
-     *        follower).
+     *        follower) and the HTTP/2 client (`qb::http2::Client`).
      */
     std::error_code failure{};
 

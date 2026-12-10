@@ -308,8 +308,11 @@ TEST(Http1CleanEnd, AFailureIsAValueOfItsOwnCategoryThatAResetClears) {
     EXPECT_NE(response.failure, qb::http::client_errc::unavailable);
     EXPECT_STREQ(response.failure.category().name(), "qb.http.client");
     EXPECT_EQ(response.failure.message(), "request timed out");
-    for (int value = 1; value <= static_cast<int>(qb::http::client_errc::protocol); ++value)
+    for (int value = 1; value <= static_cast<int>(qb::http::client_errc::cancelled); ++value)
         EXPECT_NE(qb::http::client_category().message(value), "unknown HTTP client error") << value;
+    // Appended, never renumbered: an application may store or compare the number (Huly QB-1284, the pilot's Q1).
+    static_assert(static_cast<int>(qb::http::client_errc::protocol) == 7 && static_cast<int>(qb::http::client_errc::not_processed) == 8
+                  && static_cast<int>(qb::http::client_errc::stream_reset) == 9 && static_cast<int>(qb::http::client_errc::cancelled) == 10);
     qb::http::Response copy = response;
     EXPECT_EQ(copy.failure, qb::http::client_errc::timeout) << "a copy keeps it";
     response.reset();

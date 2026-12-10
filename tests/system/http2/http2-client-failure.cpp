@@ -1,0 +1,666 @@
+/**
+ * @file qbm/http/tests/system/http2/http2-client-failure.cpp
+ * @brief What `Response::failure` says on each response the HTTP/2 client makes itself, read site by site (Huly QB-1284).
+ *
+ * A response the client makes -- instead of receiving it from a server -- carries the failure it was made for, as on
+ * HTTP/1.1: the error qb-io told for the connection, or a `qb::http::client_errc`. HTTP/2 adds what a stream or a GOAWAY
+ * says: the server's RST_STREAM(REFUSED_STREAM) and a stream above a GOAWAY's last identifier are `not_processed` --
+ * safe to send again --, any other reset of the server's `stream_reset`; the client's own reset of a response it refuses
+ * is `body_limit` or `protocol`. Statuses are the client's as they were.
+ *
+ * A TLS peer on its own thread (ALPN h2) answers the client's preface with an empty SETTINGS, reads what the client
+ * writes -- its HEADERS and its acknowledgement of that SETTINGS, before anything that ends a stream or the connection --
+ * and runs the case's script; the test's thread drives the client's loop until it answers.
+ *
+ * @author qb - C++ Actor Framework
+ * @copyright Copyright (c) 2011-2026 qb - isndev (cpp.actor)
+ * Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+ * @ingroup Http
+ */
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <thread>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include <qb/io/async.h>
+#include <qb/io/async/coroutine.h>
+#include <qb/io/system/sys__socket.h>
+#include <qb/io/tcp/listener.h>
+#include <qb/io/tcp/ssl/error.h>
+#include <qb/io/tcp/ssl/listener.h>
+#include <qb/io/tcp/ssl/socket.h>
+#include <qbm/http/http.h>
+
+#include "../../shared/ssl_test_resource.h"
+
+#if !defined(_WIN32)
+#include <sys/socket.h>
+#endif
+
+using namespace std::chrono_literals;
+
+namespace http2_client_failure_test {
+
+using steady = std::chrono::steady_clock;
+
+/// Pumps the thread's loop until @p done holds, five seconds at most.
+template <typename Pred>
+[[nodiscard]] bool
+pump_until(Pred &&done, std::chrono::milliseconds const budget = 5s) {
+    const auto deadline = steady::now() + budget;
+    while (!done()) {
+        if (steady::now() >= deadline)
+            return false;
+        qb::io::async::run(EVRUN_NOWAIT);
+    }
+    return true;
+}
+
+/// What the client handed the application.
+struct Outcome {
+    int             count  = 0;
+    int             status = 0;
+    std::string     body;
+    std::error_code failure; ///< `Response::failure`
+
+    void
+    take(qb::http::Response &&answer) {
+        ++count;
+        status  = answer.status().code();
+        body    = answer.body().template as<std::string>();
+        failure = answer.failure;
+    }
+
+    [[nodiscard]] std::string
+    text() const {
+        return std::to_string(count) + " answer(s), status " + std::to_string(status) + ", body \"" + body.substr(0, 200) + "\", failure "
+               + (failure ? std::string(failure.category().name()) + ":" + std::to_string(failure.value()) : std::string("none"));
+    }
+};
+
+/// One frame the client wrote.
+struct Frame {
+    std::uint8_t  type   = 0;
+    std::uint8_t  flags  = 0;
+    std::uint32_t stream = 0;
+};
+
+constexpr std::uint8_t HEADERS = 0x1, RST_STREAM = 0x3, SETTINGS = 0x4, GOAWAY = 0x7, DATA = 0x0;
+constexpr std::uint8_t END_STREAM = 0x1, END_HEADERS = 0x4, ACK = 0x1;
+
+/// The peer's side of one connection, as a script sees it.
+class Conn {
+public:
+    Conn(qb::io::tcp::ssl::socket &socket, std::atomic<bool> &release, steady::time_point deadline)
+        : _socket(socket)
+        , _release(release)
+        , _deadline(deadline) {}
+
+    /// Reads what the client wrote until @p count HEADERS frames and its acknowledgement of the peer's SETTINGS have
+    /// arrived: everything it writes before an answer, read (review XH-B's F1).
+    bool
+    until_headers(std::size_t const count = 1) {
+        while (!(headers() >= count && acked()) && !_release && steady::now() < _deadline) {
+            if (!read_some())
+                std::this_thread::sleep_for(1ms);
+        }
+        return headers() >= count && acked();
+    }
+
+    /// The stream of the @p index-th HEADERS frame the client wrote.
+    [[nodiscard]] std::uint32_t
+    stream(std::size_t const index = 0) const {
+        std::size_t seen = 0;
+        for (auto const &frame : _frames)
+            if (frame.type == HEADERS && seen++ == index)
+                return frame.stream;
+        return 0;
+    }
+
+    void
+    frame(std::uint8_t const type, std::uint8_t const flags, std::uint32_t const stream, std::string_view const payload) {
+        std::string bytes;
+        bytes.push_back(static_cast<char>((payload.size() >> 16) & 0xFF));
+        bytes.push_back(static_cast<char>((payload.size() >> 8) & 0xFF));
+        bytes.push_back(static_cast<char>(payload.size() & 0xFF));
+        bytes.push_back(static_cast<char>(type));
+        bytes.push_back(static_cast<char>(flags));
+        bytes += be32(stream & 0x7FFFFFFFu);
+        bytes += payload;
+        write(bytes);
+    }
+
+    void
+    rst_stream(std::uint32_t const stream, std::uint32_t const code) {
+        frame(RST_STREAM, 0, stream, be32(code));
+    }
+
+    void
+    goaway(std::uint32_t const last_stream, std::uint32_t const code) {
+        frame(GOAWAY, 0, 0, be32(last_stream) + be32(code) + "bye");
+    }
+
+    /// The response head `:status: 200` (HPACK static table, index 8).
+    void
+    ok_head(std::uint32_t const stream, bool const end_stream = false) {
+        frame(HEADERS, static_cast<std::uint8_t>(END_HEADERS | (end_stream ? END_STREAM : 0)), stream, std::string_view("\x88", 1));
+    }
+
+    /// Ends the TCP connection with a reset.
+    void
+    reset() {
+        struct linger hard{};
+        hard.l_onoff  = 1;
+        hard.l_linger = 0;
+        static_cast<void>(_socket.set_optval(SOL_SOCKET, SO_LINGER, hard));
+        _socket.close(QB_SD_NONE);
+    }
+
+    /// Ends the TLS stream with no close_notify, then the TCP connection with a FIN.
+    void
+    truncate() {
+        _socket.quiet_shutdown();
+        static_cast<void>(_socket.disconnect());
+    }
+
+    /// Reads what the client writes until it ends the connection.
+    void
+    hold() {
+        while (!_release && steady::now() < _deadline) {
+            char       buffer[4096];
+            const auto n = ::recv(_socket.native_handle(), buffer, static_cast<int>(sizeof(buffer)), 0);
+            if (n == 0)
+                return;
+            if (n < 0) {
+                if (!qb::io::socket::not_recv_error(qb::io::socket::get_last_errno()))
+                    return;
+                std::this_thread::sleep_for(1ms);
+            }
+        }
+    }
+
+private:
+    [[nodiscard]] static std::string
+    be32(std::uint32_t const value) {
+        std::string bytes;
+        for (int shift = 24; shift >= 0; shift -= 8)
+            bytes.push_back(static_cast<char>((value >> shift) & 0xFF));
+        return bytes;
+    }
+
+    [[nodiscard]] std::size_t
+    headers() const {
+        std::size_t count = 0;
+        for (auto const &frame : _frames)
+            count += frame.type == HEADERS ? 1 : 0;
+        return count;
+    }
+
+    [[nodiscard]] bool
+    acked() const {
+        for (auto const &frame : _frames)
+            if (frame.type == SETTINGS && (frame.flags & ACK) != 0)
+                return true;
+        return false;
+    }
+
+    bool
+    read_some() {
+        char      buffer[4096];
+        const int n = _socket.read(buffer, sizeof(buffer));
+        if (n <= 0)
+            return false;
+        _input.append(buffer, static_cast<std::size_t>(n));
+        constexpr std::size_t preface = 24;
+        while (_input.size() >= preface + _parsed + 9) {
+            const std::size_t at     = preface + _parsed;
+            const auto        length = (std::size_t{static_cast<unsigned char>(_input[at])} << 16)
+                                       | (std::size_t{static_cast<unsigned char>(_input[at + 1])} << 8)
+                                       | std::size_t{static_cast<unsigned char>(_input[at + 2])};
+            if (_input.size() < at + 9 + length)
+                break;
+            Frame frame;
+            frame.type   = static_cast<std::uint8_t>(_input[at + 3]);
+            frame.flags  = static_cast<std::uint8_t>(_input[at + 4]);
+            frame.stream = (std::uint32_t{static_cast<unsigned char>(_input[at + 5])} << 24 & 0x7F000000u)
+                           | (std::uint32_t{static_cast<unsigned char>(_input[at + 6])} << 16)
+                           | (std::uint32_t{static_cast<unsigned char>(_input[at + 7])} << 8)
+                           | std::uint32_t{static_cast<unsigned char>(_input[at + 8])};
+            _frames.push_back(frame);
+            _parsed += 9 + length;
+        }
+        return true;
+    }
+
+    void
+    write(std::string_view const bytes) {
+        for (std::size_t sent = 0; sent < bytes.size() && !_release && steady::now() < _deadline;) {
+            const int n = _socket.write(bytes.data() + sent, bytes.size() - sent);
+            if (n > 0)
+                sent += static_cast<std::size_t>(n);
+            else
+                std::this_thread::sleep_for(1ms);
+        }
+    }
+
+    qb::io::tcp::ssl::socket &_socket;
+    std::atomic<bool>        &_release;
+    steady::time_point        _deadline;
+    std::string               _input;
+    std::size_t               _parsed = 0;
+    std::vector<Frame>        _frames;
+};
+
+/// A TLS peer, ALPN h2, on its own thread: one connection, the client's preface answered with an empty SETTINGS, then
+/// @p script.
+class Peer {
+public:
+    using Script = std::function<void(Conn &conn)>;
+
+    explicit Peer(Script script)
+        : _script(std::move(script)) {
+        _listener.init(qb::io::ssl::Context::server(qb::http::test::ssl_cert_path(), qb::http::test::ssl_key_path()).alpn({"h2"}));
+        if (_listener.listen_v4(0, "127.0.0.1") != 0 || _listener.set_nonblocking(true) != 0)
+            return;
+        port    = _listener.local_endpoint().port();
+        _thread = std::thread([this] { serve(); });
+    }
+
+    ~Peer() {
+        release = true;
+        if (_thread.joinable())
+            _thread.join();
+    }
+
+    Peer(Peer const &)            = delete;
+    Peer &operator=(Peer const &) = delete;
+
+    [[nodiscard]] std::string
+    url(std::string const &path = "/f") const {
+        return "https://127.0.0.1:" + std::to_string(port) + path;
+    }
+
+    std::uint16_t     port = 0;
+    std::atomic<bool> release{false};
+    std::atomic<bool> answered{false}; ///< the script ran to its end
+
+private:
+    void
+    serve() {
+        const auto deadline = steady::now() + 10s;
+        while (!release && steady::now() < deadline) {
+            qb::io::tcp::ssl::socket socket;
+            if (_listener.accept(socket) != 0 || !socket.is_open()) {
+                std::this_thread::sleep_for(1ms);
+                continue;
+            }
+            static_cast<void>(socket.set_nonblocking(true));
+            while (!socket.handshake_complete() && !release && steady::now() < deadline) {
+                if (socket.do_handshake() < 0)
+                    return;
+                if (!socket.handshake_complete())
+                    std::this_thread::sleep_for(1ms);
+            }
+            Conn conn{socket, release, deadline};
+            conn.frame(SETTINGS, 0, 0, {});
+            _script(conn);
+            answered = true;
+            return;
+        }
+    }
+
+    Script                     _script;
+    qb::io::tcp::ssl::listener _listener;
+    std::thread                _thread; // last: started once every member it reads is built
+};
+
+/// One request to @p peer on a client @p prepare configures; the client's destructor ends the connection.
+inline Outcome
+fetch(Peer &peer, std::function<void(qb::http2::Client &)> const &prepare = {}) {
+    Outcome outcome;
+    {
+        auto client = qb::http2::make_client(peer.url());
+        client->set_verify_peer(false); // the test's self-signed identity
+        client->set_request_timeout(5s);
+        if (prepare)
+            prepare(*client);
+        EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri{peer.url()}},
+                                         [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+        EXPECT_TRUE(pump_until([&] { return outcome.count > 0; }, 8s)) << "the client never answered";
+    }
+    static_cast<void>(pump_until([] { return false; }, 30ms));
+    return outcome;
+}
+
+/// Two requests on a client of one stream at a time: the first in flight, the second queued behind it.
+struct Two {
+    Outcome first, second;
+};
+
+/// A port nothing listens on: one a listener held and closed, so that a connection to it is refused at once.
+[[nodiscard]] inline std::uint16_t
+closed_port() {
+    qb::io::tcp::listener listener;
+    if (listener.listen_v4(0, "127.0.0.1") != 0)
+        return 0;
+    const auto port = listener.local_endpoint().port();
+    static_cast<void>(listener.close());
+    return port;
+}
+
+} // namespace http2_client_failure_test
+
+using http2_client_failure_test::Conn;
+using http2_client_failure_test::Peer;
+using qb::http::client_errc;
+
+class Http2ClientFailure : public ::testing::Test {
+protected:
+    void
+    SetUp() override {
+        ASSERT_TRUE(qb::http::test::certs_available());
+        qb::io::async::init();
+    }
+};
+
+// ------------------------------------------------------------------------------------------------- what a stream says
+// The server's RST_STREAM(REFUSED_STREAM): it processed none of the request (RFC 9113 §8.7) -- `not_processed`, 502.
+TEST_F(Http2ClientFailure, AStreamTheServerRefusedFailsNotProcessed) {
+    Peer       peer{[](Conn &conn) {
+        if (conn.until_headers())
+            conn.rst_stream(conn.stream(), 0x7);
+        conn.hold();
+    }};
+    const auto outcome = http2_client_failure_test::fetch(peer);
+    EXPECT_EQ(outcome.status, 502) << outcome.text();
+    EXPECT_EQ(outcome.failure, client_errc::not_processed) << outcome.text();
+    EXPECT_NE(outcome.body.find("REFUSED_STREAM"), std::string::npos) << "the code is not named: " << outcome.text();
+}
+
+// The server's RST_STREAM with any other code: the request may have been processed -- `stream_reset`, 502, the code named.
+TEST_F(Http2ClientFailure, AStreamTheServerResetFailsStreamResetNamingTheCode) {
+    Peer       peer{[](Conn &conn) {
+        if (conn.until_headers())
+            conn.rst_stream(conn.stream(), 0x2);
+        conn.hold();
+    }};
+    const auto outcome = http2_client_failure_test::fetch(peer);
+    EXPECT_EQ(outcome.status, 502) << outcome.text();
+    EXPECT_EQ(outcome.failure, client_errc::stream_reset) << outcome.text();
+    EXPECT_NE(outcome.body.find("INTERNAL_ERROR"), std::string::npos) << "the code is not named: " << outcome.text();
+}
+
+// A response head the client refuses -- a request pseudo-header in a response -- is the client's own reset: `protocol`, 502.
+TEST_F(Http2ClientFailure, AResponseHeadTheClientRefusesFailsProtocol) {
+    Peer       peer{[](Conn &conn) {
+        if (conn.until_headers())
+            conn.frame(http2_client_failure_test::HEADERS, http2_client_failure_test::END_HEADERS | http2_client_failure_test::END_STREAM,
+                       conn.stream(), std::string_view("\x84", 1)); // `:path: /`
+        conn.hold();
+    }};
+    const auto outcome = http2_client_failure_test::fetch(peer);
+    EXPECT_EQ(outcome.status, 502) << outcome.text();
+    EXPECT_EQ(outcome.failure, client_errc::protocol) << outcome.text();
+}
+
+// A body past the client's limit is the client's own reset: `body_limit`, 502.
+TEST_F(Http2ClientFailure, ABodyPastTheClientsLimitFailsBodyLimit) {
+    Peer       peer{[](Conn &conn) {
+        if (conn.until_headers()) {
+            conn.ok_head(conn.stream());
+            conn.frame(http2_client_failure_test::DATA, 0, conn.stream(), std::string(64, 'b'));
+        }
+        conn.hold();
+    }};
+    const auto outcome = http2_client_failure_test::fetch(peer, [](qb::http2::Client &client) { client.set_max_body_size(16); });
+    EXPECT_EQ(outcome.status, 502) << outcome.text();
+    EXPECT_EQ(outcome.failure, client_errc::body_limit) << outcome.text();
+}
+
+// A complete response is delivered whatever happens to its stream afterwards: RST_STREAM(NO_ERROR) after END_STREAM
+// (RFC 9113 §8.1) leaves it a 200 the server sent, with no failure (the pilot's decision (b); a pin).
+TEST_F(Http2ClientFailure, ACompleteResponseIsDeliveredWhateverResetsItsStreamAfterwards) {
+    Peer       peer{[](Conn &conn) {
+        if (conn.until_headers()) {
+            conn.ok_head(conn.stream());
+            conn.frame(http2_client_failure_test::DATA, http2_client_failure_test::END_STREAM, conn.stream(), "ok");
+            conn.rst_stream(conn.stream(), 0x0);
+        }
+        conn.hold();
+    }};
+    const auto outcome = http2_client_failure_test::fetch(peer);
+    EXPECT_EQ(outcome.status, 200) << outcome.text();
+    EXPECT_EQ(outcome.body, "ok") << outcome.text();
+    EXPECT_FALSE(outcome.failure) << outcome.text();
+}
+
+// ------------------------------------------------------------------------------------------------ what a GOAWAY says
+// A GOAWAY(NO_ERROR) whose last stream identifier is below the request's: the server processed none of it (RFC 9113
+// §6.8) -- `not_processed`, 503.
+TEST_F(Http2ClientFailure, AStreamAboveAGracefulGoawaysLastIdentifierFailsNotProcessed) {
+    Peer       peer{[](Conn &conn) {
+        if (conn.until_headers())
+            conn.goaway(0, 0x0);
+        conn.hold();
+    }};
+    const auto outcome = http2_client_failure_test::fetch(peer, [](qb::http2::Client &client) { client.set_auto_reconnect(false); });
+    EXPECT_EQ(outcome.status, 503) << outcome.text();
+    EXPECT_EQ(outcome.failure, client_errc::not_processed) << outcome.text();
+}
+
+// A GOAWAY carrying an error: a stream above its last identifier was not processed (`not_processed`); one at or below
+// may have been, and ends with the connection -- `connection_closed`, 503, the GOAWAY's code named (the pilot's Q2).
+TEST_F(Http2ClientFailure, AGoawayCarryingAnErrorFailsWhatItDidNotProcessNotProcessedAndTheRestConnectionClosed) {
+    for (const std::uint32_t last : {0u, 1u}) {
+        Peer       peer{[last](Conn &conn) {
+            if (conn.until_headers())
+                conn.goaway(last == 0 ? 0 : conn.stream(), 0x1);
+            conn.hold();
+        }};
+        const auto outcome = http2_client_failure_test::fetch(peer, [](qb::http2::Client &client) { client.set_auto_reconnect(false); });
+        EXPECT_EQ(outcome.status, 503) << "last " << last << ": " << outcome.text();
+        EXPECT_EQ(outcome.failure, last == 0 ? client_errc::not_processed : client_errc::connection_closed)
+            << "last " << last << ": " << outcome.text();
+        EXPECT_NE(outcome.body.find("PROTOCOL_ERROR"), std::string::npos) << "last " << last << ", the code is not named: " << outcome.text();
+    }
+}
+
+// A connection error of the server's the client finds -- a DATA frame on stream 0 (RFC 9113 §6.1) -- ends the
+// connection with the client's own GOAWAY: what was in flight fails `protocol`, 503.
+TEST_F(Http2ClientFailure, AConnectionTheClientEndsForAnErrorOfTheServersFailsProtocol) {
+    Peer       peer{[](Conn &conn) {
+        if (conn.until_headers())
+            conn.frame(http2_client_failure_test::DATA, 0, 0, "x");
+        conn.hold();
+    }};
+    const auto outcome = http2_client_failure_test::fetch(peer, [](qb::http2::Client &client) { client.set_auto_reconnect(false); });
+    EXPECT_EQ(outcome.status, 503) << outcome.text();
+    EXPECT_EQ(outcome.failure, client_errc::protocol) << outcome.text();
+}
+
+// ------------------------------------------------------------------------------------- what the connection's end says
+// A connection the server reset under a request in flight: the system's error, 503; one it ended without close_notify:
+// `stream_truncated`.
+TEST_F(Http2ClientFailure, ARequestInFlightFailsWithTheErrorItsConnectionEndedWith) {
+    for (const bool reset : {true, false}) {
+        Peer       peer{[reset](Conn &conn) {
+            if (conn.until_headers()) {
+                if (reset)
+                    conn.reset();
+                else
+                    conn.truncate();
+            }
+        }};
+        const auto outcome = http2_client_failure_test::fetch(peer, [](qb::http2::Client &client) { client.set_auto_reconnect(false); });
+        EXPECT_EQ(outcome.status, 503) << outcome.text();
+        if (reset)
+            EXPECT_EQ(outcome.failure, std::errc::connection_reset) << outcome.text();
+        else
+            EXPECT_EQ(outcome.failure, qb::io::ssl::error::stream_truncated) << outcome.text();
+    }
+}
+
+// The application's disconnect(): the request in flight fails `connection_closed`, the one queued behind it -- never
+// written -- `unavailable`, both 503; a batch answers each member with its own (Huly QB-1284).
+TEST_F(Http2ClientFailure, TheApplicationsDisconnectFailsInFlightConnectionClosedAndQueuedUnavailable) {
+    std::atomic<bool>                  read{false};
+    Peer                               peer{[&read](Conn &conn) {
+        read = conn.until_headers();
+        conn.hold();
+    }};
+    http2_client_failure_test::Outcome in_flight, queued;
+    {
+        auto client = qb::http2::make_client(peer.url());
+        client->set_verify_peer(false);
+        client->set_max_concurrent_streams(1); // the second request waits behind the first
+        client->set_auto_reconnect(false);
+        EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri{peer.url("/first")}},
+                                         [&in_flight](qb::http::Response response) { in_flight.take(std::move(response)); }));
+        EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri{peer.url("/second")}},
+                                         [&queued](qb::http::Response response) { queued.take(std::move(response)); }));
+        ASSERT_TRUE(http2_client_failure_test::pump_until([&] { return read.load(); })) << "the peer never read the first request";
+        client->disconnect();
+        EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return in_flight.count > 0 && queued.count > 0; }));
+    }
+    static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
+    EXPECT_EQ(in_flight.status, 503) << in_flight.text();
+    EXPECT_EQ(in_flight.failure, client_errc::connection_closed) << "in flight: " << in_flight.text();
+    EXPECT_EQ(queued.status, 503) << queued.text();
+    EXPECT_EQ(queued.failure, client_errc::unavailable) << "queued: " << queued.text();
+}
+
+TEST_F(Http2ClientFailure, ABatchTheConnectionsEndCutAnswersEachMemberWithItsOwnFailure) {
+    Peer                            peer{[](Conn &conn) {
+        if (conn.until_headers())
+            conn.reset();
+    }};
+    std::vector<qb::http::Response> responses;
+    bool                            heard = false;
+    {
+        auto client = qb::http2::make_client(peer.url());
+        client->set_verify_peer(false);
+        client->set_max_concurrent_streams(1); // the second member waits behind the first
+        client->set_auto_reconnect(false);
+        std::vector<qb::http::Request> requests;
+        requests.emplace_back(qb::io::uri{peer.url("/first")});
+        requests.emplace_back(qb::io::uri{peer.url("/second")});
+        EXPECT_TRUE(client->push_requests(std::move(requests), [&](std::vector<qb::http::Response> answers) {
+            responses = std::move(answers);
+            heard     = true;
+        }));
+        EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return heard; }, 8s)) << "the batch was never answered";
+    }
+    static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
+    ASSERT_EQ(responses.size(), 2u);
+    EXPECT_EQ(responses[0].status().code(), 503);
+    EXPECT_EQ(responses[0].failure, std::errc::connection_reset) << "the member in flight";
+    EXPECT_EQ(responses[1].status().code(), 503);
+    EXPECT_EQ(responses[1].failure, client_errc::unavailable) << "the member never written";
+}
+
+// ----------------------------------------------------------------------------------------------- the client's own
+// A request's deadline in flight and in the queue: `timeout`, 408 both.
+TEST_F(Http2ClientFailure, ADeadlineFailsTimeoutInFlightAndQueued) {
+    Peer                               peer{[](Conn &conn) {
+        static_cast<void>(conn.until_headers());
+        conn.hold();
+    }};
+    http2_client_failure_test::Outcome in_flight, queued;
+    {
+        auto client = qb::http2::make_client(peer.url());
+        client->set_verify_peer(false);
+        client->set_max_concurrent_streams(1);
+        client->set_request_timeout(300ms);
+        EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri{peer.url("/first")}},
+                                         [&in_flight](qb::http::Response response) { in_flight.take(std::move(response)); }));
+        EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri{peer.url("/second")}},
+                                         [&queued](qb::http::Response response) { queued.take(std::move(response)); }));
+        EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return in_flight.count > 0 && queued.count > 0; }));
+    }
+    static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
+    EXPECT_EQ(in_flight.status, 408) << in_flight.text();
+    EXPECT_EQ(in_flight.failure, client_errc::timeout) << in_flight.text();
+    EXPECT_EQ(queued.status, 408) << queued.text();
+    EXPECT_EQ(queued.failure, client_errc::timeout) << queued.text();
+}
+
+// A request the client refuses before writing it -- a scheme other than https -- is `refused`, 400.
+TEST_F(Http2ClientFailure, ARequestTheClientCannotSendIsRefused) {
+    http2_client_failure_test::Outcome outcome;
+    {
+        auto client = qb::http2::make_client("https://127.0.0.1:9");
+        EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri{"http://127.0.0.1:9/f"}},
+                                         [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+        EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return outcome.count > 0; }));
+    }
+    static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
+    EXPECT_EQ(outcome.status, 400) << outcome.text();
+    EXPECT_EQ(outcome.failure, client_errc::refused) << outcome.text();
+}
+
+// A connection that cannot be made: the request was never written -- `unavailable`, 503.
+TEST_F(Http2ClientFailure, AConnectionThatCannotBeMadeFailsUnavailable) {
+    const auto port = http2_client_failure_test::closed_port();
+    ASSERT_NE(port, 0);
+    http2_client_failure_test::Outcome outcome;
+    {
+        auto client = qb::http2::make_client("https://127.0.0.1:" + std::to_string(port));
+        client->set_auto_reconnect(false);
+        EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri{"https://127.0.0.1:" + std::to_string(port) + "/f"}},
+                                         [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+        EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return outcome.count > 0; }));
+    }
+    static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
+    EXPECT_EQ(outcome.status, 503) << outcome.text();
+    EXPECT_EQ(outcome.failure, client_errc::unavailable) << outcome.text();
+}
+
+// A push awaited on a client that is gone by the time it is awaited: never written -- `unavailable`, 503.
+TEST_F(Http2ClientFailure, AnAwaitedPushOnAClientThatIsGoneFailsUnavailable) {
+    auto client  = qb::http2::make_client("https://127.0.0.1:9");
+    auto pending = client->push_request(qb::http::Request{qb::io::uri{"https://127.0.0.1:9/f"}});
+    client.reset();
+    http2_client_failure_test::Outcome outcome;
+    bool                               done     = false;
+    auto const                         scenario = [&]() -> qb::io::async::task<void> {
+        auto response = co_await std::move(pending);
+        outcome.take(std::move(response));
+        done = true;
+    };
+    auto task = scenario();
+    task.handle().resume();
+    EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return done; }));
+    EXPECT_EQ(outcome.status, 503) << outcome.text();
+    EXPECT_EQ(outcome.failure, client_errc::unavailable) << outcome.text();
+}
+
+// The client's pending limit reached: the request is refused unwritten -- `unavailable`, 503.
+TEST_F(Http2ClientFailure, APushPastThePendingLimitFailsUnavailable) {
+    Peer                                            peer{[](Conn &conn) {
+        static_cast<void>(conn.until_headers());
+        conn.hold();
+    }};
+    std::vector<http2_client_failure_test::Outcome> outcomes(3);
+    {
+        auto client = qb::http2::make_client(peer.url());
+        client->set_verify_peer(false);
+        client->set_max_concurrent_streams(1);
+        client->set_max_pending_requests(1);
+        for (std::size_t i = 0; i < outcomes.size(); ++i)
+            static_cast<void>(client->push_request(qb::http::Request{qb::io::uri{peer.url("/" + std::to_string(i))}},
+                                                   [&outcomes, i](qb::http::Response response) { outcomes[i].take(std::move(response)); }));
+        EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return outcomes[2].count > 0; })) << "the push past the limit was not answered";
+    }
+    static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
+    EXPECT_EQ(outcomes[2].status, 503) << outcomes[2].text();
+    EXPECT_EQ(outcomes[2].failure, client_errc::unavailable) << outcomes[2].text();
+}
