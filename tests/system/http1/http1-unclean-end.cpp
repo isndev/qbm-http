@@ -287,6 +287,13 @@ public:
                 return Premise::none;
         }
     }
+
+    /// How the peer ends the connection: under Windows the driver observes a reset that follows the peer's FIN at the
+    /// peer, not at the client's socket (`Driver::advance()`).
+    [[nodiscard]] End
+    end() const noexcept {
+        return _end;
+    }
     /// `bare_half`: how the client ended the connection after the peer's half-close -- "fin" (an EOF), "reset" (the read
     /// failed), "none" (nothing until the deadline) -- and the octets it wrote into it first. Read once `ended` is true.
     std::string after;
@@ -621,7 +628,9 @@ unread_octets(::socket_type const socket) {
 
 /// Whether the peer's reset reached @p socket, asked without reading the socket or taking its error: the connection
 /// closed (Linux `TCP_INFO`, macOS `TCP_CONNECTION_INFO`); on Windows, which drops at a reset what was not read, none of
-/// the @p held octets the socket was seen holding are left -- no loop pass ran since, nothing else read them.
+/// the @p held octets the socket was seen holding are left -- no loop pass ran since, nothing else read them. Not for a
+/// reset that follows the peer's FIN: Windows leaves the octets there (measured), and the driver observes that end at
+/// the peer (`Driver::advance()`).
 [[nodiscard]] inline bool
 reset_seen(::socket_type const socket, long const held) {
 #if defined(__linux__)
@@ -651,9 +660,10 @@ reset_seen(::socket_type const socket, long const held) {
  * (`Peer::may_write`); the client's socket -- found by its two ports, exactly one -- is seen holding every octet the
  * response took on the wire. `drained`: then one pass at a time until the socket holds nothing -- the client read it all
  * -- and, for the loop's kill (POSIX), its descriptor closed behind it; then the peer ends. `unread`: the peer resets
- * at once, and the reset is seen at the socket before any pass. `answered`: free passes until the client answered,
- * then the peer ends. A step that cannot be observed fails by name (`note`) and the peer ends at once; the case fails
- * on it (`expect_premise()`), never skips.
+ * at once, and the reset is seen at the socket before any pass -- under Windows, when the peer's FIN came first, the
+ * reset made at the peer and the octets still held, the socket showing nothing of it. `answered`: free passes until
+ * the client answered, then the peer ends. A step that cannot be observed fails by name (`note`) and the peer ends at
+ * once; the case fails on it (`expect_premise()`), never skips.
  */
 class Driver {
 public:
@@ -811,6 +821,26 @@ private:
                 return;
             }
             case Step::until_reset:
+#ifdef _WIN32
+                // Windows shows nothing of a reset that FOLLOWS the peer's FIN at the client's socket (measured, 20 of
+                // 20: FIONREAD keeps answering the octets held, for two seconds, and recv() then hands them and the end
+                // of stream, no error -- what a FIN alone gives). `reset_seen()` would wait for octets that never go:
+                // the premise is observed at the peer -- its close with a linger of zero has returned -- and the
+                // client's socket still holds every octet, none read.
+                if (_peer.end() == End::fin_then_reset_unread) {
+                    if (!_peer.ended) {
+                        idle();
+                        return;
+                    }
+                    if (unread_octets(_socket) != _held_octets) {
+                        fail("the peer reset after its FIN, and the client's socket no longer holds the octets it held");
+                        return;
+                    }
+                    _held = true;
+                    _step = Step::free;
+                    return;
+                }
+#endif
                 if (!reset_seen(_socket, _held_octets)) {
                     idle();
                     return;
@@ -1159,7 +1189,12 @@ TEST_P(CloseDelimitedPlain, TellsTheBodyWhoseResetArrivedBeforeItsEndOfStreamWas
 #if defined(__APPLE__)
     EXPECT_EQ(shape, "the head parsed, then the reset") << outcome.text();
 #elif defined(_WIN32)
-    EXPECT_EQ(shape, "the octets dropped: Connection lost") << outcome.text();
+    // Windows, measured at the client's socket (20 of 20): once the peer's FIN came first, its reset drops nothing --
+    // FIONREAD keeps answering the octets held, recv() hands them, then the end of stream, with no error: what a FIN
+    // alone gives, and the body is delivered. (A reset with no FIN before it does drop them: the twin above.) The
+    // packets were not captured: whether Windows sends no RST after its FIN, or the receiver ignores it, is not
+    // measured -- only what the client's socket shows.
+    EXPECT_EQ(shape, "delivered") << outcome.text();
 #endif
 }
 
