@@ -800,6 +800,37 @@ TEST_F(WsCoroServer, ACloseThePeersCloseFrameAnswersIsCleanAndOneTheTransportEnd
     }
 }
 
+// The peer's Close received, and the session's echo never written -- still in its output when the transport fails
+// under it: no closing handshake (RFC 6455 §7.1.4), `ok` and not `clean`; the same echo, the transport ending with no
+// error, is a clean close (Huly QB-1284, review XH-B).
+TEST_F(WsCoroServer, APeersCloseWhoseEchoTheTransportFailsUnderIsNoCleanClose) {
+    for (const bool failed : {true, false}) {
+        SCOPED_TRACE(failed);
+        EchoCoroServer  server;
+        EchoCoroSession session(server);
+        auto           *protocol = install_close_probe_protocol(session);
+        ASSERT_NE(protocol, nullptr);
+        qb::http::ws::MessageClose peer(qb::http::ws::CloseStatus::Normal, "bye");
+        session.on(EchoCoroSession::WS_Protocol::close{peer.size(), peer.data().cbegin(), peer});
+        ASSERT_NE(session.out().size(), 0u) << "the case proves nothing: the session's echo is not queued";
+        if (failed)
+            session.on(qb::io::async::event::disconnected{0, std::error_code(ECONNRESET, std::system_category())});
+        else
+            session.on(qb::io::async::event::disconnected{0});
+        std::optional<qb::http::ws::CloseResult> result;
+        auto                                     close = [&]() -> qb::io::async::task<void> {
+            result = co_await session.close_async(qb::http::ws::CloseStatus::Normal, "after the end");
+        };
+        auto task = close();
+        task.handle().resume();
+        for (int turn = 0; turn != 16 && !result.has_value(); ++turn)
+            qb::io::async::coro_scheduler().run_ready();
+        ASSERT_TRUE(result.has_value()) << "close_async() after the end never answered";
+        EXPECT_TRUE(result->ok);
+        EXPECT_EQ(result->clean, !failed) << "the echo of the peer's Close is " << (failed ? "unwritten" : "not refused");
+    }
+}
+
 TEST_F(WsCoroServer, CloseAwaiterDuringServerDrainWaitsForTheExistingHandshake) {
     EchoCoroServer  server;
     EchoCoroSession session(server);

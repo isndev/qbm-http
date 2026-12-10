@@ -127,13 +127,14 @@ struct IncomingFrame {
  * @brief Outcome of `coro_client::close_async` and `coro_session::close_async`.
  * @details `ok` is false when the close failed -- a protocol error, a `connect()` that replaced the connection --, true
  *          once the connection is closed, whatever closed it. `clean` says whether it was closed CLEANLY in RFC 6455's
- *          sense (§7.1.4): the closing handshake completed -- the peer's Close frame received -- before the transport
- *          ended. A transport that ended first -- a reset, a FIN with no Close frame -- is `ok` and not `clean`
- *          (Huly QB-1284). 3.3.0 told those two ends `ok` alone, like a clean one.
+ *          sense (§7.1.4): the closing handshake completed -- both Close frames: the peer's received, this side's
+ *          written -- before the transport ended. A transport that ended first -- a reset, a FIN with no Close frame, or
+ *          one that failed with this side's Close (its echo) still unwritten -- is `ok` and not `clean` (Huly QB-1284).
+ *          3.3.0 told those ends `ok` alone, like a clean one.
  */
 struct CloseResult {
     bool ok{true};
-    bool clean{false}; ///< The peer's Close frame was received before the transport ended (RFC 6455 §7.1.4)
+    bool clean{false}; ///< Both Close frames were exchanged before the transport ended (RFC 6455 §7.1.4)
 };
 
 // -----------------------------------------------------------------------------
@@ -180,6 +181,9 @@ private:
     bool                      _disconnected{false};
     bool                      _close_sent{false};
     bool                      _close_received{false}; ///< The peer's Close frame arrived on this connection (CloseResult::clean)
+    /// The closing handshake completed when the transport ended (RFC 6455 §7.1.4): the peer's Close received, and this
+    /// side's not left unwritten by a transport that failed under it (Huly QB-1284).
+    bool _closed_cleanly{false};
 
     // Bound when the caller asks for a per-operation receive cap, so that
     // unread frames cannot grow without bound if the consumer is slow.
@@ -357,9 +361,13 @@ public:
     }
 
     void
-    on(disconnected &&) {
+    on(disconnected &&event) {
         _disconnected = true;
         _close_sent   = false;
+        // Both Close frames make the closing handshake (RFC 6455 §7.1.4): the peer's received, this side's -- its echo, or
+        // its own -- written. A transport that failed with output left unwritten took this side's Close with it: the
+        // peer's alone is no clean close (Huly QB-1284, review XH-B).
+        _closed_cleanly = _close_received && !(event.error_code && this->out().size() != 0);
         // Fire pending completions with a failure so coroutines don't hang
         // when the transport is yanked from under them. `coro_client` is a
         // leaf type: no further forwarding to the base's CRTP `on()` is
@@ -376,7 +384,7 @@ public:
         }
         if (_close_complete) {
             auto cb = std::exchange(_close_complete, {});
-            cb(CloseResult{true, _close_received}); // clean only after the peer's Close frame (RFC 6455 §7.1.4)
+            cb(CloseResult{true, _closed_cleanly}); // clean only after both Close frames (RFC 6455 §7.1.4)
         }
     }
 
@@ -412,6 +420,7 @@ public:
             _disconnected   = false;
             _close_sent     = false;
             _close_received = false;
+            _closed_cleanly = false;
             install_connect_complete(std::move(complete));
             base::connect(remote, timeout);
         });
@@ -472,7 +481,7 @@ public:
                                        "close awaiter is already pending");
             }
             if (_disconnected) {
-                complete(CloseResult{true, _close_received});
+                complete(CloseResult{true, _closed_cleanly}); // judged when the transport ended (QB-1284)
                 return;
             }
             MessageClose msg(status, reason);
@@ -616,6 +625,9 @@ private:
     bool                                                    _disconnected{false};
     bool                                                    _close_sent{false};
     bool                                                    _close_received{false}; ///< the peer's Close frame arrived (CloseResult::clean)
+    /// The closing handshake completed when the transport ended: the peer's Close received, this side's not left
+    /// unwritten by a transport that failed under it (Huly QB-1284).
+    bool _closed_cleanly{false};
 
     Self &
     self() noexcept {
@@ -876,9 +888,10 @@ public:
     }
 
     void
-    on(qb::io::async::event::disconnected &&) {
-        _disconnected = true;
-        _close_sent   = false;
+    on(qb::io::async::event::disconnected &&event) {
+        _disconnected   = true;
+        _close_sent     = false;
+        _closed_cleanly = _close_received && !(event.error_code && this->out().size() != 0); // both Close frames (QB-1284)
 
         IncomingFrame frame;
         frame.kind = IncomingFrame::Kind::Disconnected;
@@ -886,7 +899,7 @@ public:
 
         if (_close_complete) {
             auto cb = std::exchange(_close_complete, {});
-            cb(CloseResult{true, _close_received}); // clean only after the peer's Close frame (RFC 6455 §7.1.4)
+            cb(CloseResult{true, _closed_cleanly}); // clean only after both Close frames (RFC 6455 §7.1.4)
         }
     }
 
@@ -940,7 +953,7 @@ public:
                                        "close awaiter is already pending");
             }
             if (_disconnected) {
-                complete(CloseResult{true, _close_received});
+                complete(CloseResult{true, _closed_cleanly}); // judged when the transport ended (QB-1284)
                 return;
             }
             MessageClose msg(status, reason);

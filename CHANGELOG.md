@@ -1079,10 +1079,11 @@ All notable changes to the qbm-http module are documented here. The format is ba
   killed) is told to the HTTP/1.1 and HTTP/2 servers with its error. `ws::CloseResult` -- of
   `coro_client::close_async()` and `coro_session::close_async()` -- told `ok` for a close whose handshake completed and
   for a reset before the peer's Close frame or a FIN with none alike, in 3.3.0 already: its new `clean` field is true
-  only once the peer's Close frame was received before the transport ended (RFC 6455 §7.1.4), on a connection made
-  again judged on its own end, `ok` keeping its meaning (the connection closed, no protocol error). `close_async()` has
-  no deadline of its own: a peer that never answers holds it until the transport ends -- the application's
-  `disconnect()` completes it, not clean (measured, `ws-coro-client`, `ws-coro-server`).
+  only once both Close frames were exchanged before the transport ended -- the peer's received, this side's written; a
+  transport that failed with this side's Close (its echo of the peer's) still unwritten is not clean (RFC 6455 §7.1.4)
+  --, on a connection made again judged on its own end, `ok` keeping its meaning (the connection closed, no protocol
+  error). `close_async()` has no deadline of its own: a peer that never answers holds it until the transport ends --
+  the application's `disconnect()` completes it, not clean (measured, `ws-coro-client`, `ws-coro-server`).
 
 - **A `LOG_HTTP_*` statement throws nothing of its own (Huly QB-1283, review 29).** The macros write through qb's
   logger, which builds and queues a line without a throw since this release (qb's CHANGELOG); their `QB_STDOUT_LOGGING`
