@@ -79,11 +79,13 @@ struct eos {};
  * such as logging, cleanup, or attempting reconnection when appropriate.
  * A reason of 0 is `DisconnectedReason::ByUser` and also the peer's end of the connection (qb-io's reason for a peer
  * that closed it, cleanly or not): `error_code` tells them apart -- empty for a clean end, the system's error for a reset,
- * a write the socket refused, the event loop's kill of the connection (Huly QB-1284).
+ * a write the socket refused, the event loop's kill of the connection, and over TLS `qb::io::ssl::error::stream_truncated`
+ * for a stream ended without close_notify or OpenSSL's error ("qb.ssl") for a TLS failure (Huly QB-1284).
  */
 struct disconnected {
     int             reason;       ///< Disconnection reason code
     std::error_code error_code{}; ///< The error the connection ended with, as qb-io told it; empty when none (Huly QB-1284)
+    std::string     message{};    ///< qb-io's message of that end: OpenSSL's reason for a TLS failure; empty when none
 };
 
 /**
@@ -538,7 +540,7 @@ private:
         // the one it always reported -- unless an error ended it before the response was all written to the socket.
         e.reason = detail::closing_reason(_closing, _drain_cut, e.reason, static_cast<bool>(e.error_code), this->out().size());
         if constexpr (qb::has_on<Derived, event::disconnected>) {
-            static_cast<Derived &>(*this).on(event::disconnected{e.reason, e.error_code});
+            static_cast<Derived &>(*this).on(event::disconnected{e.reason, e.error_code, e.message});
         } else {
             static const auto reason = [](auto why) {
                 switch (why) {
@@ -556,7 +558,8 @@ private:
             };
             // A connection that ended with an error is told by it, never "by user" (Huly QB-1284).
             LOG_HTTP_INFO_PA(this->id(), "HTTP/1.1 session disconnected -> "
-                                             << (e.error_code ? "connection error: " + e.error_code.message() : std::string(reason(e.reason))));
+                                             << (e.error_code ? "connection error: " + qb::http::detail::error_text(e.error_code, e.message)
+                                                              : std::string(reason(e.reason))));
         }
         if (_stream_live) {
             // The connection ended under a streamed response: the producer is told and the context ends, whatever the
@@ -1068,7 +1071,7 @@ class server
     void
     on(qb::io::async::event::disconnected &&event) {
         if constexpr (qb::has_on<Derived, event::disconnected>) {
-            static_cast<Derived &>(*this).on(event::disconnected{event.reason, event.error_code});
+            static_cast<Derived &>(*this).on(event::disconnected{event.reason, event.error_code, event.message});
         }
         LOG_HTTP_WARN("HTTP/1.1 server disconnected. Reason: " << event.reason);
     }

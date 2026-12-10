@@ -3,12 +3,11 @@
  * @brief What ends a close-delimited HTTP/1.1 response cleanly, judged from the disconnection event and the TLS session
  *        alone, without a socket (Huly QB-1284).
  *
- * `qb::protocol::http::client::ends_cleanly()` is the clients' gate: the peer's end (reason 0), no error, and over TLS
- * the server's close_notify read (`SSL_RECEIVED_SHUTDOWN`). It must hold whichever way qb-io tells a TLS close without
- * close_notify -- with no error, as it does at this release, or with one --, so each arm is driven here on its own: an
- * event the test builds, and an `SSL` object whose shutdown state the test sets (`SSL_set_shutdown()`), behind a fake io
- * whose transport answers `ssl_handle()` as a TLS socket does. A plain io has no TLS arm. The opt-out
- * (`ignore_tls_truncation`) gives up the TLS arm alone. `cut_by()` names what cut a body the head of which was read.
+ * `qb::protocol::http::client::ends_cleanly()` is the clients' gate: the peer's end (reason 0) with no error -- qb-io
+ * tells, the protocol decides: over TLS it tells the close_notify as a clean end, a stream ended without it as
+ * `qb::io::ssl::error::stream_truncated`, a TLS failure with OpenSSL's error. Each arm is driven here on its own, from an
+ * event the test builds, behind a fake io. The opt-out (`ignore_tls_truncation`) tolerates the truncation alone.
+ * `cut_by()` names what cut a body the head of which was read, `cut_of()` its failure.
  *
  * Two rules of the same lot with no socket either: the reason a server session tells for the close that follows its
  * last response (`qb::http::detail::closing_reason()`), every arm -- the one only the loop's kill reaches included, which
@@ -34,9 +33,7 @@
 #include <qb/io/async.h>
 #include <qbm/http/http.h>
 
-#if QB_HAS_SSL
-#include <openssl/ssl.h>
-#endif
+#include <qb/io/tcp/ssl/error.h>
 
 namespace http1_clean_end_test {
 
@@ -98,43 +95,10 @@ reset() {
     return {ECONNRESET, std::system_category()};
 }
 
-#if QB_HAS_SSL
-/// A TLS socket as the protocol sees it: `ssl_handle()`, the session whose shutdown state the case sets.
-struct TlsSocket {
-    std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> context{SSL_CTX_new(TLS_client_method()), SSL_CTX_free};
-    std::unique_ptr<SSL, decltype(&SSL_free)>         session{context ? SSL_new(context.get()) : nullptr, SSL_free};
-
-    [[nodiscard]] SSL *
-    ssl_handle() const noexcept {
-        return session.get();
-    }
-
-    /// The server's close_notify read, or not: what OpenSSL records when it processes the alert.
-    void
-    alert_read(bool read) noexcept {
-        SSL_set_shutdown(session.get(), read ? SSL_RECEIVED_SHUTDOWN : 0);
-    }
-};
-#endif
-
-/// The category qb-io's QB-1284 lot gives the error of a TLS stream its peer closed without close_notify
-/// (`qb::io::ssl::error::stream_truncated`, "qb.ssl.stream"): stood in for here, by its name, until the tree has it.
-class StreamCategory final : public std::error_category {
-public:
-    [[nodiscard]] const char *
-    name() const noexcept override {
-        return "qb.ssl.stream";
-    }
-    [[nodiscard]] std::string
-    message(int) const override {
-        return "unexpected eof while reading";
-    }
-};
-
+/// An error of OpenSSL's as qb-io tells a TLS failure ("qb.ssl"): its value is OpenSSL's packed code, any here.
 [[nodiscard]] inline std::error_code
-truncated() {
-    static const StreamCategory category;
-    return {1, category};
+tls_failure() {
+    return {0x0A000119, qb::io::ssl::error::get_ssl_category()};
 }
 
 } // namespace http1_clean_end_test
@@ -158,72 +122,42 @@ TEST(Http1CleanEnd, OverPlainTcpThePeersEndWithNoErrorIsCleanAndAnErrorIsACut) {
     EXPECT_EQ(protocol.cut_by(peer_end(reset())), "HTTP/1.1 response cut by a connection error: " + reset().message());
 }
 
-#if QB_HAS_SSL
-using http1_clean_end_test::TlsSocket;
-
-// qb-io tells a TLS close without close_notify as reason 0 and no error at this release; the TLS session is the judge.
-TEST(Http1CleanEnd, OverTlsTheAlertReadWithNoErrorIsTheOnlyCleanEnd) {
-    FakeIO<TlsSocket>                             io;
-    qb::protocol::http::client<FakeIO<TlsSocket>> protocol(io);
-    ASSERT_NE(io.socket.ssl_handle(), nullptr);
+// The rule is the event's alone (Huly QB-1284, review XH-A's F1): qb-io tells, the protocol decides. The peer's end with no
+// error is clean -- over TLS qb-io tells the close_notify so, and nothing else --; any error cuts the body: a TLS end
+// without close_notify (`stream_truncated`), a TLS failure (OpenSSL's, "qb.ssl"), a reset. The opt-out tolerates the
+// truncation alone, and only for the body the close delimits.
+TEST(Http1CleanEnd, TheRuleIsTheEndsReasonAndErrorAloneAndTheOptOutToleratesTheTruncationAlone) {
+    FakeIO<PlainSocket>                             io;
+    qb::protocol::http::client<FakeIO<PlainSocket>> protocol(io);
     http1_clean_end_test::read_a_close_delimited_head(io, protocol);
-    io.socket.alert_read(true);
-    EXPECT_TRUE(protocol.ends_cleanly(peer_end()));
-    EXPECT_EQ(protocol.cut_by(peer_end()), "");
-    io.socket.alert_read(false);
-    EXPECT_FALSE(protocol.ends_cleanly(peer_end())) << "a TLS end with no close_notify and no error was taken for a clean one";
-    EXPECT_EQ(protocol.cut_by(peer_end()), "HTTP/1.1 response cut: the TLS connection ended without the server's close_notify");
-}
-
-// Whichever way the qb-io lot tells that end: an error on the event cuts the body even where the TLS session says the
-// alert was read -- the error is the connection's own word.
-TEST(Http1CleanEnd, OverTlsAnErrorCutsTheBodyWhateverTheSessionSays) {
-    FakeIO<TlsSocket>                             io;
-    qb::protocol::http::client<FakeIO<TlsSocket>> protocol(io);
-    ASSERT_NE(io.socket.ssl_handle(), nullptr);
-    http1_clean_end_test::read_a_close_delimited_head(io, protocol);
-    for (const bool read : {true, false}) {
-        io.socket.alert_read(read);
-        EXPECT_FALSE(protocol.ends_cleanly(peer_end(reset()))) << "alert read: " << read;
-        EXPECT_FALSE(protocol.ends_cleanly(peer_end(reset()), true)) << "alert read: " << read << ", the opt-out on";
-        EXPECT_EQ(protocol.cut_by(peer_end(reset())), "HTTP/1.1 response cut by a connection error: " + reset().message());
-    }
-}
-
-// The opt-out gives up the TLS arm alone: a TLS end with no close_notify and no error ends the body as a FIN does.
-TEST(Http1CleanEnd, TheOptOutAcceptsATlsEndWithoutTheAlertAndNothingElse) {
-    FakeIO<TlsSocket>                             io;
-    qb::protocol::http::client<FakeIO<TlsSocket>> protocol(io);
-    ASSERT_NE(io.socket.ssl_handle(), nullptr);
-    http1_clean_end_test::read_a_close_delimited_head(io, protocol);
-    io.socket.alert_read(false);
-    EXPECT_FALSE(protocol.ends_cleanly(peer_end(), false));
+    const auto truncation = peer_end(qb::io::ssl::error::stream_truncated);
+    const auto failure    = peer_end(http1_clean_end_test::tls_failure());
     EXPECT_TRUE(protocol.ends_cleanly(peer_end(), true));
-    EXPECT_EQ(protocol.cut_by(peer_end(), true), "") << "the opt-out names no cut for the missing alert";
-    qb::io::async::event::disconnected own;
-    own.reason = 1;
-    EXPECT_FALSE(protocol.ends_cleanly(own, true)) << "this side's own end is no peer's end, the opt-out on or not";
+    EXPECT_FALSE(protocol.ends_cleanly(truncation)) << "a TLS end without close_notify was taken for a clean one";
+    EXPECT_TRUE(protocol.ends_cleanly(truncation, true)) << "the opt-out does not tolerate the truncation";
+    EXPECT_FALSE(protocol.ends_cleanly(failure)) << "a TLS failure was taken for a clean end";
+    EXPECT_FALSE(protocol.ends_cleanly(failure, true)) << "the opt-out tolerated a TLS failure";
+    EXPECT_EQ(protocol.cut_by(truncation), "HTTP/1.1 response cut: the TLS connection ended without the server's close_notify");
+    EXPECT_EQ(protocol.cut_of(truncation).failure, qb::io::ssl::error::stream_truncated);
+    EXPECT_EQ(protocol.cut_by(truncation, true), "") << "the opt-out names no cut for the missing alert";
+    const auto named = "HTTP/1.1 response cut by a connection error: " + http1_clean_end_test::tls_failure().message();
+    EXPECT_EQ(protocol.cut_by(failure), named);
+    EXPECT_EQ(protocol.cut_by(failure, true), named) << "the opt-out tolerates no other error";
+    EXPECT_EQ(protocol.cut_of(failure).failure, http1_clean_end_test::tls_failure());
     protocol.flush_eof();
     ASSERT_EQ(io.response_count, 1);
     EXPECT_EQ(io.last_response->body().as<std::string>(), "first-half;");
 }
 
-// Once qb-io tells that end with its own error (the qb-io lot of Huly QB-1284), the rule holds the same: the truncation
-// cuts the body by default, and the opt-out tolerates that one error -- no other.
-TEST(Http1CleanEnd, ATruncationQbIoTellsAsAnErrorIsACutThatTheOptOutAloneTolerates) {
-    FakeIO<TlsSocket>                             io;
-    qb::protocol::http::client<FakeIO<TlsSocket>> protocol(io);
-    ASSERT_NE(io.socket.ssl_handle(), nullptr);
-    http1_clean_end_test::read_a_close_delimited_head(io, protocol);
-    io.socket.alert_read(false);
-    const auto truncation = peer_end(http1_clean_end_test::truncated());
-    EXPECT_FALSE(protocol.ends_cleanly(truncation));
-    EXPECT_EQ(protocol.cut_by(truncation), "HTTP/1.1 response cut: the TLS connection ended without the server's close_notify");
-    EXPECT_TRUE(protocol.ends_cleanly(truncation, true)) << "the opt-out does not tolerate the truncation qb-io tells as an error";
-    EXPECT_EQ(protocol.cut_by(truncation, true), "");
-    EXPECT_FALSE(protocol.ends_cleanly(peer_end(reset()), true)) << "the opt-out tolerated an error that is no truncation";
+// qb-io's message travels with its error: the failure names both when the message says more than the code's.
+TEST(Http1CleanEnd, AFailureNamesQbIosMessageWhenItSaysMore) {
+    using qb::http::detail::error_text;
+    const auto failure = http1_clean_end_test::tls_failure();
+    EXPECT_EQ(error_text(failure, ""), failure.message());
+    EXPECT_EQ(error_text(failure, failure.message()), failure.message());
+    EXPECT_EQ(error_text(failure, failure.message() + ": self-signed certificate"), failure.message() + ": self-signed certificate");
+    EXPECT_EQ(error_text(failure, "at the handshake"), failure.message() + " (at the handshake)");
 }
-#endif
 
 // The close that follows the last response (Huly QB-1284): `ResponseTransmitted` -- the whole response written to the
 // socket -- for the peer's end with no error, and with one once nothing was left to write; the peer's end, 0, for an

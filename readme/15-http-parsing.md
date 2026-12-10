@@ -137,7 +137,7 @@ assert(parser.get_parsed_message().header("X-Custom-Header") == "value-part-1par
 
 The two specializations are:
 
-<!-- src: src/qbm/http/1.1/protocol/server.h:45-46; src/qbm/http/1.1/protocol/client.h:49-50 -->
+<!-- src: src/qbm/http/1.1/protocol/server.h:45-46; src/qbm/http/1.1/protocol/client.h:48-49 -->
 
 ```cpp
 namespace qb::protocol::http {
@@ -223,7 +223,7 @@ A request whose framing llhttp refuses -- a `Content-Length` that is no length (
 
 The body limit is checked twice: once against the declared `Content-Length` *before* any body buffer is reserved (so an oversized declaration is rejected before allocation), and again against the running total as body bytes arrive. A request's chunk is checked by the size its chunk-size line declares, when the line ends (`on_chunk_header`), before a byte of it is read; a response's chunk is held by the body limit alone, as nothing is sized from a chunk's size and a client sets no limit of its own. qb's serializers write a whole chunked body as one chunk, which the chunk serializer writes as frames of 64 KiB, so a qb server whose chunk limit is at least 64 KiB takes what a qb client writes. Until 3.4 the chunk limit was compared with each piece of the body the parser was handed, which a reader hands no larger than a read (64 KiB on the server), so it stopped no chunk there, and it refused a `Content-Length` body a `Parser` driven directly was handed in one piece larger than it (Huly QB-1248). Whatever the limit, the protocol hands the refused request to the session (`http1_refuse_request`), which answers it once every request received before it is answered, and drops what the client sends meanwhile. The limits are read from the server when a request begins (the session's `http_request_limits()` hook), so a new value applies to the next request. The HTTP/2 and HTTP/3 servers take the same `request_limits` and give the same answers (Huly QB-94). On the client, the parser refuses a response that declares past the limit too (413), and the protocol fails (`not_ok()`: the request fails, the connection is dropped), but for a response to HEAD, which declares the length a GET's would have and has no body (RFC 9110 §9.3.2): the client's parser reads it as none (Huly QB-1248). A `Parser` driven directly, which nobody tells about the request, refuses it.
 
-<!-- src: src/qbm/http/1.1/protocol/base.h:153-170,357-359,682-684,703-710,721-724,927-929,965-967; src/qbm/http/1.1/http.h:724-731,744-749,979-981 -->
+<!-- src: src/qbm/http/1.1/protocol/base.h:153-170,357-359,682-684,703-710,721-724,927-929,965-967; src/qbm/http/1.1/http.h:727-734,747-752,982-984 -->
 
 Five rules go beyond size limits, all in `on_headers_complete`:
 
@@ -269,7 +269,7 @@ assert(std::string_view(http_get_error_reason(&parser)) == "Unsupported HTTP Tra
 
 Parsing turns bytes into objects; serialization is the inverse, and it is **not** part of `Parser`. It is a `qb::allocator::pipe<char>::put<>` specialization for each message type, declared in `request.h` / `response.h` and defined in `request.cpp` / `response.cpp`:
 
-<!-- src: qbm/http/src/qbm/http/request.h:432; qbm/http/src/qbm/http/response.h:443; qbm/http/src/qbm/http/request.cpp:452-454; qbm/http/src/qbm/http/response.cpp:354-356 -->
+<!-- src: qbm/http/src/qbm/http/request.h:432; qbm/http/src/qbm/http/response.h:455; qbm/http/src/qbm/http/request.cpp:452-454; qbm/http/src/qbm/http/response.cpp:354-356 -->
 
 ```cpp
 template <>
@@ -285,7 +285,7 @@ These write the request line / status line, the headers, and the body to the out
 
 `out << qb::http::MessageHead{msg}` writes the start line and the header section and nothing after them — no body, no last-chunk — with the same validation. The HTTP/1.1 server session serializes every `HEAD` response that way, whatever framing headers it carries, and it is the head to write before a body you stream yourself as `Chunk`s.
 
-<!-- src: qbm/http/src/qbm/http/message_base.h:340-346; qbm/http/src/qbm/http/request.h:442; qbm/http/src/qbm/http/response.h:453 -->
+<!-- src: qbm/http/src/qbm/http/message_base.h:340-346; qbm/http/src/qbm/http/request.h:442; qbm/http/src/qbm/http/response.h:465 -->
 
 ## After the upgrade: WebSocket
 

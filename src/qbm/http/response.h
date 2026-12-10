@@ -30,8 +30,8 @@
 namespace qb::http {
 /**
  * @brief Why an HTTP client made a response itself instead of receiving one from a server -- `Response::failure`
- *        (Huly QB-1284). A connection error is not one of these: the failure is then the system's own error
- *        (`std::errc::connection_reset`, ...), as qb-io reported it.
+ *        (Huly QB-1284). A connection error is not one of these: the failure is then the error qb-io told -- the
+ *        system's (`std::errc::connection_reset`, ...), over TLS `qb::io::ssl::error::stream_truncated` or OpenSSL's.
  */
 enum class client_errc {
     refused = 1,       ///< the client refused the request before sending it (400): its URI, scheme or origin
@@ -39,7 +39,6 @@ enum class client_errc {
     timeout,           ///< the request's deadline passed (504; 408 while it waited in the persistent client's queue)
     body_limit,        ///< the response body exceeded the client's limit (502)
     read_cap,          ///< the response exceeded the connection's read buffer cap, QB_MAX_READ_BUFFER_SIZE (502)
-    tls_truncated,     ///< the TLS connection ended without the server's close_notify (502; RFC 9112 §9.8)
     connection_closed, ///< the connection ended before the response completed, with no error of its own (502, 503)
     protocol,          ///< the response cannot be taken: a protocol switch the request did not offer (502)
 };
@@ -65,8 +64,6 @@ client_category() noexcept {
                     return "response body exceeds the client's limit";
                 case client_errc::read_cap:
                     return "response exceeds the connection's read buffer cap";
-                case client_errc::tls_truncated:
-                    return "TLS connection ended without the server's close_notify";
                 case client_errc::connection_closed:
                     return "connection closed before the response completed";
                 case client_errc::protocol:
@@ -84,6 +81,20 @@ make_error_code(client_errc value) noexcept {
     return {static_cast<int>(value), client_category()};
 }
 
+namespace detail {
+/// An error qb-io told, for people: @p error's message, and qb-io's own @p message when it says more -- OpenSSL's reason
+/// for a TLS failure, "certificate verify failed: self-signed certificate" (Huly QB-1284).
+[[nodiscard]] inline std::string
+error_text(std::error_code const &error, std::string const &message) {
+    auto text = error.message();
+    if (message.empty() || text.find(message) != std::string::npos)
+        return text;
+    if (message.find(text) != std::string::npos)
+        return message;
+    return text + " (" + message + ")";
+}
+} // namespace detail
+
 /**
  * @brief Represents an HTTP response message (owning `std::string` headers / body).
  *
@@ -98,8 +109,9 @@ public:
 
     /**
      * @brief The error an HTTP client made this response for, instead of receiving it (Huly QB-1284): empty for a
-     *        response a server sent. A connection error is the system's (a reset: `std::errc::connection_reset`); a
-     *        failure of the client's own a `client_errc`. Its status and body stay for people -- the body's text is
+     *        response a server sent. A connection error is the error qb-io told (a reset: `std::errc::connection_reset`;
+     *        over TLS `qb::io::ssl::error::stream_truncated`, OpenSSL's error); a failure of the client's own a
+     *        `client_errc`. Its status and body stay for people -- the body's text is
      *        the platform's message, which varies with the system and, on Windows, the locale: test this value.
      *        Set by the HTTP/1.1 clients (`qb::http1::Client`, the one-shot verbs, awaited or not, the redirect
      *        follower).

@@ -202,7 +202,7 @@ public:
             this->set_linger(qb::duration::zero());
         }
         // A cut names its bound or its end, once retired (QB-1248), and fails with its error (QB-1284).
-        _owner.handle_disconnected(event.reason, cut.text, event.error_code, cut.failure);
+        _owner.handle_disconnected(event.reason, cut.text, event.error_code, cut.failure, event.message);
     }
 
     void
@@ -1043,14 +1043,15 @@ Client::handle_timeout() {
 }
 
 void
-Client::handle_disconnected(int reason, std::string const &cut, std::error_code const &system_error, std::error_code const &failure) {
+Client::handle_disconnected(int reason, std::string const &cut, std::error_code const &system_error, std::error_code const &failure,
+                            std::string const &message) {
     if (_deferred_connection_reset) {
         return;
     }
     // A connection that ended with an error is named by it (Huly QB-1284): "Connection lost: Connection reset by peer".
     auto       self_guard = weak_from_this().lock();
     const auto lost       = std::string(_intentional_disconnect || reason != 0 ? "Connection closed" : "Connection lost");
-    const auto error      = !cut.empty() ? cut : system_error ? lost + ": " + system_error.message() : lost;
+    const auto error      = !cut.empty() ? cut : system_error ? lost + ": " + qb::http::detail::error_text(system_error, message) : lost;
     auto       cohort     = detach_failure_cohort(!_auto_reconnect);
     // Retired before any callback, a cut response's included: what one pushes is for the next connection, never this one (QB-1248).
     retire_connection();

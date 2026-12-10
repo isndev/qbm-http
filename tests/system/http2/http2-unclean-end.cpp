@@ -94,7 +94,9 @@ reset(qb::io::tcp::ssl::socket &socket) {
 /// and once a HEADERS frame of the client's has arrived, the connection reset.
 class ResettingH2Peer {
 public:
-    ResettingH2Peer() {
+    /// @p bare: the peer ends with a FIN and no close_notify instead of a reset.
+    explicit ResettingH2Peer(bool const bare = false)
+        : _bare(bare) {
         _listener.init(qb::io::ssl::Context::server(qb::http::test::ssl_cert_path(), qb::http::test::ssl_key_path()).alpn({"h2"}));
         if (_listener.listen_v4(0, "127.0.0.1") != 0 || _listener.set_nonblocking(true) != 0)
             return;
@@ -144,7 +146,12 @@ private:
                     std::this_thread::sleep_for(1ms);
                 headers_read = has_headers(input);
             }
-            reset(socket);
+            if (_bare) {
+                socket.quiet_shutdown(); // no close_notify: the client reads a TLS end its peer cut
+                static_cast<void>(socket.disconnect());
+            } else {
+                reset(socket);
+            }
             reset_sent = true;
             return;
         }
@@ -166,6 +173,7 @@ private:
         return false;
     }
 
+    bool const                 _bare;
     qb::io::tcp::ssl::listener _listener;
     std::atomic<bool>          _release{false};
     std::thread                _thread; // last: started once every member it reads is built
@@ -195,6 +203,30 @@ TEST(Http2UncleanEnd, TheClientNamesTheErrorItsConnectionEndedWith) {
     EXPECT_NE(body.find("Connection lost"), std::string::npos) << body;
     EXPECT_NE(body.find(http2_unclean_end_test::reset_error().message()), std::string::npos)
         << "the client did not name the error its connection ended with: " << body;
+}
+
+// A TLS end without close_notify: qb-io tells `stream_truncated` with OpenSSL's reason as its message, and the client
+// names both (Huly QB-1284).
+TEST(Http2UncleanEnd, TheClientNamesQbIosMessageWithTheError) {
+    ASSERT_TRUE(qb::http::test::certs_available());
+    qb::io::async::init();
+    http2_unclean_end_test::ResettingH2Peer peer{true};
+    ASSERT_NE(peer.port, 0);
+    int         answers = 0;
+    std::string body;
+    {
+        auto client = qb::http2::make_client("https://127.0.0.1:" + std::to_string(peer.port));
+        client->set_verify_peer(false);
+        qb::http::Request request{qb::io::uri{"https://127.0.0.1:" + std::to_string(peer.port) + "/lost"}};
+        ASSERT_TRUE(client->push_request(std::move(request), [&](qb::http::Response response) {
+            ++answers;
+            body = response.body().as<std::string>();
+        }));
+        ASSERT_TRUE(http2_unclean_end_test::pump_until([&] { return answers != 0; }, 10s)) << "the client never answered";
+    }
+    ASSERT_TRUE(peer.headers_read) << "the case proves nothing: the request never reached the peer before its end";
+    EXPECT_NE(body.find("Connection lost"), std::string::npos) << body;
+    EXPECT_NE(body.find("unexpected eof while reading"), std::string::npos) << "qb-io's message is not named: " << body;
 }
 
 #ifdef QB_WITH_LOGGING
@@ -276,7 +308,8 @@ log_of(const std::function<void()> &body) {
 /// acknowledgement of ours are read, so that the server has nothing left to write -- a reset, or a close (its FIN). A
 /// server still writing when the peer is gone is told the write's error instead (a broken pipe), whatever the end.
 inline bool
-preface_then_end(std::uint16_t port, bool reset_it, std::function<bool()> const &session_up) {
+preface_then_end(std::uint16_t port, int const how, std::function<bool()> const &session_up) {
+    const bool               reset_it = how == 1; // 0: close_notify and FIN; 1: a reset; 2: a FIN without close_notify
     qb::io::tcp::ssl::socket socket{qb::io::ssl::Context::client().alpn({"h2"})};
     socket.set_insecure();
     if (socket.connect_v4("127.0.0.1", port) != 0 || socket.get_alpn_selected_protocol() != "h2")
@@ -315,10 +348,13 @@ preface_then_end(std::uint16_t port, bool reset_it, std::function<bool()> const 
         std::this_thread::sleep_for(1ms);
     if (!(acked && settings))
         return false;
-    if (reset_it)
+    if (reset_it) {
         reset(socket);
-    else
+    } else {
+        if (how == 2)
+            socket.quiet_shutdown(); // no close_notify
         static_cast<void>(socket.disconnect());
+    }
     return true;
 }
 
@@ -331,9 +367,9 @@ TEST(Http2UncleanEnd, TheServerSessionLogsTheErrorItsConnectionEndedWith) {
     ASSERT_TRUE(qb::http::test::certs_available());
     const std::string cert = qb::http::test::ssl_cert_path().string();
     const std::string key  = qb::http::test::ssl_key_path().string();
-    std::string       reset_line, fin_line;
-    for (const bool reset_it : {true, false}) {
-        std::string &line = reset_it ? reset_line : fin_line;
+    std::string       reset_line, fin_line, bare_line;
+    for (const int how : {1, 0, 2}) {
+        std::string &line = how == 1 ? reset_line : how == 0 ? fin_line : bare_line;
         const auto   log  = http2_unclean_end_test::log_of([&] {
             ServerThread<http2_unclean_end_test::Server> server([cert, key](http2_unclean_end_test::Server &srv) -> bool {
                 srv.transport().init(qb::io::ssl::Context::server(cert, key).alpn({"h2"}));
@@ -344,7 +380,7 @@ TEST(Http2UncleanEnd, TheServerSessionLogsTheErrorItsConnectionEndedWith) {
             });
             ASSERT_TRUE(server.ready());
             auto &srv = server.server();
-            ASSERT_TRUE(http2_unclean_end_test::preface_then_end(server.port(), reset_it, [&] { return srv.created.load() == 1; }));
+            ASSERT_TRUE(http2_unclean_end_test::preface_then_end(server.port(), how, [&] { return srv.created.load() == 1; }));
             const auto deadline = http2_unclean_end_test::steady::now() + 5s;
             while (srv.destroyed.load() == 0 && http2_unclean_end_test::steady::now() < deadline)
                 std::this_thread::sleep_for(1ms);
@@ -355,7 +391,10 @@ TEST(Http2UncleanEnd, TheServerSessionLogsTheErrorItsConnectionEndedWith) {
             break;
         }
     }
-    std::cout << "[  LOGGED  ] reset: \"" << reset_line << "\"; FIN: \"" << fin_line << "\"\n";
+    std::cout << "[  LOGGED  ] reset: \"" << reset_line << "\"; FIN: \"" << fin_line << "\"; FIN without close_notify: \"" << bare_line
+              << "\"\n";
+    EXPECT_NE(bare_line.find("unexpected eof while reading"), std::string::npos)
+        << "the session's line for a TLS end without close_notify does not name qb-io's message: " << bare_line;
     EXPECT_NE(reset_line.find("Disconnected: " + http2_unclean_end_test::reset_error().message()), std::string::npos)
         << "the session's line for a reset does not name its error: " << reset_line;
     EXPECT_EQ(reset_line.find("Disconnected by peer"), std::string::npos) << reset_line;

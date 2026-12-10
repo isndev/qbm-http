@@ -429,7 +429,8 @@ private:
     void handle_response(qb::http::Response response);
     void handle_switched_protocols(qb::http::Response response); // a 101: the connection retired, one not offered failed
     void handle_timeout();
-    void handle_disconnected(int reason, std::string const &cut = {}, std::error_code const &error = {}, std::error_code const &failure = {});
+    void handle_disconnected(int reason, std::string const &cut = {}, std::error_code const &error = {}, std::error_code const &failure = {},
+                             std::string const &message = {});
     void fail_active_request(std::string const &error, qb::http::status status = qb::http::status::BAD_GATEWAY,
                              std::error_code const &failure = {});
     void fail_all_requests(std::string const &error, qb::http::status status = qb::http::status::SERVICE_UNAVAILABLE);

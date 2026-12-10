@@ -1836,7 +1836,9 @@ TEST_F(Http2ClientTest, ARedialFromTheCallbackOfAConnectionThePeerEndedAfterItsT
         }
     }));
     ASSERT_TRUE(ServerThread::pump_until([&] { return first != 0; }));
-    EXPECT_EQ(first_error, "Connection lost") << "the transport's end, read once the connector handed it over";
+    // The transport's end, read once the connector handed it over: "Connection lost", and the error qb-io told with it --
+    // a TLS end without close_notify, `stream_truncated`, and its message (Huly QB-1284).
+    EXPECT_EQ(first_error.rfind("Connection lost", 0), 0u) << first_error;
     EXPECT_TRUE(redialled);
     EXPECT_TRUE(ServerThread::pump_until([&] { return second != 0; }, 5s)) << "the callback of the redial was never called";
     EXPECT_EQ(first, 1);
@@ -1866,7 +1868,7 @@ TEST_F(Http2ClientTest, ARunSyncOfConnectFromTheCallbackOfAConnectionThePeerEnde
     }));
     ASSERT_TRUE(ServerThread::pump_until([&] { return heard != 0; }));
     EXPECT_EQ(heard, 1);
-    EXPECT_EQ(error, "Connection lost");
+    EXPECT_EQ(error.rfind("Connection lost", 0), 0u) << error; // named with qb-io's error and message since Huly QB-1284
     ASSERT_TRUE(blocked.returned);
     EXPECT_FALSE(blocked.result.ok);
     EXPECT_EQ(blocked.result.error_message, "HTTP/2 connection is closing");

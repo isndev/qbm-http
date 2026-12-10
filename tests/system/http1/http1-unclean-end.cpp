@@ -38,6 +38,7 @@
  * @ingroup Http
  */
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -66,6 +67,7 @@
 #include <qb/io/system/sys__socket.h>
 #include <qb/io/tcp/listener.h>
 #include <qb/io/tcp/socket.h>
+#include <qb/io/tcp/ssl/error.h>
 #include <qbm/http/http.h>
 #include <qbm/http/redirect.h>
 
@@ -126,6 +128,10 @@ enum class End {
     fin_then_reset_unread,
     /// none: the peer holds the connection until the test is done -- the client ends it
     hold,
+    /// over TLS, a FATAL alert of the session -- its OpenSSL made to refuse a record --, then a FIN: no close_notify
+    fatal_alert,
+    /// over TLS, octets that are no record of the session, then a FIN: the client's OpenSSL refuses them
+    refused_record,
 };
 
 [[nodiscard]] inline const char *
@@ -151,6 +157,10 @@ name(End end) {
             return "fin_then_reset_unread";
         case End::hold:
             return "hold";
+        case End::fatal_alert:
+            return "fatal_alert";
+        case End::refused_record:
+            return "refused_record";
     }
     return "?";
 }
@@ -197,13 +207,17 @@ pump_until(Pred &&done, std::chrono::milliseconds const budget = 5s) {
  */
 class Peer {
 public:
-    Peer(bool const tls, End const end, std::string_view const head = HEAD, std::string_view const piece = PIECE)
+    /// @p max_tls: the highest TLS version the peer accepts (`TLS1_2_VERSION`), 0 for its context's own.
+    Peer(bool const tls, End const end, std::string_view const head = HEAD, std::string_view const piece = PIECE, int const max_tls = 0)
         : _tls(tls)
         , _end(end)
         , _response(std::string(head) + std::string(piece)) {
         if (_tls) {
 #if QB_HAS_SSL
-            _tls_listener.init(qb::io::ssl::Context::server(qb::http::test::ssl_cert_path(), qb::http::test::ssl_key_path()));
+            auto context = qb::io::ssl::Context::server(qb::http::test::ssl_cert_path(), qb::http::test::ssl_key_path());
+            if (max_tls != 0 && SSL_CTX_set_max_proto_version(context.native(), max_tls) != 1)
+                throw std::runtime_error("peer: TLS version cap refused");
+            _tls_listener.init(context);
             if (_tls_listener.listen_v4(0, "127.0.0.1") != 0 || _tls_listener.set_nonblocking(true) != 0)
                 throw std::runtime_error("peer: TLS listen failed");
             port    = _tls_listener.local_endpoint().port();
@@ -371,6 +385,43 @@ private:
                     std::this_thread::sleep_for(1ms);
                 static_cast<void>(socket.disconnect());
                 break;
+            case End::fatal_alert:
+#if QB_HAS_SSL
+                if constexpr (requires { socket.ssl_handle(); }) {
+                    // A record no key of this session wrote, read from memory in place of the socket: the peer's OpenSSL
+                    // refuses it and writes the FATAL alert the refusal calls for to the socket -- an alert of this
+                    // session, as a TLS server sends one when it aborts. No close_notify follows (review XH-A's F1).
+                    static unsigned char forged[5 + 32];
+                    std::fill(std::begin(forged), std::end(forged), static_cast<unsigned char>(0xAA));
+                    forged[0]      = 0x17; // application data, TLS 1.2 framing, 32 octets
+                    forged[1]      = 0x03;
+                    forged[2]      = 0x03;
+                    forged[3]      = 0x00;
+                    forged[4]      = 0x20;
+                    SSL *const ssl = socket.ssl_handle();
+                    SSL_set0_rbio(ssl, BIO_new_mem_buf(forged, static_cast<int>(sizeof(forged))));
+                    char octet = 0;
+                    ERR_clear_error();
+                    static_cast<void>(SSL_read(ssl, &octet, 1));
+                    ERR_clear_error();
+                }
+#endif
+                static_cast<void>(::shutdown(socket.native_handle(), QB_SD_SEND)); // the FIN
+                read_the_clients_end(socket.native_handle(), deadline);
+                break;
+            case End::refused_record: {
+                unsigned char forged[5 + 32]; // no record of the session: the client's OpenSSL cannot decrypt it
+                std::fill(std::begin(forged), std::end(forged), static_cast<unsigned char>(0x55));
+                forged[0] = 0x17;
+                forged[1] = 0x03;
+                forged[2] = 0x03;
+                forged[3] = 0x00;
+                forged[4] = 0x20;
+                static_cast<void>(::send(socket.native_handle(), reinterpret_cast<char const *>(forged), static_cast<int>(sizeof(forged)), 0));
+                static_cast<void>(::shutdown(socket.native_handle(), QB_SD_SEND));
+                read_the_clients_end(socket.native_handle(), deadline);
+                break;
+            }
             case End::notify_then_reset: {
                 if constexpr (requires { socket.close_notify(); })
                     static_cast<void>(socket.close_notify()); // the alert, written: then the RST
@@ -864,14 +915,14 @@ struct Told {
     int             events = 0;
     int             reason = -99;
     std::error_code error;
+    std::string     message; ///< qb-io's own message of the end (OpenSSL's reason for a TLS failure)
     std::size_t     octets      = 0;
-    int             alert_read  = -1; ///< TLS: 1 when SSL_RECEIVED_SHUTDOWN was set at on(disconnected); -1 plain
     bool            failed_open = false;
 
     [[nodiscard]] std::string
     text() const {
-        return "reason " + std::to_string(reason) + ", error " + std::to_string(error.value()) + " (" + error.message() + "), "
-               + std::to_string(octets) + " octets read, close_notify read " + std::to_string(alert_read);
+        return "reason " + std::to_string(reason) + ", error " + error.category().name() + ":" + std::to_string(error.value()) + " ("
+               + error.message() + "), message \"" + message + "\", " + std::to_string(octets) + " octets read";
     }
 };
 
@@ -892,25 +943,24 @@ public:
     void
     on(qb::io::async::event::disconnected &&event) {
         ++_told.events;
-        _told.reason = event.reason;
-        _told.error  = event.error_code;
+        _told.reason  = event.reason;
+        _told.error   = event.error_code;
+        _told.message = event.message;
         _told.octets += this->in().size(); // the body's part, which ends with no newline
-#if QB_HAS_SSL
-        if constexpr (requires { this->transport().ssl_handle(); }) {
-            SSL *const session = this->transport().ssl_handle();
-            _told.alert_read   = session && (SSL_get_shutdown(session) & SSL_RECEIVED_SHUTDOWN) ? 1 : 0;
-        }
-#endif
     }
 
 private:
     Told &_told;
 };
 
-/// The raw client reads the peer's response to a request and its end.
+/// SSL options the next TLS probe of this thread sets on its session (`SSL_OP_IGNORE_UNEXPECTED_EOF`), 0 for none.
+inline thread_local std::uint64_t probe_options = 0;
+
+/// The raw client reads the peer's response to a request and its end. @p verify_peer: its TLS verifies the peer's
+/// certificate -- the test's, self-signed: the handshake fails.
 template <typename Transport>
 Told
-probe(Peer &peer) {
+probe(Peer &peer, bool const verify_peer = false) {
     Told                              told;
     Driver                            driver{peer, false};
     std::unique_ptr<Probe<Transport>> client;
@@ -925,11 +975,17 @@ probe(Peer &peer) {
             }
             client              = std::make_unique<Probe<Transport>>(told);
             client->transport() = std::forward<decltype(socket)>(socket);
+#if QB_HAS_SSL
+            if constexpr (requires { client->transport().ssl_handle(); }) {
+                if (probe_options != 0 && client->transport().ssl_handle())
+                    SSL_set_options(client->transport().ssl_handle(), probe_options);
+            }
+#endif
             client->start();
             const std::string request = "GET /cut HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
             client->publish(request.data(), request.size());
         },
-        5s, false);
+        5s, verify_peer);
     EXPECT_TRUE(driver.run([&] { return connected; })) << "the probe never connected";
     EXPECT_FALSE(told.failed_open);
     EXPECT_TRUE(driver.run([&] { return told.events > 0; })) << "the probe was never told an end";
@@ -1181,6 +1237,21 @@ TEST_P(NamedError, AResponseTheProtocolRefusesFailsAsSuchNamingNoLimitAndNoTlsEn
     }
 }
 
+#if QB_HAS_SSL
+// A TLS end without close_notify before any response: the failure is qb-io's `stream_truncated`, named with qb-io's own
+// message, OpenSSL's reason (Huly QB-1284: a failure names the event's error and its message).
+TEST_P(NamedError, ATlsRequestATruncationEndedBeforeAnyResponseFailsNamingQbIosMessage) {
+    ASSERT_TRUE(qb::http::test::certs_available());
+    qb::io::async::init();
+    Peer          peer{true, End::bare, "", ""};
+    Outcome const outcome = fetch(GetParam(), peer);
+    EXPECT_EQ(outcome.status, 502) << outcome.text();
+    EXPECT_STREQ(outcome.failure.category().name(), "qb.ssl.stream") << outcome.text();
+    EXPECT_NE(outcome.body.find("Connection lost: "), std::string::npos) << outcome.text();
+    EXPECT_NE(outcome.body.find("unexpected eof while reading"), std::string::npos) << "qb-io's message is not named: " << outcome.text();
+}
+#endif
+
 INSTANTIATE_TEST_SUITE_P(Http1UncleanEnd, NamedError,
                          ::testing::Values(Client::persistent, Client::one_shot, Client::awaited, Client::redirected),
                          http1_unclean_end_test::param_name);
@@ -1420,8 +1491,7 @@ TEST(Http1UncleanEnd, QbIoTellsATlsEndWithItsCloseNotifyAsACleanEnd) {
     EXPECT_EQ(told.events, 1);
     EXPECT_EQ(told.octets, HEAD.size() + PIECE.size());
     EXPECT_EQ(told.reason, 0);
-    EXPECT_FALSE(told.error) << told.text();
-    EXPECT_EQ(told.alert_read, 1) << "the peer's close_notify was not read: " << told.text();
+    EXPECT_FALSE(told.error) << "the peer's close_notify is a clean end: " << told.text();
 }
 
 TEST(Http1UncleanEnd, QbIoTellsATlsEndWithoutItsCloseNotify) {
@@ -1433,7 +1503,7 @@ TEST(Http1UncleanEnd, QbIoTellsATlsEndWithoutItsCloseNotify) {
     EXPECT_EQ(told.events, 1);
     EXPECT_EQ(told.octets, HEAD.size() + PIECE.size());
     EXPECT_EQ(told.reason, 0);
-    EXPECT_EQ(told.alert_read, 0) << "a close_notify was read where the peer sent none: " << told.text();
+    EXPECT_EQ(told.error, qb::io::ssl::error::stream_truncated) << "a TLS end without close_notify is told as a truncation: " << told.text();
 }
 
 TEST(Http1UncleanEnd, QbIoTellsATlsResetAsTheReadsError) {
@@ -1461,9 +1531,147 @@ TEST(Http1UncleanEnd, QbIoTellsATlsCloseNotifyThenAResetAsACleanEnd) {
     EXPECT_EQ(told.octets, HEAD.size() + PIECE.size());
     EXPECT_EQ(told.reason, 0);
     EXPECT_FALSE(told.error) << "the alert was read first: the reset after it went unread -- " << told.text();
-    EXPECT_EQ(told.alert_read, 1) << told.text();
 }
 #endif
+
+// The rows of what qb-io tells for a TLS failure (Huly QB-1284, its lot's table): the module's own check that it reads
+// the event right. A fatal alert of the peer's session, then a FIN -- TLS 1.3 and 1.2 --; octets that are no record of
+// the session, then a FIN; a FIN with no close_notify read under `SSL_OP_IGNORE_UNEXPECTED_EOF`, which OpenSSL then
+// reports as a clean end. A failed handshake fails the connector itself here; its row is the server's (below).
+TEST(Http1UncleanEnd, QbIoTellsATlsFatalAlertAsOpenSslsError) {
+    ASSERT_TRUE(qb::http::test::certs_available());
+    qb::io::async::init();
+    for (const int max_tls : {0, TLS1_2_VERSION}) {
+        Peer       peer{true, End::fatal_alert, HEAD, PIECE, max_tls};
+        Told const told = http1_unclean_end_test::probe<qb::io::transport::stcp>(peer);
+        std::cout << "[   TOLD   ] TLS " << (max_tls ? "1.2" : "1.3") << " fatal alert + FIN: " << told.text() << '\n';
+        EXPECT_EQ(told.events, 1);
+        EXPECT_EQ(told.reason, 0);
+        EXPECT_STREQ(told.error.category().name(), "qb.ssl") << told.text();
+    }
+}
+
+TEST(Http1UncleanEnd, QbIoTellsARecordTheSessionRefusesAsOpenSslsError) {
+    ASSERT_TRUE(qb::http::test::certs_available());
+    qb::io::async::init();
+    Peer       peer{true, End::refused_record};
+    Told const told = http1_unclean_end_test::probe<qb::io::transport::stcp>(peer);
+    std::cout << "[   TOLD   ] TLS refused record + FIN: " << told.text() << '\n';
+    EXPECT_EQ(told.events, 1);
+    EXPECT_EQ(told.reason, 0);
+    EXPECT_STREQ(told.error.category().name(), "qb.ssl") << told.text();
+}
+
+TEST(Http1UncleanEnd, QbIoTellsAFinUnderIgnoreUnexpectedEofAsACleanEnd) {
+    ASSERT_TRUE(qb::http::test::certs_available());
+    qb::io::async::init();
+    Peer peer{true, End::bare};
+    http1_unclean_end_test::probe_options = SSL_OP_IGNORE_UNEXPECTED_EOF;
+    Told const told                       = http1_unclean_end_test::probe<qb::io::transport::stcp>(peer);
+    http1_unclean_end_test::probe_options = 0;
+    std::cout << "[   TOLD   ] TLS FIN read under SSL_OP_IGNORE_UNEXPECTED_EOF: " << told.text() << '\n';
+    EXPECT_EQ(told.events, 1);
+    EXPECT_EQ(told.reason, 0);
+    EXPECT_FALSE(told.error) << "OpenSSL told to ignore it reports the end clean: " << told.text();
+}
+
+namespace http1_unclean_end_test {
+
+class TlsTellingSession;
+using TlsTellingServer = qb::http::ssl::Server<TlsTellingSession>;
+
+/// What the last TLS session ended was told (the server is the stock one: the record is the test's).
+inline std::atomic<int> tls_told{0};
+inline std::atomic<int> tls_reason{-99};
+inline std::string      tls_category; ///< written on the server's thread before `tls_told`, read after it
+inline std::string      tls_message;
+
+class TlsTellingSession : public qb::http::use<TlsTellingSession>::ssl::session<TlsTellingServer> {
+public:
+    using Base = qb::http::use<TlsTellingSession>::ssl::session<TlsTellingServer>;
+
+    explicit TlsTellingSession(TlsTellingServer &server)
+        : Base(server) {}
+
+    void
+    on(qb::http::event::disconnected &&event) {
+        tls_reason   = event.reason;
+        tls_category = event.error_code ? event.error_code.category().name() : "";
+        tls_message  = event.message;
+        ++tls_told;
+    }
+};
+
+/// A TLS server whose `/last` answers `Connection: close`; @p client then runs against its port.
+inline void
+with_a_tls_server(std::function<void(std::uint16_t)> const &client) {
+    tls_told = 0;
+    qb::http::test::ServerThread<TlsTellingServer> server([](TlsTellingServer &srv) {
+        srv.router().get("/last", [](auto ctx) {
+            ctx->response().status() = qb::http::status::OK;
+            ctx->response().body()   = "last";
+            ctx->response().set_header("Connection", "close");
+            ctx->complete();
+        });
+        return srv.listen(qb::io::uri{"tcp://127.0.0.1:0"},
+                          qb::io::ssl::Context::server(qb::http::test::ssl_cert_path(), qb::http::test::ssl_key_path()));
+    });
+    ASSERT_TRUE(server.ready());
+    client(server.port());
+    const auto deadline = steady::now() + 5s;
+    while (tls_told == 0 && steady::now() < deadline)
+        std::this_thread::sleep_for(1ms);
+}
+
+} // namespace http1_unclean_end_test
+
+// The server side of qb-io's table (Huly QB-1284): a client that refuses the handshake (it verifies the test's
+// self-signed certificate) ends the session with OpenSSL's error, and the event carries qb-io's message with it.
+TEST(Http1UncleanEnd, ATlsSessionWhoseClientRefusesTheHandshakeIsToldOpenSslsError) {
+    ASSERT_TRUE(qb::http::test::certs_available());
+    http1_unclean_end_test::with_a_tls_server([](std::uint16_t port) {
+        qb::io::tcp::ssl::socket socket{qb::io::ssl::Context::client()};
+        EXPECT_NE(socket.connect_v4("127.0.0.1", port), 0) << "the client accepted a self-signed certificate";
+    });
+    std::cout << "[   TOLD   ] the handshake refused: reason " << http1_unclean_end_test::tls_reason << ", "
+              << http1_unclean_end_test::tls_category << ", \"" << http1_unclean_end_test::tls_message << "\"\n";
+    ASSERT_EQ(http1_unclean_end_test::tls_told, 1);
+    EXPECT_EQ(http1_unclean_end_test::tls_reason, 0);
+    EXPECT_EQ(http1_unclean_end_test::tls_category, "qb.ssl");
+    EXPECT_FALSE(http1_unclean_end_test::tls_message.empty()) << "the session's event does not carry qb-io's message";
+}
+
+// A session whose lingering close -- after its last response, `Connection: close` -- meets a TLS end without
+// close_notify: qb-io tells a linger's end with no error, by design, and the session is told the response was written.
+TEST(Http1UncleanEnd, ATlsSessionWhoseLingerMeetsATruncationIsToldNothingOfIt) {
+    ASSERT_TRUE(qb::http::test::certs_available());
+    std::string received;
+    http1_unclean_end_test::with_a_tls_server([&received](std::uint16_t port) {
+        qb::io::tcp::ssl::socket socket{qb::io::ssl::Context::client()};
+        socket.set_insecure(); // the test's self-signed identity
+        ASSERT_EQ(socket.connect_v4("127.0.0.1", port), 0);
+        const std::string request = "GET /last HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        ASSERT_EQ(socket.write(request.data(), request.size()), static_cast<int>(request.size()));
+        static_cast<void>(socket.set_nonblocking(true));
+        const auto deadline = http1_unclean_end_test::steady::now() + 5s;
+        while (received.find("last") == std::string::npos && http1_unclean_end_test::steady::now() < deadline) {
+            char      buffer[512];
+            const int n = socket.read(buffer, sizeof(buffer));
+            if (n > 0)
+                received.append(buffer, static_cast<std::size_t>(n));
+            else
+                std::this_thread::sleep_for(1ms);
+        }
+        socket.quiet_shutdown(); // no close_notify: the session's linger reads a truncation
+        static_cast<void>(socket.disconnect());
+    });
+    std::cout << "[   TOLD   ] a linger met a truncation: reason " << http1_unclean_end_test::tls_reason << ", \""
+              << http1_unclean_end_test::tls_category << "\"\n";
+    ASSERT_NE(received.find("last"), std::string::npos) << "the case proves nothing: the response never came -- " << received;
+    ASSERT_EQ(http1_unclean_end_test::tls_told, 1);
+    EXPECT_EQ(http1_unclean_end_test::tls_reason, static_cast<int>(qb::http::DisconnectedReason::ResponseTransmitted));
+    EXPECT_EQ(http1_unclean_end_test::tls_category, "") << "a linger's end was told with an error";
+}
 
 namespace http1_unclean_end_test {
 class CloseDelimitedTls : public ::testing::TestWithParam<Client> {};
@@ -1484,7 +1692,7 @@ TEST_P(CloseDelimitedTls, FailsTheBodyAnEndWithoutCloseNotifyCut) {
     Peer          peer{true, End::bare};
     Outcome const outcome = fetch(GetParam(), peer);
     http1_unclean_end_test::expect_cut(outcome, "close_notify");
-    EXPECT_EQ(outcome.failure, qb::http::client_errc::tls_truncated) << outcome.text();
+    EXPECT_EQ(outcome.failure, qb::io::ssl::error::stream_truncated) << outcome.text();
     EXPECT_TRUE(peer.ended);
 }
 
@@ -1532,6 +1740,32 @@ TEST_P(CloseDelimitedTls, DeliversTheBodyAnEndWithoutCloseNotifyEndedOnceTheChec
     qb::io::async::init();
     Peer peer{true, End::bare};
     http1_unclean_end_test::expect_complete(fetch(GetParam(), peer, false, true));
+}
+
+// A fatal alert of the peer's session, then a FIN, no close_notify -- what a TLS server sends when it aborts: the body is
+// cut, named by OpenSSL's error (review XH-A's F1: SSL_RECEIVED_SHUTDOWN, which such an alert sets, was read as the
+// close_notify, and the cut body delivered as a 200). TLS 1.3 and 1.2.
+TEST_P(CloseDelimitedTls, FailsTheBodyAFatalAlertCut) {
+    ASSERT_TRUE(qb::http::test::certs_available());
+    qb::io::async::init();
+    for (const int max_tls : {0, TLS1_2_VERSION}) {
+        Peer          peer{true, End::fatal_alert, http1_unclean_end_test::HEAD, http1_unclean_end_test::PIECE, max_tls};
+        Outcome const outcome = fetch(GetParam(), peer);
+        http1_unclean_end_test::expect_cut(outcome, "HTTP/1.1 response cut by a connection error: ");
+        EXPECT_STREQ(outcome.failure.category().name(), "qb.ssl") << (max_tls ? "TLS 1.2: " : "TLS 1.3: ") << outcome.text();
+    }
+}
+
+// A record the client's session refuses, then a FIN: cut, named by OpenSSL's error; the opt-out tolerates no such error.
+TEST_P(CloseDelimitedTls, FailsTheBodyARefusedRecordCutWhateverTheOptOut) {
+    ASSERT_TRUE(qb::http::test::certs_available());
+    qb::io::async::init();
+    for (const bool ignore : {false, true}) {
+        Peer          peer{true, End::refused_record};
+        Outcome const outcome = fetch(GetParam(), peer, false, ignore);
+        http1_unclean_end_test::expect_cut(outcome, "HTTP/1.1 response cut by a connection error: ");
+        EXPECT_STREQ(outcome.failure.category().name(), "qb.ssl") << (ignore ? "opt-out: " : "") << outcome.text();
+    }
 }
 
 // The twin over TLS: the reset reaches the client's socket before it read any record. Never a 200, never an empty 502.

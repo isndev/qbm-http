@@ -23,15 +23,14 @@
  * @ingroup Http
  */
 #pragma once
-#include <string_view>
+#include <string>
 #include <system_error>
+
+#include <qb/io/tcp/ssl/error.h> // qb::io::ssl::error::stream_truncated: a TLS stream its peer closed without close_notify
 
 #include "../../logger.h" // For LOG_HTTP_WARN - SECURITY FIX: Required for exception logging
 #include "../../response.h"
 #include "./base.h"
-#ifdef QB_HAS_SSL
-#include <openssl/ssl.h> // SSL_get_shutdown(): over TLS a body its connection's close delimits ends at the peer's close_notify
-#endif
 
 namespace qb::protocol::http {
 
@@ -99,23 +98,24 @@ public:
         this->_http_obj.reset();
     }
 
-    /// Whether @p event ends the connection as a body its close delimits ends (RFC 9112 §6.3): the peer's close (reason 0)
-    /// with no error, and over TLS with the peer's close_notify read. RFC 9112 §8 leaves such a response incomplete when the
+    /// Whether @p event ends the connection as a body its close delimits ends (RFC 9112 §6.3): the peer's end (reason 0)
+    /// with no error -- qb-io tells, the protocol decides. RFC 9112 §8 leaves such a response incomplete when the
     /// connection reports an error at its close, and §9.8 holds it complete over TLS only once a valid closure alert was
-    /// received. qb-io tells the peer's reason, 0, for a read that failed too (a reset) and for a watcher its loop killed,
-    /// with their error. A TLS stream its peer closed without the alert it tells today as a clean end -- the TLS session
-    /// says which, asked before the transport is closed -- and soon with an error of its own (`tls_truncation()`): both
-    /// are a truncation, and an error of any other kind cuts the body whatever the TLS session says (Huly QB-1284).
-    /// @p ignore_tls_truncation (the clients' option of that name, off by default) gives up the truncation check alone: a
-    /// TLS stream closed without close_notify then ends the body as a FIN does -- a truncation whoever can close the TCP
-    /// connection can make, accepted as the whole body. A reset, any other error, the loop's kill still cut it.
+    /// received: qb-io tells a TLS end without the peer's close_notify with an error of its own,
+    /// `qb::io::ssl::error::stream_truncated`, a fatal alert or a record the session refuses with OpenSSL's ("qb.ssl"),
+    /// a reset or the loop's kill with the system's; the close_notify alone is a clean end (Huly QB-1284).
+    /// @p ignore_tls_truncation (the clients' option of that name, off by default) tolerates `stream_truncated` and no
+    /// other error: a TLS stream closed without close_notify then ends the body as a FIN does -- a truncation whoever can
+    /// close the TCP connection can make, accepted as the whole body. A reset, a TLS failure, the loop's kill still cut it.
     [[nodiscard]] bool
     ends_cleanly(qb::io::async::event::disconnected const &event, bool ignore_tls_truncation = false) const noexcept {
-        if (event.reason != 0)
-            return false;
-        if (event.error_code)
-            return ignore_tls_truncation && tls_truncation(event.error_code);
-        return ignore_tls_truncation || closure_alert_read();
+        return event.reason == 0 && (!event.error_code || (ignore_tls_truncation && truncation(event.error_code)));
+    }
+
+    /// The error @p event tells, for people (`qb::http::detail::error_text()`).
+    [[nodiscard]] static std::string
+    error_text(qb::io::async::event::disconnected const &event) {
+        return qb::http::detail::error_text(event.error_code, event.message);
     }
 
     /// What cut a response its connection lost (Huly QB-1248, QB-1284): `text`, for people, names the bound or the end --
@@ -131,11 +131,11 @@ public:
     /// one, which once its header section is read fails for nothing else. qb-io's read cap when the connection ended for
     /// a full input buffer (`buffer_overflow`, @p event's reason) once the header section was read: a response is held
     /// whole until it completes, so a body under the limit is cut there -- under a limit of none, or one raised past the
-    /// cap. A limit of none is never named. Once the header section was read, the end the peer's close came with,
-    /// whatever frames the body: the error -- a reset, the loop's kill --, or over TLS the close_notify that never came,
-    /// unless @p ignore_tls_truncation and the body is the one the close delimits. Nothing named otherwise: the error the
-    /// connection ended with, or `client_errc::protocol` for a response the protocol refused (qb-io's `protocol_error`),
-    /// `client_errc::connection_closed` for any other end.
+    /// cap. A limit of none is never named. Once the header section was read, the error the peer's end came with,
+    /// whatever frames the body -- a reset, a TLS failure, the loop's kill, or over TLS the close_notify that never came
+    /// (`stream_truncated`), unless @p ignore_tls_truncation and the body is the one the close delimits --, the failure
+    /// that error. Nothing named otherwise: the error the connection ended with, or `client_errc::protocol` for a
+    /// response the protocol refused (qb-io's `protocol_error`), `client_errc::connection_closed` for any other end.
     [[nodiscard]] cut
     cut_of(qb::io::async::event::disconnected const &event, bool ignore_tls_truncation = false) const {
         const auto limit   = this->_http_obj.max_body_size();
@@ -165,14 +165,10 @@ public:
             return {named, make_error_code(qb::http::client_errc::body_limit)};
         if (event.reason != 0)
             return nothing();
-        if (event.error_code && !tls_truncation(event.error_code))
-            return {"HTTP/1.1 response cut by a connection error: " + event.error_code.message(), event.error_code};
-        const bool truncated = event.error_code ? true : !closure_alert_read();
-        if (truncated && !(close_delimited && ignore_tls_truncation))
-            return {
-                "HTTP/1.1 response cut: the TLS connection ended without the server's close_notify",
-                event.error_code ? event.error_code : make_error_code(qb::http::client_errc::tls_truncated)
-            };
+        if (event.error_code && !truncation(event.error_code))
+            return {"HTTP/1.1 response cut by a connection error: " + error_text(event), event.error_code};
+        if (event.error_code && !(close_delimited && ignore_tls_truncation))
+            return {"HTTP/1.1 response cut: the TLS connection ended without the server's close_notify", event.error_code};
         return nothing();
     }
 
@@ -191,7 +187,7 @@ public:
         qb::http::Response response{qb::http::status::BAD_GATEWAY};
         auto               why = cut_of(event, ignore_tls_truncation);
         if (why.text.empty() && event.error_code)
-            why.text = "Connection lost: " + event.error_code.message();
+            why.text = "Connection lost: " + error_text(event);
         response.failure = why.failure;
         if (!why.text.empty()) {
             response.body() = std::move(why.text);
@@ -201,28 +197,10 @@ public:
     }
 
 private:
-    /// Whether @p error is the one qb-io tells, once it tells one, for a TLS stream its peer closed without close_notify:
-    /// `qb::io::ssl::error::stream_truncated` (<qb/io/tcp/ssl/error.h>, category "qb.ssl.stream"), which the qb-io lot of
-    /// Huly QB-1284 introduces. That header is not in this tree yet: the category is compared by its name here, the one
-    /// place to switch to the value when the composition brings it. Until then qb-io tells that end with no error, and
-    /// `closure_alert_read()` judges it.
+    /// Whether @p error is what qb-io tells for a TLS stream its peer closed without close_notify (Huly QB-1284).
     [[nodiscard]] static bool
-    tls_truncation(std::error_code const &error) noexcept {
-        return error && std::string_view(error.category().name()) == "qb.ssl.stream";
-    }
-
-    /// Over TLS, whether the peer's close_notify was read (`SSL_RECEIVED_SHUTDOWN`); true on a transport without one.
-    [[nodiscard]] bool
-    closure_alert_read() const noexcept {
-#ifdef QB_HAS_SSL
-        if constexpr (requires(IO_Handler &io) { io.transport().ssl_handle(); }) {
-            SSL const *const session = this->_io.transport().ssl_handle();
-            return session != nullptr && (SSL_get_shutdown(session) & SSL_RECEIVED_SHUTDOWN) != 0;
-        } else
-#endif
-        {
-            return true;
-        }
+    truncation(std::error_code const &error) noexcept {
+        return error == qb::io::ssl::error::stream_truncated;
     }
 };
 
