@@ -1424,6 +1424,41 @@ made_by_the_client(Status status, client_errc why) {
  * convenience functions for common HTTP methods (GET, POST, etc.) and
  * low-level session management for advanced use cases.
  */
+/**
+ * @brief Whether a one-shot request gives up the truncation check on a close-delimited TLS response (Huly QB-1284): the
+ *        last parameter of every one-shot verb, `tls_truncation::check()` by default.
+ * @details A response with neither `Content-Length` nor `Transfer-Encoding` ends where its connection ends (RFC 9112 §6.3),
+ *          and over TLS RFC 9112 §9.8 holds it complete only once the server's closure alert (`close_notify`) was received:
+ *          without it, whoever can close the TCP connection -- an on-path attacker, a middlebox -- cuts the body unseen. The
+ *          verbs fail such a response with a 502 by default. Some servers end a close-delimited response without the alert:
+ *          `tls_truncation::ignore()` accepts their TCP close as the body's end, and gives up that check ALONE -- a reset,
+ *          any error the connection ends with, the event loop's kill of the connection still fail the request. Built by its
+ *          two factories only: a `{}` in that place stays the `RedirectOptions` of the redirect-following overloads.
+ */
+class tls_truncation {
+public:
+    /// The default: a close-delimited TLS response ended without the server's close_notify fails (502).
+    [[nodiscard]] static constexpr tls_truncation
+    check() noexcept {
+        return tls_truncation{false};
+    }
+    /// The check given up: such a response is delivered as complete.
+    [[nodiscard]] static constexpr tls_truncation
+    ignore() noexcept {
+        return tls_truncation{true};
+    }
+    /// Whether the check is given up.
+    [[nodiscard]] constexpr bool
+    ignored() const noexcept {
+        return _ignored;
+    }
+
+private:
+    explicit constexpr tls_truncation(bool ignored) noexcept
+        : _ignored(ignored) {}
+    bool _ignored;
+};
+
 namespace async {
 /**
  * @brief HTTP reply container
@@ -1538,12 +1573,13 @@ public:
     /**
      * @brief Connect to the request's server
      * @param timeout Connection timeout (zero: none); @p verify_peer whether TLS verifies the server's certificate;
-     *        @p ignore_tls_truncation whether a close-delimited response over TLS may end without the server's close_notify
-     *        (the truncation check given up; a reset or an error still fails it; Huly QB-1284)
+     *        @p truncation whether a close-delimited response over TLS may end without the server's close_notify
+     *        (`tls_truncation::ignore()`: the truncation check given up; a reset or an error still fails it) -- the type
+     *        the verbs take, so that it cannot be swapped with @p verify_peer (Huly QB-1284, review XH-B's F13)
      */
     void
-    connect(qb::duration timeout = qb::duration::zero(), bool verify_peer = true, bool ignore_tls_truncation = false) {
-        _truncation_ok = ignore_tls_truncation;
+    connect(qb::duration timeout = qb::duration::zero(), bool verify_peer = true, tls_truncation truncation = tls_truncation::check()) {
+        _truncation_ok = truncation.ignored();
         LOG_HTTP_INFO("HTTP/1.1 client connecting to " << _request.uri().source() << " with timeout " << qb::detail::to_ev_seconds(timeout)
                                                        << "s");
 
@@ -1697,41 +1733,6 @@ using HTTPS = session<Func, qb::io::transport::stcp>;
  */
 [[nodiscard]] std::string host_header_value(const qb::io::uri &uri);
 
-/**
- * @brief Whether a one-shot request gives up the truncation check on a close-delimited TLS response (Huly QB-1284): the
- *        last parameter of every one-shot verb, `tls_truncation::check()` by default.
- * @details A response with neither `Content-Length` nor `Transfer-Encoding` ends where its connection ends (RFC 9112 §6.3),
- *          and over TLS RFC 9112 §9.8 holds it complete only once the server's closure alert (`close_notify`) was received:
- *          without it, whoever can close the TCP connection -- an on-path attacker, a middlebox -- cuts the body unseen. The
- *          verbs fail such a response with a 502 by default. Some servers end a close-delimited response without the alert:
- *          `tls_truncation::ignore()` accepts their TCP close as the body's end, and gives up that check ALONE -- a reset,
- *          any error the connection ends with, the event loop's kill of the connection still fail the request. Built by its
- *          two factories only: a `{}` in that place stays the `RedirectOptions` of the redirect-following overloads.
- */
-class tls_truncation {
-public:
-    /// The default: a close-delimited TLS response ended without the server's close_notify fails (502).
-    [[nodiscard]] static constexpr tls_truncation
-    check() noexcept {
-        return tls_truncation{false};
-    }
-    /// The check given up: such a response is delivered as complete.
-    [[nodiscard]] static constexpr tls_truncation
-    ignore() noexcept {
-        return tls_truncation{true};
-    }
-    /// Whether the check is given up.
-    [[nodiscard]] constexpr bool
-    ignored() const noexcept {
-        return _ignored;
-    }
-
-private:
-    explicit constexpr tls_truncation(bool ignored) noexcept
-        : _ignored(ignored) {}
-    bool _ignored;
-};
-
 namespace detail {
 template <typename _Func>
 void
@@ -1756,12 +1757,15 @@ _execute_async_request_internal(Request request, _Func &&func, qb::duration time
     LOG_HTTP_DEBUG("Executing HTTP/1.1 " << method_name_for_log << " request: " << request.method() << " " << request.uri().source());
 #if QB_HAS_SSL
     if (is_https) {
-        (new async::HTTPS<_Func>(std::forward<_Func>(func), request))->connect(timeout, verify_peer, ignore_tls_truncation);
+        (new async::HTTPS<_Func>(std::forward<_Func>(func), request))
+            ->connect(timeout, verify_peer, ignore_tls_truncation ? tls_truncation::ignore() : tls_truncation::check());
     } else {
-        (new async::HTTP<_Func>(std::forward<_Func>(func), request))->connect(timeout, verify_peer, ignore_tls_truncation);
+        (new async::HTTP<_Func>(std::forward<_Func>(func), request))
+            ->connect(timeout, verify_peer, ignore_tls_truncation ? tls_truncation::ignore() : tls_truncation::check());
     }
 #else
-    (new async::HTTP<_Func>(std::forward<_Func>(func), request))->connect(timeout, verify_peer, ignore_tls_truncation);
+    (new async::HTTP<_Func>(std::forward<_Func>(func), request))
+        ->connect(timeout, verify_peer, ignore_tls_truncation ? tls_truncation::ignore() : tls_truncation::check());
 #endif
 }
 } // namespace detail

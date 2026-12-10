@@ -103,6 +103,22 @@ tls_failure() {
     return {0x0A000119, qb::io::ssl::openssl_category()};
 }
 
+// The one-shot session's connect() takes the verbs' type for the truncation opt-out, `tls_truncation`, where it took a
+// second `bool` beside `verify_peer`: a `bool` in that place no longer compiles, so the two cannot be swapped (Huly
+// QB-1284, review XH-B's F13).
+using reply_callback = void (*)(qb::http::async::Reply &&);
+template <typename Session>
+concept connects_with_a_bool = requires(Session &session) { session.connect(qb::duration::zero(), true, true); };
+template <typename Session>
+concept connects_with_the_type =
+    requires(Session &session) { session.connect(qb::duration::zero(), true, qb::http::tls_truncation::ignore()); };
+static_assert(!connects_with_a_bool<qb::http::async::HTTP<reply_callback>>, "a bool takes the opt-out's place again");
+static_assert(connects_with_the_type<qb::http::async::HTTP<reply_callback>>, "the opt-out's type is refused");
+#if QB_HAS_SSL
+static_assert(!connects_with_a_bool<qb::http::async::HTTPS<reply_callback>>, "a bool takes the opt-out's place again");
+static_assert(connects_with_the_type<qb::http::async::HTTPS<reply_callback>>, "the opt-out's type is refused");
+#endif
+
 } // namespace http1_clean_end_test
 
 using http1_clean_end_test::FakeIO;

@@ -103,7 +103,7 @@ class redirect_state : public std::enable_shared_from_this<redirect_state<Comple
             new Session(flight_completion{this->shared_from_this(), _hops.size()}, request), cleanup
         };
         try {
-            session->connect(_timeout, _verify_peer, _options.ignore_tls_truncation);
+            session->connect(_timeout, _verify_peer, _options.ignore_tls_truncation ? tls_truncation::ignore() : tls_truncation::check());
         } catch (...) {
             // An inline answer already transferred ownership (possibly deleting
             // the session). Do not add a second synchronous error to that reply.

@@ -44,7 +44,7 @@ for informational responses.
 
 The legacy one-shot APIs (callback and coroutine) yield a `qb::http::async::Reply`, which pairs the request snapshot for that attempt with the server response. Normal preparation may add headers or compress the body; a failure may occur before transmission. The opt-in redirect overloads below return a separate `async::RedirectReply`.
 
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:1431-1434 -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:1466-1469 -->
 ```cpp
 namespace qb::http::async {
     struct Reply {
@@ -118,19 +118,19 @@ The HTTP/1.1 one-shot and persistent clients fill in these standard headers for 
 - **User-Agent** — defaults to `qb::http::default_user_agent` (`qb/<framework version>`, derived at compile time) if you do not set one.
 - **Accept-Encoding** — populated with supported codecs when compression is compiled in (`QB_HAS_COMPRESSION`); these HTTP/1.1 clients decompress `Content-Encoding` responses transparently.
 - **Content-Length** — computed from the body for requests that carry one.
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:1515-1521,1605-1616; qbm/http/src/qbm/http/1.1/client.cpp:149-175,457-484; qbm/http/src/qbm/http/headers.cpp:320-325 -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:1550-1556,1641-1652; qbm/http/src/qbm/http/1.1/client.cpp:149-175,457-484; qbm/http/src/qbm/http/headers.cpp:320-325 -->
 
 The HTTP/2 and HTTP/3 clients do not add `Accept-Encoding` or decode `Content-Encoding` responses for you. Set the negotiation header yourself, and decode a response explicitly when your application needs its plaintext body (`Body::uncompress` requires `QB_HAS_COMPRESSION`).
 <!-- src: qbm/http/src/qbm/http/2/client.cpp:628-650,1147-1162; qbm/http/src/qbm/http/3/client.cpp:707-728,1684-1693; qbm/http/src/qbm/http/body.h:307-328 -->
 
 For an HTTP/1.1 one-shot or persistent client built with `QB_HAS_COMPRESSION`, assign the **uncompressed** body and set `Content-Encoding: gzip`; the client compresses it once before sending. Do not call `request.body().compress("gzip")` first: that would add a second gzip layer while declaring only one. Without `QB_HAS_COMPRESSION`, these HTTP/1.1 clients remove `Content-Encoding` and send the body unchanged; do not rely on this path to send a precompressed request. For an HTTP/2 or HTTP/3 request, which does not have that HTTP/1.1 client compression step, compress the body yourself (when `QB_HAS_COMPRESSION` is available) before setting its `Content-Encoding`. See [Request and Response bodies](./02-body-deep-dive.md).
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:1569-1576; qbm/http/src/qbm/http/1.1/client.cpp:122-135 -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:1605-1612; qbm/http/src/qbm/http/1.1/client.cpp:122-135 -->
 
 ## One-shot callback client (HTTP/1.1)
 
 The callback form is the native non-blocking API. You provide a callable taking `qb::http::async::Reply&&`. Network responses and failures invoke it on the I/O thread; a locally rejected scheme or missing SSL capability invokes it on the calling thread before the helper returns.
 
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:1595-1617,1738-1755,1795-1801 -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:1631-1653,1739-1756,1799-1805 -->
 ```cpp
 template <typename _Func>
 std::enable_if_t<std::is_invocable_v<_Func, async::Reply&&>, void>
@@ -167,7 +167,7 @@ int main() {
 ```
 
 Each supported one-shot request creates a heap-allocated session for one request/response and deletes it on completion or disposal — never stack-allocate or manually delete it. The transport selector compares URI schemes case-insensitively; qb-io also resolves default ports for portless mixed-case HTTP(S) URLs. An unsupported scheme is rejected locally with `BAD_REQUEST` (400); HTTPS when SSL is unavailable is rejected locally with `SERVICE_UNAVAILABLE` (503), without creating a session or opening a socket. Those local rejections can invoke a callback before the helper returns; the coroutine overload schedules its continuation normally. Other failures yield 503 when the connection cannot be opened, `GATEWAY_TIMEOUT` (504) on timeout, `BAD_REQUEST` (400) when the request cannot be compressed or serialized (an unknown `Content-Encoding`, a raw space or control byte in the URI's query), and `BAD_GATEWAY` (502) when the session is disposed before a complete response — the peer closes early, the response is not HTTP, a read limit is hit. A response delimited by the connection close (no `Content-Length`, no `Transfer-Encoding`) is complete at the peer's clean end of the connection and delivered then: an EOF with no error, and over TLS one that follows the server's `close_notify` (RFC 9112 §8, §9.8) -- qb-io tells a TLS end without it as `qb::io::ssl::error::stream_truncated`, a fatal alert or a record the session refuses as OpenSSL's error, and the client decides on that error alone. Any other end cuts it -- a reset, the event loop's kill of the connection, a TLS close without `close_notify` -- and the answer is `BAD_GATEWAY` (502), its `text/plain` body naming what cut it (`HTTP/1.1 response cut by a connection error: ` and the system's message; Huly QB-1284). A FIN followed by a reset is told as the system tells it: delivered when the end of stream is read first, failed when the reset is -- on macOS the octets, then the reset, never the end of stream; on Windows the unread octets dropped. A response of any framing a connection error cuts once its head was read is named the same way, and a request a connection error ends before any response is answered `Connection lost: ` and the error's message. Some servers end a close-delimited TLS response without `close_notify`: the last argument of every verb, `qb::http::tls_truncation::ignore()` (`tls_truncation::check()` by default), tolerates `stream_truncated` -- and no other error -- and delivers such a response as complete -- whoever can close the TCP connection can then cut the body unseen, which is what RFC 9112 §9.8 guards against; a reset, any other error and the loop's kill still fail it. Every response the client makes itself carries `Response::failure`, a `std::error_code`: the system's error for a connection error (a reset: `std::errc::connection_reset`), a `qb::http::client_errc` otherwise (`refused` 400, `unavailable` 503, `timeout` 504, `body_limit`, `read_cap`, `connection_closed`, `protocol` 502, and on the HTTP/2 and HTTP/3 clients, which set it too, `not_processed`, `stream_reset`, `cancelled`); a response a server sent carries none. `unavailable` and `not_processed` are safe to send again; `stream_reset`, `connection_closed`, a connection's error and `timeout` may have been processed. Test that value to tell the client's 502 from a server's: the body's text is for people, and a system message varies with the platform and, on Windows, the locale. The callback fires exactly once, whatever ends the session.
-<!-- src: qbm/http/src/qbm/http/1.1/protocol/client.h:101-203; qbm/http/src/qbm/http/1.1/http.h:1642-1659 -->
+<!-- src: qbm/http/src/qbm/http/1.1/protocol/client.h:101-203; qbm/http/src/qbm/http/1.1/http.h:1678-1695 -->
 
 For `REQUEST`, set `request.method()` yourself; the verb-named functions set it for you.
 
@@ -175,7 +175,7 @@ For `REQUEST`, set `request.method()` yourself; the verb-named functions set it 
 
 Every verb is also overloaded to return an awaiter. These overloads are thin wrappers over the callback API — they allocate no extra thread or event loop, they only bridge the callback into `co_await`. Overload resolution distinguishes them by arity: the 3-argument form (`request, func, timeout`) is callback-style; the 2-argument form (`request, timeout`) is coroutine-style.
 
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:1943-1950 -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:1947-1954 -->
 ```cpp
 namespace qb::http {
     [[nodiscard]] async::awaiter<async::Reply>
@@ -228,7 +228,7 @@ int main() {
 
 To skip TLS verification for a self-signed endpoint, pass the third argument:
 
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:1943-1950 -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:1947-1954 -->
 ```cpp
 auto reply = qb::http::run_sync(
     qb::http::GET(std::move(req), qb::duration::zero(), /*verify_peer=*/false));

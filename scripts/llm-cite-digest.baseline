@@ -16,8 +16,8 @@ llm/qbm-http.llm.api.md	1.1/http.h:1333-1333	a1a423966669	set_tls_context(qb::io
 llm/qbm-http.llm.api.md	1.1/http.h:1347-1347	03895991895f	reload_certificates(std::filesystem::path cert_file, std::filesystem:...
 llm/qbm-http.llm.api.md	1.1/http.h:1357-1357	967107c41a70	listen(qb::io::uri uri, TLSContext &&context) {
 llm/qbm-http.llm.api.md	1.1/http.h:1368-1368	26cc9c388317	listen_no_start(qb::io::uri uri, TLSContext &&context) {
-llm/qbm-http.llm.api.md	1.1/http.h:2143-2143	c16a4a6db7e1	static_assert(streaming_session<DefaultSession>, "the HTTP/1.1 sessio...
-llm/qbm-http.llm.api.md	1.1/http.h:2219-2219	b6c085494c15	static_assert(streaming_session<DefaultSecureSession>, "the HTTPS/1.1...
+llm/qbm-http.llm.api.md	1.1/http.h:2147-2147	c16a4a6db7e1	static_assert(streaming_session<DefaultSession>, "the HTTP/1.1 sessio...
+llm/qbm-http.llm.api.md	1.1/http.h:2223-2223	b6c085494c15	static_assert(streaming_session<DefaultSecureSession>, "the HTTPS/1.1...
 llm/qbm-http.llm.api.md	1.1/protocol/base.h:109-109	7aee7ab0c61c	sendable_field_name(const std::string_view name) noexcept {
 llm/qbm-http.llm.api.md	1.1/protocol/base.h:118-118	6514cdefd457	sendable_field_value(const std::string_view value) noexcept {
 llm/qbm-http.llm.api.md	1.1/protocol/base.h:153-153	1cea27b7e6a5	struct request_limits {
@@ -419,7 +419,7 @@ llm/qbm-http.llm.api.md	src/qbm/http/origin.h:106-192	369fb1876e48	namespace det
 llm/qbm-http.llm.api.md	src/qbm/http/redirect.h:177-203	89f1a961188d	start() {
 llm/qbm-http.llm.api.md	src/qbm/http/redirect.h:218-343	1e60fd74f0d0	REQUEST(Request request, Completion &&complete, qb::duration timeout,...
 llm/qbm-http.llm.api.md	src/qbm/http/redirect.h:25-41	640392156764	struct RedirectOptions {
-llm/qbm-http.llm.api.md	src/qbm/http/redirect.h:95-165	4258fdf2a209	launch(Request &request) {
+llm/qbm-http.llm.api.md	src/qbm/http/redirect.h:95-165	f772ab3cbc0e	launch(Request &request) {
 llm/qbm-http.llm.api.md	src/qbm/http/retry_policy.h:25-25	2a41a928458d	using RetryPolicy = qb::io::reconnect_policy;
 llm/qbm-http.llm.api.md	src/qbm/http/routing/async_task.h:47-47	dd58aabf8990	class IAsyncTask {
 llm/qbm-http.llm.api.md	src/qbm/http/routing/async_task.h:92-115	4c8620673d9e	struct RouteNameArena {
@@ -646,7 +646,7 @@ llm/qbm-http.llm.md	src/qbm/http/origin.h:106-192	369fb1876e48	namespace detail 
 llm/qbm-http.llm.md	src/qbm/http/redirect.h:177-203	89f1a961188d	start() {
 llm/qbm-http.llm.md	src/qbm/http/redirect.h:218-343	1e60fd74f0d0	REQUEST(Request request, Completion &&complete, qb::duration timeout,...
 llm/qbm-http.llm.md	src/qbm/http/redirect.h:25-41	640392156764	struct RedirectOptions {
-llm/qbm-http.llm.md	src/qbm/http/redirect.h:95-165	4258fdf2a209	launch(Request &request) {
+llm/qbm-http.llm.md	src/qbm/http/redirect.h:95-165	f772ab3cbc0e	launch(Request &request) {
 llm/qbm-http.llm.md	src/qbm/http/routing/async_task.h:92-115	4c8620673d9e	struct RouteNameArena {
 llm/qbm-http.llm.md	src/qbm/http/routing/context.h:1416-1451	31ca2f6539db	cancel(const std::string &reason = "Cancelled by application") noexce...
 llm/qbm-http.llm.md	src/qbm/http/routing/context.h:1528-1528	1cb1402a3eb0	begin_stream() {
