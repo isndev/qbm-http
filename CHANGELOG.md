@@ -1037,18 +1037,19 @@ All notable changes to the qbm-http module are documented here. The format is ba
   and a TLS end with its alert still deliver it. A FIN followed by a reset, in clear, is told as the system tells it,
   and nothing tells that body from a cut one: delivered when the end of stream is read first, as 3.3.0 did; failed,
   naming the reset, when the reset is read first -- macOS hands the octets, then `ECONNRESET`, never the end of stream
-  (measured: the review found 118 of 120 such bodies failed where 3.3.0 delivered them), Windows drops what was not
-  read --, where 3.3.0 delivered the body; Linux reads the end of stream first (by reading, not measured). Some servers
-  end a close-delimited TLS response without the alert (curl with OpenSSL 3 and nginx tolerate it,
-  `SSL_OP_IGNORE_UNEXPECTED_EOF`): `qb::http1::Client::set_ignore_tls_truncation(true)`, the verbs' last argument
-  `qb::http::tls_truncation::ignore()` and `RedirectOptions::ignore_tls_truncation` -- on every hop of a redirect,
-  another origin included, as `verify_peer` -- give up that check alone, off by default: they tolerate
-  `stream_truncated` and no other error -- a reset, a TLS failure, the loop's kill still fail the request. The module
-  reads no TLS state of its own: a first version of this fix asked OpenSSL's `SSL_RECEIVED_SHUTDOWN`, which a peer's
-  fatal alert sets too, and the review measured a body such an alert cut delivered as a 200 (TLS 1.3 and 1.2, OpenSSL
-  4.1 and 3.5). Failures that were failures already name their error too: a body of declared length or chunked a reset
-  cut once its head was read (the persistent client said `Connection lost`, the one-shot verbs a bare 502), and a
-  request a connection error ends before any response (`Connection lost: ` and the message -- what a client meets on
+  (measured: the review found 118 of 120 such bodies failed where 3.3.0 delivered them), Windows reads it as it reads a
+  FIN alone -- the octets, then the end of stream, no error -- and delivers the body (measured on Windows, MSVC 19.51:
+  only a reset ALONE drops what was not read) --, where 3.3.0 delivered the body; Linux reads the end of stream first
+  (by reading, not measured). Some servers end a close-delimited TLS response without the alert (curl with OpenSSL 3
+  and nginx tolerate it, `SSL_OP_IGNORE_UNEXPECTED_EOF`): `qb::http1::Client::set_ignore_tls_truncation(true)`, the
+  verbs' last argument `qb::http::tls_truncation::ignore()` and `RedirectOptions::ignore_tls_truncation` -- on every
+  hop of a redirect, another origin included, as `verify_peer` -- give up that check alone, off by default: they
+  tolerate `stream_truncated` and no other error -- a reset, a TLS failure, the loop's kill still fail the request. The
+  module reads no TLS state of its own: a first version of this fix asked OpenSSL's `SSL_RECEIVED_SHUTDOWN`, which a
+  peer's fatal alert sets too, and the review measured a body such an alert cut delivered as a 200 (TLS 1.3 and 1.2,
+  OpenSSL 4.1 and 3.5). Failures that were failures already name their error too: a body of declared length or chunked
+  a reset cut once its head was read (the persistent client said `Connection lost`, the one-shot verbs a bare 502), and
+  a request a connection error ends before any response (`Connection lost: ` and the message -- what a client meets on
   Windows when a reset drops what it had not read yet, where the one-shot verbs answered a 502 with an empty body); and
   each carries its value, `Response::failure` (see Added). The protocol's `cut_by()` and `failed_response()` take the
   `disconnected` event and the opt-out instead of the reason, `cut_of()` gives the failure with the text, and
