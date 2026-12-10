@@ -23,7 +23,7 @@ This is not a separate module. The coroutine types live alongside the callback A
 | `qb::http::ws::coro_client_secure` | Alias for `coro_client<qb::io::transport::stcp>` (`wss://`, TLS). Needs `QB_HAS_SSL`. |
 | `qb::http::ws::coro_session<Self, Server>` | Server-side CRTP base. You write `task<void> run()`; the base drives the upgrade and spawns it. |
 | `qb::http::ws::IncomingFrame` | Owning value type returned by `receive()` / `next_frame()`. Safe to store past the `co_await`. |
-| `qb::http::ws::ConnectResult` / `CloseResult` | Small outcomes for `connect` / `close_async`: `{ bool ok; }`, and `CloseResult::clean` -- the closing handshake completed (the peer's Close frame received) before the transport ended, RFC 6455 §7.1.4; a reset or a FIN with no Close frame is `ok` and not `clean` (Huly QB-1284). `close_async()` has no deadline of its own: a peer that never answers holds it until the transport ends -- a `disconnect()` included. |
+| `qb::http::ws::ConnectResult` / `CloseResult` | Small outcomes for `connect` / `close_async`: `{ bool ok; }`, and `CloseResult::clean` -- the closing handshake completed (the peer's Close frame received) before the transport ended, RFC 6455 §7.1.4; a reset or a FIN with no Close frame is `ok` and not `clean`, and a connection made again is judged on its own end (Huly QB-1284). `close_async()` has no deadline of its own: a peer that never answers holds it until the transport ends -- a `disconnect()` included. |
 | `qb::http::ws::run_sync(awaitable)` | Drive a WebSocket awaitable to completion on the current I/O thread. |
 
 The coroutine entry points return `http_awaiter` operations. `connect()` keeps the ordinary HTTP callback adapter; receive and close operations use an internal lifetime-aware slot completion. You consume them from any `qb::io::async::task<...>` coroutine, or drive a top-level one with `run_sync`. Public HTTP `async::awaiter<T>` and `make_awaiter` retain their callback contracts. Use `auto` or `co_await` for the WebSocket operations; their concrete deduced awaiter types and private client/session layouts require a consistent consumer rebuild when these headers change. <!-- src: qbm/http/src/qbm/http/coro.h:162-218,232-259; qbm/http/src/qbm/http/ws/coro.h:400,440-493,906-926,936-964 -->
@@ -72,7 +72,7 @@ struct IncomingFrame {
 `connect(uri, timeout)` performs both the TCP/TLS connection and the HTTP `Upgrade` handshake. The timeout is one deadline across both phases, as a `qb::duration` (default `qb::duration::zero()`, meaning no client-side deadline). A server that withholds its upgrade response makes the awaiter resume once with `ConnectResult::ok == false` when that deadline expires. `ConnectResult::ok` is `true` only when both phases succeed; on failure the result stays intentionally small — bind a `sending_http_request` callback or inspect the transport log before `connect()` if you need wire-level detail. <!-- src: src/qbm/http/ws/ws.h:1576-1673, src/qbm/http/ws/coro.h:399-421 -->
 
 ```cpp
-// <!-- src: qbm/http/tests/system/ws/ws-coro-client.cpp:376-398 -->
+// <!-- src: qbm/http/tests/system/ws/ws-coro-client.cpp:377-399 -->
 #include <qbm/http/http.h>
 #include <qbm/http/ws.h>
 
@@ -104,7 +104,7 @@ Sending is not a coroutine: `operator<<` queues an outbound frame on the reactor
 The coroutine client inherits the subprotocol API from the shared CRTP base. Offer tokens in preference order before `connect()`; read the server's selection after it resolves.
 
 ```cpp
-// <!-- src: qbm/http/tests/system/ws/ws-coro-server.cpp:362-379 -->
+// <!-- src: qbm/http/tests/system/ws/ws-coro-server.cpp:364-381 -->
 qb::http::ws::coro_client ws;
 ws.set_subprotocols({"chat.v1", "chat.v2"});
 
@@ -144,7 +144,7 @@ For a server-side `coro_session`, a close already sent through `close_async()` o
 `coro_session<Self, Server>` is the server-side mirror of `coro_client`. Instead of a bag of `on(...)` handlers, you express the whole session as one `run()` coroutine. The base wires the HTTP protocol at construction, accepts the upgrade, installs `ws::protocol` on success, and spawns `run()` exactly once.
 
 ```cpp
-// <!-- src: qbm/http/tests/system/ws/ws-coro-server.cpp:62-92 -->
+// <!-- src: qbm/http/tests/system/ws/ws-coro-server.cpp:64-94 -->
 #include <qbm/http/http.h>
 #include <qbm/http/ws.h>
 
@@ -196,7 +196,7 @@ Contract:
 Customize or reject the upgrade with `set_handshake_hook(...)` **before** the session starts (the constructor is the right place). The hook runs once, on the upgrade request, before the `101` response is sent. Return `true` to accept; mutate the response to negotiate a subprotocol or add headers. Return `false` to refuse — set a non-success status and the base sends that response as-is, then drops the connection.
 
 ```cpp
-// <!-- src: qbm/http/tests/system/ws/ws-coro-server.cpp:164-176 -->
+// <!-- src: qbm/http/tests/system/ws/ws-coro-server.cpp:166-178 -->
 RejectingSession(RejectingServer &s) : base(s) {
     set_handshake_hook(
         [](RejectingSession &, qb::http::Request &, qb::http::Response &res) {
@@ -210,7 +210,7 @@ RejectingSession(RejectingServer &s) : base(s) {
 If the hook returns `false` without setting a status, the base falls back to `400 Bad Request`. A refusal always answers an error or a redirect: a status of 300 or more is sent as the hook set it, and anything below — the `200` a fresh `Response` starts with, a `101`, any `2xx` — becomes `400`. A hook that throws refuses the upgrade the same way. <!-- src: qbm/http/src/qbm/http/ws/coro.h:649-665 --> To advertise a subprotocol, append it to the response inside the hook:
 
 ```cpp
-// <!-- src: qbm/http/tests/system/ws/ws-coro-server.cpp:101-134 (condensed) -->
+// <!-- src: qbm/http/tests/system/ws/ws-coro-server.cpp:103-136 (condensed) -->
 set_handshake_hook(
     [](MySession &, qb::http::Request &req, qb::http::Response &res) {
         const auto &offered = req.header("Sec-WebSocket-Protocol");

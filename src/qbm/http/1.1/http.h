@@ -107,6 +107,24 @@ struct request {};
 struct timeout {};
 } // namespace event
 
+namespace detail {
+/**
+ * @brief The reason a server session tells for the end of its connection (Huly QB-1284). The close that follows its
+ *        last response (@p closing) is told `ResponseTransmitted` -- the whole response written to the socket, which is
+ *        all a server can know: a peer that reset after reading part of what the sockets held is told so too -- or
+ *        `ServerDraining` for the drain's own close (@p drain_cut), when its end is the peer's (@p reason 0) with no
+ *        error, or with one once nothing was left to write (@p pending 0: the loop's kill after the last octet was
+ *        written). An error that ended it while the response was still being written keeps the peer's end, 0. Any other
+ *        end keeps @p reason.
+ */
+[[nodiscard]] constexpr int
+closing_reason(bool closing, bool drain_cut, int reason, bool error, std::size_t pending) noexcept {
+    if (closing && reason == 0 && (!error || pending == 0))
+        return drain_cut ? DisconnectedReason::ServerDraining : DisconnectedReason::ResponseTransmitted;
+    return reason;
+}
+} // namespace detail
+
 namespace internal {
 /**
  * @brief Base HTTP session implementation
@@ -517,9 +535,8 @@ private:
         if (_stream_live) // whoever ended the connection, a streamed response is cut: TLS says so, before any handler runs
             end_cut_tls_stream();
         // The close that follows the last response (close_after_response()) ends without a reason of the io's own: it is
-        // the one it always reported -- unless an error ended it before the response was all written (Huly QB-1284).
-        if (_closing && e.reason == 0 && (!e.error_code || this->out().size() == 0))
-            e.reason = _drain_cut ? DisconnectedReason::ServerDraining : DisconnectedReason::ResponseTransmitted;
+        // the one it always reported -- unless an error ended it before the response was all written to the socket.
+        e.reason = detail::closing_reason(_closing, _drain_cut, e.reason, static_cast<bool>(e.error_code), this->out().size());
         if constexpr (qb::has_on<Derived, event::disconnected>) {
             static_cast<Derived &>(*this).on(event::disconnected{e.reason, e.error_code});
         } else {
@@ -1356,6 +1373,16 @@ struct side<IO_Handler, false> {
 template <typename IO_Handler>
 using protocol = typename internal::side<IO_Handler>::protocol;
 
+namespace detail {
+/// A response an HTTP client makes itself: @p status, `Response::failure` @p why (Huly QB-1284).
+[[nodiscard]] inline Response
+made_by_the_client(Status status, client_errc why) {
+    Response response{status};
+    response.failure = why;
+    return response;
+}
+} // namespace detail
+
 /**
  * @brief Asynchronous HTTP client implementation namespace
  *
@@ -1505,6 +1532,7 @@ public:
                     LOG_HTTP_ERROR("HTTP/1.1 client connection failed to " << remote_uri);
                     Response response;
                     response.status() = qb::http::status::SERVICE_UNAVAILABLE;
+                    response.failure  = qb::http::client_errc::unavailable;
 
                     answer(std::move(response));
                     delete this;
@@ -1528,7 +1556,7 @@ public:
                         *this << _request;
                     } catch (std::exception const &e) {
                         LOG_HTTP_ERROR("HTTP/1.1 client cannot send the request: " << e.what());
-                        answer(Response{qb::http::status::BAD_REQUEST});
+                        answer(qb::http::detail::made_by_the_client(qb::http::status::BAD_REQUEST, client_errc::refused));
                         this->disconnect(1);
                         return;
                     }
@@ -1548,7 +1576,8 @@ public:
         if (status >= 100 && status < 200 && status != 101) [[unlikely]]
             return; // Keep this session and its deadline alive until the final response (RFC 9110 section 15.2).
         if (status == 101 && !qb::http::detail::switch_was_offered(_request, response)) [[unlikely]]
-            response = Response{qb::http::status::BAD_GATEWAY}; // a switch the request did not offer (RFC 9110 §7.8, QB-1248)
+            response = qb::http::detail::made_by_the_client(qb::http::status::BAD_GATEWAY, // a switch the request did not offer
+                                                            client_errc::protocol);        // (RFC 9110 §7.8, QB-1248)
         LOG_HTTP_INFO("HTTP/1.1 client received response. Status: " << response.status().code());
 
 #ifdef QB_HAS_COMPRESSION
@@ -1560,6 +1589,7 @@ public:
         } catch (std::exception &e) {
             LOG_HTTP_WARN("Failed to decompress response: " << e.what());
             response.status() = qb::http::status::BAD_REQUEST;
+            response.failure  = client_errc::protocol;
         }
 #endif
         answer(std::move(response));
@@ -1574,7 +1604,7 @@ public:
     void
     on(qb::io::async::event::timeout const &) {
         LOG_HTTP_WARN("HTTP/1.1 client request timed out.");
-        answer(Response{qb::http::status::GATEWAY_TIMEOUT});
+        answer(qb::http::detail::made_by_the_client(qb::http::status::GATEWAY_TIMEOUT, client_errc::timeout));
         this->disconnect(2);
     }
 
@@ -1600,7 +1630,8 @@ public:
             // under), not handed to the loop to be read for linger() (Huly QB-1270).
             if (_http_protocol && !_http_protocol->cut_by(event, _truncation_ok).empty())
                 this->set_linger(qb::duration::zero());
-            answer(_http_protocol ? _http_protocol->failed_response(event, _truncation_ok) : Response{qb::http::status::BAD_GATEWAY});
+            answer(_http_protocol ? _http_protocol->failed_response(event, _truncation_ok)
+                                  : qb::http::detail::made_by_the_client(qb::http::status::BAD_GATEWAY, client_errc::connection_closed));
         } else {
             LOG_HTTP_DEBUG("HTTP/1.1 client disconnected. Reason: " << event.reason);
         }
@@ -1690,12 +1721,13 @@ _execute_async_request_internal(Request request, _Func &&func, qb::duration time
     const auto scheme   = request.uri().scheme();
     const bool is_https = origin::scheme_eq(scheme, "https");
     if (!is_https && !origin::scheme_eq(scheme, "http")) {
-        std::forward<_Func>(func)(async::Reply{std::move(request), Response{qb::http::status::BAD_REQUEST}});
+        std::forward<_Func>(func)(async::Reply{std::move(request), made_by_the_client(qb::http::status::BAD_REQUEST, client_errc::refused)});
         return;
     }
 #if !QB_HAS_SSL
     if (is_https) {
-        std::forward<_Func>(func)(async::Reply{std::move(request), Response{qb::http::status::SERVICE_UNAVAILABLE}});
+        std::forward<_Func>(func)(
+            async::Reply{std::move(request), made_by_the_client(qb::http::status::SERVICE_UNAVAILABLE, client_errc::unavailable)});
         return;
     }
 #endif

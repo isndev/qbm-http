@@ -205,6 +205,15 @@ private:
     qb::io::async::IProtocol const *_handshake_protocol{nullptr};
     bool                            _draining{false}; ///< The server drains (http2_begin_drain(), Huly QB-91)
     bool _client_goaway_logged{false};                ///< A NO_ERROR GOAWAY of the client was logged (on(Http2GoAwayEvent), Huly QB-1270)
+    bool _closed_after_delivering{false};             ///< close_after_delivering() was asked: an end of reason 0 is the session's own
+
+    /// qb-io's close_after_deliver(), remembered: the end it makes -- reason 0, no error -- is this session's, not the
+    /// peer's, and on(disconnected) says so (Huly QB-1284).
+    void
+    close_after_delivering() {
+        _closed_after_delivering = true;
+        this->close_after_deliver();
+    }
 
     void
     reclaim_completed_stream_contexts() noexcept {
@@ -600,7 +609,7 @@ public:
             // after the peer (qb-io close_after_deliver(), Huly QB-1089): on(eos) used to disconnect at once,
             // which a peer still sending turns into a reset that can destroy the response (Huly QB-168).
             qb::io::async::io<session<Derived, Handler>>::operator<<(res);
-            this->close_after_deliver();
+            close_after_delivering();
         }
         return this->out();
     }
@@ -846,7 +855,7 @@ public:
         if (live_http1_protocol()) {
             if (!_contexts.empty() || this->in().size() != 0)
                 return; // an exchange under way: its answer closes the connection
-            this->close_after_deliver();
+            close_after_delivering();
             this->ready_to_write(); // nothing to deliver: the write path closes at once, after the client
         }
     }
@@ -876,7 +885,7 @@ public:
                 return;
             }
             protocol->complete_graceful_shutdown();
-            this->close_after_deliver();
+            close_after_delivering();
             this->setTimeout(qb::duration::zero());
             this->ready_to_write();
             return;
@@ -903,7 +912,7 @@ public:
             qb::http::Response response{status};
             response.set_header("Connection", "close");
             qb::io::async::io<session<Derived, Handler>>::operator<<(response);
-            this->close_after_deliver();
+            close_after_delivering();
             this->updateTimeout();
         } catch (...) {
             end_session(qb::http::DisconnectedReason::ServerError);
@@ -1085,6 +1094,9 @@ public:
         if (e.error_code) {
             // A reset, a refused write, the loop's kill -- the last is no peer's doing: told by its error (Huly QB-1284).
             LOG_HTTP_WARN_PA(this->id(), "Disconnected: " << e.error_code.message() << " (reason code " << e.reason << ")");
+        } else if (!e.reason && _closed_after_delivering) {
+            // The session's own close, its last frames delivered (close_after_delivering()): no peer's doing (QB-1284).
+            LOG_HTTP_INFO_PA(this->id(), "Disconnected: closed by the session after delivering its last response.");
         } else if (!e.reason) {
             LOG_HTTP_WARN_PA(this->id(), "Disconnected by peer.");
         } else {

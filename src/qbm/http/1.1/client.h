@@ -413,7 +413,8 @@ private:
     void           retire_connection(bool defer_cleanup = true);
     failure_cohort detach_failure_cohort(bool fail_pending);
     void           fail_retired_requests(failure_cohort &cohort, std::string const &error, qb::http::status active_status,
-                                         std::string const &pending_error, qb::http::status pending_status, from who = from::the_loop);
+                                         std::string const &pending_error, qb::http::status pending_status, from who = from::the_loop,
+                                         std::error_code const &failure = {});
     void           process_pending_requests();
     void           arm_pending_timeout(std::uint64_t request_id);        ///< For a request still queued; nothing otherwise
     void           pending_timed_out(std::uint64_t request_id) noexcept; ///< The timer of a queued request's wait fired
@@ -428,11 +429,16 @@ private:
     void handle_response(qb::http::Response response);
     void handle_switched_protocols(qb::http::Response response); // a 101: the connection retired, one not offered failed
     void handle_timeout();
-    void handle_disconnected(int reason, std::string const &cut = {}, std::error_code const &error = {});
-    void fail_active_request(std::string const &error, qb::http::status status = qb::http::status::BAD_GATEWAY);
+    void handle_disconnected(int reason, std::string const &cut = {}, std::error_code const &error = {}, std::error_code const &failure = {});
+    void fail_active_request(std::string const &error, qb::http::status status = qb::http::status::BAD_GATEWAY,
+                             std::error_code const &failure = {});
     void fail_all_requests(std::string const &error, qb::http::status status = qb::http::status::SERVICE_UNAVAILABLE);
-    [[nodiscard]] bool               has_pending_work() const noexcept;
-    [[nodiscard]] qb::http::Response create_error_response(qb::http::status status, std::string const &message);
+    [[nodiscard]] bool has_pending_work() const noexcept;
+    /// A response the client makes itself: @p status, @p message as its text/plain body, `Response::failure` @p failure --
+    /// or, when none is given, what @p status says: 400 refused, 503 unavailable, 504 and 408 timeout, any other the
+    /// connection closed (Huly QB-1284).
+    [[nodiscard]] qb::http::Response create_error_response(qb::http::status status, std::string const &message,
+                                                           std::error_code const &failure = {});
 
     std::size_t _max_body_size = qb::http::protocol_limits::MAX_BODY_SIZE; ///< set_max_body_size(); 0: none (QB-1248)
     bool        _truncation_ok = false; ///< set_ignore_tls_truncation(): a close-delimited TLS body needs no close_notify (QB-1284)

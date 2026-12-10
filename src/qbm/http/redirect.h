@@ -186,7 +186,7 @@ public:
             request.set_header("Host", host_header_value(request.uri()));
         const bool secure = origin::scheme_eq(request.uri().scheme(), "https");
         if (!secure && !origin::scheme_eq(request.uri().scheme(), "http")) {
-            receive(async::Reply{std::move(request), Response{status::BAD_REQUEST}});
+            receive(async::Reply{std::move(request), detail::made_by_the_client(status::BAD_REQUEST, client_errc::refused)});
             return;
         }
 #if QB_HAS_SSL
@@ -196,7 +196,7 @@ public:
             launch<qb::io::transport::tcp>(request);
 #else
         if (secure)
-            receive(async::Reply{std::move(request), Response{status::SERVICE_UNAVAILABLE}});
+            receive(async::Reply{std::move(request), detail::made_by_the_client(status::SERVICE_UNAVAILABLE, client_errc::unavailable)});
         else
             launch<qb::io::transport::tcp>(request);
 #endif

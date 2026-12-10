@@ -9,13 +9,20 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Added
 
-- **The end of a connection carries its error, and the HTTP/1.1 clients can give up the TLS truncation check (Huly
-  QB-1284).** `qb::http::event::disconnected` -- what a session and a server are told -- has an `error_code` member,
-  qb-io's (empty for a clean end), filled wherever the module builds the event: reason 0 is
-  `DisconnectedReason::ByUser` and also the peer's end, and `error_code` tells a reset from a FIN; `ByUser` keeps its
-  value, and the application's own `disconnect()` is told 1, qb-io's `user_initiated`, whatever it passes (qb-io reads
-  0 as no reason). A session's default log line names the error -- `connection error: Connection reset by peer` -- and
-  says `by user, or by the peer` for a reason of 0 with none, where it said `by user` for both.
+- **The end of a connection carries its error, a response an HTTP client made itself carries the failure it was made
+  for, and the HTTP/1.1 clients can give up the TLS truncation check (Huly QB-1284).** `qb::http::event::disconnected`
+  -- what a session and a server are told -- has an `error_code` member, qb-io's (empty for a clean end), filled
+  wherever the module builds the event: reason 0 is `DisconnectedReason::ByUser` and also the peer's end, and
+  `error_code` tells a reset from a FIN; `ByUser` keeps its value, and the application's own `disconnect()` is told 1,
+  qb-io's `user_initiated`, whatever it passes (qb-io reads 0 as no reason). A session's default log line names the
+  error -- `connection error: ` and the system's message -- and says `by user, or by the peer` for a reason of 0 with
+  none, where it said `by user` for both. `qb::http::Response::failure`, a `std::error_code`, is empty for a response a
+  server sent and set on every response the HTTP/1.1 clients make themselves -- `qb::http1::Client`, the one-shot
+  verbs, awaited or not, the redirect follower: the system's error for a connection error (a reset:
+  `std::errc::connection_reset`), a `qb::http::client_errc` otherwise (`refused`, `unavailable`, `timeout`,
+  `body_limit`, `read_cap`, `tls_truncated`, `connection_closed`, `protocol`; category `qb::http::client_category()`,
+  "qb.http.client"). An application tells a failure the client made from a server's own 502 by that value: the body's
+  text, a system message, varies with the platform and, on Windows, the locale.
   `qb::http1::Client::set_ignore_tls_truncation()`, the one-shot verbs' last argument `qb::http::tls_truncation`
   (`check()` by default, `ignore()`) and `RedirectOptions::ignore_tls_truncation` are the opt-out the Fixed entry of
   QB-1284 describes; `ws::CloseResult::clean` is new.
@@ -991,55 +998,67 @@ All notable changes to the qbm-http module are documented here. The format is ba
 ### Fixed
 
 - **A response its connection's close delimits is complete only at a clean end, every connection error a failure
-  carries is named, and a last response a reset cut is not told as transmitted (Huly QB-1284).** qb-io ends a
-  connection with `event::disconnected{reason, error_code}`, and reason 0 is the peer's end: a FIN, but also a read
-  that failed -- a reset, `ECONNRESET`, in 3.3.0 already -- and, in this release, a write the socket refused and a
-  watcher its loop killed (`EBADF`, `ENOMEM`), each with its error; a TLS stream its peer closed without its
-  `close_notify` ends with reason 0 and no error at all. The three HTTP/1.1 clients -- `qb::http1::Client`, the
-  one-shot verbs with a callback and `co_await qb::http::GET` -- read the reason alone, and delivered the body of a
+  carries is named, and a last response is told transmitted only once it was all written to the socket (Huly
+  QB-1284).** qb-io ends a connection with `event::disconnected{reason, error_code}`, and reason 0 is the peer's end: a
+  FIN, but also a read that failed -- a reset, `ECONNRESET`, in 3.3.0 already -- and, in this release, a write the
+  socket refused and a watcher its loop killed (`EBADF`, `ENOMEM`), each with its error; a TLS stream its peer closed
+  without its `close_notify` ends with reason 0 and no error at all. The three HTTP/1.1 clients -- `qb::http1::Client`,
+  the one-shot verbs with a callback and `co_await qb::http::GET` -- read the reason alone, and delivered the body of a
   response with neither `Content-Length` nor `Transfer-Encoding`, as far as it had come, as a complete 200: measured on
   macOS with a peer that ends such a response after 11 octets of its body, each of the three, and the redirect
   follower, answered 200 and the 11 octets for a reset, for the loop's kill (the client's descriptor closed behind it
   under the poll backend: `EBADF`), for a TLS close without `close_notify` and for a TLS reset. RFC 9112 holds such a
   body incomplete when the connection reports an error at its close (§8), and over TLS complete only once the closure
-  alert was received (§9.8). The clients now deliver it at the peer's clean end alone -- reason 0, no error, and over
-  TLS the server's `close_notify` read (`SSL_RECEIVED_SHUTDOWN`, asked before the transport is closed; the rule holds
-  the same once qb-io tells that end with an error of its own) -- and fail it otherwise, as the bounds that cut a
-  response fail it: a 502 whose body names what cut it -- `HTTP/1.1 response cut by a connection error` and the
-  system's message after it, or `HTTP/1.1 response cut: the TLS connection ended without the server's close_notify`. A
-  FIN in clear and a TLS end with its alert still deliver it. Some servers end a close-delimited TLS response without
-  the alert (curl with OpenSSL 3 and nginx tolerate it, `SSL_OP_IGNORE_UNEXPECTED_EOF`):
+  alert was received (§9.8). The clients now deliver it at the peer's end with no error alone -- over TLS once the TLS
+  session reports `SSL_RECEIVED_SHUTDOWN` (asked before the transport is closed), which the server's `close_notify`
+  sets, and also, as found by review, a fatal alert: such an end is still delivered until qb-io tells it as an error --
+  and fail it otherwise, as the bounds that cut a response fail it: a 502 whose body names what cut it -- `HTTP/1.1
+  response cut by a connection error` and the system's message after it, or `HTTP/1.1 response cut: the TLS connection
+  ended without the server's close_notify`. A FIN in clear and a TLS end with its alert still deliver it. A FIN
+  followed by a reset, in clear, is told as the system tells it, and nothing tells that body from a cut one: delivered
+  when the end of stream is read first, as 3.3.0 did; failed, naming the reset, when the reset is read first -- macOS
+  hands the octets, then `ECONNRESET`, never the end of stream (measured: the review found 118 of 120 such bodies
+  failed where 3.3.0 delivered them), Windows drops what was not read --, where 3.3.0 delivered the body; Linux reads
+  the end of stream first (by reading, not measured). Some servers end a close-delimited TLS response without the alert
+  (curl with OpenSSL 3 and nginx tolerate it, `SSL_OP_IGNORE_UNEXPECTED_EOF`):
   `qb::http1::Client::set_ignore_tls_truncation(true)`, the verbs' last argument `qb::http::tls_truncation::ignore()`
   and `RedirectOptions::ignore_tls_truncation` give up that check alone, off by default -- a reset, any other error,
   the loop's kill still fail the request. Failures that were failures already name their error too: a body of declared
   length or chunked a reset cut once its head was read (the persistent client said `Connection lost`, the one-shot
   verbs a bare 502), and a request a connection error ends before any response (`Connection lost: ` and the message --
   what a client meets on Windows when a reset drops what it had not read yet, where the one-shot verbs answered a 502
-  with an empty body). The protocol's `cut_by()` and `failed_response()` take the `disconnected` event and the opt-out
-  instead of the reason, and `ends_cleanly()` is new. A server session whose last response closes its connection
-  (`Connection: close`) told the application `ResponseTransmitted` -- the whole response written to the socket -- at
-  whatever end followed: a peer that reset the connection under the delivery of a 32 MiB response, 4 KiB of it read,
-  was told transmitted. An error that ends the connection before the response was all written now keeps the peer's end,
-  reason 0, as every other end of a peer is told; a response written whole, its peer's reset or the loop's kill after
-  it, is still `ResponseTransmitted`. 3.3.0 read the same ends the same way, by its sources (not measured). The system
-  test `http1-unclean-end` holds the cuts and their clean twins over the four HTTP/1.1 client paths, the opt-out's two
-  settings, what qb-io tells for each end, the client's own end of a connection whose peer cut the TLS stream
-  (OpenSSL's fatal alert, then a FIN, as before the fix), the drain's ends and the server's event; each reset waits
-  until the client has read what the case says it read, and its kill cases run in a Release build on POSIX (libev
-  asserts on a killed descriptor in a build with assertions). The unit test `http1-clean-end` holds each arm of the
-  rule on its own.
+  with an empty body); and each carries its value, `Response::failure` (see Added). The protocol's `cut_by()` and
+  `failed_response()` take the `disconnected` event and the opt-out instead of the reason, `cut_of()` gives the failure
+  with the text, and `ends_cleanly()` is new. A server session whose last response closes its connection (`Connection:
+  close`) told the application `ResponseTransmitted` at whatever end followed: a peer that reset the connection while a
+  32 MiB response was still being written to it, 4 KiB of it read, was told so. `ResponseTransmitted` means the whole
+  response was written to the socket, all a server can know: an error that ends the connection before the response was
+  all written now keeps the peer's end, reason 0, as every other end of a peer is told; a response written whole, its
+  peer's reset or the loop's kill after it, is still `ResponseTransmitted` -- a 64 KiB response the sockets hold
+  included, its peer having read 1 KiB of it (qb-io tells a reset its lingering close reads with no error). The rule is
+  `qb::http::detail::closing_reason()`. 3.3.0 read the same ends the same way, by its sources (not measured). The
+  system test `http1-unclean-end` holds the cuts and their clean twins over the four HTTP/1.1 client paths, the
+  opt-out's two settings, what qb-io tells for each end, the client's own end of a connection whose peer cut the TLS
+  stream, the FIN-then-reset outcomes, the drain's ends, the server's event and every failure's value; the test drives
+  the client's loop one pass at a time and observes each reset's and kill's premise between two passes -- the octets
+  seen in the client's socket, then seen gone, or the reset seen there before any read --, never by a delay; its kill
+  cases run in a Release build on POSIX (libev asserts on a killed descriptor in a build with assertions). The unit
+  test `http1-clean-end` holds each arm of the rules on its own.
 
 - **The HTTP/2 client and server session name the error their connection ended with, and a WebSocket coroutine's
   `close_async()` says whether the close was clean (Huly QB-1284).** The HTTP/2 client failed every request of a
   connection a reset ended with `Connection lost` alone, and the server session logged `Disconnected by peer.` for
-  every end of reason 0, the loop's kill included -- no peer's doing; they now say `Connection lost: <message>` and
-  `Disconnected: <message> (reason code 0)`, a clean end keeping its words (system test `http2-unclean-end`).
-  `ws::CloseResult` -- of `coro_client::close_async()` and `coro_session::close_async()` -- told `ok` for a close whose
-  handshake completed and for a reset before the peer's Close frame or a FIN with none alike, in 3.3.0 already: its new
-  `clean` field is true only once the peer's Close frame was received before the transport ended (RFC 6455 §7.1.4),
-  `ok` keeping its meaning (the connection closed, no protocol error). `close_async()` has no deadline of its own: a
-  peer that never answers holds it until the transport ends -- the application's `disconnect()` completes it, not clean
-  (measured, `ws-coro-client`).
+  every end of reason 0 -- the loop's kill, and the session's own close after delivering its last response
+  (`close_after_deliver()`), included, no peer's doing; they now say `Connection lost: <message>`, `Disconnected:
+  <message> (reason code 0)` and, at INFO, `Disconnected: closed by the session after delivering its last response.`, a
+  peer's clean end keeping its words (system test `http2-unclean-end`). A listener's end its loop made (its descriptor
+  killed) is told to the HTTP/1.1 and HTTP/2 servers with its error. `ws::CloseResult` -- of
+  `coro_client::close_async()` and `coro_session::close_async()` -- told `ok` for a close whose handshake completed and
+  for a reset before the peer's Close frame or a FIN with none alike, in 3.3.0 already: its new `clean` field is true
+  only once the peer's Close frame was received before the transport ended (RFC 6455 §7.1.4), on a connection made
+  again judged on its own end, `ok` keeping its meaning (the connection closed, no protocol error). `close_async()` has
+  no deadline of its own: a peer that never answers holds it until the transport ends -- the application's
+  `disconnect()` completes it, not clean (measured, `ws-coro-client`, `ws-coro-server`).
 
 - **A `LOG_HTTP_*` statement throws nothing of its own (Huly QB-1283, review 29).** The macros write through qb's
   logger, which builds and queues a line without a throw since this release (qb's CHANGELOG); their `QB_STDOUT_LOGGING`

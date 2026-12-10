@@ -23,6 +23,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -36,6 +37,10 @@
 #include <vector>
 
 #include <gtest/gtest.h>
+
+#if !defined(_WIN32)
+#include <unistd.h> // close()
+#endif
 
 #include "../../shared/loopback_server.h"
 #include "../../shared/ssl_test_resource.h"
@@ -231,19 +236,31 @@ inline Session::~Session() {
     ++_owner.destroyed;
 }
 
-/// What the process logged while @p body ran: a log of its own (the capture of http2-server-goaway.cpp), then the
-/// process's own file again.
+/// What the process logged while @p body ran, INFO lines included: a log of its own (the capture of
+/// http2-server-goaway.cpp), then the process's own file and threshold again.
+/// The current threshold of the process's log: the lowest level it writes.
+[[nodiscard]] inline qb::io::log::Level
+log_level() {
+    for (const auto level : {qb::io::log::Level::DEBUG, qb::io::log::Level::VERBOSE, qb::io::log::Level::INFO, qb::io::log::Level::WARN})
+        if (nanolog::is_logged(level))
+            return level;
+    return qb::io::log::Level::CRIT;
+}
+
 [[nodiscard]] std::string
 log_of(const std::function<void()> &body) {
     const auto      dir = std::filesystem::temp_directory_path() / ("qbm-http-h2-unclean-" + std::to_string(std::random_device{}()));
     std::error_code ec;
     EXPECT_TRUE(std::filesystem::create_directory(dir, ec)) << ec.message();
-    const auto base = dir / "capture";
+    const auto base  = dir / "capture";
+    const auto level = log_level();
     qb::io::log::init(base.string(), 64);
+    qb::io::log::setLevel(qb::io::log::Level::INFO); // the session's own close is an INFO line
     EXPECT_TRUE(nanolog::log_file_opened());
-    EXPECT_TRUE(nanolog::is_logged(qb::io::log::Level::WARN));
+    EXPECT_TRUE(nanolog::is_logged(qb::io::log::Level::INFO));
     body();
     qb::io::log::init("./qb", 512);
+    qb::io::log::setLevel(level);
     std::string content;
     {
         std::ifstream      in(base.string() + ".1.log", std::ios::binary);
@@ -343,5 +360,121 @@ TEST(Http2UncleanEnd, TheServerSessionLogsTheErrorItsConnectionEndedWith) {
         << "the session's line for a reset does not name its error: " << reset_line;
     EXPECT_EQ(reset_line.find("Disconnected by peer"), std::string::npos) << reset_line;
     EXPECT_NE(fin_line.find("Disconnected by peer."), std::string::npos) << "a clean end lost its words: " << fin_line;
+}
+
+// The session's own close after its last response -- `close_after_deliver()`, here the HTTP/1.1 fallback's one exchange
+// -- ends with reason 0 and no error, as a peer's end does: it was logged "Disconnected by peer." at WARN (review XH-A's
+// F9). It is told as the session's own, at INFO.
+TEST(Http2UncleanEnd, TheServerSessionTellsItsOwnCloseAfterDeliveringApartFromThePeers) {
+    ASSERT_TRUE(qb::http::test::certs_available());
+    const std::string cert = qb::http::test::ssl_cert_path().string();
+    const std::string key  = qb::http::test::ssl_key_path().string();
+    std::string       response;
+    const auto        log = http2_unclean_end_test::log_of([&] {
+        ServerThread<http2_unclean_end_test::Server> server([cert, key](http2_unclean_end_test::Server &srv) -> bool {
+            srv.transport().init(qb::io::ssl::Context::server(cert, key).alpn({"h2", "http/1.1"}));
+            if (srv.transport().listen_v4(0, "127.0.0.1") != 0)
+                return false;
+            srv.start();
+            return true;
+        });
+        ASSERT_TRUE(server.ready());
+        auto                    &srv = server.server();
+        qb::io::tcp::ssl::socket socket{qb::io::ssl::Context::client().alpn({"http/1.1"})};
+        socket.set_insecure();
+        ASSERT_EQ(socket.connect_v4("127.0.0.1", server.port()), 0);
+        const std::string request = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+        ASSERT_EQ(socket.write(request.data(), request.size()), static_cast<int>(request.size()));
+        static_cast<void>(socket.set_nonblocking(true));
+        const auto deadline = http2_unclean_end_test::steady::now() + 5s;
+        // Read to the server's end: its response, then its close (the session closes after delivering it).
+        for (bool ended = false; !ended && http2_unclean_end_test::steady::now() < deadline;) {
+            char      buffer[1024];
+            const int n = socket.read(buffer, sizeof(buffer));
+            if (n > 0)
+                response.append(buffer, static_cast<std::size_t>(n));
+            else if (n < 0 && !qb::io::socket::not_recv_error(qb::io::socket::get_last_errno()))
+                ended = true; // the server's end: an EOF reads as -1 with no error
+            else
+                std::this_thread::sleep_for(1ms);
+        }
+        static_cast<void>(socket.disconnect());
+        while (srv.destroyed.load() == 0 && http2_unclean_end_test::steady::now() < deadline)
+            std::this_thread::sleep_for(1ms);
+        EXPECT_EQ(srv.destroyed.load(), 1) << "the session never ended";
+    });
+    std::string       line;
+    if (const auto at = log.find("Disconnected"); at != std::string::npos)
+        line = log.substr(at, log.find('\n', at) - at);
+    std::cout << "[  LOGGED  ] the session's own close: \"" << line << "\"\n";
+    ASSERT_NE(response.find("HTTP/1.1 204"), std::string::npos) << "the case proves nothing: no HTTP/1.1 exchange -- " << response;
+    EXPECT_NE(line.find("closed by the session after delivering its last response"), std::string::npos) << line;
+    EXPECT_EQ(line.find("Disconnected by peer"), std::string::npos) << line;
+}
+#endif
+
+// ------------------------------------------------------------------------------------------------ the loop's kill
+#if !defined(_WIN32) && defined(NDEBUG)
+namespace http2_unclean_end_test {
+
+class ListeningServer;
+
+class ListeningSession : public qb::http2::use<ListeningSession>::session<ListeningServer> {
+public:
+    explicit ListeningSession(ListeningServer &server)
+        : session(server) {}
+};
+
+/// Records what the server is told when its listening socket ends.
+class ListeningServer : public qb::http2::use<ListeningServer>::server<ListeningSession> {
+public:
+    std::atomic<int> reason{-99};
+    std::atomic<int> error{-99};
+    std::atomic<int> told{0};
+
+    ListeningServer() {
+        router().compile();
+    }
+
+    void
+    on(qb::http::event::disconnected &&event) {
+        reason = event.reason;
+        error  = event.error_code.value();
+        ++told;
+    }
+};
+
+} // namespace http2_unclean_end_test
+
+// The HTTP/2 server's listening socket killed by its loop -- its descriptor closed behind it, on a loop built on the
+// poll backend (`QB_EV_BACKEND`), which tells it (POLLNVAL; kqueue and epoll drop it): the server is told the end with
+// its error, EBADF (Huly QB-1284). A Release build on POSIX: libev asserts on a killed descriptor otherwise.
+TEST(Http2UncleanEnd, AServerWhoseLoopKillsItsListenerIsToldTheError) {
+    ASSERT_TRUE(qb::http::test::certs_available());
+    const std::string cert = qb::http::test::ssl_cert_path().string();
+    const std::string key  = qb::http::test::ssl_key_path().string();
+    ASSERT_EQ(::setenv("QB_EV_BACKEND", "poll", 1), 0);
+    {
+        ServerThread<http2_unclean_end_test::ListeningServer> server([cert, key](http2_unclean_end_test::ListeningServer &srv) -> bool {
+            srv.transport().init(qb::io::ssl::Context::server(cert, key).alpn({"h2"}));
+            if (srv.transport().listen_v4(0, "127.0.0.1") != 0)
+                return false;
+            srv.start();
+            return true;
+        });
+        ASSERT_TRUE(server.ready());
+        auto     &srv = server.server();
+        int const fd  = static_cast<int>(srv.transport().native_handle());
+        ASSERT_GE(fd, 0);
+        ::close(fd); // the number stays free until the server's end: nothing else opens one meanwhile
+        const auto deadline = http2_unclean_end_test::steady::now() + 5s;
+        while (srv.told == 0 && http2_unclean_end_test::steady::now() < deadline)
+            std::this_thread::sleep_for(1ms);
+        std::cout << "[   TOLD   ] the listener killed: reason " << srv.reason << ", error " << srv.error << '\n';
+        EXPECT_EQ(srv.told, 1);
+        EXPECT_EQ(srv.reason, 0);
+        EXPECT_EQ(srv.error, EBADF) << "the server was not told the listener's error";
+    }
+    ASSERT_EQ(::unsetenv("QB_EV_BACKEND"), 0);
 }
 #endif

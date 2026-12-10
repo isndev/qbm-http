@@ -37,10 +37,11 @@
  */
 
 #include <array>
-#include <cctype>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -649,7 +650,9 @@ namespace ws_coro_close_clean_test {
 
 using steady = std::chrono::steady_clock;
 
-enum class Answer { echo_then_fin, reset, fin_without_close, hold };
+/// The peer's answer to the client's Close -- or, for the last two, its own end right after the handshake, unprompted:
+/// its Close frame then a FIN, or a FIN alone.
+enum class Answer { echo_then_fin, reset, fin_without_close, hold, close_first_then_fin, fin_first };
 
 /// The peer: one connection, its handshake answered (101), then the client's Close frame read and @p answer given.
 class ClosingPeer {
@@ -701,6 +704,14 @@ private:
                                          "Sec-WebSocket-Accept: "
                                          + qb::protocol::detail::compute_accept_key(key) + "\r\n\r\n";
             write_all(socket, accepted, deadline);
+            if (_answer == Answer::close_first_then_fin || _answer == Answer::fin_first) {
+                if (_answer == Answer::close_first_then_fin) {
+                    static constexpr char close_frame[] = {static_cast<char>(0x88), 0x02, 0x03, static_cast<char>(0xE8)}; // 1000
+                    write_all(socket, std::string_view(close_frame, sizeof(close_frame)), deadline);
+                }
+                static_cast<void>(socket.disconnect());
+                return;
+            }
             // The client's first frame is its Close: FIN and opcode 8, masked.
             in         = read_until(socket, deadline, [](std::string const &bytes) { return bytes.size() >= 2; });
             close_read = in.size() >= 2 && (static_cast<unsigned char>(in[0]) & 0x0Fu) == 0x8u;
@@ -727,6 +738,9 @@ private:
                         std::this_thread::sleep_for(1ms);
                     static_cast<void>(socket.disconnect());
                     break;
+                case Answer::close_first_then_fin:
+                case Answer::fin_first:
+                    break; // answered above
             }
             return;
         }
@@ -847,4 +861,97 @@ TEST(WsCoroClientClose, ACloseThePeerNeverAnswersWaitsUntilTheClientsDisconnectW
     ASSERT_TRUE(closed.answered) << "the client's disconnect() did not complete close_async()";
     EXPECT_TRUE(closed.result.ok);
     EXPECT_FALSE(closed.result.clean);
+}
+
+namespace ws_coro_close_clean_test {
+
+/// Pumps the thread's loop until @p done holds, five seconds at most.
+template <typename Done>
+inline bool
+pump_until(Done &&done) {
+    for (const auto until = steady::now() + 5s; !done(); qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT)) {
+        if (steady::now() >= until)
+            return false;
+        std::this_thread::sleep_for(1ms);
+    }
+    return true;
+}
+
+/// Connects @p ws to @p peer, then reads frames until the connection is gone (the peer's own end, unprompted).
+inline bool
+connect_until_gone(qb::http::ws::coro_client<> &ws, ClosingPeer const &peer) {
+    const std::string url  = "ws://127.0.0.1:" + std::to_string(peer.port) + "/";
+    bool              gone = false;
+    auto              read = [&]() -> qb::io::async::task<bool> {
+        if (!(co_await ws.connect(std::string_view{url})).ok)
+            co_return false;
+        for (;;) {
+            auto frame = co_await ws.receive();
+            if (frame.kind == qb::http::ws::IncomingFrame::Kind::Disconnected)
+                break;
+        }
+        gone = true;
+        co_return true;
+    };
+    return qb::http::ws::run_sync(read()) && gone;
+}
+
+/// close_async() asked once the connection is gone: it answers at once.
+inline std::optional<qb::http::ws::CloseResult>
+close_now(qb::http::ws::coro_client<> &ws) {
+    std::optional<qb::http::ws::CloseResult> result;
+    auto                                     close = [&]() -> qb::io::async::task<void> {
+        result = co_await ws.close_async(qb::http::ws::CloseStatus::Normal, "bye");
+    };
+    auto task = close();
+    task.handle().resume();
+    static_cast<void>(pump_until([&] { return result.has_value(); }));
+    return result;
+}
+
+} // namespace ws_coro_close_clean_test
+
+// close_async() asked after the transport ended tells what that end was (Huly QB-1284): clean after the peer's own Close
+// frame, not clean after a FIN with none.
+TEST(WsCoroClientClose, ACloseAskedAfterThePeersCloseAndFinIsClean) {
+    ws_coro_close_clean_test::ClosingPeer peer{ws_coro_close_clean_test::Answer::close_first_then_fin};
+    qb::http::ws::coro_client<>           ws;
+    ASSERT_TRUE(ws_coro_close_clean_test::connect_until_gone(ws, peer));
+    const auto result = ws_coro_close_clean_test::close_now(ws);
+    ASSERT_TRUE(result.has_value()) << "close_async() after the end never answered";
+    EXPECT_TRUE(result->ok);
+    EXPECT_TRUE(result->clean) << "the peer's Close frame was received before the end: a clean close";
+}
+
+TEST(WsCoroClientClose, ACloseAskedAfterAFinWithNoCloseFrameIsNotClean) {
+    ws_coro_close_clean_test::ClosingPeer peer{ws_coro_close_clean_test::Answer::fin_first};
+    qb::http::ws::coro_client<>           ws;
+    ASSERT_TRUE(ws_coro_close_clean_test::connect_until_gone(ws, peer));
+    const auto result = ws_coro_close_clean_test::close_now(ws);
+    ASSERT_TRUE(result.has_value()) << "close_async() after the end never answered";
+    EXPECT_TRUE(result->ok);
+    EXPECT_FALSE(result->clean) << "no Close frame came: no clean close";
+}
+
+// A connection made again starts with no Close received: the next close is judged on its own end.
+TEST(WsCoroClientClose, AReconnectedClientJudgesItsNextCloseOnItsOwnEnd) {
+    ws_coro_close_clean_test::ClosingPeer first{ws_coro_close_clean_test::Answer::close_first_then_fin};
+    ws_coro_close_clean_test::ClosingPeer second{ws_coro_close_clean_test::Answer::reset};
+    qb::http::ws::coro_client<>           ws;
+    ASSERT_TRUE(ws_coro_close_clean_test::connect_until_gone(ws, first)) << "the first connection";
+    const std::string url       = "ws://127.0.0.1:" + std::to_string(second.port) + "/";
+    auto              reconnect = [&]() -> qb::io::async::task<bool> {
+        co_return (co_await ws.connect(std::string_view{url})).ok;
+    };
+    ASSERT_TRUE(qb::http::ws::run_sync(reconnect())) << "the second connection";
+    std::optional<qb::http::ws::CloseResult> result;
+    auto                                     close = [&]() -> qb::io::async::task<void> {
+        result = co_await ws.close_async(qb::http::ws::CloseStatus::Normal, "bye");
+    };
+    auto task = close();
+    task.handle().resume();
+    ASSERT_TRUE(ws_coro_close_clean_test::pump_until([&] { return result.has_value(); })) << "the close never answered";
+    ASSERT_TRUE(second.close_read) << "the case proves nothing: the client's Close never reached the second peer";
+    EXPECT_TRUE(result->ok);
+    EXPECT_FALSE(result->clean) << "the second peer reset before its Close frame: the first connection's Close was kept";
 }

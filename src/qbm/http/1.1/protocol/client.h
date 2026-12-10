@@ -118,48 +118,83 @@ public:
         return ignore_tls_truncation || closure_alert_read();
     }
 
-    /// The bound or the end that cut the response a connection lost, named for the clients' errors -- empty for any other end
-    /// (Huly QB-1248, QB-1284). The body limit when the parser refused the body on it: a declared length before a byte of it
-    /// is read, a chunked body as its bytes pass it, a close-delimited one, which once its header section is read fails for
-    /// nothing else. qb-io's read cap when the connection ended for a full input buffer (`buffer_overflow`, @p event's reason)
-    /// once the header section was read: a response is held whole until it completes, so a body under the limit is cut there
-    /// -- under a limit of none, or one raised past the cap. A limit of none is never named. Once the header section was
-    /// read, the end the peer's close came with, whatever frames the body: the error -- a reset, the loop's kill --, or over
-    /// TLS the close_notify that never came, unless @p ignore_tls_truncation and the body is the one the close delimits.
-    [[nodiscard]] std::string
-    cut_by(qb::io::async::event::disconnected const &event, bool ignore_tls_truncation = false) const {
-        const auto limit = this->_http_obj.max_body_size();
-        const auto named = "HTTP/1.1 response body exceeds the client's limit of " + std::to_string(limit) + " bytes";
+    /// What cut a response its connection lost (Huly QB-1248, QB-1284): `text`, for people, names the bound or the end --
+    /// empty where nothing is named --, and `failure` is the error the client fails the request with
+    /// (`Response::failure`): the system's for a connection error, a `qb::http::client_errc` otherwise.
+    struct cut {
+        std::string     text;
+        std::error_code failure;
+    };
+
+    /// The bound or the end that cut the response a connection lost (`cut`). The body limit when the parser refused the
+    /// body on it: a declared length before a byte of it is read, a chunked body as its bytes pass it, a close-delimited
+    /// one, which once its header section is read fails for nothing else. qb-io's read cap when the connection ended for
+    /// a full input buffer (`buffer_overflow`, @p event's reason) once the header section was read: a response is held
+    /// whole until it completes, so a body under the limit is cut there -- under a limit of none, or one raised past the
+    /// cap. A limit of none is never named. Once the header section was read, the end the peer's close came with,
+    /// whatever frames the body: the error -- a reset, the loop's kill --, or over TLS the close_notify that never came,
+    /// unless @p ignore_tls_truncation and the body is the one the close delimits. Nothing named otherwise: the error the
+    /// connection ended with, or `client_errc::protocol` for a response the protocol refused (qb-io's `protocol_error`),
+    /// `client_errc::connection_closed` for any other end.
+    [[nodiscard]] cut
+    cut_of(qb::io::async::event::disconnected const &event, bool ignore_tls_truncation = false) const {
+        const auto limit   = this->_http_obj.max_body_size();
+        const auto named   = "HTTP/1.1 response body exceeds the client's limit of " + std::to_string(limit) + " bytes";
+        const auto nothing = [&event] {
+            if (event.error_code)
+                return cut{{}, event.error_code};
+            return cut{
+                {},
+                event.reason == static_cast<int>(qb::io::async::event::disconnect_reason::protocol_error)
+                    ? make_error_code(qb::http::client_errc::protocol)
+                    : make_error_code(qb::http::client_errc::connection_closed)
+            };
+        };
         if (this->_http_obj.refusal_status() == HTTP_STATUS_PAYLOAD_TOO_LARGE && limit != std::numeric_limits<std::size_t>::max())
-            return named;
+            return {named, make_error_code(qb::http::client_errc::body_limit)};
         if (!this->_http_obj.headers_completed())
-            return {};
+            return nothing();
         if (event.reason == static_cast<int>(qb::io::async::event::disconnect_reason::buffer_overflow))
-            return "HTTP/1.1 response exceeds the connection's read buffer cap of " + std::to_string(QB_MAX_READ_BUFFER_SIZE)
-                   + " bytes (QB_MAX_READ_BUFFER_SIZE)";
+            return {
+                "HTTP/1.1 response exceeds the connection's read buffer cap of " + std::to_string(QB_MAX_READ_BUFFER_SIZE)
+                    + " bytes (QB_MAX_READ_BUFFER_SIZE)",
+                make_error_code(qb::http::client_errc::read_cap)
+            };
         const bool close_delimited = http_message_needs_eof(&this->_http_obj);
         if (close_delimited && !this->ok() && limit != std::numeric_limits<std::size_t>::max())
-            return named;
+            return {named, make_error_code(qb::http::client_errc::body_limit)};
         if (event.reason != 0)
-            return {};
+            return nothing();
         if (event.error_code && !tls_truncation(event.error_code))
-            return "HTTP/1.1 response cut by a connection error: " + event.error_code.message();
+            return {"HTTP/1.1 response cut by a connection error: " + event.error_code.message(), event.error_code};
         const bool truncated = event.error_code ? true : !closure_alert_read();
         if (truncated && !(close_delimited && ignore_tls_truncation))
-            return "HTTP/1.1 response cut: the TLS connection ended without the server's close_notify";
-        return {};
+            return {
+                "HTTP/1.1 response cut: the TLS connection ended without the server's close_notify",
+                event.error_code ? event.error_code : make_error_code(qb::http::client_errc::tls_truncated)
+            };
+        return nothing();
+    }
+
+    /// The text of what cut the response a connection lost (`cut_of()`), named for the clients' errors -- empty for any
+    /// other end.
+    [[nodiscard]] std::string
+    cut_by(qb::io::async::event::disconnected const &event, bool ignore_tls_truncation = false) const {
+        return cut_of(event, ignore_tls_truncation).text;
     }
 
     /// The answer a one-shot request gets when its response failed: 502, the bound or the end that cut it as its text/plain body
-    /// -- or, before a response began, the error the connection ended with (`Connection lost: ` and its message; Huly QB-1284).
+    /// -- or, before a response began, the error the connection ended with (`Connection lost: ` and its message) --, and
+    /// `Response::failure` the error it failed with (Huly QB-1284).
     [[nodiscard]] qb::http::Response
     failed_response(qb::io::async::event::disconnected const &event, bool ignore_tls_truncation = false) const {
         qb::http::Response response{qb::http::status::BAD_GATEWAY};
-        auto               cut = cut_by(event, ignore_tls_truncation);
-        if (cut.empty() && event.error_code)
-            cut = "Connection lost: " + event.error_code.message();
-        if (!cut.empty()) {
-            response.body() = std::move(cut);
+        auto               why = cut_of(event, ignore_tls_truncation);
+        if (why.text.empty() && event.error_code)
+            why.text = "Connection lost: " + event.error_code.message();
+        response.failure = why.failure;
+        if (!why.text.empty()) {
+            response.body() = std::move(why.text);
             response.set_header("content-type", "text/plain");
         }
         return response;

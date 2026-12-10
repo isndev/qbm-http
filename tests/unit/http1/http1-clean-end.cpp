@@ -10,6 +10,11 @@
  * whose transport answers `ssl_handle()` as a TLS socket does. A plain io has no TLS arm. The opt-out
  * (`ignore_tls_truncation`) gives up the TLS arm alone. `cut_by()` names what cut a body the head of which was read.
  *
+ * Two rules of the same lot with no socket either: the reason a server session tells for the close that follows its
+ * last response (`qb::http::detail::closing_reason()`), every arm -- the one only the loop's kill reaches included, which
+ * the system test can run in a Release build on POSIX alone --, and the error codes of `Response::failure`
+ * (`qb::http::client_errc`).
+ *
  * @author qb - C++ Actor Framework
  * @copyright Copyright (c) 2011-2026 qb - isndev (cpp.actor)
  * Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
@@ -219,3 +224,41 @@ TEST(Http1CleanEnd, ATruncationQbIoTellsAsAnErrorIsACutThatTheOptOutAloneTolerat
     EXPECT_FALSE(protocol.ends_cleanly(peer_end(reset()), true)) << "the opt-out tolerated an error that is no truncation";
 }
 #endif
+
+// The close that follows the last response (Huly QB-1284): `ResponseTransmitted` -- the whole response written to the
+// socket -- for the peer's end with no error, and with one once nothing was left to write; the peer's end, 0, for an
+// error while the response was still being written; the drain's own close told as such; any other end kept.
+TEST(Http1CleanEnd, TheClosingRuleTellsAResponseWrittenToTheSocketAndNothingElse) {
+    using qb::http::detail::closing_reason;
+    using R = qb::http::DisconnectedReason;
+    EXPECT_EQ(closing_reason(true, false, 0, false, 0), R::ResponseTransmitted);
+    EXPECT_EQ(closing_reason(true, false, 0, false, 4096), R::ResponseTransmitted) << "no error: the io's own close";
+    EXPECT_EQ(closing_reason(true, false, 0, true, 0), R::ResponseTransmitted) << "the loop's kill after the last octet";
+    EXPECT_EQ(closing_reason(true, false, 0, true, 4096), 0) << "a reset under the delivery is the peer's end";
+    EXPECT_EQ(closing_reason(true, true, 0, false, 0), R::ServerDraining);
+    EXPECT_EQ(closing_reason(true, true, 0, true, 0), R::ServerDraining);
+    EXPECT_EQ(closing_reason(true, true, 0, true, 1), 0);
+    EXPECT_EQ(closing_reason(false, false, 0, false, 0), 0) << "no last response: the peer's end";
+    EXPECT_EQ(closing_reason(false, false, 0, true, 0), 0);
+    EXPECT_EQ(closing_reason(true, false, 1, false, 0), 1) << "a reason of the io's own is kept";
+    EXPECT_EQ(closing_reason(true, false, -3, true, 0), -3);
+}
+
+// `Response::failure` (Huly QB-1284): empty for a response, a `client_errc` -- category "qb.http.client" -- or the
+// system's error otherwise; `reset()` clears it.
+TEST(Http1CleanEnd, AFailureIsAValueOfItsOwnCategoryThatAResetClears) {
+    qb::http::Response response;
+    EXPECT_FALSE(response.failure);
+    response.failure = qb::http::client_errc::timeout;
+    EXPECT_TRUE(response.failure);
+    EXPECT_EQ(response.failure, qb::http::client_errc::timeout);
+    EXPECT_NE(response.failure, qb::http::client_errc::unavailable);
+    EXPECT_STREQ(response.failure.category().name(), "qb.http.client");
+    EXPECT_EQ(response.failure.message(), "request timed out");
+    for (int value = 1; value <= static_cast<int>(qb::http::client_errc::protocol); ++value)
+        EXPECT_NE(qb::http::client_category().message(value), "unknown HTTP client error") << value;
+    qb::http::Response copy = response;
+    EXPECT_EQ(copy.failure, qb::http::client_errc::timeout) << "a copy keeps it";
+    response.reset();
+    EXPECT_FALSE(response.failure) << "reset() keeps the failure";
+}

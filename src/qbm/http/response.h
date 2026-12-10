@@ -18,6 +18,8 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -26,6 +28,62 @@
 #include "./types.h"
 
 namespace qb::http {
+/**
+ * @brief Why an HTTP client made a response itself instead of receiving one from a server -- `Response::failure`
+ *        (Huly QB-1284). A connection error is not one of these: the failure is then the system's own error
+ *        (`std::errc::connection_reset`, ...), as qb-io reported it.
+ */
+enum class client_errc {
+    refused = 1,       ///< the client refused the request before sending it (400): its URI, scheme or origin
+    unavailable,       ///< the client could not send it (503): no connection made or left, no TLS in the build, a limit
+    timeout,           ///< the request's deadline passed (504; 408 while it waited in the persistent client's queue)
+    body_limit,        ///< the response body exceeded the client's limit (502)
+    read_cap,          ///< the response exceeded the connection's read buffer cap, QB_MAX_READ_BUFFER_SIZE (502)
+    tls_truncated,     ///< the TLS connection ended without the server's close_notify (502; RFC 9112 §9.8)
+    connection_closed, ///< the connection ended before the response completed, with no error of its own (502, 503)
+    protocol,          ///< the response cannot be taken: a protocol switch the request did not offer (502)
+};
+
+/// The category of `client_errc`: "qb.http.client".
+[[nodiscard]] inline std::error_category const &
+client_category() noexcept {
+    struct category final : std::error_category {
+        [[nodiscard]] const char *
+        name() const noexcept override {
+            return "qb.http.client";
+        }
+        [[nodiscard]] std::string
+        message(int value) const override {
+            switch (static_cast<client_errc>(value)) {
+                case client_errc::refused:
+                    return "request refused by the client";
+                case client_errc::unavailable:
+                    return "request could not be sent";
+                case client_errc::timeout:
+                    return "request timed out";
+                case client_errc::body_limit:
+                    return "response body exceeds the client's limit";
+                case client_errc::read_cap:
+                    return "response exceeds the connection's read buffer cap";
+                case client_errc::tls_truncated:
+                    return "TLS connection ended without the server's close_notify";
+                case client_errc::connection_closed:
+                    return "connection closed before the response completed";
+                case client_errc::protocol:
+                    return "response refused by the client";
+            }
+            return "unknown HTTP client error";
+        }
+    };
+    static category const instance;
+    return instance;
+}
+
+[[nodiscard]] inline std::error_code
+make_error_code(client_errc value) noexcept {
+    return {static_cast<int>(value), client_category()};
+}
+
 /**
  * @brief Represents an HTTP response message (owning `std::string` headers / body).
  *
@@ -37,6 +95,16 @@ class Response : public internal::MessageBase {
 public:
     /** @brief Indicates that this message type is an HTTP response, used by parsers. */
     constexpr static http_type type = HTTP_RESPONSE;
+
+    /**
+     * @brief The error an HTTP client made this response for, instead of receiving it (Huly QB-1284): empty for a
+     *        response a server sent. A connection error is the system's (a reset: `std::errc::connection_reset`); a
+     *        failure of the client's own a `client_errc`. Its status and body stay for people -- the body's text is
+     *        the platform's message, which varies with the system and, on Windows, the locale: test this value.
+     *        Set by the HTTP/1.1 clients (`qb::http1::Client`, the one-shot verbs, awaited or not, the redirect
+     *        follower).
+     */
+    std::error_code failure{};
 
 private:
     /** @brief The HTTP status code of the response (e.g., 200, 404). */
@@ -101,6 +169,7 @@ public:
      *
      * - Sets the `status_code` to `200 OK`.
      * - Clears the `status` (reason phrase) string.
+     * - Clears `failure`.
      * - Clears all cookies from the internal `CookieJar`.
      * - Clears the body content.
      * - Calls `MessageBase::reset()`, which clears all headers and resets Content-Type.
@@ -109,6 +178,7 @@ public:
     void
     reset() noexcept {
         _status = Status::OK;
+        failure.clear();
         _cookies.clear();
         this->body().clear();
         this->internal::MessageBase::reset();
@@ -382,3 +452,9 @@ pipe<char> &pipe<char>::put<qb::http::Response>(const qb::http::Response &r);
 template <>
 pipe<char> &pipe<char>::put<qb::http::MessageHead<qb::http::Response>>(const qb::http::MessageHead<qb::http::Response> &r);
 } // namespace qb::allocator
+
+/// `qb::http::client_errc` converts to `std::error_code` (`Response::failure == qb::http::client_errc::timeout`).
+namespace std {
+template <>
+struct is_error_code_enum<qb::http::client_errc> : true_type {};
+} // namespace std

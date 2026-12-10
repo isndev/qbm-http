@@ -36,9 +36,11 @@
 #include <cctype>
 #include <chrono>
 #include <cstddef>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 
 #include <gtest/gtest.h>
 
@@ -706,10 +708,13 @@ TEST_F(WsCoroServer, CloseConsumerWaitsWithoutPublishingAnotherClose) {
         int                         close_frames = 0;
         int                         completions  = 0;
         bool                        close_ok     = false;
+        bool                        close_clean  = false;
         auto                        consume      = [&]() -> qb::io::async::task<void> {
             received = co_await session.next_frame();
             ++close_frames;
-            close_ok = (co_await session.close_async(qb::http::ws::CloseStatus::Normal, "wait for teardown")).ok;
+            const auto result = co_await session.close_async(qb::http::ws::CloseStatus::Normal, "wait for teardown");
+            close_ok          = result.ok;
+            close_clean       = result.clean;
             ++completions;
             after_close = co_await session.next_frame();
         };
@@ -753,10 +758,45 @@ TEST_F(WsCoroServer, CloseConsumerWaitsWithoutPublishingAnotherClose) {
         ASSERT_TRUE(task.handle().done());
         EXPECT_NO_THROW(task.await_resume());
         EXPECT_TRUE(close_ok);
+        EXPECT_TRUE(close_clean) << "the peer's Close frame came before the end: a clean close (RFC 6455 §7.1.4, QB-1284)";
         EXPECT_EQ(completions, 1);
         EXPECT_EQ(close_frames, 1);
         EXPECT_EQ(after_close.kind, qb::http::ws::IncomingFrame::Kind::Disconnected);
         EXPECT_EQ(std::string(session.out().cbegin(), session.out().size()), close_wire);
+    }
+}
+
+// A server-side close_async() says whether the close was clean (Huly QB-1284): the peer's Close frame answering it
+// completes it clean; a transport that ends with no Close frame completes it, not clean.
+TEST_F(WsCoroServer, ACloseThePeersCloseFrameAnswersIsCleanAndOneTheTransportEndsIsNot) {
+    for (const bool peer_answers : {true, false}) {
+        SCOPED_TRACE(peer_answers);
+        EchoCoroServer  server;
+        EchoCoroSession session(server);
+        auto           *protocol = install_close_probe_protocol(session);
+        ASSERT_NE(protocol, nullptr);
+        std::optional<qb::http::ws::CloseResult> result;
+        auto                                     close = [&]() -> qb::io::async::task<void> {
+            result = co_await session.close_async(qb::http::ws::CloseStatus::Normal, "bye");
+        };
+        auto task = close();
+        task.handle().resume();
+        ASSERT_FALSE(result.has_value()) << "the close completed before any answer";
+        if (peer_answers) {
+            qb::http::ws::MessageClose peer(qb::http::ws::CloseStatus::Normal, "bye too");
+            session.on(EchoCoroSession::WS_Protocol::close{peer.size(), peer.data().cbegin(), peer});
+        } else {
+            session.on(qb::io::async::event::disconnected{0, std::error_code(ECONNRESET, std::system_category())});
+        }
+        for (int turn = 0; turn != 16 && !result.has_value(); ++turn)
+            qb::io::async::coro_scheduler().run_ready();
+        ASSERT_TRUE(result.has_value()) << "the close never completed";
+        EXPECT_TRUE(result->ok);
+        EXPECT_EQ(result->clean, peer_answers);
+        if (peer_answers)
+            session.on(qb::io::async::event::disconnected{0});
+        for (int turn = 0; turn != 16 && !task.handle().done(); ++turn)
+            qb::io::async::coro_scheduler().run_ready();
     }
 }
 

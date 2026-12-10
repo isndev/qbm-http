@@ -935,7 +935,7 @@ constexpr char sep = ' ';
 enum DisconnectedReason : int {
     ByUser = 0,          ///< Disconnected by user request
     ByTimeout,           ///< Disconnected due to timeout
-    ResponseTransmitted, ///< Disconnected after response was transmitted
+    ResponseTransmitted, ///< Disconnected after the whole response was written to the socket -- not that the peer read it
     ServerError,         ///< Disconnected due to server error
     ByProtocolError,     ///< Disconnected due to protocol error
     Undefined,           ///< Undefined reason (should never happen)
