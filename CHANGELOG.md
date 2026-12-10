@@ -1004,8 +1004,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
   `http1-unclean-end` holds the twelve cuts, their clean twins -- a `close_notify` followed by a reset included, which
   is a clean end --, what qb-io tells for each end, the client's own end of a connection whose peer cut the TLS stream
   (OpenSSL's fatal alert, then a FIN, as before the fix: the linger of zero a cut sets is not read for a connection its
-  peer ended), and the two drains; its kill cases run in a Release build on POSIX (libev asserts on a killed descriptor
-  in a build with assertions).
+  peer ended), and the drain's ends -- a reset under the delivery, a reset after it, the loop's kill after it; its kill
+  cases run in a Release build on POSIX (libev asserts on a killed descriptor in a build with assertions).
 
 - **A `LOG_HTTP_*` statement throws nothing of its own (Huly QB-1283, review 29).** The macros write through qb's
   logger, which builds and queues a line without a throw since this release (qb's CHANGELOG); their `QB_STDOUT_LOGGING`
