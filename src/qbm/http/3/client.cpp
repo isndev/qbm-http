@@ -1635,8 +1635,40 @@ Client::on_http3_stream_closed(std::uint64_t stream_id, std::uint64_t app_error_
 }
 
 void
-Client::on_http3_shutdown(std::uint64_t, std::uint64_t) {
+Client::on_http3_shutdown(std::uint64_t, std::uint64_t last_stream_id) {
     _remote_shutdown = true;
+    // A request in flight on a stream at or above the GOAWAY's identifier was not processed and will not be (RFC 9114
+    // §5.2): failed now, `not_processed` -- safe to send again --, its stream abandoned as a cancelled request's is. One
+    // below it goes on to its answer. A later GOAWAY names an identifier no larger: each fails what it names, and what
+    // an earlier one failed is gone already (Huly QB-1284). A LARGER one is a connection error of type H3_ID_ERROR for
+    // the receiver (§5.2), and this callback does not close the connection for it: measured on nghttp3 1.19.0, the read
+    // of that GOAWAY returns NGHTTP3_ERR_H3_ID_ERROR and this callback is not called -- a measurement of that version,
+    // not a rule of every one --, and the connection closes on that read error as on any (h3_connection's read:
+    // close_http3_connection() with H3_ID_ERROR, what is in flight failed `protocol`). Were this callback ever given a
+    // larger one -- another version, or a test through ClientTestPeer -- the client fails nothing more: every request at
+    // or above it is at or above the earlier, smaller one, which failed it already.
+    std::vector<std::uint64_t> unprocessed;
+    for (auto const &[stream_id, ctx] : _active_requests) {
+        if (ctx && stream_id >= last_stream_id) {
+            unprocessed.push_back(stream_id);
+        }
+    }
+    std::sort(unprocessed.begin(), unprocessed.end());
+    for (const auto stream_id : unprocessed) {
+        if (_active_requests.find(stream_id) == _active_requests.end()) {
+            continue; // answered under the callback of one before it
+        }
+        qb::http::detail::contained(
+            "HTTP/3",
+            [&] {
+                fail_request(stream_id, "HTTP/3 server is shutting down: the request was not processed (GOAWAY)",
+                             qb::http::status::SERVICE_UNAVAILABLE, qb::http::client_errc::not_processed);
+            },
+            "request a GOAWAY failed");
+        if (_h3 && is_connected()) {
+            qb::http::detail::contained("HTTP/3", [&] { reset_stream(0, stream_id, NGHTTP3_H3_REQUEST_CANCELLED); }, "request stream's reset");
+        }
+    }
     // Every request that waited hears this refusal, whatever a callback throws: the loop brings it, and give() contains
     // what one throws. Thrown on, it left the others queued on a connection that takes nothing more, to be failed with
     // it under another text (Huly QB-1246).
