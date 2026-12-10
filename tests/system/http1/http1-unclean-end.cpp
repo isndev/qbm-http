@@ -29,7 +29,8 @@
  * The server. A session that answered its last request `Connection: close` reported `ResponseTransmitted` at the end of
  * reason 0 that follows, a reset under the delivery of that response included: a response never written was told as
  * transmitted. `ResponseTransmitted` means the whole response was written to the socket; the case keeps a send buffer
- * small enough that it cannot be, and asserts the session still had output queued. What the session's event carries
+ * small enough that it cannot be -- under Windows, where one send takes a response whole, the last of three pipelined
+ * responses its peer reads none of -- and asserts the session still had output queued. What the session's event carries
  * (`error_code`) for a peer's FIN, a peer's reset and the application's disconnect(), and its default log line.
  *
  * @author qb - C++ Actor Framework
@@ -1866,8 +1867,9 @@ public:
     LastResponseServer() {
         backend = qb::io::async::listener::current.backend();
         router().get("/large", [](auto ctx) {
-            // A send buffer far smaller than the body: the kernel cannot take the response whole before the peer's reset,
-            // on any platform (Windows grows a loopback socket's buffers by itself, and took 32 MiB at once).
+            // A send buffer far smaller than the body: the kernel cannot take the response whole before the peer's reset
+            // -- but under Windows, where one send() is taken whole whatever the buffer (32 MiB at once, measured): the
+            // case has its own form there, `reset_under_the_last_of_a_pipeline()`.
             static_cast<void>(ctx->session()->transport().set_optval(SOL_SOCKET, SO_SNDBUF, 16 * 1024));
             ctx->response().status() = qb::http::status::OK;
             ctx->response().body()   = std::string(std::size_t{32} << 20, 'x');
@@ -1961,17 +1963,113 @@ reset_after(std::string const &path, std::size_t const at_least, bool const smal
     return after;
 }
 
+#ifdef _WIN32
+/// What the session had done when the raw client reset under its last response, and what it was told (the Windows form).
+struct AfterPipelinedReset {
+    bool      last_published = false; ///< it had published its last response, a turn of its loop before the reset
+    bool      queued_ahead   = false; ///< it still had a response before the last queued when it answered the last
+    int       reason         = -1;    ///< the reason the session was told
+    int       told           = 0;
+    long long pending        = -1; ///< what the session still had queued then: of its last response, not all written
+};
+
+/// The Windows form of `reset_after("/large", ...)`. Winsock takes ONE send() whole, whatever its size and the socket's
+/// SO_SNDBUF (measured: 32 MiB in 2 ms, the peer reading nothing), and qb-io hands its whole output to one send(): a
+/// single response never stays in `out()`, however large. Nor does the write after it: measured, the peer reading
+/// nothing, 5 of 5 for each size, after a first write of 1 MiB or more ONE more write is taken whole -- of one octet or
+/// of a megabyte --, the socket is no longer reported writable, and the next write is refused (WSAEWOULDBLOCK). So the
+/// raw client pipelines three requests and reads nothing: the session writes two responses of 1 MiB -- each handed
+/// whole to Winsock, the second once the first left `out()` -- and its last, `Connection: close`, stays in `out()`.
+/// The session looks at `out()` only for its LAST response (`close_after_response()`), and a reset under a response
+/// before it is not told `ResponseTransmitted` whatever the rule: the client resets once the last response is
+/// published and the session's loop has taken a turn with it -- a poll of the socket's writability, so that what
+/// stays queued is what Winsock did not take.
+inline AfterPipelinedReset
+reset_under_the_last_of_a_pipeline() {
+    AfterPipelinedReset                              after;
+    std::atomic<bool>                                queued_ahead{false}; // the two declared before the server, whose thread writes them
+    std::atomic<bool>                                published{false};
+    qb::http::test::ServerThread<LastResponseServer> server([&queued_ahead, &published](LastResponseServer &srv) {
+        srv.router().get("/ahead", [](auto ctx) { // 1 MiB, the connection kept: far past what the two sockets hold
+            ctx->response().status() = qb::http::status::OK;
+            ctx->response().body()   = std::string(std::size_t{1} << 20, 'x');
+            ctx->complete();
+        });
+        srv.router().get("/last", [&queued_ahead, &published](auto ctx) {
+            // A pipelined response starts when the one before it is all written: nothing of them is queued here.
+            queued_ahead             = ctx->session()->has_pending_write();
+            ctx->response().status() = qb::http::status::OK;
+            ctx->response().body()   = "last";
+            ctx->response().set_header("Connection", "close");
+            ctx->complete();
+            // The session publishes the response as this handler returns: the first callback runs at the tail of that
+            // turn of its loop, the second a turn later.
+            qb::io::async::defer([&published] { qb::io::async::defer([&published] { published = true; }); });
+        });
+        if (srv.transport().listen_v4(0, "127.0.0.1") != 0)
+            return false;
+        srv.start();
+        return true;
+    });
+    EXPECT_TRUE(server.ready());
+    qb::io::tcp::socket raw;
+    EXPECT_EQ(raw.connect_v4("127.0.0.1", server.port()), 0);
+    static_cast<void>(raw.set_nonblocking(true));
+    const std::string ahead    = "GET /ahead HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    const std::string request  = ahead + ahead + "GET /last HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    const auto        deadline = steady::now() + 10s;
+    for (std::size_t sent = 0; sent < request.size() && steady::now() < deadline;) {
+        const int n = raw.write(request.data() + sent, request.size() - sent);
+        if (n > 0)
+            sent += static_cast<std::size_t>(n);
+        else
+            std::this_thread::sleep_for(1ms);
+    }
+    while (!published && steady::now() < deadline)
+        std::this_thread::sleep_for(1ms); // it reads nothing: what the session wrote stays where Winsock holds it
+    after.last_published = published;
+    after.queued_ahead   = queued_ahead;
+    struct linger hard{};
+    hard.l_onoff  = 1;
+    hard.l_linger = 0;
+    static_cast<void>(raw.set_optval(SOL_SOCKET, SO_LINGER, hard));
+    raw.close(QB_SD_NONE);
+    auto      &srv     = server.server();
+    const auto told_by = steady::now() + 5s; // its own bound: the end is read even when the wait above ran to its deadline
+    while (srv.told == 0 && steady::now() < told_by)
+        std::this_thread::sleep_for(1ms);
+    after.reason  = srv.reason;
+    after.told    = srv.told;
+    after.pending = srv.pending;
+    return after;
+}
+#endif
+
 } // namespace http1_unclean_end_test
 
 // `ResponseTransmitted` means the whole response was written to the socket -- all a server can know (Huly QB-1284,
 // review XH-A's F3). A peer that resets while the response is still being written to it: not told so.
 TEST(Http1UncleanEnd, ASessionWhoseLastResponseWasNotAllWrittenToTheSocketWhenItsPeerResetIsNotToldResponseTransmitted) {
+#ifdef _WIN32
+    // Winsock takes one send() whole: a last response stays queued only behind writes its peer did not read.
+    const auto after = http1_unclean_end_test::reset_under_the_last_of_a_pipeline();
+    std::cout << "[   TOLD   ] reset under the delivery: the last of 3 pipelined responses "
+              << (!after.last_published ? "NOT published"
+                  : after.queued_ahead  ? "published behind one still queued"
+                                        : "published, none before it queued")
+              << ", " << after.pending << " octets still queued at the reset, reason " << after.reason << '\n';
+    ASSERT_TRUE(after.last_published) << "the case proves nothing: the peer reset before the session had published its last response";
+    ASSERT_FALSE(after.queued_ahead) << "the case proves nothing: the last response was published behind one still being written";
+    ASSERT_EQ(after.told, 1);
+    ASSERT_GT(after.pending, 0) << "the case proves nothing: Winsock took the whole last response before the reset -- it was written";
+#else
     const auto after = http1_unclean_end_test::reset_after("/large", 4096);
     std::cout << "[   TOLD   ] reset under the delivery: " << after.read << " octets read, reason " << after.reason << '\n';
     ASSERT_GE(after.read, 4096u) << "the case proves nothing: the response never began";
     ASSERT_FALSE(after.eof) << "the case proves nothing: the server delivered its 32 MiB response whole";
     ASSERT_EQ(after.told, 1);
     ASSERT_GT(after.pending, 0) << "the case proves nothing: the kernel took the whole response before the reset -- it was written";
+#endif
     EXPECT_NE(after.reason, static_cast<int>(qb::http::DisconnectedReason::ResponseTransmitted))
         << "a response the peer's reset cut under its delivery was told as transmitted";
 }
