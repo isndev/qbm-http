@@ -200,6 +200,9 @@ private:
     int _read_depth        = 0;
     int _submit_depth      = 0;
     int _failure_callbacks = 0; ///< handle_connection_failure() runs its callbacks: the coroutine connect() answers at once
+    /// This client closed its connection for an error of the server's -- an HTTP/3 read or write error nghttp3 found
+    /// (close_http3_connection()): what was in flight fails `protocol`. Cleared at each connect (Huly QB-1284).
+    bool _closed_for_protocol_error = false;
     // Empty value means explicit disconnect; a nonempty value is a transport failure.
     std::optional<std::string> _deferred_close;
 
@@ -495,18 +498,23 @@ private:
     void handle_connection_success(std::string const &alpn);
     /// Mark the connection down, notify callbacks, and fail all requests. @p who gives those answers: the loop, or the
     /// client itself when a submission the program's own call made lost the connection.
-    void handle_connection_failure(std::string const &error, from who = from::the_loop);
+    /// A connection that ended or never came up: what was written on it fails with @p in_flight, what was not
+    /// `unavailable` (Huly QB-1284).
+    void handle_connection_failure(std::string const &error, std::error_code const &in_flight, from who = from::the_loop);
+    /// What a request in flight fails with when its connection ends without an error a stream told: `protocol` when
+    /// this client closed it for an error of the server's (`_closed_for_protocol_error`), `connection_closed` otherwise.
+    [[nodiscard]] std::error_code ended_in_flight() const noexcept;
     /// Close an unsuccessful QUIC attempt without delivering its own close event twice.
     void close_failed_transport(std::string_view reason) noexcept;
     /// Fail every pending/active request and batch with @p error.
-    [[nodiscard]] std::exception_ptr fail_all_requests(std::string const &error, from who = from::the_loop);
+    [[nodiscard]] std::exception_ptr fail_all_requests(std::string const &error, std::error_code const &in_flight, from who = from::the_loop);
     void                             complete_disconnect(
         from who = from::the_loop); ///< The close itself, no read or submission on the stack: starts, at its end, a connect() queued meanwhile
     /// Fail the active request on @p stream_id with @p status and @p error.
-    void fail_request(std::uint64_t stream_id, std::string const &error, qb::http::status status = qb::http::status::BAD_GATEWAY,
+    void fail_request(std::uint64_t stream_id, std::string const &error, qb::http::status status, std::error_code const &failure,
                       from who = from::the_loop);
     /// Fail the pending request with @p request_id with @p status and @p error.
-    void fail_pending_request(std::uint64_t request_id, std::string const &error, qb::http::status status = qb::http::status::BAD_GATEWAY);
+    void fail_pending_request(std::uint64_t request_id, std::string const &error, qb::http::status status, std::error_code const &failure);
     /// Whether an answer @p who gives is given now, or kept for the client's turn (the rule above `_owed`).
     [[nodiscard]] bool given_now(from who) const noexcept;
     /// Calls @p fn, a callback of the program, now: counted while it runs. The caller holds the client; what @p fn throws
@@ -563,7 +571,9 @@ private:
     /// @return @c true if any pending request, active request, or batch remains.
     [[nodiscard]] bool has_pending_or_active_work() const noexcept;
     /// Build a text/plain error response with @p status and @p message.
-    [[nodiscard]] qb::http::Response create_error_response(qb::http::status status, std::string const &message);
+    /// A response the client makes itself, `Response::failure` @p failure: a required argument of every function that
+    /// makes one, so that no site can leave it out (Huly QB-1284).
+    [[nodiscard]] qb::http::Response create_error_response(qb::http::status status, std::string const &message, std::error_code const &failure);
 };
 
 /// Convenience lowercase alias for Client.

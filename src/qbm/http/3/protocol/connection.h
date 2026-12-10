@@ -802,6 +802,9 @@ private:
         /// message): it has been reset, what still arrives on it is dropped, and the message is
         /// never handed to the owner.
         bool refused = false;
+        /// Set with `refused` when the stream was refused for a body past the owner's limit (discard_response()): the
+        /// client fails its request `body_limit`, any other refusal of this side's `protocol` (Huly QB-1284).
+        bool refused_body_limit = false;
         /// The `host` fields of the request's header section over the request limits, each judged when it arrives --
         /// against :authority, or as an authority without it -- and dropped, counted: a request carries one `host`
         /// field at most (Huly QB-1195). The first was kept whole, up to nghttp3's 64 KiB a value (Huly QB-1196).
@@ -979,8 +982,9 @@ private:
      *        `H3_MESSAGE_ERROR`, the body cap already used `H3_REQUEST_CANCELLED` (Huly QB-1204).
      */
     void
-    discard_response(std::uint64_t stream_id, stream_state &st) {
-        st.refused = true;
+    discard_response(std::uint64_t stream_id, stream_state &st, bool const body_limit = false) {
+        st.refused            = true;
+        st.refused_body_limit = body_limit;
         st.incoming_headers.release();
         st.response.body().clear();
         _owner.reset_http3_stream(_connection_id, stream_id, NGHTTP3_H3_REQUEST_CANCELLED);
@@ -1194,7 +1198,7 @@ private:
                         me->answer_refused_request(static_cast<std::uint64_t>(stream_id), st, qb::http::status::PAYLOAD_TOO_LARGE);
                         return 0;
                     }
-                    me->discard_response(static_cast<std::uint64_t>(stream_id), st);
+                    me->discard_response(static_cast<std::uint64_t>(stream_id), st, true); // a body past the client's limit
                     return 0;
                 }
             }
@@ -1896,6 +1900,19 @@ public:
      * @param stream_id      QUIC stream that closed.
      * @param app_error_code Application error code the stream closed with (0 when it finished).
      */
+    /**
+     * @brief How this side ended @p stream_id, while its state lives -- before close_stream(): nothing for a stream this
+     *        side did not refuse; true for a body past the owner's limit, false for any other refusal (refuse_stream(),
+     *        discard_response()). The client tells its own reset from the peer's by it (Huly QB-1284).
+     */
+    [[nodiscard]] std::optional<bool>
+    refused_by_this_side(std::uint64_t stream_id) const noexcept {
+        const auto it = _streams.find(stream_id);
+        if (it == _streams.end() || !it->second || !it->second->refused)
+            return std::nullopt;
+        return it->second->refused_body_limit;
+    }
+
     void
     close_stream(std::uint64_t stream_id, std::uint64_t app_error_code) {
         if (!_conn) {

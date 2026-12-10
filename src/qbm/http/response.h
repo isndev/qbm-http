@@ -46,30 +46,35 @@ enum class client_errc {
     /// reached, its connection closing, a request queued behind the one in flight when that connection ended; https in
     /// a build without TLS
     unavailable,
-    /// The request's deadline passed: it may have been processed. HTTP/1.1: 504 once written, 408 while queued; HTTP/2:
-    /// 408
+    /// The request's deadline passed: it may have been processed. HTTP/1.1: 504 once written, 408 while queued; HTTP/2
+    /// and HTTP/3: 408
     timeout,
-    /// The response body exceeded the client's limit -- on HTTP/2 the client reset the stream for it: 502
+    /// The response body exceeded the client's limit -- on HTTP/2 and HTTP/3 the client reset the stream for it: 502
     body_limit,
     /// The response exceeded the connection's read buffer cap, QB_MAX_READ_BUFFER_SIZE (HTTP/1.1): 502
     read_cap,
     /// The connection ended before the response completed with no error of its own: the request may have been
     /// processed. HTTP/1.1: 502 -- a FIN before the response began or inside a body its length or its chunks frame --,
     /// 503 for the application's own `disconnect()`; HTTP/2: 503 -- its end, `disconnect()`, the client's destruction,
-    /// and a GOAWAY carrying an error for a stream at or below its last identifier, that error named in the text
+    /// and a GOAWAY carrying an error for a stream at or below its last identifier, that error named in the text;
+    /// HTTP/3: 503 -- every end of its connection (QUIC tells no error), `disconnect()`, the client's destruction, a
+    /// connection that ended during the request's submission
     connection_closed,
     /// The client cannot take the server's response: 502 -- one its protocol refused (a malformed head or framing, while
     /// the request was still being written included; on HTTP/2 the stream the client reset for it), a protocol switch
-    /// the request did not offer, a `Content-Encoding` it cannot decode; HTTP/2: 503 for the connection the client
+    /// the request did not offer, a `Content-Encoding` it cannot decode; HTTP/3: the stream the client refused (a
+    /// malformed response, a field or a section past its limits); HTTP/2 and HTTP/3: 503 for the connection the client
     /// ended for an error of the server's
     protocol,
     /// The server says it did not process the request: safe to send again. HTTP/2: 502 for RST_STREAM(REFUSED_STREAM)
-    /// (RFC 9113 §8.7), 503 for a stream above a GOAWAY's last stream identifier (§6.8)
+    /// (RFC 9113 §8.7), 503 for a stream above a GOAWAY's last stream identifier (§6.8); HTTP/3: 502 for
+    /// H3_REQUEST_REJECTED (RFC 9114 §4.1.1)
     not_processed,
     /// The server reset the request's stream with another code, named in the text: the request may have been
-    /// processed. HTTP/2: 502
+    /// processed. HTTP/2 and HTTP/3: 502
     stream_reset,
-    /// The application gave the request up. HTTP/2: 502, a request a push that threw takes back (its answer unheard)
+    /// The application gave the request up. HTTP/2: 502, a request a push that threw takes back (its answer unheard);
+    /// HTTP/3: 499, `cancel_request()`
     cancelled,
 };
 
@@ -149,8 +154,8 @@ public:
      *        over TLS `qb::io::ssl::error::stream_truncated`, OpenSSL's error); a failure of the client's own a
      *        `client_errc`. Its status and body stay for people -- the body's text is
      *        the platform's message, which varies with the system and, on Windows, the locale: test this value.
-     *        Set by the HTTP/1.1 clients (`qb::http1::Client`, the one-shot verbs, awaited or not, the redirect
-     *        follower) and the HTTP/2 client (`qb::http2::Client`).
+     *        Set by every client: the HTTP/1.1 clients (`qb::http1::Client`, the one-shot verbs, awaited or not, the
+     *        redirect follower), `qb::http2::Client` and `qb::http3::Client`.
      */
     std::error_code failure{};
 

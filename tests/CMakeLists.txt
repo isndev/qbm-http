@@ -342,6 +342,7 @@ if(QBM_HTTP_HAS_HTTP3)
     qhttp_test(system http3-connection-direct system/http3/http3-connection-direct.cpp EXTRA_LABELS http3)
     qhttp_test(system http3-loopback   system/http3/http3-loopback.cpp REQUIRES quic ssl live EXTRA_LABELS http3 quic ssl)
     qhttp_test(system http3-response-stream system/http3/http3-response-stream.cpp REQUIRES quic ssl live EXTRA_LABELS http3 quic ssl routing) # Huly QB-86
+    qhttp_test(system http3-client-failure system/http3/http3-client-failure.cpp REQUIRES quic ssl live EXTRA_LABELS http3 quic ssl) # Huly QB-1284: the failure each client-made response carries
     qhttp_test(system http3-interop    system/http3/http3-interop.cpp  REQUIRES quic ssl live EXTRA_LABELS http3 interop)
 endif()
 
