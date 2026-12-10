@@ -541,10 +541,11 @@ TEST_F(Http2ClientFailure, ARequestInFlightFailsWithTheErrorItsConnectionEndedWi
         }};
         const auto outcome = http2_client_failure_test::fetch(peer, [](qb::http2::Client &client) { client.set_auto_reconnect(false); });
         EXPECT_EQ(outcome.status, 503) << outcome.text();
-        if (reset)
+        if (reset) {
             EXPECT_EQ(outcome.failure, std::errc::connection_reset) << outcome.text();
-        else
+        } else {
             EXPECT_EQ(outcome.failure, qb::io::ssl::error::stream_truncated) << outcome.text();
+        }
     }
 }
 

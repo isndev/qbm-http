@@ -1273,8 +1273,9 @@ TEST_P(NamedError, AResponseTheProtocolRefusesFailsAsSuchNamingNoLimitAndNoTlsEn
         if (tls)
             continue;
 #else
-        if (tls) // asserted, as every other TLS case of this file: a TLS half skipped in silence proves nothing (review XH-B, F12)
+        if (tls) { // asserted, as every other TLS case of this file: a TLS half skipped in silence proves nothing (review XH-B, F12)
             ASSERT_TRUE(qb::http::test::certs_available());
+        }
 #endif
         Peer          peer{tls, End::hold, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", "zz\r\nnot a chunk\r\n"};
         Outcome const outcome = fetch(GetParam(), peer);
