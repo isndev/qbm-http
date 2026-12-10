@@ -857,10 +857,12 @@ public:
 /// `Connection: close`: the session's last response, which it closes after (`close_after_response()`).
 class LastResponseServer : public qb::http::use<LastResponseServer>::server<LastResponseSession> {
 public:
-    std::atomic<int> reason{-1}; ///< what the session was told
-    std::atomic<int> told{0};
+    std::atomic<int>          reason{-1}; ///< what the session was told
+    std::atomic<int>          told{0};
+    std::atomic<unsigned int> backend{0}; ///< the backend of the loop the server runs on (its thread's)
 
     LastResponseServer() {
+        backend = qb::io::async::listener::current.backend();
         router().get("/large", [](auto ctx) {
             ctx->response().status() = qb::http::status::OK;
             ctx->response().body()   = std::string(std::size_t{32} << 20, 'x');
@@ -962,3 +964,83 @@ TEST(Http1UncleanEnd, ASessionWhosePeerResetsAfterReadingItsLastResponseIsToldIt
     EXPECT_EQ(after.reason, static_cast<int>(qb::http::DisconnectedReason::ResponseTransmitted))
         << "a response delivered whole, its peer's reset after it, was not told as transmitted";
 }
+
+#if !defined(_WIN32) && defined(NDEBUG)
+namespace http1_unclean_end_test {
+
+/// What the session was told when its loop killed its connection during the lingering close that follows its last
+/// response, written whole: the client read it to the server's end, then the test closed the session's descriptor
+/// behind it -- on a server loop built on the poll backend, which tells it (POLLNVAL) and kills the watcher: EBADF.
+struct KilledWhileLingering {
+    bool         eof     = false; ///< the client read the server's end: the response was written whole
+    unsigned int backend = 0;
+    int          closed  = -1; ///< the session's descriptor, closed behind it
+    int          reason  = -1;
+    int          told    = 0;
+    long long    ms      = -1; ///< from the close to the session's end
+};
+
+inline KilledWhileLingering
+kill_while_lingering() {
+    KilledWhileLingering killed;
+    EXPECT_EQ(::setenv("QB_EV_BACKEND", "poll", 1), 0); // read once, by the server thread's loop as it is built
+    qb::http::test::ServerThread<LastResponseServer> server([](LastResponseServer &srv) {
+        if (srv.transport().listen_v4(0, "127.0.0.1") != 0)
+            return false;
+        srv.start();
+        return true;
+    });
+    EXPECT_EQ(::unsetenv("QB_EV_BACKEND"), 0);
+    EXPECT_TRUE(server.ready());
+    auto &srv      = server.server();
+    killed.backend = srv.backend;
+    qb::io::tcp::socket raw;
+    EXPECT_EQ(raw.connect_v4("127.0.0.1", server.port()), 0);
+    static_cast<void>(raw.set_nonblocking(true));
+    const std::string request  = "GET /small HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    const auto        deadline = steady::now() + 10s;
+    static_cast<void>(raw.write(request.data(), request.size()));
+    while (!killed.eof && steady::now() < deadline) {
+        char      buffer[4096];
+        const int n = raw.read(buffer, sizeof(buffer));
+        if (n < 0 && !qb::io::socket::not_recv_error(qb::io::socket::get_last_errno()))
+            killed.eof = true; // the server's end: its sending side shut down, the session lingers for this client's
+        else if (n <= 0)
+            std::this_thread::sleep_for(1ms);
+    }
+    const auto mine = raw.local_endpoint().port();
+    for (int fd = 3; fd < 4096 && killed.closed < 0; ++fd) {
+        if (qb::io::socket::local_endpoint(static_cast<::socket_type>(fd)).port() == server.port()
+            && qb::io::socket::peer_endpoint(static_cast<::socket_type>(fd)).port() == mine)
+            killed.closed = fd;
+    }
+    const auto closed_at = steady::now();
+    if (killed.closed >= 0 && killed.eof && srv.told == 0)
+        ::close(killed.closed); // nothing on this thread opens a descriptor until the session's end
+    while (srv.told == 0 && steady::now() < deadline)
+        std::this_thread::sleep_for(1ms);
+    killed.ms     = std::chrono::duration_cast<std::chrono::milliseconds>(steady::now() - closed_at).count();
+    killed.reason = srv.reason;
+    killed.told   = srv.told;
+    raw.close();
+    return killed;
+}
+
+} // namespace http1_unclean_end_test
+
+// The other side of the drain's rule: an error that ends the connection once the response is all written keeps
+// ResponseTransmitted -- the loop's kill during the lingering close that follows it (EBADF, an error the session's own
+// loop tells; a reset there is read as the peer's end, with no error). Release on POSIX alone, as the kill cases above.
+TEST(Http1UncleanEnd, ASessionWhoseLoopKillsItsConnectionAfterItsLastResponseWasWrittenIsToldItWasTransmitted) {
+    const auto killed = http1_unclean_end_test::kill_while_lingering();
+    std::cout << "[   TOLD   ] killed while lingering: descriptor " << killed.closed << ", reason " << killed.reason << " after " << killed.ms
+              << " ms\n";
+    ASSERT_EQ(killed.backend, static_cast<unsigned int>(EVBACKEND_POLL)) << "the case needs the server's loop on poll";
+    ASSERT_TRUE(killed.eof) << "the case proves nothing: the client never read the server's end";
+    ASSERT_GE(killed.closed, 0) << "the session's descriptor was not found";
+    ASSERT_EQ(killed.told, 1);
+    ASSERT_LT(killed.ms, 1000) << "the session ended at its linger's bound, not by the kill: the case proves nothing";
+    EXPECT_EQ(killed.reason, static_cast<int>(qb::http::DisconnectedReason::ResponseTransmitted))
+        << "a response written whole was not told as transmitted when the loop killed its connection after it";
+}
+#endif
