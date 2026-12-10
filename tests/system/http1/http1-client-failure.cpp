@@ -323,8 +323,10 @@ two_requests(bool const tls, bool const auto_reconnect, ScriptPeer::Script scrip
 
 /// The head of a response that declares 64 octets, and the part of them its peer writes.
 constexpr std::string_view DECLARED = "HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\npartial";
-/// The head of a response its connection's close delimits, and the part of its body its peer writes.
+#if QB_HAS_SSL
+/// The head of a response its connection's close delimits, and the part of its body its peer writes (the TLS rows).
 constexpr std::string_view CLOSE_DELIMITED = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nfirst-half;";
+#endif
 
 /// The four HTTP/1.1 client paths.
 enum class Via {
