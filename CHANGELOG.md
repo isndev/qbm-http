@@ -12,7 +12,9 @@ All notable changes to the qbm-http module are documented here. The format is ba
 - **The end of a connection carries its error, a response an HTTP client made itself carries the failure it was made
   for, and the HTTP/1.1 clients can give up the TLS truncation check (Huly QB-1284).** `qb::http::event::disconnected`
   -- what a session and a server are told -- has an `error_code` member, qb-io's (empty for a clean end), and a
-  `message`, qb-io's own (OpenSSL's reason for a TLS failure), filled wherever the module builds the event: reason 0 is
+  `message`, qb-io's own (OpenSSL's reason for a TLS failure) -- a `qb::string<191>`, truncated past its capacity, so
+  that the event stays trivially copyable and trivially destructible as in 3.3.0 and an application event that carries
+  it still compiles where qb requires that -- filled wherever the module builds the event: reason 0 is
   `DisconnectedReason::ByUser` and also the peer's end, and `error_code` tells a reset from a FIN; `ByUser` keeps its
   value, and the application's own `disconnect()` is told 1, qb-io's `user_initiated`, whatever it passes (qb-io reads
   0 as no reason). A session's default log line names the error -- `connection error: ` and its message, with qb-io's

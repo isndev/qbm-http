@@ -33,6 +33,7 @@
 #ifdef QB_HAS_COMPRESSION
 #include <qb/io/compression.h>
 #endif
+#include <qb/string.h> // the event's message: a fixed inline string, so the event stays trivially copyable
 #include <cctype>
 #include <concepts>
 #include <deque>
@@ -85,8 +86,16 @@ struct eos {};
 struct disconnected {
     int             reason;       ///< Disconnection reason code
     std::error_code error_code{}; ///< The error the connection ended with, as qb-io told it; empty when none (Huly QB-1284)
-    std::string     message{};    ///< qb-io's message of that end: OpenSSL's reason for a TLS failure; empty when none
+    /// qb-io's message of that end -- OpenSSL's reason for a TLS failure, then the certificate verification's own; empty
+    /// when none. A fixed inline string, so that the event stays trivially copyable and trivially destructible, as it was
+    /// in 3.3.0: an application event may carry it where qb requires that. 191 characters: the longest message measured
+    /// is 140 (OpenSSL 4.1.0 and 3.5.9: a reason of 69, ": ", a verification error of 69; 3.0.13 not measured). A longer
+    /// one is truncated to 191, never refused, and the copy does not throw (`qb::string::assign`).
+    qb::string<191> message{};
 };
+static_assert(std::is_trivially_copyable_v<disconnected> && std::is_trivially_destructible_v<disconnected>,
+              "qb::http::event::disconnected is an event: an application event that carries it must stay trivially "
+              "copyable and trivially destructible, as in 3.3.0 (qb requires it of a QoS-0 event)");
 
 /**
  * @brief Request event
@@ -132,7 +141,7 @@ closing_reason(bool closing, bool drain_cut, int reason, bool error, std::size_t
  *        HTTP/1.1 and HTTP/2 listeners -- so that none keeps a field list of its own.
  */
 [[nodiscard]] inline qb::http::event::disconnected
-forwarded_disconnection(qb::io::async::event::disconnected const &told) {
+forwarded_disconnection(qb::io::async::event::disconnected const &told) noexcept {
     return qb::http::event::disconnected{told.reason, told.error_code, told.message};
 }
 } // namespace detail

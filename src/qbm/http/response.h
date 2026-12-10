@@ -85,13 +85,13 @@ namespace detail {
 /// An error qb-io told, for people: @p error's message, and qb-io's own @p message when it says more -- OpenSSL's reason
 /// for a TLS failure, "certificate verify failed: self-signed certificate" (Huly QB-1284).
 [[nodiscard]] inline std::string
-error_text(std::error_code const &error, std::string const &message) {
+error_text(std::error_code const &error, std::string_view message) {
     auto text = error.message();
     if (message.empty() || text.find(message) != std::string::npos)
         return text;
-    if (message.find(text) != std::string::npos)
-        return message;
-    return text + " (" + message + ")";
+    if (message.find(text) != std::string_view::npos)
+        return std::string(message);
+    return text.append(" (").append(message).append(")");
 }
 } // namespace detail
 

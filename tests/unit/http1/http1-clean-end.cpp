@@ -27,10 +27,12 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 
 #include <gtest/gtest.h>
 
 #include <qb/io/async.h>
+#include <qb/main.h>
 #include <qbm/http/http.h>
 
 #include <qb/io/tcp/ssl/error.h>
@@ -179,6 +181,91 @@ TEST(Http1CleanEnd, TheModulesEventIsWhatQbIoToldWhole) {
     EXPECT_EQ(forwarded.reason, static_cast<int>(qb::io::async::event::disconnect_reason::protocol_error));
     EXPECT_EQ(forwarded.error_code, std::error_code(EBADF, std::system_category()));
     EXPECT_EQ(forwarded.message, "the end, in the test's own words");
+}
+
+// The message is a fixed inline string (Huly QB-1284, review XH-B's F6): one longer than its capacity is truncated to
+// it, a prefix of what qb-io told, and the conversion does not throw.
+TEST(Http1CleanEnd, TheModulesEventTruncatesAMessagePastItsCapacity) {
+    qb::io::async::event::disconnected told;
+    told.reason     = 0;
+    told.error_code = std::error_code(EBADF, std::system_category());
+    for (std::size_t i = 0; told.message.size() < 400; ++i)
+        told.message += "reason" + std::to_string(i) + ' ';
+    const qb::http::event::disconnected forwarded = qb::http::detail::forwarded_disconnection(told);
+    const std::size_t                   capacity  = forwarded.message.max_size();
+    EXPECT_GE(capacity, 140u) << "the longest message measured, OpenSSL 4.1.0: a reason of 69, \": \", a verification of 69";
+    ASSERT_EQ(forwarded.message.size(), capacity);
+    EXPECT_EQ(std::string_view(forwarded.message), std::string_view(told.message).substr(0, capacity));
+    static_assert(noexcept(qb::http::detail::forwarded_disconnection(told)));
+}
+
+namespace http1_clean_end_test {
+
+/// An application's own event that carries the module's: a QoS-0 event, the kind qb requires trivially destructible
+/// (qb drops one undisposed on back-pressure), sent with send(), which hands it over as it is.
+struct EndTold : qb::EventQOS0 {
+    qb::http::event::disconnected told;
+
+    explicit EndTold(qb::http::event::disconnected const &event) noexcept
+        : told(event) {}
+};
+
+inline std::optional<qb::http::event::disconnected> heard; ///< what the hearer received
+
+class Hearer : public qb::Actor {
+public:
+    qb::io::async::task<bool>
+    onInit() final {
+        registerEvent<EndTold>(*this);
+        co_return true;
+    }
+
+    void
+    on(EndTold const &event) {
+        heard = event.told;
+        kill();
+    }
+};
+
+class Teller : public qb::Actor {
+    qb::ActorId _hearer;
+
+public:
+    explicit Teller(qb::ActorId hearer) noexcept
+        : _hearer(hearer) {}
+
+    qb::io::async::task<bool>
+    onInit() final {
+        qb::io::async::event::disconnected told;
+        told.reason     = 0;
+        told.error_code = std::error_code(ECONNRESET, std::system_category());
+        told.message    = "told across actors";
+        send<EndTold>(_hearer, qb::http::detail::forwarded_disconnection(told));
+        kill();
+        co_return true;
+    }
+};
+
+} // namespace http1_clean_end_test
+
+// The module's event stays an event (Huly QB-1284, review XH-B's F6): trivially copyable and trivially destructible as
+// in 3.3.0, so an application event that carries it is one qb takes where it requires that -- a QoS-0 event, sent from
+// one actor to another, whose three fields arrive as they left.
+TEST(Http1CleanEnd, AnApplicationEventCarriesTheModulesEventWhereQbRequiresATrivialOne) {
+    static_assert(std::is_trivially_copyable_v<qb::http::event::disconnected>);
+    static_assert(std::is_trivially_destructible_v<qb::http::event::disconnected>);
+    static_assert(std::is_trivially_destructible_v<http1_clean_end_test::EndTold>);
+    http1_clean_end_test::heard.reset();
+    qb::Main   main;
+    const auto hearer = main.addActor<http1_clean_end_test::Hearer>(0);
+    main.addActor<http1_clean_end_test::Teller>(0, hearer);
+    main.start(false);
+    main.join();
+    ASSERT_FALSE(main.hasError());
+    ASSERT_TRUE(http1_clean_end_test::heard.has_value()) << "the application's event never arrived";
+    EXPECT_EQ(http1_clean_end_test::heard->reason, 0);
+    EXPECT_EQ(http1_clean_end_test::heard->error_code, std::error_code(ECONNRESET, std::system_category()));
+    EXPECT_EQ(http1_clean_end_test::heard->message, "told across actors");
 }
 
 // qb-io's message travels with its error: the failure names both when the message says more than the code's.
