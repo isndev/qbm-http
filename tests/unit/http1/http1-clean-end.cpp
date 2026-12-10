@@ -1,7 +1,7 @@
 /**
  * @file qbm/http/tests/unit/http1/http1-clean-end.cpp
- * @brief What ends a close-delimited HTTP/1.1 response cleanly, judged from the disconnection event and the TLS session
- *        alone, without a socket (Huly QB-1284).
+ * @brief What ends a close-delimited HTTP/1.1 response cleanly, judged from the disconnection event alone, without a
+ *        socket (Huly QB-1284).
  *
  * `qb::protocol::http::client::ends_cleanly()` is the clients' gate: the peer's end (reason 0) with no error -- qb-io
  * tells, the protocol decides: over TLS it tells the close_notify as a clean end, a stream ended without it as
@@ -147,6 +147,25 @@ TEST(Http1CleanEnd, TheRuleIsTheEndsReasonAndErrorAloneAndTheOptOutToleratesTheT
     protocol.flush_eof();
     ASSERT_EQ(io.response_count, 1);
     EXPECT_EQ(io.last_response->body().as<std::string>(), "first-half;");
+}
+
+// A reason of the io's own -- a protocol error, the application's disconnect() -- is the end's cause even when the loop's
+// kill adds an error to it (qb-io: "a kill under a reason: refused all the same"): no connection error is named, and the
+// failure is that error (Huly QB-1284).
+TEST(Http1CleanEnd, AReasonOfTheIosOwnNamesNoConnectionErrorEvenWithAnError) {
+    FakeIO<PlainSocket>                             io;
+    qb::protocol::http::client<FakeIO<PlainSocket>> protocol(io);
+    http1_clean_end_test::read_a_close_delimited_head(io, protocol);
+    for (const int reason :
+         {static_cast<int>(qb::io::async::event::disconnect_reason::protocol_error),
+          static_cast<int>(qb::io::async::event::disconnect_reason::user_initiated)}) {
+        qb::io::async::event::disconnected killed;
+        killed.reason     = reason;
+        killed.error_code = std::error_code(EBADF, std::system_category());
+        EXPECT_FALSE(protocol.ends_cleanly(killed, true)) << reason;
+        EXPECT_EQ(protocol.cut_by(killed), "") << reason << ": a reason of the io's own was named as a connection error";
+        EXPECT_EQ(protocol.cut_of(killed).failure, killed.error_code) << reason;
+    }
 }
 
 // qb-io's message travels with its error: the failure names both when the message says more than the code's.

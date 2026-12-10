@@ -1042,15 +1042,15 @@ All notable changes to the qbm-http module are documented here. The format is ba
   64 KiB response the sockets hold included, its peer having read 1 KiB of it (qb-io tells a reset its lingering close
   reads with no error). On Windows one send takes a whole write while the socket's buffer has room: a single large
   response is written to the socket as soon as it is handed over, and `out()` holds only what a later write was refused
-  -- back-pressure read from `out()` sees a large write one write late there (the Windows agent's measurement). The
-  rule is `qb::http::detail::closing_reason()`. 3.3.0 read the same ends the same way, by its sources (not measured).
-  The system test `http1-unclean-end` holds the cuts and their clean twins over the four HTTP/1.1 client paths, the
-  opt-out's two settings, what qb-io tells for each end, the client's own end of a connection whose peer cut the TLS
-  stream, the FIN-then-reset outcomes, the drain's ends, the server's event and every failure's value; the test drives
-  the client's loop one pass at a time and observes each reset's and kill's premise between two passes -- the octets
-  seen in the client's socket, then seen gone, or the reset seen there before any read --, never by a delay; its kill
-  cases run in a Release build on POSIX (libev asserts on a killed descriptor in a build with assertions). The unit
-  test `http1-clean-end` holds each arm of the rules on its own.
+  -- back-pressure read from `out()` sees a large write one write late there (measured on Windows: MSVC 19.51,
+  Winsock). The rule is `qb::http::detail::closing_reason()`. 3.3.0 read the same ends the same way, by its sources
+  (not measured). The system test `http1-unclean-end` holds the cuts and their clean twins over the four HTTP/1.1
+  client paths, the opt-out's two settings, what qb-io tells for each end, the client's own end of a connection whose
+  peer cut the TLS stream, the FIN-then-reset outcomes, the drain's ends, the server's event and every failure's value;
+  the test drives the client's loop one pass at a time and observes each reset's and kill's premise between two passes
+  -- the octets seen in the client's socket, then seen gone, or the reset seen there before any read --, never by a
+  delay; its kill cases run in a Release build on POSIX (libev asserts on a killed descriptor in a build with
+  assertions). The unit test `http1-clean-end` holds each arm of the rules on its own.
 
 - **The HTTP/2 client and server session name the error their connection ended with, and a WebSocket coroutine's
   `close_async()` says whether the close was clean (Huly QB-1284).** The HTTP/2 client failed every request of a
