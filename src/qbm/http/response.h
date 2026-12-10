@@ -34,13 +34,25 @@ namespace qb::http {
  *        system's (`std::errc::connection_reset`, ...), over TLS `qb::io::ssl::error::stream_truncated` or OpenSSL's.
  */
 enum class client_errc {
-    refused = 1,       ///< the client refused the request before sending it (400): its URI, scheme or origin
-    unavailable,       ///< the client could not send it (503): no connection made or left, no TLS in the build, a limit
-    timeout,           ///< the request's deadline passed (504; 408 while it waited in the persistent client's queue)
-    body_limit,        ///< the response body exceeded the client's limit (502)
-    read_cap,          ///< the response exceeded the connection's read buffer cap, QB_MAX_READ_BUFFER_SIZE (502)
-    connection_closed, ///< the connection ended before the response completed, with no error of its own (502, 503)
-    protocol,          ///< the response cannot be taken: a protocol switch the request did not offer (502)
+    /// 400: the client refused the request before writing it -- a scheme other than http or https, a request-target it
+    /// cannot send, a URI with no host, another origin than the persistent client's, a body it cannot code (an unknown
+    /// `Content-Encoding`), a field its serializer refuses; a redirect to a scheme other than http or https
+    refused = 1,
+    /// 503: the request was never written -- no connection could be made, a persistent client not connected (automatic
+    /// reconnection off) or gone (a push awaited after its destruction), its pending limit reached, its connection
+    /// closing, a request queued behind the active one when that connection ended; https in a build without TLS
+    unavailable,
+    /// the request's deadline passed: 504 once it was written, 408 while it waited in the persistent client's queue
+    timeout,
+    body_limit, ///< 502: the response body exceeded the client's limit
+    read_cap,   ///< 502: the response exceeded the connection's read buffer cap, QB_MAX_READ_BUFFER_SIZE
+    /// the connection ended before the response completed with no error of its own: 502 -- a FIN before the response
+    /// began or inside a body its length or its chunks frame --; 503 for the application's own `disconnect()`
+    connection_closed,
+    /// 502: the client cannot take the server's response -- one its protocol refused (a malformed head or framing,
+    /// while the request was still being written included), a protocol switch the request did not offer, a
+    /// `Content-Encoding` it cannot decode
+    protocol,
 };
 
 /// The category of `client_errc`: "qb.http.client".

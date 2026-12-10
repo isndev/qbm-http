@@ -28,8 +28,13 @@ All notable changes to the qbm-http module are documented here. The format is ba
   failure the client made from a server's own 502 by that value: the body's text, a system message, varies with the
   platform and, on Windows, the locale. A request the client never wrote -- queued behind the active one when its
   connection ended, automatic reconnection off -- fails `unavailable` whatever ended that connection, a reset included:
-  the connection's error is the active request's failure. `qb::http1::Client::set_ignore_tls_truncation()`, the
-  one-shot verbs' last argument `qb::http::tls_truncation` (`check()` by default, `ignore()`) and
+  the connection's error is the active request's failure. A response the client cannot take is `protocol`, 502: one its
+  protocol refused, while the request was still being written included (it read `connection_closed` there), and one
+  whose `Content-Encoding` it cannot decode, which both HTTP/1.1 clients answered 400, the status of a request the
+  client refused. The cost: `Response` is 16 octets larger on every path, a server's included (232 with AppleClang 21
+  and libc++), and `qb::http::event::disconnected` is 224 octets where 3.3.0's was 4 -- a value handed to `on()`, and
+  what an application event that carries it grows by. `qb::http1::Client::set_ignore_tls_truncation()`, the one-shot
+  verbs' last argument `qb::http::tls_truncation` (`check()` by default, `ignore()`) and
   `RedirectOptions::ignore_tls_truncation` are the opt-out the Fixed entry of QB-1284 describes;
   `ws::CloseResult::clean` is new.
 

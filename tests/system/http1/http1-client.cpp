@@ -2572,14 +2572,17 @@ TEST(Http1ClientTest, RequestBodyCompressFailureSurfacesBadRequest) {
 
 // A response that lies about being gzip (Content-Encoding: gzip over plain bytes)
 // makes the client's inbound uncompress() throw; the transport rewrites the
-// response to BAD_REQUEST rather than handing back corrupt data.
-TEST(Http1ClientTest, ResponseDecompressFailureSurfacesBadRequest) {
+// response to a client-made 502 rather than handing back corrupt data: a response
+// the client cannot take, `client_errc::protocol` -- it was 400, the status of a
+// request the client refused (Huly QB-1284).
+TEST(Http1ClientTest, ResponseDecompressFailureSurfacesBadGateway) {
     LoopbackHttp1Server server;
     auto                client = qb::http1::make_client(server.url("/"));
 
     auto resp = qb::http::run_sync(client->push_request(request(qb::http::method::GET, "/bad-gzip")));
 
-    EXPECT_EQ(resp.status(), qb::http::status::BAD_REQUEST);
+    EXPECT_EQ(resp.status(), qb::http::status::BAD_GATEWAY);
+    EXPECT_EQ(resp.failure, qb::http::client_errc::protocol);
     drain_client_callbacks();
 }
 #endif

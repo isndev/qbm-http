@@ -273,12 +273,12 @@ llm/qbm-http.llm.api.md	request_id.h:171-171	81c918e8c2f5	request_id_middleware(
 llm/qbm-http.llm.api.md	request_id.h:37-37	d9dcabc3b35d	inline constexpr Slot<std::string> request_id_slot{"request.id"};
 llm/qbm-http.llm.api.md	request_id.h:49-49	52598ed3de69	is_valid_request_id(std::string_view const id) noexcept {
 llm/qbm-http.llm.api.md	request_id.h:63-63	7ad150edd16e	struct RequestIdOptions {
-llm/qbm-http.llm.api.md	response.h:105-105	3bbce570ed80	class Response : public internal::MessageBase {
-llm/qbm-http.llm.api.md	response.h:455-455	dbcf02d17bab	pipe<char> &pipe<char>::put<qb::http::Response>(const qb::http::Respo...
-llm/qbm-http.llm.api.md	response.h:465-465	d4cfa8bc1ae1	pipe<char> &pipe<char>::put<qb::http::MessageHead<qb::http::Response>...
-llm/qbm-http.llm.api.md	response.h:136-138	e5d0228cfdc0	Response() noexcept
-llm/qbm-http.llm.api.md	response.h:171-171	2705db5fe133	status() const noexcept {
-llm/qbm-http.llm.api.md	response.h:175-175	82246683f1d1	status() noexcept {
+llm/qbm-http.llm.api.md	response.h:117-117	3bbce570ed80	class Response : public internal::MessageBase {
+llm/qbm-http.llm.api.md	response.h:467-467	dbcf02d17bab	pipe<char> &pipe<char>::put<qb::http::Response>(const qb::http::Respo...
+llm/qbm-http.llm.api.md	response.h:477-477	d4cfa8bc1ae1	pipe<char> &pipe<char>::put<qb::http::MessageHead<qb::http::Response>...
+llm/qbm-http.llm.api.md	response.h:148-150	e5d0228cfdc0	Response() noexcept
+llm/qbm-http.llm.api.md	response.h:183-183	2705db5fe133	status() const noexcept {
+llm/qbm-http.llm.api.md	response.h:187-187	82246683f1d1	status() noexcept {
 llm/qbm-http.llm.api.md	response_stream.h:109-109	84f2c152f62e	concept streaming_session = requires(S &s, Context<S> &ctx, ResponseS...
 llm/qbm-http.llm.api.md	response_stream.h:145-145	2f39ed42e048	class stream_filter {
 llm/qbm-http.llm.api.md	response_stream.h:235-235	6f299207b5bb	enum class write_result : std::uint8_t {
@@ -325,7 +325,7 @@ llm/qbm-http.llm.api.md	security_headers.h:78-78	1c8e83f82a6e	class SecurityHead
 llm/qbm-http.llm.api.md	src/qbm/http/1.1/client.cpp:303-322	d7b73835a1df	Client::~Client() {
 llm/qbm-http.llm.api.md	src/qbm/http/1.1/client.cpp:358-390	863e87e38aa8	Client::connect(ConnectionCallback callback) {
 llm/qbm-http.llm.api.md	src/qbm/http/1.1/client.cpp:421-437	1a463b0da059	Client::disconnect() {
-llm/qbm-http.llm.api.md	src/qbm/http/1.1/client.cpp:832-906	7b79da95fded	Client::reset_deferred_connection_if_ready() {
+llm/qbm-http.llm.api.md	src/qbm/http/1.1/client.cpp:837-911	7b79da95fded	Client::reset_deferred_connection_if_ready() {
 llm/qbm-http.llm.api.md	src/qbm/http/2/client.cpp:1687-1705	47312d8d7b6e	Client::on(qb::io::async::event::dispose const &) {
 llm/qbm-http.llm.api.md	src/qbm/http/2/client.cpp:321-337	05791f4f34ef	Client::batch_member_answered(std::uint64_t batch_id, std::size_t ind...
 llm/qbm-http.llm.api.md	src/qbm/http/2/client.cpp:433-537	a1f78c1173ee	Client::close_connection(const std::string &error_message, from who) {
@@ -517,8 +517,8 @@ llm/qbm-http.llm.md	qbm/http/tests/system/http3/http3-loopback.cpp:1378-1440	5c7
 llm/qbm-http.llm.md	src/qbm/http/1.1/client.cpp:303-322	d7b73835a1df	Client::~Client() {
 llm/qbm-http.llm.md	src/qbm/http/1.1/client.cpp:358-390	863e87e38aa8	Client::connect(ConnectionCallback callback) {
 llm/qbm-http.llm.md	src/qbm/http/1.1/client.cpp:421-437	1a463b0da059	Client::disconnect() {
-llm/qbm-http.llm.md	src/qbm/http/1.1/client.cpp:832-906	7b79da95fded	Client::reset_deferred_connection_if_ready() {
-llm/qbm-http.llm.md	src/qbm/http/1.1/client.cpp:989-1064	250041e334fa	Client::handle_connection_failure(std::string const &error) {
+llm/qbm-http.llm.md	src/qbm/http/1.1/client.cpp:837-911	7b79da95fded	Client::reset_deferred_connection_if_ready() {
+llm/qbm-http.llm.md	src/qbm/http/1.1/client.cpp:995-1074	f5a69b33699e	Client::handle_connection_failure(std::string const &error) {
 llm/qbm-http.llm.md	src/qbm/http/1.1/http.h:1333-1333	a1a423966669	set_tls_context(qb::io::ssl::Context context)
 llm/qbm-http.llm.md	src/qbm/http/1.1/http.h:1347-1347	03895991895f	reload_certificates(std::filesystem::path cert_file, std::filesystem:...
 llm/qbm-http.llm.md	src/qbm/http/1.1/http.h:1357-1357	967107c41a70	listen(qb::io::uri uri, TLSContext &&context) {

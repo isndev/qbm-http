@@ -326,10 +326,114 @@ constexpr std::string_view DECLARED = "HTTP/1.1 200 OK\r\nContent-Length: 64\r\n
 /// The head of a response its connection's close delimits, and the part of its body its peer writes.
 constexpr std::string_view CLOSE_DELIMITED = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nfirst-half;";
 
+/// The four HTTP/1.1 client paths.
+enum class Via {
+    persistent, ///< `qb::http1::Client`, a request pushed with a callback
+    one_shot,   ///< `qb::http::REQUEST(request, callback, timeout, verify_peer, tls_truncation)`
+    awaited,    ///< the same verb awaited in a coroutine
+    redirected, ///< the redirect follower, `qb::http::REQUEST(request, callback, timeout, verify_peer, RedirectOptions)`
+};
+
+[[nodiscard]] inline const char *
+name(Via const via) {
+    switch (via) {
+        case Via::persistent:
+            return "persistent";
+        case Via::one_shot:
+            return "one_shot";
+        case Via::awaited:
+            return "awaited";
+        case Via::redirected:
+            return "redirected";
+    }
+    return "?";
+}
+
+[[nodiscard]] inline std::string
+via_name(::testing::TestParamInfo<Via> const &info) {
+    return name(info.param);
+}
+
+/// One request to @p url through @p via, given up the TLS truncation check when @p ignore; @p prepare edits the request.
+inline Outcome
+fetch(Via const via, std::string const &url, bool const ignore = false, std::function<void(qb::http::Request &)> const &prepare = {}) {
+    qb::http::Request request{qb::io::uri{url}};
+    if (prepare)
+        prepare(request);
+    const auto truncation = ignore ? qb::http::tls_truncation::ignore() : qb::http::tls_truncation::check();
+    switch (via) {
+        case Via::persistent: {
+            Outcome outcome;
+            {
+                auto client = qb::http1::make_client(url);
+                client->set_request_timeout(5s);
+                client->set_verify_peer(false);
+                client->set_ignore_tls_truncation(ignore);
+                EXPECT_TRUE(
+                    client->push_request(std::move(request), [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+                EXPECT_TRUE(pump_until([&] { return outcome.count > 0; })) << "the persistent client never answered";
+            }
+            static_cast<void>(pump_until([] { return false; }, 30ms));
+            return outcome;
+        }
+        case Via::one_shot: {
+            auto outcome = std::make_shared<Outcome>();
+            qb::http::REQUEST(
+                std::move(request), [outcome](qb::http::async::Reply &&reply) { outcome->take(std::move(reply.response)); }, 5s, false,
+                truncation);
+            EXPECT_TRUE(pump_until([&] { return outcome->count > 0; })) << "the one-shot verb never answered";
+            static_cast<void>(pump_until([] { return false; }, 30ms));
+            return *outcome;
+        }
+        case Via::awaited: {
+            Outcome    outcome;
+            bool       done     = false;
+            auto const scenario = [&]() -> qb::io::async::task<void> {
+                auto reply = co_await qb::http::REQUEST(std::move(request), 5s, false, truncation);
+                outcome.take(std::move(reply.response));
+                done = true;
+            };
+            auto task = scenario();
+            task.handle().resume();
+            EXPECT_TRUE(pump_until([&] { return done; })) << "the awaited verb never answered";
+            static_cast<void>(pump_until([] { return false; }, 30ms));
+            return outcome;
+        }
+        case Via::redirected: {
+            auto                      outcome = std::make_shared<Outcome>();
+            qb::http::RedirectOptions options;
+            options.ignore_tls_truncation = ignore;
+            qb::http::REQUEST(
+                std::move(request), [outcome](qb::http::async::RedirectReply &&reply) { outcome->take(std::move(reply.response)); }, 5s, false,
+                options);
+            EXPECT_TRUE(pump_until([&] { return outcome->count > 0; })) << "the redirect follower never answered";
+            static_cast<void>(pump_until([] { return false; }, 30ms));
+            return *outcome;
+        }
+    }
+    return {};
+}
+
+/// A port nothing listens on: one a listener held and closed, so that a connection to it is refused at once (a port
+/// bound and not listened drops the SYN on macOS: a timeout, not a refusal).
+[[nodiscard]] inline std::uint16_t
+closed_port() {
+    qb::io::tcp::listener listener;
+    if (listener.listen_v4(0, "127.0.0.1") != 0)
+        return 0;
+    const auto port = listener.local_endpoint().port();
+    static_cast<void>(listener.close());
+    return port;
+}
+
+class Vias : public ::testing::TestWithParam<Via> {};
+
 } // namespace http1_client_failure_test
 
 using http1_client_failure_test::Conn;
 using http1_client_failure_test::ScriptPeer;
+using http1_client_failure_test::Via;
+using http1_client_failure_test::Vias;
 
 // ------------------------------------------------------------------------------------- a request that was never written
 // A request queued behind the active one was never written: without reconnection it fails `client_errc::unavailable`,
@@ -411,4 +515,181 @@ TEST(Http1ClientFailure, WithReconnectionAQueuedRequestIsServedByTheNextConnecti
     EXPECT_EQ(two.second.status, 200) << two.second.text();
     EXPECT_EQ(two.second.body, "second") << two.second.text();
     EXPECT_FALSE(two.second.failure) << "a response a server sent carries a failure: " << two.second.text();
+}
+
+// ----------------------------------------------------------------------------------------------- each value, each place
+// A FIN inside a declared-length body: the connection ended before the response completed with no error of its own --
+// `client_errc::connection_closed`, 502, on every path (Huly QB-1284, review XH-B's F3).
+TEST_P(Vias, AFinInsideADeclaredLengthBodyFailsConnectionClosed) {
+    qb::io::async::init();
+    ScriptPeer peer{false, 1, [](int, Conn &conn) {
+                        static_cast<void>(conn.read_request());
+                        static_cast<void>(conn.write(http1_client_failure_test::DECLARED));
+                        conn.fin();
+                        static_cast<void>(conn.drain());
+                    }};
+    const auto outcome = http1_client_failure_test::fetch(GetParam(), peer.url());
+    EXPECT_EQ(outcome.status, 502) << outcome.text();
+    EXPECT_EQ(outcome.failure, qb::http::client_errc::connection_closed) << outcome.text();
+}
+
+#if QB_HAS_SSL
+// The opt-out gives up the truncation check for a body its connection's close delimits, and for nothing else: a
+// DECLARED-length body a TLS end without close_notify cut still fails, `stream_truncated`, the missing close_notify
+// named -- with the check and without it, on every path (Huly QB-1284, review XH-B's MB1).
+TEST_P(Vias, TheOptOutDoesNotDeliverADeclaredLengthBodyATruncationCut) {
+    qb::io::async::init();
+    ASSERT_TRUE(qb::http::test::certs_available());
+    for (const bool ignore : {false, true}) {
+        ScriptPeer peer{true, 1, [](int, Conn &conn) {
+                            static_cast<void>(conn.read_request());
+                            static_cast<void>(conn.write(http1_client_failure_test::DECLARED));
+                            conn.quiet();
+                            conn.fin();
+                            static_cast<void>(conn.drain());
+                        }};
+        const auto outcome = http1_client_failure_test::fetch(GetParam(), peer.url(), ignore);
+        EXPECT_EQ(outcome.status, 502) << (ignore ? "opt-out: " : "check: ") << outcome.text();
+        EXPECT_EQ(outcome.failure, qb::io::ssl::error::stream_truncated) << (ignore ? "opt-out: " : "check: ") << outcome.text();
+        EXPECT_NE(outcome.body.find("close_notify"), std::string::npos) << (ignore ? "opt-out: " : "check: ") << outcome.text();
+    }
+}
+#endif
+
+#ifdef QB_HAS_COMPRESSION
+// A response whose `Content-Encoding` the client cannot decode is a response the client cannot take: 502 and
+// `client_errc::protocol` on every path -- it was 400, the status of a request the client refused (Huly QB-1284,
+// review XH-B's F7).
+TEST_P(Vias, AResponseTheClientCannotDecodeFails502Protocol) {
+    qb::io::async::init();
+    ScriptPeer peer{false, 1, [](int, Conn &conn) {
+                        static_cast<void>(conn.read_request());
+                        static_cast<void>(conn.write("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 9\r\n\r\nnot-gzip!"));
+                        conn.disconnect();
+                    }};
+    const auto outcome = http1_client_failure_test::fetch(GetParam(), peer.url());
+    EXPECT_EQ(outcome.status, 502) << outcome.text();
+    EXPECT_EQ(outcome.failure, qb::http::client_errc::protocol) << outcome.text();
+}
+
+// A request whose body the client cannot code -- a `Content-Encoding` it does not know -- is refused before it is
+// written: 400, `client_errc::refused`, on every path (Huly QB-1284).
+TEST_P(Vias, ARequestWhoseBodyTheClientCannotCodeIsRefused) {
+    qb::io::async::init();
+    ScriptPeer peer{false, 1, [](int, Conn &conn) {
+                        static_cast<void>(conn.read_request());
+                        conn.disconnect();
+                    }};
+    const auto outcome = http1_client_failure_test::fetch(GetParam(), peer.url(), false, [](qb::http::Request &request) {
+        request.method() = qb::http::method::POST;
+        request.body()   = std::string("a body to code");
+        request.set_header("Content-Encoding", "no-such-coding");
+    });
+    EXPECT_EQ(outcome.status, 400) << outcome.text();
+    EXPECT_EQ(outcome.failure, qb::http::client_errc::refused) << outcome.text();
+}
+#endif
+
+// A request whose field the serializer cannot write -- a value with a line break -- is refused before it is written:
+// 400, `client_errc::refused`, on every path (Huly QB-1284, review XH-B's F3: the one-shot site no case read).
+TEST_P(Vias, ARequestTheSerializerRefusesIsRefused) {
+    qb::io::async::init();
+    ScriptPeer peer{false, 1, [](int, Conn &conn) {
+                        static_cast<void>(conn.read_request());
+                        conn.disconnect();
+                    }};
+    const auto outcome = http1_client_failure_test::fetch(GetParam(), peer.url(), false,
+                                                          [](qb::http::Request &request) { request.set_header("X-Broken", "a\r\nb: c"); });
+    EXPECT_EQ(outcome.status, 400) << outcome.text();
+    EXPECT_EQ(outcome.failure, qb::http::client_errc::refused) << outcome.text();
+}
+
+// A connection that cannot be made: the request was never written -- 503, `client_errc::unavailable`, on every path
+// (Huly QB-1284, review XH-B's MB8).
+TEST_P(Vias, AConnectionThatCannotBeMadeFailsUnavailable) {
+    qb::io::async::init();
+    const auto port = http1_client_failure_test::closed_port();
+    ASSERT_NE(port, 0) << "no port to close";
+    const auto outcome = http1_client_failure_test::fetch(GetParam(), "http://127.0.0.1:" + std::to_string(port) + "/f");
+    EXPECT_EQ(outcome.status, 503) << outcome.text();
+    EXPECT_EQ(outcome.failure, qb::http::client_errc::unavailable) << outcome.text();
+}
+
+INSTANTIATE_TEST_SUITE_P(Http1ClientFailure, Vias, ::testing::Values(Via::persistent, Via::one_shot, Via::awaited, Via::redirected),
+                         http1_client_failure_test::via_name);
+
+// The application's own disconnect() under a request in flight: the active request fails 503,
+// `client_errc::connection_closed`, the one queued behind it -- never written -- `unavailable` (Huly QB-1284, review
+// XH-B's MB6).
+TEST(Http1ClientFailure, TheApplicationsDisconnectFailsTheActiveRequestConnectionClosed) {
+    qb::io::async::init();
+    std::atomic<bool>                  read{false};
+    ScriptPeer                         peer{false, 1, [&read](int, Conn &conn) {
+                        static_cast<void>(conn.read_request());
+                        read = true;
+                        static_cast<void>(conn.drain()); // holds the request unanswered until the client ends
+                                            }};
+    http1_client_failure_test::Outcome active, queued;
+    {
+        auto client = qb::http1::make_client(peer.url());
+        client->set_request_timeout(5s);
+        client->set_auto_reconnect(false);
+        bool connected = false;
+        EXPECT_TRUE(client->connect([&connected](bool ok, std::string const &) { connected = ok; }));
+        ASSERT_TRUE(http1_client_failure_test::pump_until([&] { return connected; })) << "the persistent client never connected";
+        EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri{peer.url("/first")}},
+                                         [&active](qb::http::Response response) { active.take(std::move(response)); }));
+        EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri{peer.url("/second")}},
+                                         [&queued](qb::http::Response response) { queued.take(std::move(response)); }));
+        ASSERT_TRUE(http1_client_failure_test::pump_until([&] { return read.load(); })) << "the peer never read the active request";
+        client->disconnect();
+        EXPECT_TRUE(http1_client_failure_test::pump_until([&] { return active.count > 0 && queued.count > 0; }));
+    }
+    static_cast<void>(http1_client_failure_test::pump_until([] { return false; }, 30ms));
+    EXPECT_EQ(active.status, 503) << active.text();
+    EXPECT_EQ(active.failure, qb::http::client_errc::connection_closed) << "the active request: " << active.text();
+    EXPECT_EQ(queued.status, 503) << queued.text();
+    EXPECT_EQ(queued.failure, qb::http::client_errc::unavailable) << "the queued request: " << queued.text();
+}
+
+// A push awaited on a client that is gone by the time it is awaited: never written -- 503, `client_errc::unavailable`
+// (Huly QB-1284, review XH-B's MB9).
+TEST(Http1ClientFailure, AnAwaitedPushOnAClientThatIsGoneFailsUnavailable) {
+    qb::io::async::init();
+    auto client  = qb::http1::make_client("http://127.0.0.1:9/");
+    auto pending = client->push_request(qb::http::Request{qb::io::uri{"http://127.0.0.1:9/f"}});
+    client.reset();
+    http1_client_failure_test::Outcome outcome;
+    bool                               done     = false;
+    auto const                         scenario = [&]() -> qb::io::async::task<void> {
+        auto response = co_await std::move(pending);
+        outcome.take(std::move(response));
+        done = true;
+    };
+    auto task = scenario();
+    task.handle().resume();
+    EXPECT_TRUE(http1_client_failure_test::pump_until([&] { return done; })) << "the awaited push never answered";
+    EXPECT_EQ(outcome.status, 503) << outcome.text();
+    EXPECT_EQ(outcome.failure, qb::http::client_errc::unavailable) << outcome.text();
+}
+
+// A response the parser refuses while the client is still writing its request -- an upload qb-io delivers before it
+// ends the connection, with no reason of its own -- is a response the client refused: 502, `client_errc::protocol`,
+// not `connection_closed` (Huly QB-1284, review XH-B's F7).
+TEST(Http1ClientFailure, AResponseTheParserRefusesWhileAnUploadIsQueuedFailsProtocol) {
+    qb::io::async::init();
+    for (const auto via : {Via::persistent, Via::one_shot}) {
+        std::atomic<bool> drained{false};
+        ScriptPeer        peer{false, 1, [&drained](int, Conn &conn) {
+                            static_cast<void>(conn.read_request());
+                            static_cast<void>(conn.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"));
+                            drained = conn.drain() == "fin"; // the upload read whole, then the client's end
+                               }};
+        const auto        outcome = http1_client_failure_test::fetch(via, peer.url(), false, [](qb::http::Request &request) {
+            request.method() = qb::http::method::POST;
+            request.body()   = std::string(16u << 20u, 'u'); // more than the sockets hold: still queued when the head is refused
+        });
+        EXPECT_EQ(outcome.status, 502) << http1_client_failure_test::name(via) << ": " << outcome.text();
+        EXPECT_EQ(outcome.failure, qb::http::client_errc::protocol) << http1_client_failure_test::name(via) << ": " << outcome.text();
+    }
 }

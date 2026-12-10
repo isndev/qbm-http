@@ -1610,7 +1610,7 @@ public:
             }
         } catch (std::exception &e) {
             LOG_HTTP_WARN("Failed to decompress response: " << e.what());
-            response.status() = qb::http::status::BAD_REQUEST;
+            response.status() = qb::http::status::BAD_GATEWAY; // the client cannot take the server's response (QB-1284)
             response.failure  = client_errc::protocol;
         }
 #endif

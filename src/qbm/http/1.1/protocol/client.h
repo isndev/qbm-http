@@ -135,20 +135,18 @@ public:
     /// whatever frames the body -- a reset, a TLS failure, the loop's kill, or over TLS the close_notify that never came
     /// (`stream_truncated`), unless @p ignore_tls_truncation and the body is the one the close delimits --, the failure
     /// that error. Nothing named otherwise: the error the connection ended with, or `client_errc::protocol` for a
-    /// response the protocol refused (qb-io's `protocol_error`), `client_errc::connection_closed` for any other end.
+    /// response the protocol refused -- qb-io's `protocol_error`, or the parser's refusal alone when qb-io ended the
+    /// connection with no reason of its own, which it does when the client's output was still queued (an upload) --,
+    /// `client_errc::connection_closed` for any other end.
     [[nodiscard]] cut
     cut_of(qb::io::async::event::disconnected const &event, bool ignore_tls_truncation = false) const {
         const auto limit   = this->_http_obj.max_body_size();
         const auto named   = "HTTP/1.1 response body exceeds the client's limit of " + std::to_string(limit) + " bytes";
-        const auto nothing = [&event] {
+        const auto nothing = [this, &event] {
             if (event.error_code)
                 return cut{{}, event.error_code};
-            return cut{
-                {},
-                event.reason == static_cast<int>(qb::io::async::event::disconnect_reason::protocol_error)
-                    ? make_error_code(qb::http::client_errc::protocol)
-                    : make_error_code(qb::http::client_errc::connection_closed)
-            };
+            const bool refused = event.reason == static_cast<int>(qb::io::async::event::disconnect_reason::protocol_error) || !this->ok();
+            return cut{{}, make_error_code(refused ? qb::http::client_errc::protocol : qb::http::client_errc::connection_closed)};
         };
         if (this->_http_obj.refusal_status() == HTTP_STATUS_PAYLOAD_TOO_LARGE && limit != std::numeric_limits<std::size_t>::max())
             return {named, make_error_code(qb::http::client_errc::body_limit)};
