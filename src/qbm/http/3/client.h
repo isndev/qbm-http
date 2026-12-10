@@ -499,7 +499,8 @@ private:
     /// Mark the connection down, notify callbacks, and fail all requests. @p who gives those answers: the loop, or the
     /// client itself when a submission the program's own call made lost the connection.
     /// A connection that ended or never came up: what was written on it fails with @p in_flight, what was not
-    /// `unavailable` (Huly QB-1284).
+    /// `unavailable` (Huly QB-1284). Where no connection came up -- dial(), next_attempt(), the connect's deadline, an
+    /// ALPN refused -- no request is in flight: @p in_flight has no reader there, and every request fails `unavailable`.
     void handle_connection_failure(std::string const &error, std::error_code const &in_flight, from who = from::the_loop);
     /// What a request in flight fails with when its connection ends without an error a stream told: `protocol` when
     /// this client closed it for an error of the server's (`_closed_for_protocol_error`), `connection_closed` otherwise.

@@ -636,6 +636,9 @@ Client::prepare_request(qb::http::Request &request) {
                                      qb::http::client_errc::refused);
     }
     ensure_absolute_uri(request);
+    // Kept, and read by nothing today (Huly QB-1284, measured): ensure_absolute_uri() writes the base's port, 443 at least,
+    // and qb::io::uri reads "https://:443/f" -- the form a base with no host gives -- with the host ":443"; the
+    // same-origin check below refuses it, 400 `refused` as this would.
     if (request.uri().host().empty()) {
         return create_error_response(qb::http::status::BAD_REQUEST, "HTTP/2 request URI is missing a host", qb::http::client_errc::refused);
     }

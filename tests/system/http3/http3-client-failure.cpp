@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -444,6 +445,12 @@ struct ClientTestPeer {
     stream_closed(Client &client, std::uint64_t const stream_id, std::uint64_t const app_error_code) {
         client.on_http3_stream_closed(stream_id, app_error_code);
     }
+    /// The close the client makes when nghttp3's read or write finds an error of the server's -- what h3_connection does
+    /// with a negative read: an application error code and a reason (Huly QB-1284).
+    static void
+    protocol_error(Client &client) {
+        client.close_http3_connection(0, 0x0101 /* H3_GENERAL_PROTOCOL_ERROR */, "HTTP/3 protocol read error");
+    }
 };
 } // namespace qb::http3
 
@@ -567,4 +574,227 @@ TEST_F(Http3ClientFailure, AStreamTheServerRejectedFailsNotProcessedNamingTheCod
     EXPECT_NE(outcome.body.find("H3_REQUEST_REJECTED"), std::string::npos) << "the code is not named: " << outcome.text();
     client->disconnect();
     server->close();
+}
+
+// ------------------------------------------------------------------------------------- every site that sets a value
+// One case per site the arm mutants found unread (Huly QB-1284): the rule from both sides -- what was never written reads
+// `unavailable` (or `refused`, the client's own refusal), what was written never does.
+
+// The client destroyed under a request in flight: that request fails `connection_closed` (it was written); the one
+// queued behind it, never written, `unavailable`; a push its callback makes under the destructor -- a single request
+// and a batch -- is answered at once, `unavailable`.
+TEST_F(Http3ClientFailure, TheClientsDestructionFailsWhatItWroteConnectionClosedAndAnswersAPushFromItsCallbacksUnavailable) {
+    auto server = http3_client_failure_test::server_on(port);
+    ASSERT_TRUE(server);
+    Outcome                         in_flight, queued, pushed;
+    std::vector<qb::http::Response> batch;
+    bool                            batch_heard = false;
+    const auto                      origin      = http3_client_failure_test::origin(port);
+    {
+        auto        client = http3_client_failure_test::client_of(port);
+        auto *const raw    = client.get();
+        client->set_max_concurrent_streams(1);
+        ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri(origin + "/hold")}, [&, raw](qb::http::Response response) {
+            in_flight.take(std::move(response));
+            static_cast<void>(raw->push_request(qb::http::Request{qb::io::uri(origin + "/ok")},
+                                                [&pushed](qb::http::Response r) { pushed.take(std::move(r)); }));
+            std::vector<qb::http::Request> members;
+            members.emplace_back(qb::io::uri(origin + "/ok"));
+            members.emplace_back(qb::io::uri(origin + "/ok"));
+            static_cast<void>(raw->push_requests(std::move(members), [&](std::vector<qb::http::Response> answers) {
+                batch       = std::move(answers);
+                batch_heard = true;
+            }));
+        }));
+        ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri(origin + "/hold")},
+                                         [&](qb::http::Response response) { queued.take(std::move(response)); }));
+        EXPECT_TRUE(pump([&] { return client->is_connected(); })) << "the client never connected";
+        http3_client_failure_test::pump([] { return false; }, 100ms); // the first request on its stream
+    } // the client's destruction
+    http3_client_failure_test::pump([] { return false; }, 30ms);
+    EXPECT_EQ(in_flight.status, 503) << in_flight.text();
+    EXPECT_EQ(in_flight.failure, client_errc::connection_closed) << "in flight: " << in_flight.text();
+    EXPECT_EQ(queued.failure, client_errc::unavailable) << "queued: " << queued.text();
+    EXPECT_EQ(pushed.count, 1) << pushed.text();
+    EXPECT_EQ(pushed.failure, client_errc::unavailable) << "pushed under the destructor: " << pushed.text();
+    ASSERT_TRUE(batch_heard) << "the batch pushed under the destructor was not answered";
+    ASSERT_EQ(batch.size(), 2u);
+    for (auto const &member : batch)
+        EXPECT_EQ(member.failure, client_errc::unavailable);
+    server->close();
+}
+
+// What the client refuses where it is pushed, before writing anything: `refused`, 400 -- a request-target it cannot
+// send (a SP in the query), another origin than its own.
+TEST_F(Http3ClientFailure, EachRequestTheClientRefusesWhereItIsPushedIsRefused) {
+    for (char const *url : {"https://127.0.0.1:9/f?a b", "https://127.0.0.2:9/f"}) {
+        SCOPED_TRACE(url);
+        Outcome outcome;
+        auto    client = qb::http3::make_client("https://127.0.0.1:9");
+        static_cast<void>(
+            client->push_request(qb::http::Request{qb::io::uri(url)}, [&](qb::http::Response response) { outcome.take(std::move(response)); }));
+        EXPECT_TRUE(pump([&] { return outcome.count > 0; }));
+        EXPECT_EQ(outcome.status, 400) << outcome.text();
+        EXPECT_EQ(outcome.failure, client_errc::refused) << outcome.text();
+    }
+}
+
+// A batch member past the client's pending limit is answered at its index, never written: `unavailable`, 503.
+TEST_F(Http3ClientFailure, ABatchMemberPastThePendingLimitFailsUnavailable) {
+    auto server = http3_client_failure_test::server_on(port);
+    ASSERT_TRUE(server);
+    std::vector<qb::http::Response> responses;
+    bool                            heard  = false;
+    auto                            client = http3_client_failure_test::client_of(port);
+    client->set_max_concurrent_streams(1);
+    client->set_max_pending_requests(1);
+    client->set_request_timeout(1s);
+    std::vector<qb::http::Request> requests;
+    for (int i = 0; i < 3; ++i)
+        requests.emplace_back(qb::io::uri(http3_client_failure_test::origin(port) + "/hold"));
+    static_cast<void>(client->push_requests(std::move(requests), [&](std::vector<qb::http::Response> answers) {
+        responses = std::move(answers);
+        heard     = true;
+    }));
+    EXPECT_TRUE(pump([&] { return heard; }, 8s)) << "the batch was never answered";
+    ASSERT_EQ(responses.size(), 3u);
+    EXPECT_EQ(responses[1].status().code(), 503);
+    EXPECT_EQ(responses[1].failure, client_errc::unavailable) << "the member past the limit";
+    client->disconnect();
+    server->close();
+}
+
+// Where the request is submitted: a field no HTTP/1.1 peer could receive is the request's own fault -- `refused`, 400,
+// no stream opened --; more regular fields than the engine takes (qb::http::protocol_limits::MAX_HEADERS_COUNT) is a
+// request the engine refuses, a stream opened and reset for it, nothing written -- `unavailable`, 503.
+TEST_F(Http3ClientFailure, ARequestRefusedWhereItIsSubmittedFailsRefusedForAFieldAndUnavailableForTheEngine) {
+    auto server = http3_client_failure_test::server_on(port);
+    ASSERT_TRUE(server);
+    Outcome field, engine;
+    auto    client = http3_client_failure_test::client_of(port);
+    ASSERT_TRUE(client->connect(nullptr));
+    ASSERT_TRUE(pump([&] { return client->is_connected(); })) << "the client never connected";
+    qb::http::Request broken{qb::io::uri(http3_client_failure_test::origin(port) + "/ok")};
+    broken.set_header("X-Broken", "a\r\nb: c");
+    static_cast<void>(client->push_request(std::move(broken), [&](qb::http::Response response) { field.take(std::move(response)); }));
+    qb::http::Request crowded{qb::io::uri(http3_client_failure_test::origin(port) + "/ok")};
+    for (std::size_t i = 0; i <= qb::http::protocol_limits::MAX_HEADERS_COUNT; ++i)
+        crowded.set_header("x-n" + std::to_string(i), "1");
+    static_cast<void>(client->push_request(std::move(crowded), [&](qb::http::Response response) { engine.take(std::move(response)); }));
+    EXPECT_TRUE(pump([&] { return field.count > 0 && engine.count > 0; }));
+    EXPECT_EQ(field.status, 400) << field.text();
+    EXPECT_EQ(field.failure, client_errc::refused) << field.text();
+    EXPECT_EQ(engine.status, 503) << engine.text();
+    EXPECT_EQ(engine.failure, client_errc::unavailable) << engine.text();
+    EXPECT_EQ(engine.body, "Failed to submit HTTP/3 request") << engine.text();
+    client->disconnect();
+    server->close();
+}
+
+// A request whose submission ends its connection -- an upload whose send overflows the transport's queue on a
+// connection that is up -- was submitted, its stream written: `connection_closed`, 503, never `unavailable`.
+TEST_F(Http3ClientFailure, ARequestWhoseSubmissionClosesItsConnectionFailsConnectionClosed) {
+    auto server = http3_client_failure_test::server_on(port);
+    ASSERT_TRUE(server);
+    Outcome outcome;
+    auto    client = http3_client_failure_test::client_of(port);
+    client->set_auto_reconnect(false);
+    auto settings                     = client->settings();
+    settings.max_pending_stream_bytes = 16 * 1024; // the upload below overflows it: the send closes the transport
+    client->set_settings(settings);
+    ASSERT_TRUE(client->connect(nullptr));
+    ASSERT_TRUE(pump([&] { return client->is_connected(); })) << "the client never connected";
+    qb::http::Request upload{qb::http::method::POST, qb::io::uri(http3_client_failure_test::origin(port) + "/upload")};
+    upload.body() = std::string(256 * 1024, 'x');
+    static_cast<void>(client->push_request(std::move(upload), [&](qb::http::Response response) { outcome.take(std::move(response)); }));
+    EXPECT_TRUE(pump([&] { return outcome.count > 0; }));
+    EXPECT_EQ(outcome.body, "HTTP/3 connection closed during request submission") << "the case proves nothing: " << outcome.text();
+    EXPECT_EQ(outcome.status, 503) << outcome.text();
+    EXPECT_EQ(outcome.failure, client_errc::connection_closed) << outcome.text();
+    server->close();
+}
+
+// A request in flight whose connection the server ends -- its close, no error QUIC carries -- was written:
+// `connection_closed`, 503; the same end after the client closed the connection for an error of the server's (what
+// nghttp3's read error does, through the test's seam): `protocol`.
+TEST_F(Http3ClientFailure, ARequestInFlightFailsConnectionClosedAtTheServersCloseAndProtocolAtTheClientsOwnForAnError) {
+    for (const bool protocol_error : {false, true}) {
+        SCOPED_TRACE(protocol_error);
+        auto server = http3_client_failure_test::server_on(port);
+        ASSERT_TRUE(server);
+        Outcome outcome;
+        auto    client = http3_client_failure_test::client_of(port);
+        client->set_auto_reconnect(false);
+        ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri(http3_client_failure_test::origin(port) + "/hold")},
+                                         [&](qb::http::Response response) { outcome.take(std::move(response)); }));
+        EXPECT_TRUE(pump([&] { return client->is_connected(); })) << "the client never connected";
+        http3_client_failure_test::pump([] { return false; }, 100ms); // the request on its stream
+        ASSERT_EQ(client->get_active_request_count(), 1u) << "the case proves nothing: the request is not in flight";
+        if (protocol_error)
+            qb::http3::ClientTestPeer::protocol_error(*client);
+        else
+            server->close();
+        EXPECT_TRUE(pump([&] { return outcome.count > 0; }));
+        EXPECT_EQ(outcome.status, 503) << outcome.text();
+        EXPECT_EQ(outcome.failure,
+                  protocol_error ? qb::http::make_error_code(client_errc::protocol) : qb::http::make_error_code(client_errc::connection_closed))
+            << outcome.text();
+        client.reset();
+        server->close();
+        http3_client_failure_test::pump([] { return false; }, 30ms);
+        port = qb::http::test::ephemeral_udp_port();
+    }
+}
+
+// A push awaited from a callback of a close -- the application's disconnect() failing what it carried -- is answered at
+// once, never written: `unavailable`, 503, a single request and a batch alike (both awaited inside that callback).
+TEST_F(Http3ClientFailure, APushAwaitedFromACallbackOfACloseFailsUnavailable) {
+    auto server = http3_client_failure_test::server_on(port);
+    ASSERT_TRUE(server);
+    Outcome                         single;
+    std::vector<qb::http::Response> batch;
+    bool                            single_done = false, batch_done = false;
+    auto                            client = http3_client_failure_test::client_of(port);
+    client->set_auto_reconnect(false);
+    const auto origin         = http3_client_failure_test::origin(port);
+    auto const awaited_single = [&]() -> qb::io::async::task<void> {
+        auto response = co_await client->push_request(qb::http::Request{qb::io::uri(origin + "/ok")});
+        single.take(std::move(response));
+        single_done = true;
+    };
+    auto const awaited_batch = [&]() -> qb::io::async::task<void> {
+        std::vector<qb::http::Request> members;
+        members.emplace_back(qb::io::uri(origin + "/ok"));
+        batch      = co_await client->push_requests(std::move(members));
+        batch_done = true;
+    };
+    std::optional<qb::io::async::task<void>> first, second;
+    ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri(origin + "/hold")}, [&](qb::http::Response) {
+        first.emplace(awaited_single()); // inside the close's failure callback, both
+        first->handle().resume();
+        second.emplace(awaited_batch());
+        second->handle().resume();
+    }));
+    EXPECT_TRUE(pump([&] { return client->is_connected(); })) << "the client never connected";
+    http3_client_failure_test::pump([] { return false; }, 100ms);
+    client->disconnect();
+    EXPECT_TRUE(pump([&] { return single_done && batch_done; })) << "the awaited pushes were not answered";
+    EXPECT_EQ(single.status, 503) << single.text();
+    EXPECT_EQ(single.failure, client_errc::unavailable) << single.text();
+    ASSERT_EQ(batch.size(), 1u);
+    EXPECT_EQ(batch[0].failure, client_errc::unavailable);
+    server->close();
+}
+
+// A client whose origin names no host ("https:///") turns a relative request into one with none: `refused`, 400, "HTTP/3
+// request URI is missing a host" -- nothing written.
+TEST_F(Http3ClientFailure, ARequestWithNoHostIsRefused) {
+    Outcome outcome;
+    auto    client = qb::http3::make_client("https:///");
+    static_cast<void>(
+        client->push_request(qb::http::Request{qb::io::uri("/f")}, [&](qb::http::Response response) { outcome.take(std::move(response)); }));
+    EXPECT_TRUE(pump([&] { return outcome.count > 0; }));
+    EXPECT_EQ(outcome.status, 400) << outcome.text();
+    EXPECT_EQ(outcome.failure, client_errc::refused) << outcome.text();
+    EXPECT_EQ(outcome.body, "HTTP/3 request URI is missing a host") << outcome.text();
 }
