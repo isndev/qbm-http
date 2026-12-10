@@ -4297,6 +4297,7 @@ TEST(Http1ClientTest, OneShotUnaskedSwitchFailsAndAnAskedOneIsTheAnswer) {
         req.uri()                                   = qb::io::uri(peer.url("/switch"));
         auto reply                                  = qb::http::run_sync(qb::http::GET(std::move(req), std::chrono::seconds(3)));
         EXPECT_EQ(reply.response.status(), qb::http::status::BAD_GATEWAY) << "a switch to a protocol the request did not offer was its answer";
+        EXPECT_EQ(reply.response.failure, qb::http::client_errc::protocol) << "the failure's value (QB-1284)";
     }
     drain_client_callbacks();
 }
@@ -4322,6 +4323,7 @@ TEST(Http1ClientTest, ASwitchToWhatTheRequestDidNotOfferFailsIt) {
         auto replies = qb::http::run_sync(client->push_requests(std::move(queued)));
         ASSERT_EQ(replies.size(), 2u) << offered;
         EXPECT_EQ(replies[0].status(), qb::http::status::BAD_GATEWAY) << offered << ": a switch the request did not offer was its answer";
+        EXPECT_EQ(replies[0].failure, qb::http::client_errc::protocol) << offered << ": the failure's value (QB-1284)";
         EXPECT_EQ(replies[1].status(), qb::http::status::OK) << offered;
         EXPECT_EQ(replies[1].body().template as<std::string>(), "pong") << offered;
         EXPECT_EQ(peer.connections.load(), 2) << offered << ": the connection that switched protocols served the next request";
@@ -4833,6 +4835,7 @@ TEST(Http1ClientTest, ABodyPastTheClientsLimitFailsWithAnErrorThatNamesIt) {
         EXPECT_EQ(response.status(), qb::http::status::BAD_GATEWAY) << static_cast<int>(how);
         EXPECT_NE(response.body().as<std::string>().find("limit of 1024 bytes"), std::string::npos)
             << static_cast<int>(how) << ": " << response.body().as<std::string>();
+        EXPECT_EQ(response.failure, qb::http::client_errc::body_limit) << static_cast<int>(how) << ": the failure's value (QB-1284)";
         EXPECT_EQ(closing(), 0u) << static_cast<int>(how) << ": the connection of a refused body was handed to the loop, not closed at once";
     }
     {
@@ -4898,6 +4901,7 @@ TEST(Http1ClientTest, AResponseCutByTheReadBufferCapFailsNamingThatCap) {
         EXPECT_NE(error.find("read buffer cap of " + std::to_string(cap) + " bytes"), std::string::npos) << "limit " << limit << ": " << error;
         EXPECT_EQ(error.find("client's limit"), std::string::npos) << "limit " << limit << ": the body limit named: " << error;
         EXPECT_EQ(error.find(none), std::string::npos) << "limit " << limit << ": " << error;
+        EXPECT_EQ(response.failure, qb::http::client_errc::read_cap) << "limit " << limit << ": the failure's value (QB-1284)";
     }
     drain_client_callbacks();
 }

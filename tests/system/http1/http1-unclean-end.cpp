@@ -177,6 +177,17 @@ enum class Premise {
     answered, ///< the client answered first (its end of stream read: the body complete)
 };
 
+#if QB_HAS_SSL
+/// OpenSSL's own reason for a TLS end without close_notify -- what qb-io's message carries -- in the wording of the OpenSSL
+/// the test runs with (it differs between versions for other ends: never a literal).
+[[nodiscard]] inline std::string
+unexpected_eof_reason() {
+    const char *const text = ERR_reason_error_string(ERR_PACK(ERR_LIB_SSL, 0, SSL_R_UNEXPECTED_EOF_WHILE_READING));
+    return text ? text : "unexpected eof while reading";
+}
+
+#endif
+
 /// The error a reset is told with, as the system names it.
 [[nodiscard]] inline std::error_code
 reset_error() {
@@ -1248,7 +1259,8 @@ TEST_P(NamedError, ATlsRequestATruncationEndedBeforeAnyResponseFailsNamingQbIosM
     EXPECT_EQ(outcome.status, 502) << outcome.text();
     EXPECT_STREQ(outcome.failure.category().name(), "qb.ssl.stream") << outcome.text();
     EXPECT_NE(outcome.body.find("Connection lost: "), std::string::npos) << outcome.text();
-    EXPECT_NE(outcome.body.find("unexpected eof while reading"), std::string::npos) << "qb-io's message is not named: " << outcome.text();
+    EXPECT_NE(outcome.body.find(http1_unclean_end_test::unexpected_eof_reason()), std::string::npos)
+        << "qb-io's message is not named: " << outcome.text();
 }
 #endif
 

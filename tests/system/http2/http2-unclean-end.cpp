@@ -45,6 +45,8 @@
 #include "../../shared/loopback_server.h"
 #include "../../shared/ssl_test_resource.h"
 
+#include <openssl/err.h>
+#include <openssl/ssl.h>
 #include <qb/io.h>
 #include <qb/io/tcp/ssl/listener.h>
 #include <qb/io/tcp/ssl/socket.h>
@@ -56,6 +58,14 @@ using qb::http::test::ServerThread;
 namespace http2_unclean_end_test {
 
 using steady = std::chrono::steady_clock;
+
+/// OpenSSL's own reason for a TLS end without close_notify -- what qb-io's message carries -- in the wording of the OpenSSL
+/// the test runs with (it differs between versions for other ends: never a literal).
+[[nodiscard]] inline std::string
+unexpected_eof_reason() {
+    const char *const text = ERR_reason_error_string(ERR_PACK(ERR_LIB_SSL, 0, SSL_R_UNEXPECTED_EOF_WHILE_READING));
+    return text ? text : "unexpected eof while reading";
+}
 
 /// The error a reset is told with, as the system names it.
 [[nodiscard]] inline std::error_code
@@ -226,7 +236,7 @@ TEST(Http2UncleanEnd, TheClientNamesQbIosMessageWithTheError) {
     }
     ASSERT_TRUE(peer.headers_read) << "the case proves nothing: the request never reached the peer before its end";
     EXPECT_NE(body.find("Connection lost"), std::string::npos) << body;
-    EXPECT_NE(body.find("unexpected eof while reading"), std::string::npos) << "qb-io's message is not named: " << body;
+    EXPECT_NE(body.find(http2_unclean_end_test::unexpected_eof_reason()), std::string::npos) << "qb-io's message is not named: " << body;
 }
 
 #ifdef QB_WITH_LOGGING
@@ -393,7 +403,7 @@ TEST(Http2UncleanEnd, TheServerSessionLogsTheErrorItsConnectionEndedWith) {
     }
     std::cout << "[  LOGGED  ] reset: \"" << reset_line << "\"; FIN: \"" << fin_line << "\"; FIN without close_notify: \"" << bare_line
               << "\"\n";
-    EXPECT_NE(bare_line.find("unexpected eof while reading"), std::string::npos)
+    EXPECT_NE(bare_line.find(http2_unclean_end_test::unexpected_eof_reason()), std::string::npos)
         << "the session's line for a TLS end without close_notify does not name qb-io's message: " << bare_line;
     EXPECT_NE(reset_line.find("Disconnected: " + http2_unclean_end_test::reset_error().message()), std::string::npos)
         << "the session's line for a reset does not name its error: " << reset_line;
