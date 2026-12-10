@@ -470,6 +470,8 @@ Client::prepare_request(qb::http::Request &request) {
                                      qb::http::client_errc::refused);
     }
     ensure_absolute_uri(request);
+    // Kept, and read by nothing (Huly QB-1284): the constructor refuses a base with no host, and ensure_absolute_uri() gives
+    // a request with none the base's.
     if (request.uri().host().empty()) {
         return create_error_response(qb::http::status::BAD_REQUEST, "HTTP/1.1 request URI is missing a host", qb::http::client_errc::refused);
     }
@@ -676,7 +678,8 @@ Client::process_pending_requests() {
             return;
         }
         if (!_auto_reconnect) {
-            // a backstop: push_request() refuses such a request itself
+            // push_request() refuses such a request itself; a queue reaches here when a callback of the close that kept it
+            // for reconnection turned automatic reconnection off (Huly QB-1284)
             fail_all_requests("HTTP/1.1 client is not connected", qb::http::status::SERVICE_UNAVAILABLE, qb::http::client_errc::unavailable);
             return;
         }

@@ -1702,6 +1702,8 @@ public:
             // under), not handed to the loop to be read for linger() (Huly QB-1270).
             if (_http_protocol && !_http_protocol->cut_by(event, _truncation_ok).empty())
                 this->set_linger(qb::duration::zero());
+            // The second arm is read by nothing (Huly QB-1284): the constructor installs the protocol -- ok() when made, so
+            // switch_protocol() never returns null for it -- and nothing clears it.
             answer(_http_protocol ? _http_protocol->failed_response(event, _truncation_ok)
                                   : qb::http::detail::made_by_the_client(qb::http::status::BAD_GATEWAY, client_errc::connection_closed));
         } else {

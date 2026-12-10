@@ -944,3 +944,225 @@ TEST(Http1ClientFailure, TheServersLineForItsListenerKilledNamesTheError) {
 }
 #endif
 #endif
+
+// ------------------------------------------------------------------------------------- every site that sets a value
+// One case per site the arm mutants found unread (Huly QB-1284): the rule from both sides -- what was never written reads
+// `unavailable` (or `refused`, the client's own refusal), what was written never does.
+
+// The persistent client's request in flight whose connection the server ends cleanly before any response -- a FIN, no
+// error, nothing cut -- was written: `connection_closed`, 502; the one queued behind it, never written, `unavailable`.
+TEST(Http1ClientFailure, AFinBeforeAnyResponseFailsTheRequestInFlightConnectionClosedAndTheQueuedOneUnavailable) {
+    qb::io::async::init();
+    const auto two = http1_client_failure_test::two_requests(
+        false, false,
+        [](int, Conn &conn) {
+            static_cast<void>(conn.read_request());
+            conn.fin();
+            static_cast<void>(conn.drain());
+        },
+        1);
+    EXPECT_EQ(two.first.status, 502) << two.first.text();
+    EXPECT_EQ(two.first.failure, qb::http::client_errc::connection_closed) << "in flight: " << two.first.text();
+    EXPECT_EQ(two.second.failure, qb::http::client_errc::unavailable) << "queued: " << two.second.text();
+}
+
+// A request's deadline in flight: it fails `timeout`, 504; the one queued behind it, whose own deadline has not passed,
+// fails with the connection the timeout retires -- never written, `unavailable`, 503 "Connection lost".
+TEST(Http1ClientFailure, ADeadlineInFlightFailsTimeoutAndTheQueuedRequestUnavailable) {
+    qb::io::async::init();
+    ScriptPeer                         peer{false, 1, [](int, Conn &conn) {
+                        static_cast<void>(conn.read_request());
+                        static_cast<void>(conn.drain()); // never answered
+                                            }};
+    http1_client_failure_test::Outcome first, second;
+    {
+        auto client = qb::http1::make_client(peer.url());
+        client->set_auto_reconnect(false);
+        bool connected = false;
+        EXPECT_TRUE(client->connect([&connected](bool ok, std::string const &) { connected = ok; }));
+        ASSERT_TRUE(http1_client_failure_test::pump_until([&] { return connected; })) << "the client never connected";
+        client->set_request_timeout(300ms);
+        EXPECT_TRUE(
+            client->push_request(qb::http::Request{qb::io::uri{peer.url("/first")}}, [&](qb::http::Response r) { first.take(std::move(r)); }));
+        EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri{peer.url("/second")}},
+                                         [&](qb::http::Response r) { second.take(std::move(r)); }));
+        EXPECT_TRUE(http1_client_failure_test::pump_until([&] { return first.count > 0 && second.count > 0; }));
+    }
+    static_cast<void>(http1_client_failure_test::pump_until([] { return false; }, 30ms));
+    EXPECT_EQ(first.status, 504) << first.text();
+    EXPECT_EQ(first.failure, qb::http::client_errc::timeout) << first.text();
+    EXPECT_EQ(second.status, 503) << second.text();
+    EXPECT_EQ(second.failure, qb::http::client_errc::unavailable) << second.text();
+}
+
+// The client destroyed under a request in flight: a push its callback makes under the destructor is answered at once,
+// never written -- `unavailable`, 503.
+TEST(Http1ClientFailure, APushUnderTheClientsDestructionFailsUnavailable) {
+    qb::io::async::init();
+    std::atomic<bool>                  read{false};
+    ScriptPeer                         peer{false, 1, [&read](int, Conn &conn) {
+                        static_cast<void>(conn.read_request());
+                        read = true;
+                        static_cast<void>(conn.drain());
+                                            }};
+    http1_client_failure_test::Outcome in_flight, pushed;
+    {
+        auto        client = qb::http1::make_client(peer.url());
+        auto *const raw    = client.get();
+        client->set_auto_reconnect(false);
+        bool connected = false;
+        EXPECT_TRUE(client->connect([&connected](bool ok, std::string const &) { connected = ok; }));
+        ASSERT_TRUE(http1_client_failure_test::pump_until([&] { return connected; })) << "the client never connected";
+        EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri{peer.url("/first")}}, [&, raw](qb::http::Response r) {
+            in_flight.take(std::move(r));
+            static_cast<void>(raw->push_request(qb::http::Request{qb::io::uri{peer.url("/pushed")}},
+                                                [&pushed](qb::http::Response a) { pushed.take(std::move(a)); }));
+        }));
+        ASSERT_TRUE(http1_client_failure_test::pump_until([&] { return read.load(); })) << "the peer never read the request";
+    } // the client's destruction
+    static_cast<void>(http1_client_failure_test::pump_until([] { return false; }, 30ms));
+    EXPECT_EQ(in_flight.failure, qb::http::client_errc::connection_closed) << "in flight: " << in_flight.text();
+    EXPECT_EQ(pushed.count, 1) << pushed.text();
+    EXPECT_EQ(pushed.status, 503) << pushed.text();
+    EXPECT_EQ(pushed.failure, qb::http::client_errc::unavailable) << "pushed under the destructor: " << pushed.text();
+}
+
+// A push awaited from a callback of a close -- the application's disconnect() failing the request in flight -- is
+// answered at once, never written: `unavailable`, 503, a single request and a batch alike.
+TEST(Http1ClientFailure, APushAwaitedFromACallbackOfACloseFailsUnavailable) {
+    qb::io::async::init();
+    std::atomic<bool>                  read{false};
+    ScriptPeer                         peer{false, 1, [&read](int, Conn &conn) {
+                        static_cast<void>(conn.read_request());
+                        read = true;
+                        static_cast<void>(conn.drain());
+                                            }};
+    http1_client_failure_test::Outcome single;
+    std::vector<qb::http::Response>    batch;
+    bool                               single_done = false, batch_done = false;
+    auto                               client = qb::http1::make_client(peer.url());
+    client->set_auto_reconnect(false);
+    bool connected = false;
+    EXPECT_TRUE(client->connect([&connected](bool ok, std::string const &) { connected = ok; }));
+    ASSERT_TRUE(http1_client_failure_test::pump_until([&] { return connected; })) << "the client never connected";
+    auto const awaited_single = [&]() -> qb::io::async::task<void> {
+        auto response = co_await client->push_request(qb::http::Request{qb::io::uri{peer.url("/again")}});
+        single.take(std::move(response));
+        single_done = true;
+    };
+    auto const awaited_batch = [&]() -> qb::io::async::task<void> {
+        std::vector<qb::http::Request> members;
+        members.emplace_back(qb::io::uri{peer.url("/a")});
+        batch      = co_await client->push_requests(std::move(members));
+        batch_done = true;
+    };
+    std::optional<qb::io::async::task<void>> first, second;
+    EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri{peer.url("/first")}}, [&](qb::http::Response) {
+        first.emplace(awaited_single()); // inside the close's failure callback, both
+        first->handle().resume();
+        second.emplace(awaited_batch());
+        second->handle().resume();
+    }));
+    ASSERT_TRUE(http1_client_failure_test::pump_until([&] { return read.load(); })) << "the peer never read the request";
+    client->disconnect();
+    EXPECT_TRUE(http1_client_failure_test::pump_until([&] { return single_done && batch_done; })) << "the awaited pushes were not answered";
+    client.reset();
+    static_cast<void>(http1_client_failure_test::pump_until([] { return false; }, 30ms));
+    EXPECT_EQ(single.status, 503) << single.text();
+    EXPECT_EQ(single.failure, qb::http::client_errc::unavailable) << single.text();
+    ASSERT_EQ(batch.size(), 1u);
+    EXPECT_EQ(batch[0].failure, qb::http::client_errc::unavailable);
+}
+
+// With automatic reconnection a request queued behind one whose connection ended is kept for the next connection; the
+// callback of the one that failed turns automatic reconnection off: the request kept fails then, never written --
+// `unavailable`, 503, "HTTP/1.1 client is not connected".
+TEST(Http1ClientFailure, ARequestKeptForReconnectionFailsUnavailableWhenACallbackTurnsReconnectionOff) {
+    qb::io::async::init();
+    ScriptPeer                         peer{false, 1, [](int, Conn &conn) {
+                        static_cast<void>(conn.read_request());
+                        conn.fin();
+                        static_cast<void>(conn.drain());
+                                            }};
+    http1_client_failure_test::Outcome first, second;
+    {
+        auto client    = qb::http1::make_client(peer.url());
+        bool connected = false;
+        EXPECT_TRUE(client->connect([&connected](bool ok, std::string const &) { connected = ok; }));
+        ASSERT_TRUE(http1_client_failure_test::pump_until([&] { return connected; })) << "the client never connected";
+        auto *const raw = client.get();
+        EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri{peer.url("/first")}}, [&first, raw](qb::http::Response r) {
+            first.take(std::move(r));
+            raw->set_auto_reconnect(false);
+        }));
+        EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri{peer.url("/second")}},
+                                         [&](qb::http::Response r) { second.take(std::move(r)); }));
+        EXPECT_TRUE(http1_client_failure_test::pump_until([&] { return first.count > 0 && second.count > 0; }));
+    }
+    static_cast<void>(http1_client_failure_test::pump_until([] { return false; }, 30ms));
+    EXPECT_EQ(first.failure, qb::http::client_errc::connection_closed) << first.text();
+    EXPECT_EQ(second.status, 503) << second.text();
+    EXPECT_EQ(second.failure, qb::http::client_errc::unavailable) << second.text();
+    EXPECT_EQ(second.body, "HTTP/1.1 client is not connected") << second.text();
+}
+
+// A client no shared_ptr owns -- constructed in place -- cannot connect for a request (connect() needs an owner to keep
+// alive): with automatic reconnection, the request it queued fails at once, never written -- `unavailable`, 503, "HTTP/1.1
+// client no longer available".
+TEST(Http1ClientFailure, ARequestOnAClientNoSharedPtrOwnsFailsUnavailable) {
+    qb::io::async::init();
+    http1_client_failure_test::Outcome outcome;
+    {
+        qb::http1::Client client("http://127.0.0.1:9/");
+        static_cast<void>(client.push_request(qb::http::Request{qb::io::uri{"http://127.0.0.1:9/f"}},
+                                              [&](qb::http::Response r) { outcome.take(std::move(r)); }));
+        EXPECT_TRUE(http1_client_failure_test::pump_until([&] { return outcome.count > 0; }, 1s));
+    }
+    EXPECT_EQ(outcome.status, 503) << outcome.text();
+    EXPECT_EQ(outcome.failure, qb::http::client_errc::unavailable) << outcome.text();
+    EXPECT_EQ(outcome.body, "HTTP/1.1 client no longer available") << outcome.text();
+}
+
+#if QB_HAS_SSL
+// A connect whose TLS handshake is never answered -- the TCP handshake made by the kernel, nothing accepts -- past the
+// client's connect timeout: the request that waited for it was never written, `unavailable`, 503.
+TEST(Http1ClientFailure, AConnectThatTimesOutFailsTheRequestUnavailable) {
+    qb::io::async::init();
+    qb::io::tcp::listener silent; // listens, never accepts
+    ASSERT_EQ(silent.listen_v4(0, "127.0.0.1"), 0);
+    const auto                         url = "https://127.0.0.1:" + std::to_string(silent.local_endpoint().port());
+    http1_client_failure_test::Outcome outcome;
+    {
+        auto client = qb::http1::make_client(url);
+        client->set_verify_peer(false);
+        client->set_auto_reconnect(false);
+        client->set_connect_timeout(300ms);
+        client->set_request_timeout(5s);
+        int        told = 0;
+        bool       up   = true;
+        const auto from = std::chrono::steady_clock::now();
+        EXPECT_TRUE(client->connect([&](bool ok, std::string const &) {
+            ++told;
+            up = ok;
+        }));
+        EXPECT_TRUE(
+            client->push_request(qb::http::Request{qb::io::uri{url + "/f"}}, [&](qb::http::Response r) { outcome.take(std::move(r)); }));
+        EXPECT_TRUE(http1_client_failure_test::pump_until([&] { return outcome.count > 0; }, 4s));
+        EXPECT_GE(std::chrono::steady_clock::now() - from, 250ms) << "answered before the connect's deadline: " << outcome.text();
+        EXPECT_EQ(told, 1);
+        EXPECT_FALSE(up);
+    }
+    static_cast<void>(http1_client_failure_test::pump_until([] { return false; }, 30ms));
+    EXPECT_EQ(outcome.status, 503) << outcome.text();
+    EXPECT_EQ(outcome.failure, qb::http::client_errc::unavailable) << outcome.text();
+    EXPECT_NE(outcome.body.find("timed out"), std::string::npos) << "the text names the deadline: " << outcome.text();
+}
+#else
+// https in a build without TLS: refused where it is asked, never written -- `unavailable`, 503, on the one-shot verb.
+TEST(Http1ClientFailure, AnHttpsRequestInABuildWithoutTlsFailsUnavailable) {
+    qb::io::async::init();
+    const auto outcome = http1_client_failure_test::fetch(Via::one_shot, "https://127.0.0.1:9/f");
+    EXPECT_EQ(outcome.status, 503) << outcome.text();
+    EXPECT_EQ(outcome.failure, qb::http::client_errc::unavailable) << outcome.text();
+}
+#endif
