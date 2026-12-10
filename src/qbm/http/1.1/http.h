@@ -1590,10 +1590,19 @@ public:
             _request.uri(),
             [this, timeout, remote_uri = _request.uri().source()](auto &&transport) {
                 if (!transport.is_open()) {
-                    LOG_HTTP_ERROR("HTTP/1.1 client connection failed to " << remote_uri);
+                    // The connect's error first: the thread's last error is the connector's for this call alone.
+                    auto const failed = qb::http::detail::failed_connect_of(transport, qb::io::socket::get_last_errno());
+                    LOG_HTTP_ERROR("HTTP/1.1 client connection failed to " << remote_uri
+                                                                           << (failed.error ? ": " + failed.text() : std::string()));
                     Response response;
                     response.status() = qb::http::status::SERVICE_UNAVAILABLE;
-                    response.failure  = qb::http::client_errc::unavailable;
+                    // The handshake's error for a TLS handshake refused, `unavailable` otherwise; named either way (Huly
+                    // QB-1284): the server's identity refused is no server that is down.
+                    response.failure = failed.failure();
+                    if (failed.error) {
+                        response.body() = "HTTP/1.1 connection failed: " + failed.text();
+                        response.set_header("content-type", "text/plain");
+                    }
 
                     answer(std::move(response));
                     delete this;

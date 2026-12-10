@@ -363,9 +363,12 @@ via_name(::testing::TestParamInfo<Via> const &info) {
     return name(info.param);
 }
 
-/// One request to @p url through @p via, given up the TLS truncation check when @p ignore; @p prepare edits the request.
+/// One request to @p url through @p via, given up the TLS truncation check when @p ignore; @p prepare edits the request;
+/// @p verify_peer whether TLS verifies the server's certificate (the tests' own identity is self-signed: off but where
+/// the refusal is the case).
 inline Outcome
-fetch(Via const via, std::string const &url, bool const ignore = false, std::function<void(qb::http::Request &)> const &prepare = {}) {
+fetch(Via const via, std::string const &url, bool const ignore = false, std::function<void(qb::http::Request &)> const &prepare = {},
+      bool const verify_peer = false) {
     qb::http::Request request{qb::io::uri{url}};
     if (prepare)
         prepare(request);
@@ -376,7 +379,7 @@ fetch(Via const via, std::string const &url, bool const ignore = false, std::fun
             {
                 auto client = qb::http1::make_client(url);
                 client->set_request_timeout(5s);
-                client->set_verify_peer(false);
+                client->set_verify_peer(verify_peer);
                 client->set_ignore_tls_truncation(ignore);
                 EXPECT_TRUE(
                     client->push_request(std::move(request), [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
@@ -388,7 +391,7 @@ fetch(Via const via, std::string const &url, bool const ignore = false, std::fun
         case Via::one_shot: {
             auto outcome = std::make_shared<Outcome>();
             qb::http::REQUEST(
-                std::move(request), [outcome](qb::http::async::Reply &&reply) { outcome->take(std::move(reply.response)); }, 5s, false,
+                std::move(request), [outcome](qb::http::async::Reply &&reply) { outcome->take(std::move(reply.response)); }, 5s, verify_peer,
                 truncation);
             EXPECT_TRUE(pump_until([&] { return outcome->count > 0; })) << "the one-shot verb never answered";
             static_cast<void>(pump_until([] { return false; }, 30ms));
@@ -398,7 +401,7 @@ fetch(Via const via, std::string const &url, bool const ignore = false, std::fun
             Outcome    outcome;
             bool       done     = false;
             auto const scenario = [&]() -> qb::io::async::task<void> {
-                auto reply = co_await qb::http::REQUEST(std::move(request), 5s, false, truncation);
+                auto reply = co_await qb::http::REQUEST(std::move(request), 5s, verify_peer, truncation);
                 outcome.take(std::move(reply.response));
                 done = true;
             };
@@ -413,8 +416,8 @@ fetch(Via const via, std::string const &url, bool const ignore = false, std::fun
             qb::http::RedirectOptions options;
             options.ignore_tls_truncation = ignore;
             qb::http::REQUEST(
-                std::move(request), [outcome](qb::http::async::RedirectReply &&reply) { outcome->take(std::move(reply.response)); }, 5s, false,
-                options);
+                std::move(request), [outcome](qb::http::async::RedirectReply &&reply) { outcome->take(std::move(reply.response)); }, 5s,
+                verify_peer, options);
             EXPECT_TRUE(pump_until([&] { return outcome->count > 0; })) << "the redirect follower never answered";
             static_cast<void>(pump_until([] { return false; }, 30ms));
             return *outcome;
@@ -614,7 +617,8 @@ TEST_P(Vias, ARequestTheSerializerRefusesIsRefused) {
 }
 
 // A connection that cannot be made: the request was never written -- 503, `client_errc::unavailable`, on every path
-// (Huly QB-1284, review XH-B's MB8).
+// (Huly QB-1284, review XH-B's MB8) --, the system's refusal named in the text (qb-io's connector hands it as the
+// thread's last error).
 TEST_P(Vias, AConnectionThatCannotBeMadeFailsUnavailable) {
     qb::io::async::init();
     const auto port = http1_client_failure_test::closed_port();
@@ -622,7 +626,24 @@ TEST_P(Vias, AConnectionThatCannotBeMadeFailsUnavailable) {
     const auto outcome = http1_client_failure_test::fetch(GetParam(), "http://127.0.0.1:" + std::to_string(port) + "/f");
     EXPECT_EQ(outcome.status, 503) << outcome.text();
     EXPECT_EQ(outcome.failure, qb::http::client_errc::unavailable) << outcome.text();
+    EXPECT_NE(outcome.body.find(qb::http::test::refused_text()), std::string::npos) << "the refusal is not named: " << outcome.text();
 }
+
+#if QB_HAS_SSL
+// A connection whose TLS handshake the client refuses -- the server's identity, self-signed here, fails verification --
+// fails with the handshake's own error, OpenSSL's ("qb.ssl"), its reason in the text, "certificate verify failed: ...":
+// 503 as before, but not `unavailable`, which an application reads as a server that is down (Huly QB-1284; qb-io's
+// connector hands the never-open socket that carries it, `tls_failure()`).
+TEST_P(Vias, AConnectionWhoseTlsHandshakeIsRefusedFailsWithTheHandshakesError) {
+    qb::io::async::init();
+    ASSERT_TRUE(qb::http::test::certs_available());
+    ScriptPeer peer{true, 1, [](int, Conn &conn) { static_cast<void>(conn.drain()); }};
+    auto const outcome = http1_client_failure_test::fetch(GetParam(), peer.url("/f"), false, {}, true);
+    EXPECT_EQ(outcome.status, 503) << outcome.text();
+    EXPECT_EQ(outcome.failure.category(), qb::io::ssl::openssl_category()) << outcome.text();
+    EXPECT_NE(outcome.body.find("certificate verify failed"), std::string::npos) << "OpenSSL's reason is not named: " << outcome.text();
+}
+#endif
 
 INSTANTIATE_TEST_SUITE_P(Http1ClientFailure, Vias, ::testing::Values(Via::persistent, Via::one_shot, Via::awaited, Via::redirected),
                          http1_client_failure_test::via_name);

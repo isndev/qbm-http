@@ -43,6 +43,7 @@
 #define QBM_HTTP_TESTS_SHARED_LOOPBACK_SERVER_H
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -50,6 +51,8 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -62,6 +65,20 @@
 #include <qb/io/udp/socket.h>
 
 namespace qb::http::test {
+
+/**
+ * @brief What the system says of a connection it refused -- ECONNREFUSED, WSAECONNREFUSED on Windows -- in the words a
+ *        client names it with: `std::system_category()`'s, the category of the error qb-io's connector hands a failed
+ *        connect (Huly QB-1284). The words vary with the platform, and on Windows with the locale.
+ */
+[[nodiscard]] inline std::string
+refused_text() {
+#if defined(_WIN32)
+    return std::system_category().message(10061); // WSAECONNREFUSED
+#else
+    return std::system_category().message(ECONNREFUSED);
+#endif
+}
 
 /**
  * @brief Bind a fresh TCP listener to an ephemeral port and return the port.

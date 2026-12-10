@@ -413,7 +413,8 @@ private:
     void           retire_connection(bool defer_cleanup = true);
     failure_cohort detach_failure_cohort(bool fail_pending);
     void fail_retired_requests(failure_cohort &cohort, std::string const &error, qb::http::status active_status,
-                               std::string const &pending_error, qb::http::status pending_status, from who, std::error_code const &failure);
+                               std::string const &pending_error, qb::http::status pending_status, from who, std::error_code const &failure,
+                               std::error_code const &pending_failure);
     void process_pending_requests();
     void arm_pending_timeout(std::uint64_t request_id);        ///< For a request still queued; nothing otherwise
     void pending_timed_out(std::uint64_t request_id) noexcept; ///< The timer of a queued request's wait fired
@@ -424,7 +425,9 @@ private:
     void give(RequestContext &ctx, Make &&make, from who = from::the_loop) noexcept;
     bool fail_pending_request(std::uint64_t request_id, std::string const &error, qb::http::status status, std::error_code const &failure);
     void handle_connection_success();
-    void handle_connection_failure(std::string const &error);
+    /// A connection that never opened: every request it was for fails, never written -- @p failure, `unavailable` or a
+    /// TLS handshake's own error, @p error its text (Huly QB-1284).
+    void handle_connection_failure(std::string const &error, std::error_code const &failure);
     void handle_response(qb::http::Response response);
     void handle_switched_protocols(qb::http::Response response); // a 101: the connection retired, one not offered failed
     void handle_timeout();

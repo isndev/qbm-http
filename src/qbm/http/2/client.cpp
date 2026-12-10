@@ -560,7 +560,7 @@ Client::close_connection(const std::string &error_message, from who, std::error_
             }
         }
         try {
-            fail_detached(std::move(ended), error_message, who, in_flight);
+            fail_detached(std::move(ended), error_message, who, in_flight, qb::http::client_errc::unavailable);
         } catch (...) {
             keep();
         }
@@ -947,7 +947,11 @@ Client::start_connection() {
             }
             self->_connector_pending = false;
             if (!transport_socket.is_open() || !transport_socket.ssl_handle()) {
-                self->handle_connection_failure("TCP/SSL connection failed");
+                // The connect's error: the thread's last error is the connector's for this call alone, read before the
+                // log or anything else sets another (Huly QB-1284).
+                auto const failed = qb::http::detail::failed_connect_of(transport_socket, qb::io::socket::get_last_errno());
+                self->handle_connection_failure(
+                    failed.error ? "TCP/SSL connection failed: " + failed.text() : std::string("TCP/SSL connection failed"), failed.failure());
                 return;
             }
             LOG_HTTP_DEBUG_PA(self->_client_id, "TCP/SSL connection established, starting handshake");
@@ -1078,7 +1082,7 @@ Client::handle_connection_success() {
 }
 
 void
-Client::handle_connection_failure(const std::string &error_message) {
+Client::handle_connection_failure(const std::string &error_message, std::error_code const &failure) {
     LOG_HTTP_ERROR_PA(_client_id, "Connection failed: " << error_message);
 
     // The connector, if still in flight (the client's own deadline fired first), is given up on:
@@ -1130,7 +1134,7 @@ Client::handle_connection_failure(const std::string &error_message) {
             tell_connect(callback, false, error_message, from::the_loop);
         }
         // No request is in flight on a connection that failed to come up: every one this fails was never written.
-        fail_detached(std::move(failed), "Connection failed: " + error_message, from::the_loop, qb::http::client_errc::unavailable);
+        fail_detached(std::move(failed), "Connection failed: " + error_message, from::the_loop, failure, failure);
     }
 
     // Reconnect only if failure callbacks queued fresh work.
@@ -1261,7 +1265,7 @@ Client::finish_graceful_goaway_if_drained() {
 
 void
 Client::fail_all_requests(const std::string &error_message, std::error_code const &in_flight) {
-    fail_detached(detach_requests(), error_message, from::the_loop, in_flight);
+    fail_detached(detach_requests(), error_message, from::the_loop, in_flight, qb::http::client_errc::unavailable);
 }
 
 Client::DetachedRequests
@@ -1277,7 +1281,8 @@ Client::detach_requests() {
 }
 
 void
-Client::fail_detached(DetachedRequests detached, const std::string &error_message, from who, std::error_code const &in_flight) {
+Client::fail_detached(DetachedRequests detached, const std::string &error_message, from who, std::error_code const &in_flight,
+                      std::error_code const &never_written) {
     if (!detached.active.empty() || !detached.pending.empty() || !detached.batches.empty()) { // said once, and only when there is some
         LOG_HTTP_WARN_PA(_client_id, "Failing all requests: " << error_message);
     }
@@ -1299,9 +1304,9 @@ Client::fail_detached(DetachedRequests detached, const std::string &error_messag
             }
         }
     };
-    // Written on its stream, a request fails with @p in_flight; queued, never written, `unavailable` -- a batch's members
-    // too, each with its own: the one in flight is answered here, the rest below (Huly QB-1284).
-    const std::error_code never_written = qb::http::client_errc::unavailable;
+    // Written on its stream, a request fails with @p in_flight; queued, never written, @p never_written -- `unavailable`,
+    // a refused TLS handshake's error -- a batch's members too, each with its own: the one in flight is answered here,
+    // the rest below (Huly QB-1284).
     for (auto &[stream_id, context] : active_requests_to_fail) {
         (void) stream_id;
         _failed_requests++;
@@ -1575,10 +1580,10 @@ Client::on(qb::io::async::event::handshake &&) {
 
             handle_connection_success();
         } else {
-            handle_connection_failure("Failed to initialize HTTP/2 protocol");
+            handle_connection_failure("Failed to initialize HTTP/2 protocol", qb::http::client_errc::unavailable);
         }
     } else {
-        handle_connection_failure("ALPN did not negotiate HTTP/2 (h2). Got: '" + alpn_selected + "'");
+        handle_connection_failure("ALPN did not negotiate HTTP/2 (h2). Got: '" + alpn_selected + "'", qb::http::client_errc::unavailable);
     }
 }
 
@@ -1687,7 +1692,7 @@ Client::on(qb::io::async::event::timeout const &) {
 
     if (connect_deadline_expired(now)) {
         LOG_HTTP_WARN_PA(_client_id, "Connection timeout");
-        handle_connection_failure("Connection timeout");
+        handle_connection_failure("Connection timeout", qb::http::client_errc::unavailable);
         return;
     }
 

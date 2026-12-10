@@ -15,6 +15,7 @@
 #pragma once
 
 #include <algorithm>
+#include <concepts>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -100,6 +101,54 @@ error_text(std::error_code const &error, std::string_view message) {
     if (message.find(text) != std::string_view::npos)
         return std::string(message);
     return text.append(" (").append(message).append(")");
+}
+
+/// What a connect that failed told its completion (Huly QB-1284, qb-io's connector since 3.4): a TLS handshake that failed
+/// -- the never-open socket carries what it recorded, `tls_failure()` and OpenSSL's reason `tls_failure_message()` --, else
+/// the connect's own error, the thread's last error the connector sets just before the call.
+struct failed_connect {
+    std::error_code error;       ///< The handshake's, else the system's; empty when the completion was told nothing.
+    std::string     message;     ///< OpenSSL's reason for a handshake's error; empty otherwise.
+    bool            tls = false; ///< The TLS handshake refused the connection.
+
+    /// For people: the error and OpenSSL's reason (error_text()); empty when nothing was told.
+    [[nodiscard]] std::string
+    text() const {
+        return error ? error_text(error, message) : std::string();
+    }
+    /// The failure of a request the connection was for: the handshake's own error -- the server's identity refused, say:
+    /// not a server that is down --; `client_errc::unavailable` for a connection the system refused, that timed out or
+    /// never opened, its error named in the text.
+    [[nodiscard]] std::error_code
+    failure() const noexcept {
+        return tls ? error : std::error_code(static_cast<int>(client_errc::unavailable), client_category());
+    }
+};
+
+/// Read @p socket, the never-open one a failed connect hands its completion, and @p system_error, the thread's last error
+/// read FIRST in that completion -- before any call that may set another.
+template <typename Socket>
+[[nodiscard]] failed_connect
+failed_connect_of(Socket const &socket, int const system_error) {
+    failed_connect told;
+    if constexpr (requires {
+                      { socket.tls_failure() } -> std::convertible_to<std::error_code>;
+                      { socket.tls_failure_message() } -> std::convertible_to<std::string>;
+                  }) {
+        if (std::error_code const failure = socket.tls_failure()) {
+            told.error = failure;
+            told.tls   = true;
+            try {
+                told.message = socket.tls_failure_message();
+            } catch (...) {
+                // the reason could not be kept: the error alone
+            }
+            return told;
+        }
+    }
+    if (system_error != 0)
+        told.error = std::error_code(system_error, std::system_category());
+    return told;
 }
 } // namespace detail
 

@@ -2001,7 +2001,7 @@ TEST_F(Http2ClientTest, ARunSyncOfConnectFromTheCallbackOfAConnectWhoseConnector
     }));
     ASSERT_TRUE(ServerThread::pump_until([&] { return heard != 0; }));
     EXPECT_EQ(heard, 1);
-    EXPECT_EQ(error, "TCP/SSL connection failed");
+    EXPECT_EQ(error, "TCP/SSL connection failed: " + qb::http::test::refused_text()); // the refusal named (QB-1284)
     ASSERT_TRUE(blocked.returned);
     EXPECT_FALSE(blocked.result.ok);
     EXPECT_EQ(blocked.result.error_message, "HTTP/2 connection is closing");
@@ -6401,7 +6401,7 @@ TEST_F(Http2ClientTest, ARequestPushedFromACallbackOfAFailedConnectIsNotFailedWi
     }));
     ASSERT_TRUE(ServerThread::pump_until([&] { return answer.count != 0; }, 10s));
     ASSERT_TRUE(server && server->ready()) << "no server on the port that refused: the case proves nothing";
-    EXPECT_EQ(why, "TCP/SSL connection failed");
+    EXPECT_EQ(why, "TCP/SSL connection failed: " + qb::http::test::refused_text()); // the refusal named (Huly QB-1284)
     EXPECT_EQ(answer.count, 1);
     EXPECT_EQ(answer.status, qb::http::status::OK) << answer.body;
 }

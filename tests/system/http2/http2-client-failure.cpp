@@ -40,6 +40,7 @@
 #include <qb/io/tcp/ssl/socket.h>
 #include <qbm/http/http.h>
 
+#include "../../shared/loopback_server.h"
 #include "../../shared/ssl_test_resource.h"
 
 #if !defined(_WIN32)
@@ -622,6 +623,21 @@ TEST_F(Http2ClientFailure, AConnectionThatCannotBeMadeFailsUnavailable) {
     static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
     EXPECT_EQ(outcome.status, 503) << outcome.text();
     EXPECT_EQ(outcome.failure, client_errc::unavailable) << outcome.text();
+    EXPECT_NE(outcome.body.find(qb::http::test::refused_text()), std::string::npos) << "the system's refusal is not named: " << outcome.text();
+}
+
+// A connection whose TLS handshake the client refuses -- the server's self-signed identity fails verification -- fails
+// with the handshake's own error, OpenSSL's ("qb.ssl"), its reason named, "certificate verify failed": 503 as before,
+// not `unavailable` (Huly QB-1284; qb-io's connector hands the never-open socket that carries it, `tls_failure()`).
+TEST_F(Http2ClientFailure, AConnectionWhoseTlsHandshakeIsRefusedFailsWithTheHandshakesError) {
+    Peer       peer{[](Conn &conn) { conn.hold(); }};
+    const auto outcome = http2_client_failure_test::fetch(peer, [](qb::http2::Client &client) {
+        client.set_verify_peer(true);
+        client.set_auto_reconnect(false);
+    });
+    EXPECT_EQ(outcome.status, 503) << outcome.text();
+    EXPECT_EQ(outcome.failure.category(), qb::io::ssl::openssl_category()) << outcome.text();
+    EXPECT_NE(outcome.body.find("certificate verify failed"), std::string::npos) << "OpenSSL's reason is not named: " << outcome.text();
 }
 
 // A push awaited on a client that is gone by the time it is awaited: never written -- `unavailable`, 503.

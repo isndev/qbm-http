@@ -96,9 +96,13 @@ public:
                 if (!guard || !*guard) {
                     return;
                 }
-                auto owner_guard = _owner.weak_from_this().lock();
+                // The connect's error first: the thread's last error is the connector's for this call alone (Huly QB-1284).
+                auto const failed      = socket.is_open() ? qb::http::detail::failed_connect{}
+                                                          : qb::http::detail::failed_connect_of(socket, qb::io::socket::get_last_errno());
+                auto       owner_guard = _owner.weak_from_this().lock();
                 if (!socket.is_open()) {
-                    _owner.handle_connection_failure("Connection failed");
+                    _owner.handle_connection_failure(failed.error ? "Connection failed: " + failed.text() : std::string("Connection failed"),
+                                                     failed.failure());
                     return;
                 }
                 this->transport() = std::forward<decltype(socket)>(socket);
@@ -430,7 +434,8 @@ Client::disconnect() {
     // request back was called from inside its own disconnect(), a hundred deep, and ten requests that each reset the
     // connection and retried cost 1023 calls inside one (Huly QB-1246; 3.3.0 did the same).
     fail_retired_requests(cohort, "Connection closed", qb::http::status::SERVICE_UNAVAILABLE, "Connection closed",
-                          qb::http::status::SERVICE_UNAVAILABLE, from::the_client, qb::http::client_errc::connection_closed);
+                          qb::http::status::SERVICE_UNAVAILABLE, from::the_client, qb::http::client_errc::connection_closed,
+                          qb::http::client_errc::unavailable);
     if (!defer_cleanup) {
         reset_deferred_connection_if_ready();
     }
@@ -885,11 +890,12 @@ Client::detach_failure_cohort(bool fail_pending) {
 
 void
 Client::fail_retired_requests(failure_cohort &cohort, std::string const &error, qb::http::status active_status,
-                              std::string const &pending_error, qb::http::status pending_status, from who, std::error_code const &failure) {
+                              std::string const &pending_error, qb::http::status pending_status, from who, std::error_code const &failure,
+                              std::error_code const &pending_failure) {
     // The active request fails with @p failure, what ended its connection. A queued one was never written: it fails
-    // `client_errc::unavailable` whatever ended the connection before it -- the value tells an application whether a
-    // request may have reached the server -- and its text may name that end, for people (QB-1284).
-    const std::error_code pending_failure = qb::http::client_errc::unavailable;
+    // @p pending_failure, `client_errc::unavailable` whatever ended the connection before it -- the value tells an
+    // application whether a request may have reached the server --, its text naming that end for people; a connection
+    // whose TLS handshake was refused fails them with the handshake's own error (QB-1284).
     for (auto &callback : cohort.callbacks) {
         if (callback) {
             tell_connect(callback, false, error, who);
@@ -992,7 +998,7 @@ Client::handle_connection_success() {
 }
 
 void
-Client::handle_connection_failure(std::string const &error) {
+Client::handle_connection_failure(std::string const &error, std::error_code const &failure) {
     if (_deferred_connection_reset) {
         return;
     }
@@ -1000,9 +1006,10 @@ Client::handle_connection_failure(std::string const &error) {
     auto cohort     = detach_failure_cohort(true);
     retire_connection();
     // No request is active on a connection that never opened -- process_pending_requests() makes one active only on an
-    // open connection, the one place `_active_request` is assigned --: every request this fails was never written.
-    fail_retired_requests(cohort, error, qb::http::status::BAD_GATEWAY, error, qb::http::status::SERVICE_UNAVAILABLE, from::the_loop,
-                          qb::http::client_errc::unavailable);
+    // open connection, the one place `_active_request` is assigned --: every request this fails was never written, and
+    // fails @p failure -- `unavailable`, or a TLS handshake's own error (Huly QB-1284).
+    fail_retired_requests(cohort, error, qb::http::status::BAD_GATEWAY, error, qb::http::status::SERVICE_UNAVAILABLE, from::the_loop, failure,
+                          failure);
 }
 
 void
@@ -1038,14 +1045,15 @@ Client::handle_timeout() {
         return;
     }
     if (_is_connecting && !_is_connected) {
-        handle_connection_failure("Connection timeout");
+        handle_connection_failure("Connection timeout", qb::http::client_errc::unavailable);
         return;
     }
     auto self_guard = weak_from_this().lock();
     auto cohort     = detach_failure_cohort(!_auto_reconnect);
     retire_connection();
     fail_retired_requests(cohort, "Request timeout", qb::http::status::GATEWAY_TIMEOUT, "Connection lost",
-                          qb::http::status::SERVICE_UNAVAILABLE, from::the_loop, qb::http::client_errc::timeout);
+                          qb::http::status::SERVICE_UNAVAILABLE, from::the_loop, qb::http::client_errc::timeout,
+                          qb::http::client_errc::unavailable);
     if (!_intentional_disconnect) {
         process_pending_requests(); // the queue kept for reconnection, settled inside the close: a callback may have ended that (QB-1246)
     }
@@ -1068,7 +1076,8 @@ Client::handle_disconnected(int reason, std::string const &cut, std::error_code 
     // Retired before any callback, a cut response's included: what one pushes is for the next connection, never this one (QB-1248).
     retire_connection();
     const auto why = failure ? failure : system_error ? system_error : std::error_code(qb::http::client_errc::connection_closed);
-    fail_retired_requests(cohort, error, qb::http::status::BAD_GATEWAY, ended, qb::http::status::SERVICE_UNAVAILABLE, from::the_loop, why);
+    fail_retired_requests(cohort, error, qb::http::status::BAD_GATEWAY, ended, qb::http::status::SERVICE_UNAVAILABLE, from::the_loop, why,
+                          qb::http::client_errc::unavailable);
     if (!_intentional_disconnect) {
         process_pending_requests(); // as after a timeout: the queue settled inside the close (QB-1246)
     }
