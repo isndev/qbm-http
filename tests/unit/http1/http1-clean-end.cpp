@@ -168,6 +168,19 @@ TEST(Http1CleanEnd, AReasonOfTheIosOwnNamesNoConnectionErrorEvenWithAnError) {
     }
 }
 
+// The module forwards what qb-io tells whole (Huly QB-1284): the one conversion every site uses -- the HTTP/1.1
+// session's event, both listeners' -- keeps the reason, the error and the message, each different from a default here.
+TEST(Http1CleanEnd, TheModulesEventIsWhatQbIoToldWhole) {
+    qb::io::async::event::disconnected told;
+    told.reason                                   = static_cast<int>(qb::io::async::event::disconnect_reason::protocol_error);
+    told.error_code                               = std::error_code(EBADF, std::system_category());
+    told.message                                  = "the end, in the test's own words";
+    const qb::http::event::disconnected forwarded = qb::http::detail::forwarded_disconnection(told);
+    EXPECT_EQ(forwarded.reason, static_cast<int>(qb::io::async::event::disconnect_reason::protocol_error));
+    EXPECT_EQ(forwarded.error_code, std::error_code(EBADF, std::system_category()));
+    EXPECT_EQ(forwarded.message, "the end, in the test's own words");
+}
+
 // qb-io's message travels with its error: the failure names both when the message says more than the code's.
 TEST(Http1CleanEnd, AFailureNamesQbIosMessageWhenItSaysMore) {
     using qb::http::detail::error_text;

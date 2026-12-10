@@ -125,6 +125,16 @@ closing_reason(bool closing, bool drain_cut, int reason, bool error, std::size_t
         return drain_cut ? DisconnectedReason::ServerDraining : DisconnectedReason::ResponseTransmitted;
     return reason;
 }
+
+/**
+ * @brief qb-io's end of a connection as the module's event (Huly QB-1284): its reason, its error and its message,
+ *        forwarded whole. The one conversion every site that tells a derived class uses -- the HTTP/1.1 session, the
+ *        HTTP/1.1 and HTTP/2 listeners -- so that none keeps a field list of its own.
+ */
+[[nodiscard]] inline qb::http::event::disconnected
+forwarded_disconnection(qb::io::async::event::disconnected const &told) {
+    return qb::http::event::disconnected{told.reason, told.error_code, told.message};
+}
 } // namespace detail
 
 namespace internal {
@@ -540,7 +550,7 @@ private:
         // the one it always reported -- unless an error ended it before the response was all written to the socket.
         e.reason = detail::closing_reason(_closing, _drain_cut, e.reason, static_cast<bool>(e.error_code), this->out().size());
         if constexpr (qb::has_on<Derived, event::disconnected>) {
-            static_cast<Derived &>(*this).on(event::disconnected{e.reason, e.error_code, e.message});
+            static_cast<Derived &>(*this).on(detail::forwarded_disconnection(e));
         } else {
             static const auto reason = [](auto why) {
                 switch (why) {
@@ -1071,7 +1081,7 @@ class server
     void
     on(qb::io::async::event::disconnected &&event) {
         if constexpr (qb::has_on<Derived, event::disconnected>) {
-            static_cast<Derived &>(*this).on(event::disconnected{event.reason, event.error_code, event.message});
+            static_cast<Derived &>(*this).on(detail::forwarded_disconnection(event));
         }
         LOG_HTTP_WARN("HTTP/1.1 server disconnected. Reason: " << event.reason);
     }

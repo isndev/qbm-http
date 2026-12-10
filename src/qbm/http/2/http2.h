@@ -1315,7 +1315,7 @@ class server
     void
     on(qb::io::async::event::disconnected &&event) {
         if constexpr (qb::has_on<Derived, qb::http::event::disconnected>) {
-            static_cast<Derived &>(*this).on(qb::http::event::disconnected{event.reason, event.error_code, event.message});
+            static_cast<Derived &>(*this).on(qb::http::detail::forwarded_disconnection(event));
         }
         LOG_HTTP_WARN("HTTP/2 server disconnected. Reason: " << event.reason);
     }
