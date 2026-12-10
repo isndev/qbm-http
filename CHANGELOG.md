@@ -1041,34 +1041,35 @@ All notable changes to the qbm-http module are documented here. The format is ba
   read --, where 3.3.0 delivered the body; Linux reads the end of stream first (by reading, not measured). Some servers
   end a close-delimited TLS response without the alert (curl with OpenSSL 3 and nginx tolerate it,
   `SSL_OP_IGNORE_UNEXPECTED_EOF`): `qb::http1::Client::set_ignore_tls_truncation(true)`, the verbs' last argument
-  `qb::http::tls_truncation::ignore()` and `RedirectOptions::ignore_tls_truncation` give up that check alone, off by
-  default: they tolerate `stream_truncated` and no other error -- a reset, a TLS failure, the loop's kill still fail
-  the request. The module reads no TLS state of its own: a first version of this fix asked OpenSSL's
-  `SSL_RECEIVED_SHUTDOWN`, which a peer's fatal alert sets too, and the review measured a body such an alert cut
-  delivered as a 200 (TLS 1.3 and 1.2, OpenSSL 4.1 and 3.5). Failures that were failures already name their error too:
-  a body of declared length or chunked a reset cut once its head was read (the persistent client said `Connection
-  lost`, the one-shot verbs a bare 502), and a request a connection error ends before any response (`Connection lost: `
-  and the message -- what a client meets on Windows when a reset drops what it had not read yet, where the one-shot
-  verbs answered a 502 with an empty body); and each carries its value, `Response::failure` (see Added). The protocol's
-  `cut_by()` and `failed_response()` take the `disconnected` event and the opt-out instead of the reason, `cut_of()`
-  gives the failure with the text, and `ends_cleanly()` is new. A server session whose last response closes its
-  connection (`Connection: close`) told the application `ResponseTransmitted` at whatever end followed: a peer that
-  reset the connection while a 32 MiB response was still being written to it, 4 KiB of it read, was told so.
-  `ResponseTransmitted` means the whole response was written to the socket, all a server can know: an error that ends
-  the connection before the response was all written now keeps the peer's end, reason 0, as every other end of a peer
-  is told; a response written whole, its peer's reset or the loop's kill after it, is still `ResponseTransmitted` -- a
-  64 KiB response the sockets hold included, its peer having read 1 KiB of it (qb-io tells a reset its lingering close
-  reads with no error). On Windows one send takes a whole write while the socket's buffer has room: a single large
-  response is written to the socket as soon as it is handed over, and `out()` holds only what a later write was refused
-  -- back-pressure read from `out()` sees a large write one write late there (measured on Windows: MSVC 19.51,
-  Winsock). The rule is `qb::http::detail::closing_reason()`. 3.3.0 read the same ends the same way, by its sources
-  (not measured). The system test `http1-unclean-end` holds the cuts and their clean twins over the four HTTP/1.1
-  client paths, the opt-out's two settings, what qb-io tells for each end, the client's own end of a connection whose
-  peer cut the TLS stream, the FIN-then-reset outcomes, the drain's ends, the server's event and every failure's value;
-  the test drives the client's loop one pass at a time and observes each reset's and kill's premise between two passes
-  -- the octets seen in the client's socket, then seen gone, or the reset seen there before any read --, never by a
-  delay; its kill cases run in a Release build on POSIX (libev asserts on a killed descriptor in a build with
-  assertions). The unit test `http1-clean-end` holds each arm of the rules on its own.
+  `qb::http::tls_truncation::ignore()` and `RedirectOptions::ignore_tls_truncation` -- on every hop of a redirect,
+  another origin included, as `verify_peer` -- give up that check alone, off by default: they tolerate
+  `stream_truncated` and no other error -- a reset, a TLS failure, the loop's kill still fail the request. The module
+  reads no TLS state of its own: a first version of this fix asked OpenSSL's `SSL_RECEIVED_SHUTDOWN`, which a peer's
+  fatal alert sets too, and the review measured a body such an alert cut delivered as a 200 (TLS 1.3 and 1.2, OpenSSL
+  4.1 and 3.5). Failures that were failures already name their error too: a body of declared length or chunked a reset
+  cut once its head was read (the persistent client said `Connection lost`, the one-shot verbs a bare 502), and a
+  request a connection error ends before any response (`Connection lost: ` and the message -- what a client meets on
+  Windows when a reset drops what it had not read yet, where the one-shot verbs answered a 502 with an empty body); and
+  each carries its value, `Response::failure` (see Added). The protocol's `cut_by()` and `failed_response()` take the
+  `disconnected` event and the opt-out instead of the reason, `cut_of()` gives the failure with the text, and
+  `ends_cleanly()` is new. A server session whose last response closes its connection (`Connection: close`) told the
+  application `ResponseTransmitted` at whatever end followed: a peer that reset the connection while a 32 MiB response
+  was still being written to it, 4 KiB of it read, was told so. `ResponseTransmitted` means the whole response was
+  written to the socket, all a server can know: an error that ends the connection before the response was all written
+  now keeps the peer's end, reason 0, as every other end of a peer is told; a response written whole, its peer's reset
+  or the loop's kill after it, is still `ResponseTransmitted` -- a 64 KiB response the sockets hold included, its peer
+  having read 1 KiB of it (qb-io tells a reset its lingering close reads with no error). On Windows one send takes a
+  whole write while the socket's buffer has room: a single large response is written to the socket as soon as it is
+  handed over, and `out()` holds only what a later write was refused -- back-pressure read from `out()` sees a large
+  write one write late there (measured on Windows: MSVC 19.51, Winsock). The rule is
+  `qb::http::detail::closing_reason()`. 3.3.0 read the same ends the same way, by its sources (not measured). The
+  system test `http1-unclean-end` holds the cuts and their clean twins over the four HTTP/1.1 client paths, the
+  opt-out's two settings, what qb-io tells for each end, the client's own end of a connection whose peer cut the TLS
+  stream, the FIN-then-reset outcomes, the drain's ends, the server's event and every failure's value; the test drives
+  the client's loop one pass at a time and observes each reset's and kill's premise between two passes -- the octets
+  seen in the client's socket, then seen gone, or the reset seen there before any read --, never by a delay; its kill
+  cases run in a Release build on POSIX (libev asserts on a killed descriptor in a build with assertions). The unit
+  test `http1-clean-end` holds each arm of the rules on its own.
 
 - **The HTTP/2 client and server session name the error their connection ended with, and a WebSocket coroutine's
   `close_async()` says whether the close was clean (Huly QB-1284).** The HTTP/2 client failed every request of a

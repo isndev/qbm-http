@@ -759,3 +759,48 @@ TEST(Http1ClientFailure, APushPastThePendingLimitFailsUnavailable) {
     EXPECT_EQ(refused.status, 503) << refused.text();
     EXPECT_EQ(refused.failure, qb::http::client_errc::unavailable) << refused.text();
 }
+
+#if QB_HAS_SSL
+// The opt-out follows every hop, another origin included, as verify_peer does (Huly QB-1284, review XH-B's F15): a
+// redirect to another origin whose close-delimited body ends without close_notify is delivered with the opt-out, and
+// fails `stream_truncated`, 502, without it.
+TEST(Http1ClientFailure, TheOptOutFollowsARedirectToAnotherOrigin) {
+    qb::io::async::init();
+    ASSERT_TRUE(qb::http::test::certs_available());
+    for (const bool ignore : {false, true}) {
+        std::atomic<bool>         reached{false};
+        ScriptPeer                target{true, 1, [&reached](int, Conn &conn) {
+                              static_cast<void>(conn.read_request());
+                              reached = true;
+                              static_cast<void>(conn.write(http1_client_failure_test::CLOSE_DELIMITED));
+                              conn.quiet();
+                              conn.fin();
+                              static_cast<void>(conn.drain());
+                                         }};
+        const std::string         to = target.url("/b");
+        ScriptPeer                origin{true, 1, [&to](int, Conn &conn) {
+                              static_cast<void>(conn.read_request());
+                              static_cast<void>(conn.write("HTTP/1.1 302 Found\r\nLocation: " + to + "\r\nContent-Length: 0\r\n\r\n"));
+                              conn.disconnect();
+                                         }};
+        auto                      outcome = std::make_shared<http1_client_failure_test::Outcome>();
+        qb::http::RedirectOptions options;
+        options.allow_cross_origin    = true;
+        options.ignore_tls_truncation = ignore;
+        qb::http::REQUEST(
+            qb::http::Request{qb::io::uri{origin.url("/a")}},
+            [outcome](qb::http::async::RedirectReply &&reply) { outcome->take(std::move(reply.response)); }, 5s, false, options);
+        EXPECT_TRUE(http1_client_failure_test::pump_until([&] { return outcome->count > 0; })) << "the redirect follower never answered";
+        static_cast<void>(http1_client_failure_test::pump_until([] { return false; }, 30ms));
+        EXPECT_TRUE(reached.load()) << "the case proves nothing: the redirect never reached the other origin";
+        if (ignore) {
+            EXPECT_EQ(outcome->status, 200) << "opt-out: " << outcome->text();
+            EXPECT_EQ(outcome->body, "first-half;") << outcome->text();
+            EXPECT_FALSE(outcome->failure) << outcome->text();
+        } else {
+            EXPECT_EQ(outcome->status, 502) << "check: " << outcome->text();
+            EXPECT_EQ(outcome->failure, qb::io::ssl::error::stream_truncated) << outcome->text();
+        }
+    }
+}
+#endif

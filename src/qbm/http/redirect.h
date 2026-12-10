@@ -26,7 +26,9 @@ struct RedirectOptions {
     std::size_t max_hops           = 5;
     bool        allow_cross_origin = false;
     /// Every hop gives up the truncation check on a close-delimited TLS response, as the one-shot verbs' parameter of that
-    /// name: one ended without the server's close_notify is delivered as complete (Huly QB-1284).
+    /// name: one ended without the server's close_notify is delivered as complete (Huly QB-1284). It follows every hop,
+    /// another origin included (with `allow_cross_origin`), exactly as `verify_peer` does: a caller that gives up the
+    /// check for a server gives it up for whatever origin that server redirects to.
     bool ignore_tls_truncation = false;
 };
 

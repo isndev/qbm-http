@@ -243,7 +243,7 @@ namespace qb::http {
     struct RedirectOptions {
         std::size_t max_hops = 5;
         bool allow_cross_origin = false;
-        bool ignore_tls_truncation = false; // as the verbs' tls_truncation::ignore() (Huly QB-1284)
+        bool ignore_tls_truncation = false; // as the verbs' tls_truncation::ignore(); every hop (Huly QB-1284)
     };
 
     template <typename Completion>
@@ -255,7 +255,9 @@ namespace qb::http {
                            bool verify_peer, RedirectOptions options); // all four required
 }
 ```
-<!-- src: qbm/http/src/qbm/http/redirect.h:25-41,237-246 -->
+<!-- src: qbm/http/src/qbm/http/redirect.h:25-43,239-248 -->
+
+`ignore_tls_truncation` follows every hop, another origin included (with `allow_cross_origin`), exactly as `verify_peer` does: a caller that gives up the truncation check for a server gives it up for whatever origin that server redirects to (Huly QB-1284).
 
 From inside a coroutine:
 
@@ -271,7 +273,7 @@ auto reply = co_await qb::http::GET(
 The callback takes `qb::http::async::RedirectReply&&`; it is stored by value, so a named callable is copied and a move-only callable must be moved. Final callback delivery is deferred until after the previous session's dispatch, including locally completed attempts. The coroutine form yields `async::RedirectReply`; destroying its awaiter prevents later attempts but does not cancel a session already started. Keep the originating listener running until completion: clearing or destroying it drops queued callbacks without invoking them and releases their captures. Exceptions from the final callback are contained by the listener's deferred drain.
 
 Before the first reply, setup exceptions propagate to the caller. A recoverable preparation or startup exception on a later hop returns the preceding completed reply. Startup ownership is guarded, including a session that deletes itself during an inline completion. This is not a general resource-exhaustion guarantee: failure to enqueue deferred work remains fatal at the existing noexcept callback boundary.
-<!-- src: qbm/http/src/qbm/http/redirect.h:95-165,177-203; qb/src/qb/io/async/listener.h:802-870,1158-1181,1618-1632 -->
+<!-- src: qbm/http/src/qbm/http/redirect.h:97-167,179-205; qb/src/qb/io/async/listener.h:802-870,1158-1181,1618-1632 -->
 
 `RedirectReply` derives from the unchanged `async::Reply` and adds `std::vector<Reply> hops`. Its inherited `request` and `response` are the terminal exchange. `hops` contains each exchange actually followed, in order, without repeating the terminal one; after at least one followed hop, `hops.front().request` is the first attempt's snapshot. Every snapshot has the legacy preparation state: it may include automatic headers and a compressed request body. It is not a pristine pre-preparation input copy.
 
@@ -284,14 +286,14 @@ Before the first reply, setup exceptions propagate to the caller. A recoverable 
 | Method and content | 301/302 turn POST into GET and drop content. 303 drops content and uses GET, except HEAD remains HEAD. 307/308 preserve method and logical body |
 | Timeout | The supplied connect/inactivity timeout applies separately to every attempt; zero disables it. It is not a whole-chain deadline |
 
-<!-- src: qbm/http/src/qbm/http/detail/redirect.cpp:233-270; qbm/http/src/qbm/http/redirect.h:131-153,177-203 -->
+<!-- src: qbm/http/src/qbm/http/detail/redirect.cpp:233-270; qbm/http/src/qbm/http/redirect.h:133-155,179-205 -->
 
 Location resolution preserves encoded octets, repeated/trailing slashes and an explicitly empty query. A relative Location is resolved against the preceding attempt. An absent fragment inherits the prior fragment; an explicit empty `#` clears it, and fragments stay out of the wire target. Missing or multiple Location values, invalid syntax or percent escapes, userinfo, scoped IPv6 and IPvFuture are not followed. A single empty Location is an empty URI reference and is still bounded by the hop cap. A forbidden target or next-attempt preparation failure returns the last completed reply through the usual one-shot response processing.
 
 Each attempt receives a fresh copy of the logical request body, so replay does not compress an already-compressed snapshot. Body-dropping rewrites clear trailers and body/framing metadata; preserved-body rewrites recalculate Content-Length, and Host is rebuilt for the destination. Cross-origin permission can therefore also permit replaying a retained body to the new origin.
 
 History retains complete request and response bodies. The cap bounds followed hops, not retained bytes: storage grows with actual followed exchanges rather than being reserved up front from `max_hops`. A very large cap permits a correspondingly large history.
-<!-- src: qbm/http/src/qbm/http/redirect.h:25-41,131-153,177-203; qbm/http/src/qbm/http/origin.h:106-192; qbm/http/src/qbm/http/detail/redirect.cpp:64-112,123-151,161-229,233-270 -->
+<!-- src: qbm/http/src/qbm/http/redirect.h:25-43,133-155,179-205; qbm/http/src/qbm/http/origin.h:106-192; qbm/http/src/qbm/http/detail/redirect.cpp:64-112,123-151,161-229,233-270 -->
 
 ## Persistent client capability matrix
 
