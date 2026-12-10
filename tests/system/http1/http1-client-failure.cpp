@@ -19,8 +19,12 @@
 
 #include <atomic>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
+#include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -37,6 +41,8 @@
 #include <qbm/http/http.h>
 #include <qbm/http/redirect.h>
 
+#include "../../shared/loopback_server.h"
+
 #if QB_HAS_SSL
 #include <openssl/ssl.h>
 #include <qb/io/tcp/ssl/error.h>
@@ -48,6 +54,7 @@
 
 #if !defined(_WIN32)
 #include <sys/socket.h>
+#include <unistd.h> // ::close: the listener killed behind its server
 #endif
 
 using namespace std::chrono_literals;
@@ -803,4 +810,116 @@ TEST(Http1ClientFailure, TheOptOutFollowsARedirectToAnotherOrigin) {
         }
     }
 }
+#endif
+
+#ifdef QB_WITH_LOGGING
+// ------------------------------------------------------------------------------------------------------ the log lines
+namespace http1_client_failure_test {
+
+/// The current threshold of the process's log: the lowest level it writes.
+[[nodiscard]] inline qb::io::log::Level
+log_level() {
+    for (const auto level : {qb::io::log::Level::DEBUG, qb::io::log::Level::VERBOSE, qb::io::log::Level::INFO, qb::io::log::Level::WARN})
+        if (nanolog::is_logged(level))
+            return level;
+    return qb::io::log::Level::CRIT;
+}
+
+/// What the process logged while @p body ran, INFO lines included: a log of its own, then the process's own file and
+/// threshold again (the capture of http1-unclean-end.cpp).
+[[nodiscard]] inline std::string
+log_of(std::function<void()> const &body) {
+    const auto      dir = std::filesystem::temp_directory_path() / ("qbm-http-h1-failure-" + std::to_string(std::random_device{}()));
+    std::error_code ec;
+    EXPECT_TRUE(std::filesystem::create_directory(dir, ec)) << ec.message();
+    const auto base  = dir / "capture";
+    const auto level = log_level();
+    qb::io::log::init(base.string(), 64);
+    qb::io::log::setLevel(qb::io::log::Level::INFO);
+    body();
+    qb::io::log::init("./qb", 512);
+    qb::io::log::setLevel(level);
+    std::string content;
+    {
+        std::ifstream      in(base.string() + ".1.log", std::ios::binary);
+        std::ostringstream bytes;
+        bytes << in.rdbuf();
+        content = bytes.str();
+    }
+    std::filesystem::remove_all(dir, ec);
+    return content;
+}
+
+[[nodiscard]] inline std::string
+line_of(std::string const &log, std::string const &head) {
+    const auto at = log.find(head);
+    return at == std::string::npos ? std::string() : log.substr(at, log.find('\n', at) - at);
+}
+
+} // namespace http1_client_failure_test
+
+// The one-shot verb's line for a connection that ended before a complete response names its error (review XH-B's F10):
+// it said the reason alone.
+TEST(Http1ClientFailure, TheOneShotVerbsLineForAConnectionLostNamesItsError) {
+    qb::io::async::init();
+    const auto log  = http1_client_failure_test::log_of([] {
+        ScriptPeer peer{false, 1, [](int, Conn &conn) {
+                            static_cast<void>(conn.read_request());
+                            conn.reset();
+                        }};
+        const auto outcome = http1_client_failure_test::fetch(Via::one_shot, peer.url());
+        EXPECT_EQ(outcome.failure, std::errc::connection_reset) << outcome.text();
+    });
+    const auto line = http1_client_failure_test::line_of(log, "HTTP/1.1 client disconnected before a complete response");
+    std::cout << "[  LOGGED  ] the one-shot verb's end: \"" << line << "\"\n";
+    EXPECT_NE(line.find(std::error_code(ECONNRESET, std::system_category()).message()), std::string::npos)
+        << "the error is not named: " << line;
+}
+
+#if !defined(_WIN32) && defined(NDEBUG)
+namespace http1_client_failure_test {
+class ListeningServer;
+class ListeningSession : public qb::http::use<ListeningSession>::session<ListeningServer> {
+public:
+    explicit ListeningSession(ListeningServer &server)
+        : session(server) {}
+};
+/// Hears the end of its listening socket, and nothing else.
+class ListeningServer : public qb::http::use<ListeningServer>::server<ListeningSession> {
+public:
+    std::atomic<int> told{0};
+    ListeningServer() {
+        router().compile();
+    }
+    void
+    on(qb::http::event::disconnected &&) {
+        ++told;
+    }
+};
+} // namespace http1_client_failure_test
+
+// The HTTP/1.1 server's line for its listening socket killed by its loop names the error (review XH-B's F10): the
+// descriptor closed behind it, on a loop built on the poll backend, which tells it (a Release build on POSIX: libev
+// asserts on a killed descriptor otherwise), as http1-unclean-end.cpp's kill case does.
+TEST(Http1ClientFailure, TheServersLineForItsListenerKilledNamesTheError) {
+    ASSERT_EQ(::setenv("QB_EV_BACKEND", "poll", 1), 0);
+    const auto log = http1_client_failure_test::log_of([] {
+        qb::http::test::ServerThread<http1_client_failure_test::ListeningServer> server(
+            [](http1_client_failure_test::ListeningServer &srv) -> bool { return srv.listen(qb::io::uri{"tcp://127.0.0.1:0"}); });
+        ASSERT_TRUE(server.ready());
+        auto     &srv = server.server();
+        int const fd  = static_cast<int>(srv.transport().native_handle());
+        ASSERT_GE(fd, 0);
+        ::close(fd); // the number stays free until the server's end: nothing else opens one meanwhile
+        const auto deadline = http1_client_failure_test::steady::now() + 5s;
+        while (srv.told == 0 && http1_client_failure_test::steady::now() < deadline)
+            std::this_thread::sleep_for(1ms);
+        EXPECT_EQ(srv.told, 1) << "the server was never told its listener's end";
+    });
+    ASSERT_EQ(::unsetenv("QB_EV_BACKEND"), 0);
+    const auto line = http1_client_failure_test::line_of(log, "HTTP/1.1 server disconnected");
+    std::cout << "[  LOGGED  ] the listener killed: \"" << line << "\"\n";
+    EXPECT_NE(line.find(std::error_code(EBADF, std::system_category()).message()), std::string::npos) << "the error is not named: " << line;
+}
+#endif
 #endif

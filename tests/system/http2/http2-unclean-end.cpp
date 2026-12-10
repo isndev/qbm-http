@@ -467,6 +467,90 @@ TEST(Http2UncleanEnd, TheServerSessionTellsItsOwnCloseAfterDeliveringApartFromTh
     EXPECT_NE(line.find("closed by the session after delivering its last response"), std::string::npos) << line;
     EXPECT_EQ(line.find("Disconnected by peer"), std::string::npos) << line;
 }
+
+// The client's own line for the end of its connection names the error it ended with (review XH-B's F10): it said the
+// reason alone, "Disconnected (reason: 0)", for a reset as for a clean end.
+TEST(Http2UncleanEnd, TheClientLogsTheErrorItsConnectionEndedWith) {
+    ASSERT_TRUE(qb::http::test::certs_available());
+    qb::io::async::init();
+    int        answers = 0;
+    bool       read    = false;
+    const auto log     = http2_unclean_end_test::log_of([&] {
+        http2_unclean_end_test::ResettingH2Peer peer;
+        ASSERT_NE(peer.port, 0);
+        {
+            auto client = qb::http2::make_client("https://127.0.0.1:" + std::to_string(peer.port));
+            client->set_verify_peer(false);
+            client->set_auto_reconnect(false);
+            ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri{"https://127.0.0.1:" + std::to_string(peer.port) + "/lost"}},
+                                             [&](qb::http::Response) { ++answers; }));
+            ASSERT_TRUE(http2_unclean_end_test::pump_until([&] { return answers != 0; }, 10s)) << "the client never answered";
+        }
+        read = peer.headers_read && peer.settings_acked;
+    });
+    ASSERT_TRUE(read) << "the case proves nothing: the peer ended before it read what the client wrote";
+    std::string line;
+    if (const auto at = log.find("Disconnected (reason: "); at != std::string::npos)
+        line = log.substr(at, log.find('\n', at) - at);
+    std::cout << "[  LOGGED  ] the client's end: \"" << line << "\"\n";
+    EXPECT_NE(line.find(": " + http2_unclean_end_test::reset_error().message()), std::string::npos) << "the error is not named: " << line;
+}
+
+// The same close after an HTTP/1.1 request the session refuses -- a header section past its limits, answered 431
+// `Connection: close` (http1_refuse_request()) -- is the session's own too, told at INFO (review XH-B's F10: no case read
+// this call of close_after_delivering()).
+TEST(Http2UncleanEnd, TheServerSessionTellsItsOwnCloseAfterARefusedHttp1Request) {
+    ASSERT_TRUE(qb::http::test::certs_available());
+    const std::string cert = qb::http::test::ssl_cert_path().string();
+    const std::string key  = qb::http::test::ssl_key_path().string();
+    std::string       response;
+    const auto        log = http2_unclean_end_test::log_of([&] {
+        ServerThread<http2_unclean_end_test::Server> server([cert, key](http2_unclean_end_test::Server &srv) -> bool {
+            srv.transport().init(qb::io::ssl::Context::server(cert, key).alpn({"h2", "http/1.1"}));
+            if (srv.transport().listen_v4(0, "127.0.0.1") != 0)
+                return false;
+            srv.start();
+            return true;
+        });
+        ASSERT_TRUE(server.ready());
+        auto                    &srv = server.server();
+        qb::io::tcp::ssl::socket socket{qb::io::ssl::Context::client().alpn({"http/1.1"})};
+        socket.set_insecure();
+        ASSERT_EQ(socket.connect_v4("127.0.0.1", server.port()), 0);
+        const std::string request = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Large: " + std::string(256 * 1024, 'h') + "\r\n\r\n";
+        static_cast<void>(socket.set_nonblocking(true));
+        const auto deadline = http2_unclean_end_test::steady::now() + 5s;
+        for (std::size_t sent = 0; sent < request.size() && http2_unclean_end_test::steady::now() < deadline;) {
+            const int n = socket.write(request.data() + sent, request.size() - sent);
+            if (n > 0)
+                sent += static_cast<std::size_t>(n);
+            else if (n < 0 && !qb::io::socket::not_recv_error(qb::io::socket::get_last_errno()))
+                break; // the server refused and closed before the rest: its answer is still to read
+            else
+                std::this_thread::sleep_for(1ms);
+        }
+        for (bool ended = false; !ended && http2_unclean_end_test::steady::now() < deadline;) {
+            char      buffer[1024];
+            const int n = socket.read(buffer, sizeof(buffer));
+            if (n > 0)
+                response.append(buffer, static_cast<std::size_t>(n));
+            else if (n < 0 && !qb::io::socket::not_recv_error(qb::io::socket::get_last_errno()))
+                ended = true;
+            else
+                std::this_thread::sleep_for(1ms);
+        }
+        static_cast<void>(socket.disconnect());
+        while (srv.destroyed.load() == 0 && http2_unclean_end_test::steady::now() < deadline)
+            std::this_thread::sleep_for(1ms);
+        EXPECT_EQ(srv.destroyed.load(), 1) << "the session never ended";
+    });
+    std::string       line;
+    if (const auto at = log.find("Disconnected"); at != std::string::npos)
+        line = log.substr(at, log.find('\n', at) - at);
+    std::cout << "[  LOGGED  ] the session's own close after a refusal: \"" << line << "\"\n";
+    ASSERT_NE(response.find("HTTP/1.1 431"), std::string::npos) << "the case proves nothing: no refusal -- " << response.substr(0, 200);
+    EXPECT_NE(line.find("closed by the session after delivering its last response"), std::string::npos) << line;
+}
 #endif
 
 // ------------------------------------------------------------------------------------------------ the loop's kill
@@ -510,7 +594,11 @@ TEST(Http2UncleanEnd, AServerWhoseLoopKillsItsListenerIsToldTheError) {
     const std::string cert = qb::http::test::ssl_cert_path().string();
     const std::string key  = qb::http::test::ssl_key_path().string();
     ASSERT_EQ(::setenv("QB_EV_BACKEND", "poll", 1), 0);
+#ifdef QB_WITH_LOGGING
+    const auto log = http2_unclean_end_test::log_of([&] {
+#else
     {
+#endif
         ServerThread<http2_unclean_end_test::ListeningServer> server([cert, key](http2_unclean_end_test::ListeningServer &srv) -> bool {
             srv.transport().init(qb::io::ssl::Context::server(cert, key).alpn({"h2"}));
             if (srv.transport().listen_v4(0, "127.0.0.1") != 0)
@@ -530,7 +618,17 @@ TEST(Http2UncleanEnd, AServerWhoseLoopKillsItsListenerIsToldTheError) {
         EXPECT_EQ(srv.told, 1);
         EXPECT_EQ(srv.reason, 0);
         EXPECT_EQ(srv.error, EBADF) << "the server was not told the listener's error";
+#ifdef QB_WITH_LOGGING
+    });
+    // Its line names the error too (review XH-B's F10): it said "Reason: 0" alone.
+    std::string line;
+    if (const auto at = log.find("HTTP/2 server disconnected"); at != std::string::npos)
+        line = log.substr(at, log.find('\n', at) - at);
+    std::cout << "[  LOGGED  ] the listener killed: \"" << line << "\"\n";
+    EXPECT_NE(line.find(std::error_code(EBADF, std::system_category()).message()), std::string::npos) << "the error is not named: " << line;
+#else
     }
+#endif
     ASSERT_EQ(::unsetenv("QB_EV_BACKEND"), 0);
 }
 #endif

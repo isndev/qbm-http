@@ -1092,7 +1092,10 @@ class server
         if constexpr (qb::has_on<Derived, event::disconnected>) {
             static_cast<Derived &>(*this).on(detail::forwarded_disconnection(event));
         }
-        LOG_HTTP_WARN("HTTP/1.1 server disconnected. Reason: " << event.reason);
+        // Named by its error when it has one -- the loop's kill (Huly QB-1284, review XH-B's F10).
+        LOG_HTTP_WARN("HTTP/1.1 server disconnected. Reason: "
+                      << event.reason
+                      << (event.error_code ? ", " + qb::http::detail::error_text(event.error_code, event.message) : std::string()));
     }
 
     qb::http::detail::drain_state _drain; ///< drain() (Huly QB-167): begun once -- the listener closed -- reported once
@@ -1682,7 +1685,9 @@ public:
             _flushing_eof = false;
         }
         if (!_answered) {
-            LOG_HTTP_WARN("HTTP/1.1 client disconnected before a complete response. Reason: " << event.reason);
+            LOG_HTTP_WARN("HTTP/1.1 client disconnected before a complete response. Reason: "
+                          << event.reason
+                          << (event.error_code ? ", " + qb::http::detail::error_text(event.error_code, event.message) : std::string()));
             // A response a bound cut -- the body limit, the read cap -- comes from a server that is still sending what this
             // client refused: the peer to reset, closed at once (a linger of zero, read by the dispose() this handler runs
             // under), not handed to the loop to be read for linger() (Huly QB-1270).

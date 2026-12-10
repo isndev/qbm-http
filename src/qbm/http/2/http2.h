@@ -208,11 +208,27 @@ private:
     bool _closed_after_delivering{false};             ///< close_after_delivering() was asked: an end of reason 0 is the session's own
 
     /// qb-io's close_after_deliver(), remembered: the end it makes -- reason 0, no error -- is this session's, not the
-    /// peer's, and on(disconnected) says so (Huly QB-1284).
+    /// peer's, and on(disconnected) says so (Huly QB-1284). Once it is set, no end but this close's has reason 0 and no
+    /// error: close_after_deliver() marks the protocol not ok, and qb-io reads nothing more -- a peer's FIN or octets are
+    /// read once the output is delivered, and end the connection then, the end of this close --; a write the socket
+    /// refuses carries its error, the loop's kill EBADF; the linger that follows ends with no error whatever ends it. A
+    /// reader checks it in qb-io's io.h: close_after_deliver(), the dispatch's not-ok path, begin_linger() (review XH-B's
+    /// F10).
     void
     close_after_delivering() {
         _closed_after_delivering = true;
         this->close_after_deliver();
+    }
+
+    /// The HTTP/2 protocol ended the connection itself, gracefully: no stream left once its final GOAWAY went -- a drain's
+    /// (complete_graceful_shutdown()), or the end of what a client's NO_ERROR GOAWAY left to finish -- it marks itself not
+    /// ok with NO_ERROR: the mark close_after_deliver() sets, and qb-io closes as it does for that, reason 0 and no error
+    /// (_closed_after_delivering says why no other end has them). It was logged "Disconnected by peer." at WARN (Huly
+    /// QB-1284).
+    [[nodiscard]] bool
+    ended_gracefully_by_the_protocol() const noexcept {
+        auto *const protocol = live_http2_protocol();
+        return protocol && !protocol->ok() && protocol->get_last_error_code() == qb::protocol::http2::ErrorCode::NO_ERROR;
     }
 
     void
@@ -1098,6 +1114,8 @@ public:
         } else if (!e.reason && _closed_after_delivering) {
             // The session's own close, its last frames delivered (close_after_delivering()): no peer's doing (QB-1284).
             LOG_HTTP_INFO_PA(this->id(), "Disconnected: closed by the session after delivering its last response.");
+        } else if (!e.reason && ended_gracefully_by_the_protocol()) {
+            LOG_HTTP_INFO_PA(this->id(), "Disconnected: closed by the session, its HTTP/2 connection ended gracefully (GOAWAY).");
         } else if (!e.reason) {
             LOG_HTTP_WARN_PA(this->id(), "Disconnected by peer.");
         } else {
@@ -1317,7 +1335,9 @@ class server
         if constexpr (qb::has_on<Derived, qb::http::event::disconnected>) {
             static_cast<Derived &>(*this).on(qb::http::detail::forwarded_disconnection(event));
         }
-        LOG_HTTP_WARN("HTTP/2 server disconnected. Reason: " << event.reason);
+        LOG_HTTP_WARN("HTTP/2 server disconnected. Reason: "
+                      << event.reason
+                      << (event.error_code ? ", " + qb::http::detail::error_text(event.error_code, event.message) : std::string()));
     }
 
     qb::http::detail::drain_state _drain; ///< drain() (Huly QB-91): begun once -- the listener closed -- reported once

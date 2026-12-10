@@ -75,7 +75,7 @@ Three lines carry more than they look like they do:
   method bound *without* starting, so a missing `start()` left the socket bound, the actor active, and nothing ever
   accepted — a silent failure that cost a debugging session every time it was met. Calling `start()` yourself
   afterwards is still harmless if you have code that does.
-  <!-- src: qbm/http/src/qbm/http/1.1/http.h:1282-1288 (bind then start), :1299-1314 (the bind-only opt-out) -->
+  <!-- src: qbm/http/src/qbm/http/1.1/http.h:1285-1291 (bind then start), :1302-1317 (the bind-only opt-out) -->
 - **`addActor<…>(0)` picks the core.** The accept watcher, every session it creates, the router, and every coroutine a
   handler spawns all live on that one `VirtualCore` thread. That is the whole concurrency model of the module, and the
   next section is what follows from it.
@@ -261,7 +261,7 @@ It is set in exactly the places the session knows the response can no longer be 
 | The head of a streamed response cannot be written | `Context::begin_stream()`: the session closed the connection, the context is cancelled |
 | Your own code | `ctx->cancel()`; under a streamed head, the connection closes too |
 
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:590-593 (disconnected: cancel only when ByUser and incomplete), :534 (extracted: the watcher stops), :538-541 (extracted: cancel then reset), :181-182 (the detector befriended whole, for the probe on the concrete session), :1240-1254 (the server runs it when a session class's own on() hides it); qbm/http/src/qbm/http/2/http2.h:1066-1077 (HTTP/2 extracted: the watcher stops, every stream's context cancelled), :1431-1446 (the HTTP/2 server runs it when a session class's own on() hides it) -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:590-593 (disconnected: cancel only when ByUser and incomplete), :534 (extracted: the watcher stops), :538-541 (extracted: cancel then reset), :181-182 (the detector befriended whole, for the probe on the concrete session), :1243-1257 (the server runs it when a session class's own on() hides it); qbm/http/src/qbm/http/2/http2.h:1082-1093 (HTTP/2 extracted: the watcher stops, every stream's context cancelled), :1451-1466 (the HTTP/2 server runs it when a session class's own on() hides it) -->
 <!-- src: qbm/http/src/qbm/http/1.1/http.h:583-589 (disconnected under a live stream: cancel whatever the reason), :537 (extracted: a live stream cancelled), :905-914 (stream_abort: cancel, then disconnect); qbm/http/src/qbm/http/routing/context.h:1638-1644 (begin_stream: a head the session cannot write cancels), :1445-1446 (cancel: a streamed head keeps its status) -->
 
 Note what is **not** in that table, outside a streamed response: an explicit local `disconnect()` and a session
@@ -296,7 +296,7 @@ default is `qb::duration::zero()`, which means *no timeout at all*:
 auto reply = co_await qb::http::GET(qb::http::Request{{"http://upstream/health"}},
                                     std::chrono::seconds(2));
 ```
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:1939-1945 (REQUEST: qb::duration timeout = zero), :1949-1954 (GET) -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:1944-1950 (REQUEST: qb::duration timeout = zero), :1954-1959 (GET) -->
 
 Pass one. A route handler that `co_await`s an upstream with the default zero holds its `Context` — and the connection
 behind it — open for as long as the upstream is willing to be slow.

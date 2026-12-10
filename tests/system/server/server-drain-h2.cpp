@@ -26,10 +26,17 @@
 
 #include <atomic>
 #include <chrono>
+#include <algorithm>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <random>
+#include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -901,3 +908,127 @@ TEST_F(Http2ServerDrainDelivery, ALingeringSessionIsNotCutByItsInactivityTimeout
     const auto ended = between(ticks(eof_at), asked.released_at.load());
     EXPECT_GE(ended, 900ms) << "the session ended " << ended.count() << " ms after its end of stream, before its client closed";
 }
+
+#ifdef QB_WITH_LOGGING
+// ------------------------------------------------------------------------------- the session's own close, at each call
+namespace server_drain_h2_log_test {
+[[nodiscard]] inline qb::io::log::Level
+log_level() {
+    for (const auto level : {qb::io::log::Level::DEBUG, qb::io::log::Level::VERBOSE, qb::io::log::Level::INFO, qb::io::log::Level::WARN})
+        if (nanolog::is_logged(level))
+            return level;
+    return qb::io::log::Level::CRIT;
+}
+/// What the process logged while @p body ran, INFO lines included (the capture of http2-unclean-end.cpp).
+[[nodiscard]] inline std::string
+log_of(std::function<void()> const &body) {
+    const auto      dir = std::filesystem::temp_directory_path() / ("qbm-http-h2-drain-" + std::to_string(std::random_device{}()));
+    std::error_code ec;
+    EXPECT_TRUE(std::filesystem::create_directory(dir, ec)) << ec.message();
+    const auto base  = dir / "capture";
+    const auto level = log_level();
+    qb::io::log::init(base.string(), 64);
+    qb::io::log::setLevel(qb::io::log::Level::INFO);
+    body();
+    qb::io::log::init("./qb", 512);
+    qb::io::log::setLevel(level);
+    std::string content;
+    {
+        std::ifstream      in(base.string() + ".1.log", std::ios::binary);
+        std::ostringstream bytes;
+        bytes << in.rdbuf();
+        content = bytes.str();
+    }
+    std::filesystem::remove_all(dir, ec);
+    return content;
+}
+/// The session lines of @p log that say how a connection ended, whole.
+[[nodiscard]] inline std::vector<std::string>
+end_lines(std::string const &log) {
+    std::vector<std::string> lines;
+    for (std::size_t at = log.find("Disconnected"); at != std::string::npos; at = log.find("Disconnected", at + 1)) {
+        const auto begin = log.rfind('\n', at);
+        const auto from  = begin == std::string::npos ? 0 : begin + 1;
+        lines.push_back(log.substr(from, log.find('\n', at) - from));
+    }
+    return lines;
+}
+[[nodiscard]] inline std::size_t
+count_of(std::vector<std::string> const &lines, std::string_view const text) {
+    return static_cast<std::size_t>(
+        std::count_if(lines.begin(), lines.end(), [&](auto const &line) { return line.find(text) != std::string::npos; }));
+}
+constexpr std::string_view kAfterDelivering = "closed by the session after delivering its last response";
+constexpr std::string_view kGraceful        = "closed by the session, its HTTP/2 connection ended gracefully (GOAWAY)";
+constexpr std::string_view kByPeer          = "Disconnected by peer";
+} // namespace server_drain_h2_log_test
+
+// The drain's two own closes of a connection, each told as the session's own at INFO, never "Disconnected by peer." at
+// WARN (Huly QB-1284, review XH-B's F10): the idle HTTP/1.1 fallback connection the drain closes at once
+// (http2_begin_drain(): close_after_delivering() with nothing to deliver), and the HTTP/2 connection whose client
+// answered the notice's PING, closed by its protocol once the final GOAWAY went with no stream left (not_ok(NO_ERROR)) --
+// the latter was told "Disconnected by peer.". The drain reports `drained` once both sessions ended: their lines are
+// written then.
+TEST(Http2ServerDrain, TheDrainsOwnClosesAreToldAsTheSessions) {
+    ASSERT_TRUE(qb::http::test::certs_available());
+    bool       idle_closed_empty = false, graceful = false;
+    const auto log   = server_drain_h2_log_test::log_of([&] {
+        DrainH2Server server;
+        ASSERT_NE(server.port, 0);
+        H2RawClient idle(server.port, "http/1.1");
+        ASSERT_TRUE(idle.connected);
+        ASSERT_EQ(idle.alpn(), "http/1.1");
+        std::this_thread::sleep_for(100ms);
+        H2RawClient caller(server.port);
+        ASSERT_TRUE(caller.connected);
+        caller.preface();
+        caller.get(1, "/drain?ms=5000");
+        caller.read_until([&] { return caller.ping().has_value() && caller.stream_ended(1); });
+        ASSERT_TRUE(caller.ping().has_value());
+        caller.ping_ack(*caller.ping());
+        idle.read_to_close();
+        idle_closed_empty = idle.closed && idle.bytes_received() == 0;
+        idle.close();
+        caller.read_to_close();
+        graceful = caller.closed && caller.goaways().size() == 2u;
+        caller.close();
+        ASSERT_TRUE(wait_for_report());
+        EXPECT_EQ(g_outcome.load(), static_cast<int>(qb::http::drain_outcome::drained));
+    });
+    const auto lines = server_drain_h2_log_test::end_lines(log);
+    for (auto const &line : lines)
+        std::cout << "[  LOGGED  ] " << line.substr(line.find("Disconnected")) << '\n';
+    ASSERT_TRUE(idle_closed_empty) << "the case proves nothing: the idle fallback connection was not closed without a byte";
+    ASSERT_TRUE(graceful) << "the case proves nothing: no notice and final GOAWAY before the end";
+    EXPECT_EQ(lines.size(), 2u);
+    EXPECT_EQ(server_drain_h2_log_test::count_of(lines, server_drain_h2_log_test::kAfterDelivering), 1u) << "the idle fallback's";
+    EXPECT_EQ(server_drain_h2_log_test::count_of(lines, server_drain_h2_log_test::kGraceful), 1u) << "the HTTP/2 connection's";
+    EXPECT_EQ(server_drain_h2_log_test::count_of(lines, server_drain_h2_log_test::kByPeer), 0u);
+}
+
+// The drain's deadline aborts a session whose client never answered the PING; with a linger, its final GOAWAY is
+// delivered and the connection closes after it (http2_abort_drain(): close_after_delivering()), the session lingering
+// until its client closes: the session's own close, told at INFO (review XH-B's F10).
+TEST_F(Http2ServerDrainDelivery, TheDeadlinesCloseAfterDeliveringIsToldAsTheSessions) {
+    using namespace server_drain_h2_delivery_test;
+    constexpr auto kLinger  = 400ms;
+    bool           lingered = false;
+    const auto     log      = server_drain_h2_log_test::log_of([&] {
+        ASSERT_NO_FATAL_FAILURE(connect(kLinger));
+        ASSERT_NO_FATAL_FAILURE(drain_to_the_deadline());
+        raw.read_until([this] { return raw.eof; }, 5s);
+        ASSERT_TRUE(raw.eof) << "the server did not end its side after the delivery";
+        ASSERT_TRUE(wait_until([this] { return asked.lingering_at.load() != 0; }, 3s)) << "the session never lingered";
+        lingered = true;
+        raw.close();
+        ASSERT_TRUE(wait_until([this] { return asked.released_at.load() != 0; }, 3s)) << "the session never ended";
+    });
+    ASSERT_TRUE(lingered) << "the case proves nothing: the session never closed after delivering";
+    const auto lines = server_drain_h2_log_test::end_lines(log);
+    for (auto const &line : lines)
+        std::cout << "[  LOGGED  ] " << line.substr(line.find("Disconnected")) << '\n';
+    EXPECT_EQ(lines.size(), 1u);
+    EXPECT_EQ(server_drain_h2_log_test::count_of(lines, server_drain_h2_log_test::kAfterDelivering), 1u);
+    EXPECT_EQ(server_drain_h2_log_test::count_of(lines, server_drain_h2_log_test::kByPeer), 0u);
+}
+#endif

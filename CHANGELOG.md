@@ -1074,18 +1074,23 @@ All notable changes to the qbm-http module are documented here. The format is ba
 - **The HTTP/2 client and server session name the error their connection ended with, and a WebSocket coroutine's
   `close_async()` says whether the close was clean (Huly QB-1284).** The HTTP/2 client failed every request of a
   connection a reset ended with `Connection lost` alone, and the server session logged `Disconnected by peer.` for
-  every end of reason 0 -- the loop's kill, and the session's own close after delivering its last response
-  (`close_after_deliver()`), included, no peer's doing; they now say `Connection lost: <message>`, `Disconnected:
-  <message> (reason code 0)` and, at INFO, `Disconnected: closed by the session after delivering its last response.`, a
-  peer's clean end keeping its words (system test `http2-unclean-end`). A listener's end its loop made (its descriptor
-  killed) is told to the HTTP/1.1 and HTTP/2 servers with its error. `ws::CloseResult` -- of
-  `coro_client::close_async()` and `coro_session::close_async()` -- told `ok` for a close whose handshake completed and
-  for a reset before the peer's Close frame or a FIN with none alike, in 3.3.0 already: its new `clean` field is true
-  only once both Close frames were exchanged before the transport ended -- the peer's received, this side's written; a
-  transport that failed with this side's Close (its echo of the peer's) still unwritten is not clean (RFC 6455 §7.1.4)
-  --, on a connection made again judged on its own end, `ok` keeping its meaning (the connection closed, no protocol
-  error). `close_async()` has no deadline of its own: a peer that never answers holds it until the transport ends --
-  the application's `disconnect()` completes it, not clean (measured, `ws-coro-client`, `ws-coro-server`).
+  every end of reason 0 -- the loop's kill, the session's own close after delivering its last response
+  (`close_after_deliver()`) and the end of its HTTP/2 connection its protocol closed once its final GOAWAY went (a
+  drain answered, a client's NO_ERROR GOAWAY finished), included, no peer's doing; they now say `Connection lost:
+  <message>`, `Disconnected: <message> (reason code 0)` and, at INFO, `Disconnected: closed by the session after
+  delivering its last response.` and `Disconnected: closed by the session, its HTTP/2 connection ended gracefully
+  (GOAWAY).`, a peer's clean end keeping its words (system tests `http2-unclean-end`, `server-drain-h2`). The lines
+  that log a connection's end with its reason alone -- the HTTP/1.1 and HTTP/2 servers' for their listener, the
+  one-shot verbs' for a connection lost before a complete response, the HTTP/2 client's -- name its error too. A
+  listener's end its loop made (its descriptor killed) is told to the HTTP/1.1 and HTTP/2 servers with its error.
+  `ws::CloseResult` -- of `coro_client::close_async()` and `coro_session::close_async()` -- told `ok` for a close whose
+  handshake completed and for a reset before the peer's Close frame or a FIN with none alike, in 3.3.0 already: its new
+  `clean` field is true only once both Close frames were exchanged before the transport ended -- the peer's received,
+  this side's written; a transport that failed with this side's Close (its echo of the peer's) still unwritten is not
+  clean (RFC 6455 §7.1.4) --, on a connection made again judged on its own end, `ok` keeping its meaning (the
+  connection closed, no protocol error). `close_async()` has no deadline of its own: a peer that never answers holds it
+  until the transport ends -- the application's `disconnect()` completes it, not clean (measured, `ws-coro-client`,
+  `ws-coro-server`).
 
 - **A `LOG_HTTP_*` statement throws nothing of its own (Huly QB-1283, review 29).** The macros write through qb's
   logger, which builds and queues a line without a throw since this release (qb's CHANGELOG); their `QB_STDOUT_LOGGING`

@@ -1701,7 +1701,10 @@ Client::on(qb::io::async::event::timeout const &) {
 
 void
 Client::on(qb::io::async::event::disconnected const &event) {
-    LOG_HTTP_INFO_PA(_client_id, "Disconnected (reason: " << event.reason << ")");
+    LOG_HTTP_INFO_PA(
+        _client_id,
+        "Disconnected (reason: " << event.reason << ")"
+                                 << (event.error_code ? ": " + qb::http::detail::error_text(event.error_code, event.message) : std::string()));
     _graceful_close_pending = false; // the transport is closing: the GOAWAY limit has nothing left to bound
     // The transport that ends is the last one started: the next starts only once this handler has run (_connect_after_close).
     _transport_ended = _transports_started;
