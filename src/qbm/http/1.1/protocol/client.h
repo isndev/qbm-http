@@ -26,6 +26,9 @@
 #include "../../logger.h" // For LOG_HTTP_WARN - SECURITY FIX: Required for exception logging
 #include "../../response.h"
 #include "./base.h"
+#ifdef QB_HAS_SSL
+#include <openssl/ssl.h> // SSL_get_shutdown(): over TLS a body its connection's close delimits ends at the peer's close_notify
+#endif
 
 namespace qb::protocol::http {
 
@@ -93,37 +96,70 @@ public:
         this->_http_obj.reset();
     }
 
-    /// The bound that cut the response a connection lost, named for the clients' errors -- empty for any other end (Huly
-    /// QB-1248). The body limit when the parser refused the body on it: a declared length before a byte of it is read, a
-    /// chunked body as its bytes pass it, a close-delimited one, which once its header section is read fails for nothing else.
-    /// qb-io's read cap when the connection ended for a full input buffer (`buffer_overflow`; @p reason, the disconnection's)
+    /// Whether @p event ends the connection as a body its close delimits ends (RFC 9112 §6.3): the peer's close (reason 0)
+    /// with no error, and over TLS with the peer's close_notify read -- such a response "is complete only if a valid closure
+    /// alert has been received" (RFC 9112 §9.8). qb-io tells the peer's reason, 0, for a read that failed too (a reset) and
+    /// for a watcher its loop killed, with their error, and a TLS stream its peer closed without the alert as a clean end:
+    /// the TLS session says which, asked before the transport is closed (Huly QB-1284).
+    [[nodiscard]] bool
+    ends_cleanly(qb::io::async::event::disconnected const &event) const noexcept {
+        return event.reason == 0 && !event.error_code && closure_alert_read();
+    }
+
+    /// The bound or the end that cut the response a connection lost, named for the clients' errors -- empty for any other end
+    /// (Huly QB-1248, QB-1284). The body limit when the parser refused the body on it: a declared length before a byte of it
+    /// is read, a chunked body as its bytes pass it, a close-delimited one, which once its header section is read fails for
+    /// nothing else. qb-io's read cap when the connection ended for a full input buffer (`buffer_overflow`, @p event's reason)
     /// once the header section was read: a response is held whole until it completes, so a body under the limit is cut there
-    /// -- under a limit of none, or one raised past the cap. A limit of none is never named.
+    /// -- under a limit of none, or one raised past the cap. A limit of none is never named. And for a close-delimited body
+    /// the peer's end when it is not a clean one (`ends_cleanly()`): the error that cut it -- a reset, the loop's kill --, or
+    /// over TLS the close_notify that never came. A premature close of such a body is an incomplete message (RFC 9112 §8).
     [[nodiscard]] std::string
-    cut_by(int reason) const {
+    cut_by(qb::io::async::event::disconnected const &event) const {
         const auto limit = this->_http_obj.max_body_size();
         const auto named = "HTTP/1.1 response body exceeds the client's limit of " + std::to_string(limit) + " bytes";
         if (this->_http_obj.refusal_status() == HTTP_STATUS_PAYLOAD_TOO_LARGE && limit != std::numeric_limits<std::size_t>::max())
             return named;
         if (!this->_http_obj.headers_completed())
             return {};
-        if (reason == static_cast<int>(qb::io::async::event::disconnect_reason::buffer_overflow))
+        if (event.reason == static_cast<int>(qb::io::async::event::disconnect_reason::buffer_overflow))
             return "HTTP/1.1 response exceeds the connection's read buffer cap of " + std::to_string(QB_MAX_READ_BUFFER_SIZE)
                    + " bytes (QB_MAX_READ_BUFFER_SIZE)";
-        if (!this->ok() && http_message_needs_eof(&this->_http_obj) && limit != std::numeric_limits<std::size_t>::max())
+        if (!http_message_needs_eof(&this->_http_obj))
+            return {};
+        if (!this->ok() && limit != std::numeric_limits<std::size_t>::max())
             return named;
+        if (event.reason == 0 && event.error_code)
+            return "HTTP/1.1 response cut by a connection error: " + event.error_code.message();
+        if (event.reason == 0 && !closure_alert_read())
+            return "HTTP/1.1 response cut: the TLS connection ended without the server's close_notify";
         return {};
     }
 
-    /// The answer a one-shot request gets when its response failed: 502, the bound that cut it as its text/plain body.
+    /// The answer a one-shot request gets when its response failed: 502, the bound or the end that cut it as its text/plain body.
     [[nodiscard]] qb::http::Response
-    failed_response(int reason) const {
+    failed_response(qb::io::async::event::disconnected const &event) const {
         qb::http::Response response{qb::http::status::BAD_GATEWAY};
-        if (auto cut = cut_by(reason); !cut.empty()) {
+        if (auto cut = cut_by(event); !cut.empty()) {
             response.body() = std::move(cut);
             response.set_header("content-type", "text/plain");
         }
         return response;
+    }
+
+private:
+    /// Over TLS, whether the peer's close_notify was read (`SSL_RECEIVED_SHUTDOWN`); true on a transport without one.
+    [[nodiscard]] bool
+    closure_alert_read() const noexcept {
+#ifdef QB_HAS_SSL
+        if constexpr (requires(IO_Handler &io) { io.transport().ssl_handle(); }) {
+            SSL const *const session = this->_io.transport().ssl_handle();
+            return session != nullptr && (SSL_get_shutdown(session) & SSL_RECEIVED_SHUTDOWN) != 0;
+        } else
+#endif
+        {
+            return true;
+        }
     }
 };
 

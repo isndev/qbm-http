@@ -189,12 +189,12 @@ public:
         // A close-delimited response (no Content-Length, no Transfer-Encoding) is framed by the connection close: deliver its
         // buffered body NOW, before the disconnect tears the active request down. flush_eof dispatches through on(response) ->
         // handle_response, completing the request, so handle_disconnected below then finds nothing to fail. No-op otherwise.
-        // Only the peer's close (reason 0) ends such a body: a disconnect for another reason -- a cap qb-io enforced (-3, -2), a
-        // protocol error (-1) -- cut it, and the request fails below, as the one-shot client's does (Huly QB-1066).
-        if (_http_protocol && event.reason == 0) {
+        // Only the peer's CLEAN close ends such a body (ends_cleanly()): any other end -- a cap qb-io enforced, a protocol error,
+        // a reset, the loop's kill, a TLS close with no close_notify -- cut it, and the request fails below (Huly QB-1066, QB-1284).
+        if (_http_protocol && _http_protocol->ends_cleanly(event)) {
             _http_protocol->flush_eof();
         }
-        const auto cut = _http_protocol ? _http_protocol->cut_by(event.reason) : std::string{};
+        const auto cut = _http_protocol ? _http_protocol->cut_by(event) : std::string{};
         if (!cut.empty()) {
             // The server is still sending what this client refused: the peer to reset. Closed at once -- a linger of zero,
             // read by the dispose() this handler runs under -- not handed to the loop to be read for linger() (Huly QB-1270).

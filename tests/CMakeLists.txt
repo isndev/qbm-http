@@ -233,6 +233,9 @@ qhttp_test(system http1-extraction system/http1/http1-extraction.cpp REQUIRES li
 # An HTTPS/1.1 response the server abandons ends its TLS stream without a close_notify, one it completes with it, as a raw
 # OpenSSL client reads them (Huly QB-1270).
 qhttp_test(system http1-tls-cut-response system/http1/http1-tls-cut-response.cpp REQUIRES ssl live EXTRA_LABELS http1 ssl)
+# A reset, the loop's kill, a TLS close with no close_notify is no clean end: a response its connection's close delimits is
+# cut, a last response the reset cut is not transmitted (Huly QB-1284). TLS cases where SSL builds; kill cases Release, POSIX.
+qhttp_test(system http1-unclean-end system/http1/http1-unclean-end.cpp REQUIRES live EXTRA_LABELS http1)
 qhttp_test(system router-e2e-advanced  system/routing/router-e2e-advanced.cpp REQUIRES live EXTRA_LABELS http1 routing)
 qhttp_test(system response-stream      system/routing/response-stream.cpp      REQUIRES live EXTRA_LABELS http1 routing) # Huly QB-86
 # The buffered body's bound (protocol_limits::MAX_BODY_SIZE, Huly QB-86) allocates ~200 MiB: the same source, built with

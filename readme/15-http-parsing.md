@@ -137,7 +137,7 @@ assert(parser.get_parsed_message().header("X-Custom-Header") == "value-part-1par
 
 The two specializations are:
 
-<!-- src: src/qbm/http/1.1/protocol/server.h:45-46; src/qbm/http/1.1/protocol/client.h:43-44 -->
+<!-- src: src/qbm/http/1.1/protocol/server.h:45-46; src/qbm/http/1.1/protocol/client.h:46-47 -->
 
 ```cpp
 namespace qb::protocol::http {

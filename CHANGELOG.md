@@ -979,6 +979,31 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Fixed
 
+- **A response its connection's close delimits is complete only at a clean end, and a last response a reset cut is not
+  told as transmitted (Huly QB-1284).** qb-io ends a connection with `event::disconnected{reason, error_code}`, and
+  reason 0 is the peer's end: a FIN, but also a read that failed -- a reset, `ECONNRESET`, in 3.3.0 already -- and, in
+  this release, a write the socket refused and a watcher its loop killed (`EBADF`, `ENOMEM`), each with its error; a
+  TLS stream its peer closed without its `close_notify` ends with reason 0 and no error at all. The three HTTP/1.1
+  clients -- `qb::http1::Client`, the one-shot verbs with a callback and `co_await qb::http::GET` -- read the reason
+  alone, and delivered the body of a response with neither `Content-Length` nor `Transfer-Encoding`, as far as it had
+  come, as a complete 200: measured on macOS with a peer that ends such a response after 11 octets of its body, each of
+  the three answered 200 and the 11 octets for a reset, for the loop's kill (the client's descriptor closed behind it
+  under the poll backend: `EBADF`), for a TLS close without `close_notify` and for a TLS reset. Such a body is complete
+  "unless an error was indicated by the underlying connection" (RFC 9112 §8), and over TLS only once the closure alert
+  was received (§9.8). The clients now deliver it at the peer's clean end alone -- reason 0, no error, and over TLS the
+  server's `close_notify` read (`SSL_RECEIVED_SHUTDOWN`, asked before the transport is closed) -- and fail it
+  otherwise, as the bounds that cut a response fail it: a 502 whose body names what cut it -- `HTTP/1.1 response cut by
+  a connection error` and the system's message after it, or `HTTP/1.1 response cut: the TLS connection ended without
+  the server's close_notify`. A FIN in clear and a TLS end with its alert still deliver it. The protocol's `cut_by()`
+  and `failed_response()` take the `disconnected` event instead of its reason, and `ends_cleanly()` is new. A server
+  session whose last response closes its connection (`Connection: close`) told the application `ResponseTransmitted` at
+  whatever end followed: a peer that reset the connection under the delivery of a 32 MiB response, 4 KiB of it read,
+  was told transmitted. An error that ends the connection before the response was all written now keeps the peer's end,
+  reason 0, as every other end of a peer is told; a response written whole, its peer's reset after it, is still
+  `ResponseTransmitted`. 3.3.0 read the same ends the same way, by its sources (not measured). The system test
+  `http1-unclean-end` holds the twelve cuts, their clean twins, what qb-io tells for each end, and the two drains; its
+  kill cases run in a Release build on POSIX (libev asserts on a killed descriptor in a build with assertions).
+
 - **A `LOG_HTTP_*` statement throws nothing of its own (Huly QB-1283, review 29).** The macros write through qb's
   logger, which builds and queues a line without a throw since this release (qb's CHANGELOG); their `QB_STDOUT_LOGGING`
   fallback now puts each statement in a `try`, as qb's own does -- a line that cannot be written is lost: the stream's

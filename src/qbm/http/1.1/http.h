@@ -511,9 +511,9 @@ private:
     on(qb::io::async::event::disconnected &&e) {
         if (_stream_live) // whoever ended the connection, a streamed response is cut: TLS says so, before any handler runs
             end_cut_tls_stream();
-        // The close that follows the last response (close_after_response()) ends without a reason of the io's own: it
-        // is still the one it always reported.
-        if (_closing && e.reason == 0)
+        // The close that follows the last response (close_after_response()) ends without a reason of the io's own: it is
+        // the one it always reported -- unless an error ended it before the response was all written (Huly QB-1284).
+        if (_closing && e.reason == 0 && (!e.error_code || this->out().size() == 0))
             e.reason = _drain_cut ? DisconnectedReason::ServerDraining : DisconnectedReason::ResponseTransmitted;
         if constexpr (qb::has_on<Derived, event::disconnected>) {
             static_cast<Derived &>(*this).on(event::disconnected{e.reason});
@@ -1571,13 +1571,13 @@ public:
      * @brief Handle disconnection event
      * @param event Disconnection event
      *
-     * Every disposal passes here before on(dispose). A peer close (reason 0) first completes a
-     * close-delimited response the protocol has buffered; flush_eof() never delivers a failed or
-     * oversized message. A session still unanswered then -- whatever the reason -- answers 502, naming the bound that cut it.
+     * Every disposal passes here before on(dispose). A CLEAN peer close (ends_cleanly(): reason 0, no error, over TLS the
+     * close_notify, Huly QB-1284) first completes a close-delimited response the protocol has buffered; flush_eof() never delivers
+     * a failed or oversized message. A session still unanswered then -- whatever the end -- answers 502, naming what cut it.
      */
     void
     on(qb::io::async::event::disconnected const &event) {
-        if (!_answered && !event.reason && _http_protocol) {
+        if (!_answered && _http_protocol && _http_protocol->ends_cleanly(event)) {
             _flushing_eof = true;
             _http_protocol->flush_eof(); // dispatches to on(response) when a close-delimited body is pending
             _flushing_eof = false;
@@ -1587,9 +1587,9 @@ public:
             // A response a bound cut -- the body limit, the read cap -- comes from a server that is still sending what this
             // client refused: the peer to reset, closed at once (a linger of zero, read by the dispose() this handler runs
             // under), not handed to the loop to be read for linger() (Huly QB-1270).
-            if (_http_protocol && !_http_protocol->cut_by(event.reason).empty())
+            if (_http_protocol && !_http_protocol->cut_by(event).empty())
                 this->set_linger(qb::duration::zero());
-            answer(_http_protocol ? _http_protocol->failed_response(event.reason) : Response{qb::http::status::BAD_GATEWAY});
+            answer(_http_protocol ? _http_protocol->failed_response(event) : Response{qb::http::status::BAD_GATEWAY});
         } else {
             LOG_HTTP_DEBUG("HTTP/1.1 client disconnected. Reason: " << event.reason);
         }
