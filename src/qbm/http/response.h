@@ -35,6 +35,12 @@ namespace qb::http {
  *        system's (`std::errc::connection_reset`, ...), over TLS `qb::io::ssl::error::stream_truncated` or OpenSSL's --,
  *        and the request may have been processed. Each value says what the application may do; the status is the
  *        protocol's, named per client where they differ. Values are appended, never renumbered.
+ * @details The one rule an application can rely on: `unavailable` and `not_processed` are the only values of a request
+ *          the server did not process -- safe to send again --; every other failure of a request that was written may
+ *          have been processed. Three values can be of a request that was not written, each told by its status:
+ *          `refused` -- the client never sent it: 400 --, `cancelled` -- the application gave it up --, and `timeout`
+ *          of a request still queued -- HTTP/1.1: 408 queued, 504 once written; HTTP/2 and HTTP/3 give 408 for both,
+ *          so the value alone does not tell a queued timeout from an in-flight one there.
  */
 enum class client_errc {
     /// The client refused the request before writing it: send it again only changed. 400 -- a scheme other than http or
@@ -42,10 +48,11 @@ enum class client_errc {
     /// cannot code (an unknown `Content-Encoding`), a field its serializer refuses; a redirect to a scheme other than
     /// http or https
     refused = 1,
-    /// The request was never written: safe to send again. 503 -- no connection could be made, a persistent client not
-    /// connected (automatic reconnection off) or gone (a push awaited after its destruction), its pending limit
-    /// reached, its connection closing, a request queued behind the one in flight when that connection ended; https in
-    /// a build without TLS
+    /// The request was never written: safe to send again. 503 -- no connection could be made (refused, unreachable, its
+    /// deadline, a TLS handshake refused: the cause named in the text, OpenSSL's reason for a handshake), a persistent
+    /// client not connected (automatic reconnection off) or gone (a push awaited after its destruction), its pending
+    /// limit reached, its connection closing, a request queued behind the one in flight when that connection ended;
+    /// https in a build without TLS
     unavailable,
     /// The request's deadline passed: it may have been processed. HTTP/1.1: 504 once written, 408 while queued; HTTP/2
     /// and HTTP/3: 408
@@ -69,7 +76,7 @@ enum class client_errc {
     protocol,
     /// The server says it did not process the request: safe to send again. HTTP/2: 502 for RST_STREAM(REFUSED_STREAM)
     /// (RFC 9113 §8.7), 503 for a stream above a GOAWAY's last stream identifier (§6.8); HTTP/3: 502 for
-    /// H3_REQUEST_REJECTED (RFC 9114 §4.1.1)
+    /// H3_REQUEST_REJECTED (RFC 9114 §4.1.1), 503 for a request at or above a GOAWAY's identifier (§5.2)
     not_processed,
     /// The server reset the request's stream with another code, named in the text: the request may have been
     /// processed. HTTP/2 and HTTP/3: 502
@@ -103,25 +110,19 @@ error_text(std::error_code const &error, std::string_view message) {
     return text.append(" (").append(message).append(")");
 }
 
-/// What a connect that failed told its completion (Huly QB-1284, qb-io's connector since 3.4): a TLS handshake that failed
-/// -- the never-open socket carries what it recorded, `tls_failure()` and OpenSSL's reason `tls_failure_message()` --, else
-/// the connect's own error, the thread's last error the connector sets just before the call.
+/// What a connect that failed told its completion (Huly QB-1284, qb-io's connector since 3.4), to NAME it: a TLS handshake
+/// that failed -- the never-open socket carries what it recorded, `tls_failure()` and OpenSSL's reason
+/// `tls_failure_message()` --, else the connect's own error, the thread's last error the connector sets just before the
+/// call. The requests the connection was for fail `client_errc::unavailable` whatever it says: never written, safe to send
+/// again -- the cause is the text's, the value says whether the server may have processed them.
 struct failed_connect {
-    std::error_code error;       ///< The handshake's, else the system's; empty when the completion was told nothing.
-    std::string     message;     ///< OpenSSL's reason for a handshake's error; empty otherwise.
-    bool            tls = false; ///< The TLS handshake refused the connection.
+    std::error_code error;   ///< The handshake's, else the system's; empty when the completion was told nothing.
+    std::string     message; ///< OpenSSL's reason for a handshake's error; empty otherwise.
 
     /// For people: the error and OpenSSL's reason (error_text()); empty when nothing was told.
     [[nodiscard]] std::string
     text() const {
         return error ? error_text(error, message) : std::string();
-    }
-    /// The failure of a request the connection was for: the handshake's own error -- the server's identity refused, say:
-    /// not a server that is down --; `client_errc::unavailable` for a connection the system refused, that timed out or
-    /// never opened, its error named in the text.
-    [[nodiscard]] std::error_code
-    failure() const noexcept {
-        return tls ? error : std::error_code(static_cast<int>(client_errc::unavailable), client_category());
     }
 };
 
@@ -137,7 +138,6 @@ failed_connect_of(Socket const &socket, int const system_error) {
                   }) {
         if (std::error_code const failure = socket.tls_failure()) {
             told.error = failure;
-            told.tls   = true;
             try {
                 told.message = socket.tls_failure_message();
             } catch (...) {

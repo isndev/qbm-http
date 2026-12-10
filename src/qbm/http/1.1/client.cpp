@@ -102,7 +102,7 @@ public:
                 auto       owner_guard = _owner.weak_from_this().lock();
                 if (!socket.is_open()) {
                     _owner.handle_connection_failure(failed.error ? "Connection failed: " + failed.text() : std::string("Connection failed"),
-                                                     failed.failure());
+                                                     qb::http::client_errc::unavailable);
                     return;
                 }
                 this->transport() = std::forward<decltype(socket)>(socket);
@@ -893,9 +893,9 @@ Client::fail_retired_requests(failure_cohort &cohort, std::string const &error, 
                               std::string const &pending_error, qb::http::status pending_status, from who, std::error_code const &failure,
                               std::error_code const &pending_failure) {
     // The active request fails with @p failure, what ended its connection. A queued one was never written: it fails
-    // @p pending_failure, `client_errc::unavailable` whatever ended the connection before it -- the value tells an
-    // application whether a request may have reached the server --, its text naming that end for people; a connection
-    // whose TLS handshake was refused fails them with the handshake's own error (QB-1284).
+    // @p pending_failure, `client_errc::unavailable` whatever ended the connection before it -- a TLS handshake refused
+    // included: the value tells an application whether a request may have reached the server --, its text naming that
+    // end for people (QB-1284).
     for (auto &callback : cohort.callbacks) {
         if (callback) {
             tell_connect(callback, false, error, who);
@@ -1007,7 +1007,7 @@ Client::handle_connection_failure(std::string const &error, std::error_code cons
     retire_connection();
     // No request is active on a connection that never opened -- process_pending_requests() makes one active only on an
     // open connection, the one place `_active_request` is assigned --: every request this fails was never written, and
-    // fails @p failure -- `unavailable`, or a TLS handshake's own error (Huly QB-1284).
+    // fails @p failure, `unavailable` at every call, its cause named in @p error (Huly QB-1284).
     fail_retired_requests(cohort, error, qb::http::status::BAD_GATEWAY, error, qb::http::status::SERVICE_UNAVAILABLE, from::the_loop, failure,
                           failure);
 }

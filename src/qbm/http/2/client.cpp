@@ -950,8 +950,9 @@ Client::start_connection() {
                 // The connect's error: the thread's last error is the connector's for this call alone, read before the
                 // log or anything else sets another (Huly QB-1284).
                 auto const failed = qb::http::detail::failed_connect_of(transport_socket, qb::io::socket::get_last_errno());
-                self->handle_connection_failure(
-                    failed.error ? "TCP/SSL connection failed: " + failed.text() : std::string("TCP/SSL connection failed"), failed.failure());
+                self->handle_connection_failure(failed.error ? "TCP/SSL connection failed: " + failed.text()
+                                                             : std::string("TCP/SSL connection failed"),
+                                                qb::http::client_errc::unavailable);
                 return;
             }
             LOG_HTTP_DEBUG_PA(self->_client_id, "TCP/SSL connection established, starting handshake");
@@ -1304,9 +1305,9 @@ Client::fail_detached(DetachedRequests detached, const std::string &error_messag
             }
         }
     };
-    // Written on its stream, a request fails with @p in_flight; queued, never written, @p never_written -- `unavailable`,
-    // a refused TLS handshake's error -- a batch's members too, each with its own: the one in flight is answered here,
-    // the rest below (Huly QB-1284).
+    // Written on its stream, a request fails with @p in_flight; queued, never written, @p never_written -- `unavailable` at
+    // every call, a failed connect's included -- a batch's members too, each with its own: the one in flight is answered
+    // here, the rest below (Huly QB-1284).
     for (auto &[stream_id, context] : active_requests_to_fail) {
         (void) stream_id;
         _failed_requests++;

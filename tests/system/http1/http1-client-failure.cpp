@@ -631,16 +631,16 @@ TEST_P(Vias, AConnectionThatCannotBeMadeFailsUnavailable) {
 
 #if QB_HAS_SSL
 // A connection whose TLS handshake the client refuses -- the server's identity, self-signed here, fails verification --
-// fails with the handshake's own error, OpenSSL's ("qb.ssl"), its reason in the text, "certificate verify failed: ...":
-// 503 as before, but not `unavailable`, which an application reads as a server that is down (Huly QB-1284; qb-io's
-// connector hands the never-open socket that carries it, `tls_failure()`).
-TEST_P(Vias, AConnectionWhoseTlsHandshakeIsRefusedFailsWithTheHandshakesError) {
+// never wrote the request: `unavailable`, 503, as every failed connect (Huly QB-1284: never written is `unavailable`,
+// whatever failed), its cause named in the text -- OpenSSL's reason, "certificate verify failed: ...", which qb-io's
+// connector hands on the never-open socket (`tls_failure()`).
+TEST_P(Vias, AConnectionWhoseTlsHandshakeIsRefusedFailsUnavailableNamingTheHandshakesReason) {
     qb::io::async::init();
     ASSERT_TRUE(qb::http::test::certs_available());
     ScriptPeer peer{true, 1, [](int, Conn &conn) { static_cast<void>(conn.drain()); }};
     auto const outcome = http1_client_failure_test::fetch(GetParam(), peer.url("/f"), false, {}, true);
     EXPECT_EQ(outcome.status, 503) << outcome.text();
-    EXPECT_EQ(outcome.failure.category(), qb::io::ssl::openssl_category()) << outcome.text();
+    EXPECT_EQ(outcome.failure, qb::http::client_errc::unavailable) << outcome.text();
     EXPECT_NE(outcome.body.find("certificate verify failed"), std::string::npos) << "OpenSSL's reason is not named: " << outcome.text();
 }
 #endif

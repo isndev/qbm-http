@@ -425,8 +425,8 @@ private:
     void give(RequestContext &ctx, Make &&make, from who = from::the_loop) noexcept;
     bool fail_pending_request(std::uint64_t request_id, std::string const &error, qb::http::status status, std::error_code const &failure);
     void handle_connection_success();
-    /// A connection that never opened: every request it was for fails, never written -- @p failure, `unavailable` or a
-    /// TLS handshake's own error, @p error its text (Huly QB-1284).
+    /// A connection that never opened: every request it was for fails, never written -- @p failure, `unavailable` at every
+    /// call, a TLS handshake refused included --, @p error its text naming the cause (Huly QB-1284).
     void handle_connection_failure(std::string const &error, std::error_code const &failure);
     void handle_response(qb::http::Response response);
     void handle_switched_protocols(qb::http::Response response); // a 101: the connection retired, one not offered failed

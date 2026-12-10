@@ -1596,9 +1596,9 @@ public:
                                                                            << (failed.error ? ": " + failed.text() : std::string()));
                     Response response;
                     response.status() = qb::http::status::SERVICE_UNAVAILABLE;
-                    // The handshake's error for a TLS handshake refused, `unavailable` otherwise; named either way (Huly
-                    // QB-1284): the server's identity refused is no server that is down.
-                    response.failure = failed.failure();
+                    // Never written: `unavailable` whatever failed -- a TLS handshake refused included --, the cause
+                    // named in the text (Huly QB-1284).
+                    response.failure = qb::http::client_errc::unavailable;
                     if (failed.error) {
                         response.body() = "HTTP/1.1 connection failed: " + failed.text();
                         response.set_header("content-type", "text/plain");

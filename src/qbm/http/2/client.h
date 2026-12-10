@@ -646,8 +646,8 @@ private:
      * @brief Handle connection failure
      * @param error_message Error description
      */
-    /// A connection that never came up: every request it was for fails, never written -- @p failure, `unavailable` or a
-    /// TLS handshake's own error (Huly QB-1284).
+    /// A connection that never came up: every request it was for fails, never written -- @p failure, `unavailable` at
+    /// every call, a TLS handshake refused included --, @p error_message naming the cause (Huly QB-1284).
     void handle_connection_failure(const std::string &error_message, std::error_code const &failure);
 
     /**
@@ -691,8 +691,7 @@ private:
     /// Answers what detach_requests() took, each with @p error_message. fail_all_requests() is the two, one after the other.
     /// Every one is answered whatever a callback throws; under a call of the program the first exception goes on last.
     /// A request in flight -- written on its stream -- fails with @p in_flight, a queued one, never written, with
-    /// @p never_written -- `client_errc::unavailable`, or a refused TLS handshake's own error --; a batch's members each
-    /// with theirs (Huly QB-1284).
+    /// @p never_written -- `client_errc::unavailable` at every call --; a batch's members each with theirs (Huly QB-1284).
     void fail_detached(DetachedRequests detached, const std::string &error_message, from who, std::error_code const &in_flight,
                        std::error_code const &never_written);
     /// Takes back, unanswered, what a call of the program pushed and an exception is leaving that call with: the request
