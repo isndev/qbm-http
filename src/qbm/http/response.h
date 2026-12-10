@@ -66,7 +66,7 @@ enum class client_errc {
     /// 503 for the application's own `disconnect()`; HTTP/2: 503 -- its end, `disconnect()`, the client's destruction,
     /// and a GOAWAY carrying an error for a stream at or below its last identifier, that error named in the text;
     /// HTTP/3: 503 -- every end of its connection (QUIC tells no error), `disconnect()`, the client's destruction, a
-    /// connection that ended during the request's submission
+    /// connection that ended during the request's submission once its stream was opened
     connection_closed,
     /// The client cannot take the server's response: 502 -- one its protocol refused (a malformed head or framing, while
     /// the request was still being written included; on HTTP/2 the stream the client reset for it), a protocol switch

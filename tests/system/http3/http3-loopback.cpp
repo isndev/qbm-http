@@ -4458,6 +4458,9 @@ TEST_F(Http3LoopbackTest, ASubmissionCutShortWhereTheLoopOrAnotherCallMadeItAnsw
             EXPECT_EQ(waiting, 1) << "the request the pass was writing was not answered";
             EXPECT_EQ(heard.status(), qb::http::status::SERVICE_UNAVAILABLE);
             EXPECT_EQ(heard.body().as<std::string>(), "HTTP/3 connection closed during request submission");
+            // Its stream was opened and the engine handed bytes of it to the transport before the cut: it may have been
+            // processed -- `connection_closed`, never `unavailable` (Huly QB-1284).
+            EXPECT_EQ(heard.failure, qb::http::client_errc::connection_closed);
             EXPECT_FALSE(client->is_connected()) << "a submission cut short did not end its connection";
             EXPECT_EQ(client->get_active_request_count(), 0u);
             const auto settle = std::chrono::steady_clock::now() + 100ms;

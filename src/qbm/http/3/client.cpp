@@ -1230,8 +1230,11 @@ Client::submit_pending(from who, std::uint64_t own_request, std::uint64_t own_ba
         if (closed_during_submit || attempt_epoch != _connect_epoch || !_h3 || !is_connected()) {
             const FailureScope failing{_failure_callbacks}; // the request of a connection that has just ended (Huly QB-1246)
             try {
-                // Submitted, it was written on its stream when the connection ended under it; refused, never (QB-1284).
-                settle("HTTP/3 connection closed during request submission", submitted
+                // Submitted, it was written on its stream when the connection ended under it; its stream opened and its
+                // submission cut short by an exception, bytes of it may have reached the transport before the cut --
+                // either may have been processed: `connection_closed`. `unavailable` only when no stream was opened for
+                // it, nothing of it written (QB-1284): the cut answered `unavailable` for a request whose head had left.
+                settle("HTTP/3 connection closed during request submission", submitted || (opened && cut_short)
                                                                                  ? make_error_code(qb::http::client_errc::connection_closed)
                                                                                  : make_error_code(qb::http::client_errc::unavailable));
             } catch (...) {
