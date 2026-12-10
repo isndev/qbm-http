@@ -739,6 +739,10 @@ struct owner_call_scope<Owner> {
 
 } // namespace detail
 
+/// A test's access to a connection's own refusals (Huly QB-1284): declared, defined by no source of the module.
+template <typename Connection>
+struct ConnectionTestPeer;
+
 /**
  * @brief CRTP HTTP/3 connection adapter over a single @c nghttp3_conn.
  *
@@ -762,6 +766,9 @@ struct owner_call_scope<Owner> {
  */
 template <typename Owner>
 class connection {
+    template <typename>
+    friend struct ConnectionTestPeer;
+
 public:
     /// @brief Direction of the connection: outbound client or inbound server.
     enum class role { client, server };

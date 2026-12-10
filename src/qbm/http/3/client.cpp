@@ -1234,6 +1234,9 @@ Client::submit_pending(from who, std::uint64_t own_request, std::uint64_t own_ba
                 // submission cut short by an exception, bytes of it may have reached the transport before the cut --
                 // either may have been processed: `connection_closed`. `unavailable` only when no stream was opened for
                 // it, nothing of it written (QB-1284): the cut answered `unavailable` for a request whose head had left.
+                // That arm is held by no case: it is reached today only when open_bidirectional_stream() throws -- qb-io's
+                // refusal of a stream past the server's QUIC stream credit (NGTCP2_ERR_STREAM_ID_BLOCKED, measured), which
+                // this client does not yet wait for (Huly QB-1284).
                 settle("HTTP/3 connection closed during request submission", submitted || (opened && cut_short)
                                                                                  ? make_error_code(qb::http::client_errc::connection_closed)
                                                                                  : make_error_code(qb::http::client_errc::unavailable));

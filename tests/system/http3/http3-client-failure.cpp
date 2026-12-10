@@ -451,8 +451,26 @@ struct ClientTestPeer {
     protocol_error(Client &client) {
         client.close_http3_connection(0, 0x0101 /* H3_GENERAL_PROTOCOL_ERROR */, "HTTP/3 protocol read error");
     }
+    /// The client connection's own refusal of the response of its one request in flight, as its header callback makes it
+    /// for a field past its limits (Huly QB-1284).
+    static void discard_response(Client &client);
 };
 } // namespace qb::http3
+
+template <>
+struct qb::protocol::http3::ConnectionTestPeer<qb::protocol::http3::connection<qb::http3::Client>> {
+    static void
+    discard_response(qb::protocol::http3::connection<qb::http3::Client> &connection, std::uint64_t const stream_id) {
+        connection.discard_response(stream_id, connection.state_for(stream_id));
+    }
+};
+
+void
+qb::http3::ClientTestPeer::discard_response(Client &client) {
+    ASSERT_TRUE(client._h3);
+    ASSERT_EQ(client._active_requests.size(), 1u);
+    qb::protocol::http3::ConnectionTestPeer<Client::h3_connection>::discard_response(*client._h3, client._active_requests.begin()->first);
+}
 
 namespace http3_client_failure_test {
 /// The server's side of the requests the GOAWAY cases hold: answered when the test says.
@@ -711,6 +729,28 @@ TEST_F(Http3ClientFailure, ARequestWhoseSubmissionClosesItsConnectionFailsConnec
     EXPECT_EQ(outcome.body, "HTTP/3 connection closed during request submission") << "the case proves nothing: " << outcome.text();
     EXPECT_EQ(outcome.status, 503) << outcome.text();
     EXPECT_EQ(outcome.failure, client_errc::connection_closed) << outcome.text();
+    server->close();
+}
+
+// The client's own refusal of a response for another cause than the body limit -- a field or a section past its limits
+// (discard_response()), a malformed one (refuse_stream()) -- resets the stream: the request fails `protocol`, 502. A qb
+// server sends none of those (it bounds what it sends by the limits the client reads with: a value of 8193 octets, 101
+// fields, a content-length its body contradicts -- each measured, the server cancels the stream, H3_REQUEST_CANCELLED),
+// so the test applies the client connection's own discard_response() to a request in flight, through its test peer
+// (Huly QB-1284).
+TEST_F(Http3ClientFailure, AResponseTheClientRefusesForItsFieldsFailsProtocol) {
+    auto server = http3_client_failure_test::server_on(port);
+    ASSERT_TRUE(server);
+    Outcome outcome;
+    auto    client = http3_client_failure_test::client_of(port);
+    ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri(http3_client_failure_test::origin(port) + "/hold")},
+                                     [&](qb::http::Response response) { outcome.take(std::move(response)); }));
+    ASSERT_TRUE(pump([&] { return client->get_active_request_count() == 1; })) << "the request never left";
+    qb::http3::ClientTestPeer::discard_response(*client);
+    EXPECT_TRUE(pump([&] { return outcome.count > 0; })) << "the client never answered";
+    EXPECT_EQ(outcome.status, 502) << outcome.text();
+    EXPECT_EQ(outcome.failure, client_errc::protocol) << outcome.text();
+    client->disconnect();
     server->close();
 }
 
