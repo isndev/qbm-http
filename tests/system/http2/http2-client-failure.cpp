@@ -102,10 +102,42 @@ constexpr std::uint8_t END_STREAM = 0x1, END_HEADERS = 0x4, ACK = 0x1;
 /// The peer's side of one connection, as a script sees it.
 class Conn {
 public:
-    Conn(qb::io::tcp::ssl::socket &socket, std::atomic<bool> &release, steady::time_point deadline)
+    Conn(qb::io::tcp::ssl::socket &socket, std::atomic<bool> &release, steady::time_point deadline, std::atomic<bool> *acked_signal = nullptr)
         : _socket(socket)
         , _release(release)
-        , _deadline(deadline) {}
+        , _deadline(deadline)
+        , _acked_signal(acked_signal) {}
+
+    /// Reads what the client writes until its acknowledgement of the peer's SETTINGS has arrived: from then on the client
+    /// has applied them -- the frame is acknowledged once applied whole --, which the test reads as Peer::acked.
+    bool
+    until_acked() {
+        while (!acked() && !_release && steady::now() < _deadline) {
+            if (!read_some())
+                std::this_thread::sleep_for(1ms);
+        }
+        return acked();
+    }
+
+    /// Reads what the client writes until it has acknowledged @p count SETTINGS frames of the peer's: the last one applied.
+    bool
+    until_acks(std::size_t const count) {
+        while (acks() < count && !_release && steady::now() < _deadline) {
+            if (!read_some())
+                std::this_thread::sleep_for(1ms);
+        }
+        return acks() >= count;
+    }
+
+    /// Reads what the client writes until it has written @p count HEADERS frames, its acknowledgement or not.
+    bool
+    until_only_headers(std::size_t const count) {
+        while (headers() < count && !_release && steady::now() < _deadline) {
+            if (!read_some())
+                std::this_thread::sleep_for(1ms);
+        }
+        return headers() >= count;
+    }
 
     /// Reads what the client wrote until @p count HEADERS frames and its acknowledgement of the peer's SETTINGS have
     /// arrived: everything it writes before an answer, read (review XH-B's F1).
@@ -243,10 +275,15 @@ private:
 
     [[nodiscard]] bool
     acked() const {
+        return acks() > 0;
+    }
+
+    [[nodiscard]] std::size_t
+    acks() const {
+        std::size_t n = 0;
         for (auto const &frame : _frames)
-            if (frame.type == SETTINGS && (frame.flags & ACK) != 0)
-                return true;
-        return false;
+            n += frame.type == SETTINGS && (frame.flags & ACK) != 0 ? 1 : 0;
+        return n;
     }
 
     bool
@@ -273,6 +310,8 @@ private:
                            | std::uint32_t{static_cast<unsigned char>(_input[at + 8])};
             _frames.push_back(frame);
             _parsed += 9 + length;
+            if (_acked_signal && frame.type == SETTINGS && (frame.flags & ACK) != 0)
+                *_acked_signal = true;
         }
         return true;
     }
@@ -294,17 +333,23 @@ private:
     std::string               _input;
     std::size_t               _parsed = 0;
     std::vector<Frame>        _frames;
+    std::atomic<bool>        *_acked_signal = nullptr; ///< set once the client acknowledged the peer's SETTINGS
 };
 
 /// A TLS peer, ALPN h2, on its own thread: one connection, the client's preface answered with an empty SETTINGS, then
-/// @p script.
+/// @p script -- or one connection per script, in turn.
 class Peer {
 public:
     using Script = std::function<void(Conn &conn)>;
 
-    /// @p settings: the payload of the peer's first SETTINGS (empty by default); @p alpn: what its TLS handshake offers.
-    explicit Peer(Script script, std::string settings = {}, std::vector<std::string> alpn = {"h2"})
-        : _script(std::move(script))
+    /// @p settings: the payload of the peer's first SETTINGS (empty by default), or none: the script sends its own, when
+    /// it chooses -- what the client does before it has them is what the script reads; @p alpn: what its TLS handshake
+    /// offers.
+    explicit Peer(Script script, std::optional<std::string> settings = std::string{}, std::vector<std::string> alpn = {"h2"})
+        : Peer(std::vector<Script>{std::move(script)}, std::move(settings), std::move(alpn)) {}
+
+    explicit Peer(std::vector<Script> scripts, std::optional<std::string> settings = std::string{}, std::vector<std::string> alpn = {"h2"})
+        : _scripts(std::move(scripts))
         , _settings(std::move(settings)) {
         _listener.init(qb::io::ssl::Context::server(qb::http::test::ssl_cert_path(), qb::http::test::ssl_key_path()).alpn(std::move(alpn)));
         if (_listener.listen_v4(0, "127.0.0.1") != 0 || _listener.set_nonblocking(true) != 0)
@@ -329,13 +374,14 @@ public:
 
     std::uint16_t     port = 0;
     std::atomic<bool> release{false};
-    std::atomic<bool> answered{false}; ///< the script ran to its end
+    std::atomic<bool> answered{false}; ///< the last script ran to its end
+    std::atomic<bool> acked{false};    ///< the client acknowledged the peer's SETTINGS: it has applied them (Huly QB-1284)
 
 private:
     void
     serve() {
         const auto deadline = steady::now() + 10s;
-        while (!release && steady::now() < deadline) {
+        for (std::size_t next = 0; next < _scripts.size() && !release && steady::now() < deadline;) {
             qb::io::tcp::ssl::socket socket;
             if (_listener.accept(socket) != 0 || !socket.is_open()) {
                 std::this_thread::sleep_for(1ms);
@@ -348,16 +394,17 @@ private:
                 if (!socket.handshake_complete())
                     std::this_thread::sleep_for(1ms);
             }
-            Conn conn{socket, release, deadline};
-            conn.frame(SETTINGS, 0, 0, _settings);
-            _script(conn);
-            answered = true;
-            return;
+            acked = false;
+            Conn conn{socket, release, deadline, &acked};
+            if (_settings)
+                conn.frame(SETTINGS, 0, 0, *_settings);
+            _scripts[next++](conn);
+            answered = next == _scripts.size();
         }
     }
 
-    Script                     _script;
-    std::string                _settings;
+    std::vector<Script>        _scripts;
+    std::optional<std::string> _settings;
     qb::io::tcp::ssl::listener _listener;
     std::thread                _thread; // last: started once every member it reads is built
 };
@@ -1011,7 +1058,7 @@ TEST_F(Http2ClientFailure, ARequestPastTheServersStreamLimitWaitsForAStreamToEnd
         bool up = false;
         EXPECT_TRUE(client->connect([&up](bool ok, std::string const &) { up = ok; }));
         ASSERT_TRUE(http2_client_failure_test::pump_until([&] { return up; })) << "the client never connected";
-        static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 50ms)); // the server's SETTINGS read
+        ASSERT_TRUE(http2_client_failure_test::pump_until([&] { return peer.acked.load(); })) << "the client never applied the peer's SETTINGS";
         answers.push(*client, peer.url(""), 51);
         EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return answers.heard == 51; }, 8s)) << answers.heard << " answered";
     }
@@ -1035,7 +1082,8 @@ TEST_F(Http2ClientFailure, ALimitLoweredUnderTheOpenStreamsResetsNothingAndOpens
             if (!conn.until_headers(3))
                 return;
             conn.frame(http2_client_failure_test::SETTINGS, 0, 0, Conn::stream_limit(1));
-            static_cast<void>(conn.read_for(50ms));
+            if (!conn.until_acks(2)) // the lowered limit applied by the client
+                return;
             conn.ok_head(conn.stream(0), true); // two open, the limit 1: nothing new
             after_first = conn.read_for(100ms);
             conn.ok_head(conn.stream(1), true); // one open, the limit 1: nothing new
@@ -1061,7 +1109,7 @@ TEST_F(Http2ClientFailure, ALimitLoweredUnderTheOpenStreamsResetsNothingAndOpens
         bool up = false;
         EXPECT_TRUE(client->connect([&up](bool ok, std::string const &) { up = ok; }));
         ASSERT_TRUE(http2_client_failure_test::pump_until([&] { return up; })) << "the client never connected";
-        static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 50ms));
+        ASSERT_TRUE(http2_client_failure_test::pump_until([&] { return peer.acked.load(); })) << "the client never applied the peer's SETTINGS";
         answers.push(*client, peer.url(""), 5);
         EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return answers.heard == 5; }, 8s)) << answers.heard << " answered";
     }
@@ -1078,6 +1126,8 @@ TEST_F(Http2ClientFailure, ALimitOfZeroThenRaisedSendsWhatWaited) {
     std::atomic<std::size_t> under_zero{99};
     Peer                     peer{
         [&](Conn &conn) {
+            if (!conn.until_acked())
+                return;
             under_zero = conn.read_for(200ms);
             conn.frame(http2_client_failure_test::SETTINGS, 0, 0, Conn::stream_limit(2));
             if (!conn.until_headers(2))
@@ -1097,11 +1147,213 @@ TEST_F(Http2ClientFailure, ALimitOfZeroThenRaisedSendsWhatWaited) {
         bool up = false;
         EXPECT_TRUE(client->connect([&up](bool ok, std::string const &) { up = ok; }));
         ASSERT_TRUE(http2_client_failure_test::pump_until([&] { return up; })) << "the client never connected";
+        ASSERT_TRUE(http2_client_failure_test::pump_until([&] { return peer.acked.load(); })) << "the client never applied the peer's SETTINGS";
         answers.push(*client, peer.url(""), 2);
         EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return answers.heard == 2; }, 8s)) << answers.heard << " answered";
     }
     static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
     EXPECT_EQ(under_zero.load(), 0u) << "a stream was opened under a limit of 0";
+    EXPECT_EQ(answers.status[0], 200);
+    EXPECT_EQ(answers.status[1], 200);
+}
+
+// ------------------------------------------------------------ before the server's first SETTINGS (Huly QB-1284)
+// A client may send before the server's preface (RFC 9113 §3.4): until the server's first SETTINGS frame is applied it
+// assumes a limit of 100 streams, then takes the one the server advertises, or none when it advertises none. The peer
+// below holds its SETTINGS back until it has counted what arrived, so that every host runs the same order.
+namespace http2_client_failure_test {
+/// A client whose own bound is 200, its connect callback pushing @p n requests to @p peer: what a program does at the
+/// natural place, before the server's SETTINGS can have arrived.
+inline void
+push_at_connect(Peer &peer, Answers &answers, std::size_t const n, std::chrono::milliseconds const budget = 8s) {
+    auto        client = qb::http2::make_client(peer.url());
+    auto *const raw    = client.get();
+    client->set_verify_peer(false);
+    client->set_auto_reconnect(false);
+    client->set_request_timeout(8s);
+    client->set_max_concurrent_streams(200);
+    EXPECT_TRUE(client->connect([&answers, &peer, raw, n](bool ok, std::string const &) {
+        if (ok)
+            answers.push(*raw, peer.url(""), n);
+    }));
+    EXPECT_TRUE(pump_until([&] { return answers.heard == static_cast<int>(n); }, budget)) << answers.heard << " answered";
+}
+} // namespace http2_client_failure_test
+
+// 150 pushed at connect: 100 before the server's SETTINGS, the other 50 once a SETTINGS that advertises no limit is
+// applied -- all answered.
+TEST_F(Http2ClientFailure, BeforeTheServersSettingsTheClientAssumes100StreamsThenNoneWhenTheyAdvertiseNone) {
+    std::atomic<std::size_t> before{0}, after{0};
+    Peer                     peer{
+        [&](Conn &conn) {
+            if (!conn.until_only_headers(100))
+                return;
+            before = conn.read_for(200ms);                             // a while for a 101st that must not come
+            conn.frame(http2_client_failure_test::SETTINGS, 0, 0, ""); // advertises no limit
+            if (!conn.until_headers(150))
+                return;
+            after = conn.read_for(0ms);
+            for (std::size_t i = 0; i < 150; ++i)
+                conn.ok_head(conn.stream(i), true);
+            conn.hold();
+        },
+        std::nullopt
+    };
+    http2_client_failure_test::Answers answers(150);
+    http2_client_failure_test::push_at_connect(peer, answers, 150);
+    static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
+    EXPECT_EQ(before.load(), 100u) << "streams opened before the server's SETTINGS";
+    EXPECT_EQ(after.load(), 150u);
+    for (std::size_t i = 0; i < 150; ++i)
+        EXPECT_EQ(answers.status[i], 200) << "request " << i;
+}
+
+// The same with a SETTINGS that advertises 120: 100 before it, 20 once it is applied, the rest as streams end.
+TEST_F(Http2ClientFailure, BeforeTheServersSettingsTheClientAssumes100StreamsThenTheirAdvertisedLimit) {
+    std::atomic<std::size_t> before{0}, at_limit{0}, last{0};
+    Peer                     peer{
+        [&](Conn &conn) {
+            if (!conn.until_only_headers(100))
+                return;
+            before = conn.read_for(200ms);
+            conn.frame(http2_client_failure_test::SETTINGS, 0, 0, Conn::stream_limit(120));
+            if (!conn.until_headers(120))
+                return;
+            at_limit = conn.read_for(200ms); // a while for a 121st that must not come
+            for (std::size_t i = 0; i < 30; ++i)
+                conn.ok_head(conn.stream(i), true); // 30 streams end: the last 30 go
+            if (!conn.until_headers(150))
+                return;
+            last = conn.read_for(0ms);
+            for (std::size_t i = 30; i < 150; ++i)
+                conn.ok_head(conn.stream(i), true);
+            conn.hold();
+        },
+        std::nullopt
+    };
+    http2_client_failure_test::Answers answers(150);
+    http2_client_failure_test::push_at_connect(peer, answers, 150);
+    static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
+    EXPECT_EQ(before.load(), 100u) << "streams opened before the server's SETTINGS";
+    EXPECT_EQ(at_limit.load(), 120u) << "streams opened under the advertised 120";
+    EXPECT_EQ(last.load(), 150u);
+    for (std::size_t i = 0; i < 150; ++i)
+        EXPECT_EQ(answers.status[i], 200) << "request " << i;
+}
+
+// The window that remains: a server whose limit is under 100 and under what left before its SETTINGS arrived -- here 0,
+// against two requests pushed at connect -- refuses the streams past it with REFUSED_STREAM, and each request fails
+// `not_processed`, 502: the value that says it may be sent again. No automatic re-queue.
+TEST_F(Http2ClientFailure, StreamsALateLimitRefusesFailNotProcessed) {
+    Peer peer{
+        [&](Conn &conn) {
+            if (!conn.until_only_headers(2))
+                return;
+            conn.frame(http2_client_failure_test::SETTINGS, 0, 0, Conn::stream_limit(0));
+            if (!conn.until_acks(1))
+                return;
+            conn.rst_stream(conn.stream(0), 0x7); // REFUSED_STREAM
+            conn.rst_stream(conn.stream(1), 0x7);
+            conn.hold();
+        },
+        std::nullopt
+    };
+    http2_client_failure_test::Answers answers(2);
+    http2_client_failure_test::push_at_connect(peer, answers, 2);
+    static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
+    for (std::size_t i = 0; i < 2; ++i) {
+        EXPECT_EQ(answers.status[i], 502) << "request " << i;
+        EXPECT_EQ(answers.failure[i], client_errc::not_processed) << "request " << i;
+    }
+}
+
+// A new connection assumes 100 again until its own SETTINGS: the first connection's server allowed 1 stream, the second
+// one's holds its SETTINGS back -- 100 streams before them, not 1, then the rest.
+TEST_F(Http2ClientFailure, ANewConnectionAssumes100StreamsAgainUntilItsServersSettings) {
+    std::atomic<std::size_t> before{0};
+    Peer                     peer{
+        std::vector<Peer::Script>{
+            [](Conn &conn) {
+                conn.frame(http2_client_failure_test::SETTINGS, 0, 0, Conn::stream_limit(1));
+                if (!conn.until_acks(1))
+                    return;
+                conn.hold(); // until the client ends this connection
+            },
+            [&](Conn &conn) {
+                if (!conn.until_only_headers(100))
+                    return;
+                before = conn.read_for(200ms);
+                conn.frame(http2_client_failure_test::SETTINGS, 0, 0, "");
+                if (!conn.until_headers(150))
+                    return;
+                for (std::size_t i = 0; i < 150; ++i)
+                    conn.ok_head(conn.stream(i), true);
+                conn.hold();
+            }
+        },
+        std::nullopt
+    };
+    http2_client_failure_test::Answers answers(150);
+    {
+        auto        client = qb::http2::make_client(peer.url());
+        auto *const raw    = client.get();
+        client->set_verify_peer(false);
+        client->set_auto_reconnect(false);
+        client->set_request_timeout(8s);
+        client->set_max_concurrent_streams(200);
+        bool up = false;
+        EXPECT_TRUE(client->connect([&up](bool ok, std::string const &) { up = ok; }));
+        ASSERT_TRUE(http2_client_failure_test::pump_until([&] { return up; })) << "the client never connected";
+        ASSERT_TRUE(http2_client_failure_test::pump_until([&] { return peer.acked.load(); })) << "the client never applied the peer's SETTINGS";
+        client->disconnect();
+        ASSERT_TRUE(http2_client_failure_test::pump_until([&] { return !client->is_connected(); }));
+        EXPECT_TRUE(client->connect([&answers, &peer, raw](bool ok, std::string const &) {
+            if (ok)
+                answers.push(*raw, peer.url(""), 150);
+        }));
+        EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return answers.heard == 150; }, 8s)) << answers.heard << " answered";
+    }
+    static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
+    EXPECT_EQ(before.load(), 100u) << "streams opened on the new connection before its server's SETTINGS";
+    for (std::size_t i = 0; i < 150; ++i)
+        EXPECT_EQ(answers.status[i], 200) << "request " << i;
+}
+
+// A later SETTINGS that does not name the limit leaves it: the server allowed 1, a SETTINGS of the window alone follows
+// -- the second request waits until the first one's stream ends.
+TEST_F(Http2ClientFailure, ALaterSettingsThatDoesNotNameTheLimitLeavesIt) {
+    std::atomic<std::size_t> after{99};
+    Peer                     peer{
+        [&](Conn &conn) {
+            if (!conn.until_headers(1))
+                return;
+            conn.frame(http2_client_failure_test::SETTINGS, 0, 0, std::string("\x00\x04\x00\x00\xff\xff", 6)); // the window alone
+            if (!conn.until_acks(2))
+                return;
+            after = conn.read_for(200ms);
+            conn.ok_head(conn.stream(0), true);
+            if (!conn.until_headers(2))
+                return;
+            conn.ok_head(conn.stream(1), true);
+            conn.hold();
+        },
+        Conn::stream_limit(1)
+    };
+    http2_client_failure_test::Answers answers(2);
+    {
+        auto client = qb::http2::make_client(peer.url());
+        client->set_verify_peer(false);
+        client->set_auto_reconnect(false);
+        client->set_request_timeout(8s);
+        bool up = false;
+        EXPECT_TRUE(client->connect([&up](bool ok, std::string const &) { up = ok; }));
+        ASSERT_TRUE(http2_client_failure_test::pump_until([&] { return up; })) << "the client never connected";
+        ASSERT_TRUE(http2_client_failure_test::pump_until([&] { return peer.acked.load(); })) << "the client never applied the peer's SETTINGS";
+        answers.push(*client, peer.url(""), 2);
+        EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return answers.heard == 2; }, 8s)) << answers.heard << " answered";
+    }
+    static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
+    EXPECT_EQ(after.load(), 1u) << "a SETTINGS that does not name the limit lifted it";
     EXPECT_EQ(answers.status[0], 200);
     EXPECT_EQ(answers.status[1], 200);
 }
@@ -1113,6 +1365,8 @@ TEST_F(Http2ClientFailure, ARequestWaitingForAStreamKeepsItsDeadline) {
     std::atomic<std::size_t> seen{99};
     Peer                     peer{
         [&](Conn &conn) {
+            if (!conn.until_acked())
+                return;
             seen = conn.read_for(800ms);
             conn.hold();
         },
@@ -1127,7 +1381,7 @@ TEST_F(Http2ClientFailure, ARequestWaitingForAStreamKeepsItsDeadline) {
         bool up = false;
         EXPECT_TRUE(client->connect([&up](bool ok, std::string const &) { up = ok; }));
         ASSERT_TRUE(http2_client_failure_test::pump_until([&] { return up; })) << "the client never connected";
-        static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 50ms)); // the server's SETTINGS read
+        ASSERT_TRUE(http2_client_failure_test::pump_until([&] { return peer.acked.load(); })) << "the client never applied the peer's SETTINGS";
         answers.push(*client, peer.url(""), 1);
         EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return answers.heard == 1; }, 3s)) << "the request was never answered";
         static_cast<void>(http2_client_failure_test::pump_until([&] { return seen.load() != 99; }, 2s));
@@ -1161,7 +1415,7 @@ TEST_F(Http2ClientFailure, ARequestWaitingForAStreamFailsUnavailableAtAGoaway) {
         bool up = false;
         EXPECT_TRUE(client->connect([&up](bool ok, std::string const &) { up = ok; }));
         ASSERT_TRUE(http2_client_failure_test::pump_until([&] { return up; })) << "the client never connected";
-        static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 50ms));
+        ASSERT_TRUE(http2_client_failure_test::pump_until([&] { return peer.acked.load(); })) << "the client never applied the peer's SETTINGS";
         answers.push(*client, peer.url(""), 2);
         EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return answers.heard == 2; }, 8s)) << answers.heard << " answered";
         static_cast<void>(http2_client_failure_test::pump_until([&] { return seen.load() != 0; }, 1s));
@@ -1197,7 +1451,7 @@ TEST_F(Http2ClientFailure, ARequestWaitingForAStreamCountsAgainstThePendingBound
         bool up = false;
         EXPECT_TRUE(client->connect([&up](bool ok, std::string const &) { up = ok; }));
         ASSERT_TRUE(http2_client_failure_test::pump_until([&] { return up; })) << "the client never connected";
-        static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 50ms));
+        ASSERT_TRUE(http2_client_failure_test::pump_until([&] { return peer.acked.load(); })) << "the client never applied the peer's SETTINGS";
         answers.push(*client, peer.url(""), 2);
         EXPECT_FALSE(client->push_request(qb::http::Request{qb::io::uri{peer.url("/2")}}, [&answers](qb::http::Response r) {
             answers.status[2]  = r.status().code();
@@ -1242,6 +1496,10 @@ TEST_F(Http2ClientFailure, TheClientsOwnLimitUnderTheServersStaysTheBound) {
         client->set_auto_reconnect(false);
         client->set_max_concurrent_streams(1);
         client->set_request_timeout(8s);
+        bool up = false;
+        EXPECT_TRUE(client->connect([&up](bool ok, std::string const &) { up = ok; }));
+        ASSERT_TRUE(http2_client_failure_test::pump_until([&] { return up; })) << "the client never connected";
+        ASSERT_TRUE(http2_client_failure_test::pump_until([&] { return peer.acked.load(); })) << "the client never applied the peer's SETTINGS";
         answers.push(*client, peer.url(""), 3);
         EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return answers.heard == 3; }, 8s)) << answers.heard << " answered";
     }
@@ -1258,6 +1516,8 @@ TEST_F(Http2ClientFailure, ARequestPastTheServersHeaderListSizeFailsUnavailableN
     std::atomic<std::size_t> seen{99};
     Peer                     peer{
         [&](Conn &conn) {
+            if (!conn.until_acked())
+                return;
             seen = conn.read_for(300ms);
             conn.hold();
         },
@@ -1271,7 +1531,7 @@ TEST_F(Http2ClientFailure, ARequestPastTheServersHeaderListSizeFailsUnavailableN
         bool up = false;
         EXPECT_TRUE(client->connect([&up](bool ok, std::string const &) { up = ok; }));
         ASSERT_TRUE(http2_client_failure_test::pump_until([&] { return up; })) << "the client never connected";
-        static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 50ms)); // the server's SETTINGS read
+        ASSERT_TRUE(http2_client_failure_test::pump_until([&] { return peer.acked.load(); })) << "the client never applied the peer's SETTINGS";
         qb::http::Request request{qb::io::uri{peer.url("/f")}};
         request.set_header("X-Big", std::string(1024, 'h'));
         EXPECT_TRUE(client->push_request(std::move(request), [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));

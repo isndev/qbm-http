@@ -188,9 +188,15 @@ private:
     static constexpr int CONNECTION_WINDOW_THRESHOLD_DIVISOR = 2;
 
     // Peer settings
-    uint32_t _initial_peer_window_size    = DEFAULT_SETTINGS_INITIAL_WINDOW_SIZE;
-    uint32_t _peer_max_frame_size         = DEFAULT_SETTINGS_MAX_FRAME_SIZE;
-    uint32_t _peer_max_concurrent_streams = DEFAULT_SETTINGS_MAX_CONCURRENT_STREAMS;
+    /// Whether the server's first SETTINGS frame has been applied: the fact the stream limit's assumed value ends at
+    /// (Huly QB-1284). Set once that frame is applied whole, cleared by reset(); the acknowledgement path reads nothing of it.
+    bool     _peer_settings_seen       = false;
+    uint32_t _initial_peer_window_size = DEFAULT_SETTINGS_INITIAL_WINDOW_SIZE;
+    uint32_t _peer_max_frame_size      = DEFAULT_SETTINGS_MAX_FRAME_SIZE;
+    /// The server's limit of concurrent streams as this client applies it: ASSUMED_PEER_MAX_CONCURRENT_STREAMS until the
+    /// server's first SETTINGS frame is applied (_peer_settings_seen), then what it advertises, or none when it advertises
+    /// none -- the RFC's initial value (Huly QB-1284).
+    uint32_t _peer_max_concurrent_streams = ASSUMED_PEER_MAX_CONCURRENT_STREAMS;
     uint64_t _peer_max_header_list_size   = DEFAULT_SETTINGS_MAX_HEADER_LIST_SIZE;
     bool     _peer_allows_push            = true;
 
@@ -327,7 +333,8 @@ public:
         // Reset peer settings to defaults
         _initial_peer_window_size    = DEFAULT_SETTINGS_INITIAL_WINDOW_SIZE;
         _peer_max_frame_size         = DEFAULT_SETTINGS_MAX_FRAME_SIZE;
-        _peer_max_concurrent_streams = DEFAULT_SETTINGS_MAX_CONCURRENT_STREAMS;
+        _peer_max_concurrent_streams = ASSUMED_PEER_MAX_CONCURRENT_STREAMS;
+        _peer_settings_seen          = false;
         _peer_max_header_list_size   = DEFAULT_SETTINGS_MAX_HEADER_LIST_SIZE;
         _peer_allows_push            = true; // Default for server
 
@@ -765,6 +772,7 @@ public:
         // SETTINGS frame from server (not an ACK)
         LOG_HTTP_DEBUG_PA(0, "Client: Processing " << settings_event.payload.entries.size() << " settings from server");
         const uint32_t stream_limit_before = _peer_max_concurrent_streams;
+        bool           limit_advertised    = false;
 
         for (const auto &setting_entry : settings_event.payload.entries) {
             Http2SettingIdentifier id    = setting_entry.identifier;
@@ -791,6 +799,7 @@ public:
                     break;
                 case Http2SettingIdentifier::SETTINGS_MAX_CONCURRENT_STREAMS:
                     _peer_max_concurrent_streams = value;
+                    limit_advertised             = true;
                     LOG_HTTP_DEBUG_PA(0, "Client: Server max concurrent streams: " << value);
                     break;
                 case Http2SettingIdentifier::SETTINGS_INITIAL_WINDOW_SIZE:
@@ -810,6 +819,15 @@ public:
                     LOG_HTTP_TRACE_PA(0, "Client: Ignoring unknown setting ID " << static_cast<uint16_t>(id) << " from server");
                     break;
             }
+        }
+
+        // The server's first SETTINGS ends the assumed limit: the one it advertises, or none when it advertises none -- the
+        // RFC's initial value (RFC 9113 §6.5.2). Before it, ASSUMED_PEER_MAX_CONCURRENT_STREAMS (Huly QB-1284).
+        if (!_peer_settings_seen) {
+            if (!limit_advertised) {
+                _peer_max_concurrent_streams = DEFAULT_SETTINGS_MAX_CONCURRENT_STREAMS;
+            }
+            _peer_settings_seen = true;
         }
 
         // Send the SETTINGS ACK -- unless a thousand ACKs and PONGs the server solicited are still queued. Bound
@@ -1427,6 +1445,14 @@ public:
     stream_ids_exhausted() const noexcept {
         return _next_client_stream_id > MAX_CLIENT_STREAM_ID;
     }
+
+    /// The server's limit of concurrent streams this client assumes until the server's first SETTINGS frame is applied
+    /// (Huly QB-1284): a client may send before the server's preface (RFC 9113 §3.4), and a burst before the SETTINGS
+    /// overflowed a server's smaller limit. 100 is the floor RFC 9113 §6.5.2 recommends a server not go under, and the
+    /// value Go's x/net/http2 and nghttp2 assume until those SETTINGS. A server whose limit is under it and under what
+    /// was sent before its SETTINGS arrived refuses the streams past it (REFUSED_STREAM): those requests fail
+    /// `not_processed`, safe to send again.
+    static constexpr uint32_t ASSUMED_PEER_MAX_CONCURRENT_STREAMS = 100;
 
     /**
      * @brief Whether the server's SETTINGS_MAX_CONCURRENT_STREAMS is reached (RFC 9113 §5.1.2): send_request() opens no

@@ -474,12 +474,13 @@ struct Http2GoAwayEvent {
 };
 
 /**
- * @brief The server's SETTINGS_MAX_CONCURRENT_STREAMS as a SETTINGS frame changed it (RFC 9113 §6.5.2), told once that
- *        frame is applied and its acknowledgement queued: the persistent client keeps a request queued past the limit
- *        and sends what falls under it -- a limit raised, from 0 included (Huly QB-1284).
+ * @brief The server's limit of concurrent streams as the client applies it changed (RFC 9113 §6.5.2): a SETTINGS frame
+ *        changed SETTINGS_MAX_CONCURRENT_STREAMS, or the server's first SETTINGS ended the limit the client assumes until
+ *        then (100). Told once that frame is applied and its acknowledgement queued: the persistent client keeps a
+ *        request queued past the limit and sends what falls under it -- a limit raised, from 0 included (Huly QB-1284).
  */
 struct Http2StreamLimitEvent {
-    uint32_t max_concurrent_streams; ///< The server's limit now
+    uint32_t max_concurrent_streams; ///< The limit now: the server's, or 0xFFFFFFFF for none
 };
 
 /**

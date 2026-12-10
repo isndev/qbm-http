@@ -298,6 +298,32 @@ TEST(HTTP2ClientProtocol, TheStreamMapHoldsTheOpenStreamsAloneAndTheStreamLimitR
     }
 }
 
+// Until the server's first SETTINGS frame is applied the client assumes 100 streams; a first SETTINGS that names no limit
+// lifts it (the RFC's initial value: none), and reset() returns to the assumed 100 until the next first SETTINGS (Huly
+// QB-1284).
+TEST(HTTP2ClientProtocol, TheStreamLimitIsAssumedUntilTheServersFirstSettingsAndAgainAfterAReset) {
+    Http2ClientFakeIO                          io;
+    h2::ClientHttp2Protocol<Http2ClientFakeIO> client(io);
+    const auto                                 open = [&client](std::uint32_t const n) {
+        for (std::uint32_t i = 0; i < n; ++i) {
+            qb::http::Request request;
+            request.method() = qb::http::method::GET;
+            request.uri()    = qb::io::uri("https://example.test/held");
+            ASSERT_TRUE(client.send_request(std::move(request), i + 1));
+        }
+    };
+    for (int round = 0; round < 2; ++round) { // the second round after reset()
+        open(99);
+        EXPECT_FALSE(client.at_peer_stream_limit()) << "round " << round << ": 99 of the assumed 100";
+        open(1);
+        EXPECT_TRUE(client.at_peer_stream_limit()) << "round " << round << ": 100 of the assumed 100";
+        client.on(make_settings_frame({{h2::Http2SettingIdentifier::SETTINGS_INITIAL_WINDOW_SIZE, 65535}})); // names no limit
+        EXPECT_FALSE(client.at_peer_stream_limit()) << "round " << round << ": the first SETTINGS named no limit";
+        EXPECT_TRUE(client.ok());
+        client.reset();
+    }
+}
+
 // ===========================================================================
 // Construction: client preface + initial SETTINGS frame.
 // ===========================================================================
