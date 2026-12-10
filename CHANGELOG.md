@@ -25,8 +25,9 @@ All notable changes to the qbm-http module are documented here. The format is ba
   `std::errc::connection_reset`; over TLS `qb::io::ssl::error::stream_truncated` for a stream ended without
   `close_notify`, OpenSSL's error for a TLS failure), a `qb::http::client_errc` otherwise (`refused`, `unavailable`,
   `timeout`, `body_limit`, `read_cap`, `connection_closed`, `protocol`, `not_processed`, `stream_reset`, `cancelled`;
-  category `qb::http::client_category()`, "qb.http.client"; values are appended, never renumbered). Each says what the
-  application may do: `unavailable` (never written) and `not_processed` (the server says it processed none of it:
+  category `qb::http::client_category()`, "qb.http.client", defined in the library -- one instance, which an
+  application that hides inline symbols compares equal too --; values are appended, never renumbered). Each says what
+  the application may do: `unavailable` (never written) and `not_processed` (the server says it processed none of it:
   HTTP/2's REFUSED_STREAM, a stream above a GOAWAY's last identifier, HTTP/3's H3_REQUEST_REJECTED and a request at or
   above an HTTP/3 GOAWAY's identifier, failed at the GOAWAY) are safe to send again; `stream_reset` (the server reset
   the stream with another code, named in the text), `connection_closed`, a connection's error and `timeout` may have

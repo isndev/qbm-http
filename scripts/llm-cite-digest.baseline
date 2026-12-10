@@ -273,12 +273,12 @@ llm/qbm-http.llm.api.md	request_id.h:171-171	81c918e8c2f5	request_id_middleware(
 llm/qbm-http.llm.api.md	request_id.h:37-37	d9dcabc3b35d	inline constexpr Slot<std::string> request_id_slot{"request.id"};
 llm/qbm-http.llm.api.md	request_id.h:49-49	52598ed3de69	is_valid_request_id(std::string_view const id) noexcept {
 llm/qbm-http.llm.api.md	request_id.h:63-63	7ad150edd16e	struct RequestIdOptions {
-llm/qbm-http.llm.api.md	response.h:146-146	3bbce570ed80	class Response : public internal::MessageBase {
-llm/qbm-http.llm.api.md	response.h:496-496	dbcf02d17bab	pipe<char> &pipe<char>::put<qb::http::Response>(const qb::http::Respo...
-llm/qbm-http.llm.api.md	response.h:506-506	d4cfa8bc1ae1	pipe<char> &pipe<char>::put<qb::http::MessageHead<qb::http::Response>...
-llm/qbm-http.llm.api.md	response.h:177-179	e5d0228cfdc0	Response() noexcept
-llm/qbm-http.llm.api.md	response.h:212-212	2705db5fe133	status() const noexcept {
-llm/qbm-http.llm.api.md	response.h:216-216	82246683f1d1	status() noexcept {
+llm/qbm-http.llm.api.md	response.h:113-113	3bbce570ed80	class Response : public internal::MessageBase {
+llm/qbm-http.llm.api.md	response.h:463-463	dbcf02d17bab	pipe<char> &pipe<char>::put<qb::http::Response>(const qb::http::Respo...
+llm/qbm-http.llm.api.md	response.h:473-473	d4cfa8bc1ae1	pipe<char> &pipe<char>::put<qb::http::MessageHead<qb::http::Response>...
+llm/qbm-http.llm.api.md	response.h:144-146	e5d0228cfdc0	Response() noexcept
+llm/qbm-http.llm.api.md	response.h:179-179	2705db5fe133	status() const noexcept {
+llm/qbm-http.llm.api.md	response.h:183-183	82246683f1d1	status() noexcept {
 llm/qbm-http.llm.api.md	response_stream.h:109-109	84f2c152f62e	concept streaming_session = requires(S &s, Context<S> &ctx, ResponseS...
 llm/qbm-http.llm.api.md	response_stream.h:145-145	2f39ed42e048	class stream_filter {
 llm/qbm-http.llm.api.md	response_stream.h:235-235	6f299207b5bb	enum class write_result : std::uint8_t {

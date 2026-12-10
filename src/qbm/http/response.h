@@ -78,44 +78,11 @@ enum class client_errc {
     cancelled,
 };
 
-/// The category of `client_errc`: "qb.http.client".
-[[nodiscard]] inline std::error_category const &
-client_category() noexcept {
-    struct category final : std::error_category {
-        [[nodiscard]] const char *
-        name() const noexcept override {
-            return "qb.http.client";
-        }
-        [[nodiscard]] std::string
-        message(int value) const override {
-            switch (static_cast<client_errc>(value)) {
-                case client_errc::refused:
-                    return "request refused by the client";
-                case client_errc::unavailable:
-                    return "request could not be sent";
-                case client_errc::timeout:
-                    return "request timed out";
-                case client_errc::body_limit:
-                    return "response body exceeds the client's limit";
-                case client_errc::read_cap:
-                    return "response exceeds the connection's read buffer cap";
-                case client_errc::connection_closed:
-                    return "connection closed before the response completed";
-                case client_errc::protocol:
-                    return "response refused by the client";
-                case client_errc::not_processed:
-                    return "request not processed by the server";
-                case client_errc::stream_reset:
-                    return "request's stream reset by the server";
-                case client_errc::cancelled:
-                    return "request cancelled";
-            }
-            return "unknown HTTP client error";
-        }
-    };
-    static category const instance;
-    return instance;
-}
+/// The category of `client_errc`: "qb.http.client". Defined in the library, out of line: a category is compared by its
+/// address, and an inline one has an instance in every image that hides inline symbols -- a failure the library made
+/// compared false with the application's own value (review XH-B's F2). Constant-initialized and never destroyed, as qb-io's
+/// categories are: usable at any time, before or after `main()` (Huly QB-1284).
+[[nodiscard]] std::error_category const &client_category() noexcept;
 
 [[nodiscard]] inline std::error_code
 make_error_code(client_errc value) noexcept {

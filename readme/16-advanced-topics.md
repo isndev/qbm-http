@@ -29,7 +29,7 @@ Because `Chunk` does not own its bytes, the referenced memory must stay valid fo
 **Outbound (serialization).** This is the part that surprises people. When you set `Transfer-Encoding: chunked` on a `Response`, the serializer in `pipe<char>::put<Response>` emits the response body as one chunk -- written as frames of 64 KiB past that size (Huly QB-1248) -- followed by the terminating chunk, in one write:
 
 ```cpp
-// src: qbm/http/src/qbm/http/response.cpp:306-312
+// src: qbm/http/src/qbm/http/response.cpp:357-363
 if (transfer.chunked) {
     out << qb::http::endl;
     if (!content_suppressed) {                                       // false unless a MessageHead
@@ -42,7 +42,7 @@ if (transfer.chunked) {
 
 A message whose `Trailer` header announces fields, or that carries `trailers()`, takes another, out-of-line path: the serializer asks `qb::http::detail::writes_trailer_section` (`chunk.h`) before it writes a byte — the check of `trailers()` — writes the start line itself, and hands the rest to `qb::http::detail::write_trailed_chunked_message`: the announced fields, then `trailers()`, travel in a trailer section after the last chunk, and not in the header section — the contract HTTP/2 and HTTP/3 send by — and the head gains a `trailer` field naming `trailers()` when the message announces nothing itself. A field a trailer section must not carry stays in the head even when announced, one set in `trailers()` refuses the message before a byte is written, and a `MessageHead` (which writes no trailer section of its own) keeps every field in the head and writes no `trailers()` (Huly QB-1067, QB-1073). A message framed by `Content-Length` has no trailer section: its `trailers()` are not written.
 
-So setting `Transfer-Encoding: chunked` on a high-level `Response` changes the *framing* (no `Content-Length`; the body arrives as chunks), not the timing: the handler still assembles the full body, then `ctx->complete()` serializes and sends it. The serializer also rejects contradictory framing: declaring both `Transfer-Encoding` and `Content-Length`, or chunked encoding on a status that must not carry a body, throws `std::length_error` (`qbm/http/src/qbm/http/response.cpp:217-234`) — which the server session catches and turns into a connection failure rather than letting it escape the noexcept I/O boundary.
+So setting `Transfer-Encoding: chunked` on a high-level `Response` changes the *framing* (no `Content-Length`; the body arrives as chunks), not the timing: the handler still assembles the full body, then `ctx->complete()` serializes and sends it. The serializer also rejects contradictory framing: declaring both `Transfer-Encoding` and `Content-Length`, or chunked encoding on a status that must not carry a body, throws `std::length_error` (`qbm/http/src/qbm/http/response.cpp:268-285`) — which the server session catches and turns into a connection failure rather than letting it escape the noexcept I/O boundary.
 
 If you need true incremental, time-spaced delivery (server-sent events, a long-lived download generated on the fly), begin a stream: `ctx->begin_stream()`, the next section, is the supported way on HTTP/1.1, HTTP/2 and HTTP/3 alike. The other shapes, for comparison:
 
@@ -202,7 +202,7 @@ These are the levers that matter, grounded in how the types are built rather tha
 - **One thread per connection, no locks on the hot path.** A session and its context are confined to the `VirtualCore` (thread) that owns the connection. Handlers for one connection are serialized; the framework takes no locks to dispatch them. This is what makes the body and context safe to touch without synchronization — and what makes blocking inside a handler a correctness problem, not just a latency one (see below).
 
 - **One declared encoding, one transformation.** With `QB_HAS_COMPRESSION`, HTTP/1.1 one-shot and persistent clients compress an *uncompressed* request body when `Content-Encoding` is set, and decompress encoded responses. Do not precompress an HTTP/1.1 request before passing it to those clients. The response serializer emits the body's bytes unchanged: if you compress manually, set `Content-Encoding` after `body().compress(...)`; if you leave the body plain, use the compression middleware, which negotiates `Accept-Encoding`, compresses when worthwhile, and sets the header itself. An existing `Content-Encoding` makes that middleware skip response compression. See [Asynchronous HTTP client](./14-async-http-client.md) and [Standard middleware](./08-standard-middleware.md).
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:1569-1616; qbm/http/src/qbm/http/1.1/client.cpp:122-135,149-175; qbm/http/src/qbm/http/response.cpp:294-317; qbm/http/src/qbm/http/middleware/compression.h:421-463 -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:1569-1616; qbm/http/src/qbm/http/1.1/client.cpp:122-135,149-175; qbm/http/src/qbm/http/response.cpp:345-368; qbm/http/src/qbm/http/middleware/compression.h:421-463 -->
 
 ### Never block the event loop
 
@@ -274,13 +274,13 @@ The retired `RequestView`/`ResponseView` types are not part of this API. For a p
 
 ## Pitfalls
 
-- **Expecting `Transfer-Encoding: chunked` to stream incrementally from one handler.** It changes framing, not timing — the whole body is emitted as one chunk (in frames of 64 KiB) at `complete()` (`qbm/http/src/qbm/http/response.cpp:306-312`). To deliver a body while it is produced, begin a stream with `ctx->begin_stream()`.
+- **Expecting `Transfer-Encoding: chunked` to stream incrementally from one handler.** It changes framing, not timing — the whole body is emitted as one chunk (in frames of 64 KiB) at `complete()` (`qbm/http/src/qbm/http/response.cpp:357-363`). To deliver a body while it is produced, begin a stream with `ctx->begin_stream()`.
 - **Ignoring `needs_drain()` on a stream.** `write()` takes pieces up to the transport's hard cap, so a producer that never waits can queue 200 MiB for one slow client before it sees `wait`. Wait on `drain()` when `needs_drain()` says so.
 - **Completing a streamed context by hand.** Once `begin_stream()` returned a stream, `ctx->complete()` and the terminal helpers complete nothing until the stream ends: the stream owns the completion. End it with `stream->end()`, or `abort()` it.
 - **Reading a streamed response's size from its body.** `response().body()` is empty once the head left at `begin_stream()`; `ctx.streamed_bytes()` holds what the stream handed to the session.
 - **Setting `Connection: keep-alive` or `Transfer-Encoding` on an event stream yourself.** Both are hop-by-hop: HTTP/2 refuses the head (the stream is reset). `begin_sse()` sets what each protocol takes; a handler that builds the head by hand sets neither on HTTP/2 and HTTP/3.
 - **A silent event stream.** A stream that writes nothing for the session's inactivity timeout (60 s on HTTP/2 by default) is ended like a client that left: `heartbeat()` is what keeps it.
-- **Setting both `Content-Length` and `Transfer-Encoding`.** The response serializer throws `std::length_error`, which the session turns into a connection failure (`qbm/http/src/qbm/http/response.cpp:230-231`). Set one framing mode, not both.
+- **Setting both `Content-Length` and `Transfer-Encoding`.** The response serializer throws `std::length_error`, which the session turns into a connection failure (`qbm/http/src/qbm/http/response.cpp:281-282`). Set one framing mode, not both.
 - **Blocking inside a handler.** It stalls every connection on that core. Defer with `qb::io::async::callback`, offload to a worker actor, or `co_await`.
 - **Forgetting `ctx->complete()`.** The request hangs until the inactivity timeout closes it. Terminal response helpers complete for you; raw `body =`/`status()` do not.
 - **Calling `complete()` from `cancel()`.** Contract violation — the `Context` manages its own finalization (`qbm/http/src/qbm/http/routing/async_task.h:65-79`).
