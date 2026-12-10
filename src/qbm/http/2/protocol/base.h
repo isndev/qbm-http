@@ -962,6 +962,16 @@ public:
      */
     void
     onMessage(std::size_t received_size) noexcept override {
+        // Once the frame step is applied whole, whatever way it ends, the side protocol hears it (frame_applied(): the
+        // client tells the streams that left, Huly QB-1284) -- never from inside a loop over its streams.
+        struct applied_scope {
+            Http2Protocol &self;
+            ~applied_scope() {
+                if constexpr (requires(SideProtocol &side) { side.frame_applied(); }) {
+                    static_cast<SideProtocol &>(self).frame_applied();
+                }
+            }
+        } const applied{*this};
         auto &in_buffer = this->_io.in();
 
         // onMessage is noexcept (AProtocol contract). Frame dispatch below

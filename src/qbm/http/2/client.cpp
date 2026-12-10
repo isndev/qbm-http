@@ -1006,10 +1006,12 @@ Client::send_pending(from who, bool a_throw_is_kept) {
     // A failed send calls user code below. It can disconnect and queue fresh work,
     // so every iteration must recheck the connection whose protocol we use.
     std::string field_refusal; // set by the protocol when it refuses a request for a field (send_request(), Huly QB-1191)
-    // Bounded by the client's own limit and by the server's, SETTINGS_MAX_CONCURRENT_STREAMS (RFC 9113 §5.1.2): a request
-    // past either waits in this queue -- its deadline, the pending bound and the `unavailable` of a GOAWAY or a close
-    // apply to it unchanged -- until a stream ends or the server raises its limit (on(Http2StreamLimitEvent)). Past the
-    // server's, the protocol refused it and it was answered 503 `unavailable` (Huly QB-1284).
+    // Bounded by the client's own limit, which counts the REQUESTS in flight (_active_requests), and by the server's,
+    // SETTINGS_MAX_CONCURRENT_STREAMS (RFC 9113 §5.1.2), which counts the STREAMS (the protocol's map): an answered upload
+    // still uploading holds a stream and no request. A request past either waits in this queue -- its deadline, the
+    // pending bound and the `unavailable` of a GOAWAY or a close apply to it unchanged -- until a request ends, a stream
+    // leaves whatever ended it (on(Http2StreamLeftEvent)) or the server raises its limit (on(Http2StreamLimitEvent)).
+    // Past the server's, the protocol refused it and it was answered 503 `unavailable` (Huly QB-1284).
     while (is_connected() && _h2_protocol && !_received_graceful_goaway && !_pending_requests.empty()
            && _active_requests.size() < _max_concurrent_streams && !_h2_protocol->at_peer_stream_limit()) {
         if (_h2_protocol->stream_ids_exhausted()) [[unlikely]] {
@@ -1684,6 +1686,16 @@ Client::on(const qb::protocol::http2::Http2StreamLimitEvent &event) {
     // A limit raised -- from 0 included -- sends what waited past it; one lowered under the streams open resets none and
     // opens nothing until they fall under it: the pass's own bound (RFC 9113 §5.1.2, Huly QB-1284).
     LOG_HTTP_DEBUG_PA(_client_id, "Server stream limit now " << event.max_concurrent_streams);
+    if (!_pending_requests.empty() && !_received_graceful_goaway) {
+        process_pending_requests();
+    }
+}
+
+void
+Client::on(const qb::protocol::http2::Http2StreamLeftEvent &) {
+    // A stream whose response was delivered and that ended later -- the server's RST_STREAM(NO_ERROR) after an early
+    // answer (RFC 9113 §8.1), an upload finishing, a trailer block leaving, the client's own reset -- freed its slot with
+    // nothing told: what waited for it sat to its deadline (Huly QB-1284).
     if (!_pending_requests.empty() && !_received_graceful_goaway) {
         process_pending_requests();
     }

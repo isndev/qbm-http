@@ -1026,24 +1026,27 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Fixed
 
-- **The HTTP/2 client keeps a request past the server's stream limit queued until a stream ends (Huly QB-1284).** A
+- **The HTTP/2 client keeps a request past the server's stream limit queued until a stream leaves (Huly QB-1284).** A
   request past the server's SETTINGS_MAX_CONCURRENT_STREAMS -- any server whose limit is under the client's own,
   `set_max_concurrent_streams()`, 100 by default -- was refused where it was sent and answered 503 `unavailable`,
   "Failed to send HTTP/2 request", by 3.3.0: RFC 9113 §5.1.2 forbids exceeding the limit, and does not say to fail the
   request. It now waits in the queue the client already keeps for requests that wait -- its deadline (408 `timeout`),
   the pending bound and the `unavailable` of a GOAWAY or a close apply to it unchanged -- and is sent once a stream
-  ends or the server raises its limit (a SETTINGS from 0 included); a SETTINGS that lowers the limit under the streams
-  open resets none and opens nothing until they fall under it. No other answer changes. The system test
-  `http2-client-failure` holds 51 requests against a server that allows 50, a limit lowered under the open streams, a
-  limit of 0 then raised, the deadline and the GOAWAY of a request that waits for a stream, the client's own limit the
-  bound; "Failed to send HTTP/2 request" is left to what the protocol refuses past those bounds -- a header list past
-  the server's SETTINGS_MAX_HEADER_LIST_SIZE, held by its own case. Until the server's first SETTINGS frame is applied
-  the client assumes a limit of 100 -- a client may send before the server's preface (RFC 9113 §3.4), and a program
-  pushing from its connect callback sent past a smaller limit; Go's x/net/http2 and nghttp2 assume the same -- then
-  takes the one advertised, or none when none is; a client whose own bound was raised
-  (`set_max_concurrent_streams(1000)`) no longer sends 1000 HEADERS at a server that allows 128. A server whose limit
-  is under 100 and under what left before its SETTINGS arrived refuses the streams past it: each of those requests
-  fails `not_processed` (502), safe to send again -- no automatic re-queue.
+  leaves -- whatever ended it, after its response or not: the server's RST_STREAM(NO_ERROR) after an early answer, an
+  upload finishing, a trailer block leaving, the client's own reset -- or the server raises its limit (a SETTINGS from
+  0 included); the client's own bound counts the requests in flight and the server's the streams, so an answered upload
+  still uploading holds a stream of the server's alone; a SETTINGS that lowers the limit under the streams open resets
+  none and opens nothing until they fall under it. No other answer changes. The system test `http2-client-failure`
+  holds 51 requests against a server that allows 50, a limit lowered under the open streams, a limit of 0 then raised,
+  the deadline and the GOAWAY of a request that waits for a stream, the client's own limit the bound; "Failed to send
+  HTTP/2 request" is left to what the protocol refuses past those bounds -- a header list past the server's
+  SETTINGS_MAX_HEADER_LIST_SIZE, held by its own case. Until the server's first SETTINGS frame is applied the client
+  assumes a limit of 100 -- a client may send before the server's preface (RFC 9113 §3.4), and a program pushing from
+  its connect callback sent past a smaller limit; Go's x/net/http2 and nghttp2 assume the same -- then takes the one
+  advertised, or none when none is; a client whose own bound was raised (`set_max_concurrent_streams(1000)`) no longer
+  sends 1000 HEADERS at a server that allows 128. A server whose limit is under 100 and under what left before its
+  SETTINGS arrived refuses the streams past it: each of those requests fails `not_processed` (502), safe to send again
+  -- no automatic re-queue.
 
 - **A response its connection's close delimits is complete only at a clean end, every connection error a failure
   carries is named, and a last response is told transmitted only once it was all written to the socket (Huly

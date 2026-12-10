@@ -168,15 +168,105 @@ public:
     friend struct ProtocolTestPeer;
 
 private:
-    // Stream management. A stream leaves the map once it is closed: both halves ended -- its response completed after its
-    // request (process_complete_response_if_ready()), its request after its response (the resumed send, the trailer
-    // block) --, reset either way (send_rst_stream(), a RST_STREAM received), past a GOAWAY's last identifier, or refused
-    // where it was sent; reset() empties it. What it holds is open, so its size bounds the streams at_peer_stream_limit()
-    // counts (Huly QB-1284). A pushed stream that completes stays half-closed (remote): unreachable, the client
-    // advertising SETTINGS_ENABLE_PUSH = 0.
-    qb::unordered_map<uint32_t, Http2ClientStream> _client_streams;
-    uint32_t                                       _next_client_stream_id    = 1;
-    uint32_t                                       _last_initiated_stream_id = 0;
+    /**
+     * @brief The client's streams: a stream leaves only through forget(), which notes that one left -- the map's own
+     *        erase() and clear() are not reachable from the protocol (Huly QB-1284).
+     * @details A stream leaves once it is closed: both halves ended -- its response completed after its request
+     *          (process_complete_response_if_ready()), its request after its response (the resumed send, the trailer
+     *          block) --, reset either way (send_rst_stream(), a RST_STREAM received), past a GOAWAY's last identifier, or
+     *          refused where it was sent; reset() empties it. What it holds is open, so its size bounds the streams
+     *          at_peer_stream_limit() counts. The note is told once a frame is applied whole (frame_applied()): a stream
+     *          whose response was delivered and that ended later -- the server's RST_STREAM(NO_ERROR) after an early
+     *          answer, an upload finishing, a trailer block leaving, the client's own reset -- left with nothing told, and
+     *          a request that waited for its slot sat to its deadline. A pushed stream that completes stays half-closed
+     *          (remote): unreachable, the client advertising SETTINGS_ENABLE_PUSH = 0.
+     */
+    class stream_map {
+    public:
+        using map_type       = qb::unordered_map<uint32_t, Http2ClientStream>;
+        using iterator       = typename map_type::iterator;
+        using const_iterator = typename map_type::const_iterator;
+
+        [[nodiscard]] iterator
+        begin() noexcept {
+            return _map.begin();
+        }
+        [[nodiscard]] iterator
+        end() noexcept {
+            return _map.end();
+        }
+        [[nodiscard]] const_iterator
+        begin() const noexcept {
+            return _map.begin();
+        }
+        [[nodiscard]] const_iterator
+        end() const noexcept {
+            return _map.end();
+        }
+        [[nodiscard]] iterator
+        find(uint32_t const stream_id) {
+            return _map.find(stream_id);
+        }
+        [[nodiscard]] const_iterator
+        find(uint32_t const stream_id) const {
+            return _map.find(stream_id);
+        }
+        [[nodiscard]] std::size_t
+        count(uint32_t const stream_id) const {
+            return _map.count(stream_id);
+        }
+        [[nodiscard]] std::size_t
+        size() const noexcept {
+            return _map.size();
+        }
+        template <typename... Args>
+        auto
+        emplace(Args &&...args) {
+            return _map.emplace(std::forward<Args>(args)...);
+        }
+        /// The one way out of the map: erases the stream and notes that one left; @return the next stream.
+        iterator
+        forget(iterator const it) {
+            _left = true;
+            return _map.erase(it);
+        }
+        /// Every stream, through forget().
+        void
+        forget_all() {
+            for (auto it = _map.begin(); it != _map.end();)
+                it = forget(it);
+        }
+        /// Whether a stream left since the last call.
+        [[nodiscard]] bool
+        take_left() noexcept {
+            return std::exchange(_left, false);
+        }
+
+    private:
+        map_type _map;
+        bool     _left = false;
+    };
+    stream_map _client_streams;
+
+    /// Called by the framer once a frame step is applied whole (Http2Protocol::onMessage()), whatever way it ended: a
+    /// stream that left the map meanwhile is told to the persistent client, once (Http2StreamLeftEvent, Huly QB-1284). A
+    /// connection that ended tells nothing: its close answers what waits.
+    void
+    frame_applied() noexcept {
+        if (!_client_streams.take_left() || !this->ok()) {
+            return;
+        }
+        if constexpr (qb::has_on<IO_Handler, Http2StreamLeftEvent>) {
+            try {
+                this->get_io_handler().on(Http2StreamLeftEvent{});
+            } catch (...) {
+                LOG_HTTP_ERROR_PA(0, "Client: the handler of a stream that left threw");
+                this->not_ok(ErrorCode::INTERNAL_ERROR);
+            }
+        }
+    }
+    uint32_t _next_client_stream_id    = 1;
+    uint32_t _last_initiated_stream_id = 0;
 
     // Header block assembly
     std::vector<uint8_t> _current_header_block_fragment;
@@ -307,8 +397,9 @@ public:
     reset() noexcept override {
         FramerBase::reset(); // Call base class reset first
 
-        // Clear stream-specific data
-        _client_streams.clear();
+        // Clear stream-specific data: the connection's end, so what left is told to nobody
+        _client_streams.forget_all();
+        (void) _client_streams.take_left();
         _current_header_block_fragment.clear();
         _current_header_stream_id    = 0;
         _next_client_stream_id       = 1; // a new connection's identifiers start over
@@ -1131,7 +1222,7 @@ public:
             // entry (dispatched + closed). Erase only if it is still present.
             it = _client_streams.find(stream_id);
             if (it != _client_streams.end())
-                _client_streams.erase(it);
+                _client_streams.forget(it);
         }
         for (auto it = _pending_pushed_streams.begin(); it != _pending_pushed_streams.end();) {
             if (it->first > goaway_event.payload.last_stream_id) {
@@ -1331,7 +1422,7 @@ public:
         if (const char *refused = prepare_bounded_request_headers(http_request, hf_vector, stream_obj, field_refusal)) [[unlikely]] {
             release_unsent_stream_id(stream_id, initiated_before); // nothing sent (QB-1073 trailers, QB-1274 bound)
             LOG_HTTP_WARN_PA(stream_id, "Client: Request refused: " << refused);
-            _client_streams.erase(iter);
+            _client_streams.forget(iter);
             return false;
         }
         // stream_obj.client_will_send_trailers is set by prepare_request_headers
@@ -1341,7 +1432,7 @@ public:
         std::vector<uint8_t> encoded_header_block;
         if (!_hpack_encoder.encode(hf_vector, encoded_header_block)) {
             LOG_HTTP_ERROR_PA(stream_id, "Client: HPACK encoding failed for new request headers");
-            _client_streams.erase(iter); // Remove the stream we just created
+            _client_streams.forget(iter); // Remove the stream we just created
             send_goaway_and_close(ErrorCode::INTERNAL_ERROR, "HPACK encoding failed for new request headers");
             return false;
         }
@@ -1362,7 +1453,7 @@ public:
         LOG_HTTP_DEBUG_PA(stream_id, "Client: Sending HEADERS frame");
         if (!this->send_headers_with_continuation(stream_id, header_flags, std::move(encoded_header_block))) {
             LOG_HTTP_ERROR_PA(stream_id, "Client: Failed to send HEADERS frame - protocol not OK");
-            _client_streams.erase(iter); // Remove the stream we just created
+            _client_streams.forget(iter); // Remove the stream we just created
             return false;
         }
 
@@ -1456,9 +1547,9 @@ public:
 
     /**
      * @brief Whether the server's SETTINGS_MAX_CONCURRENT_STREAMS is reached (RFC 9113 §5.1.2): send_request() opens no
-     *        stream past it. The persistent `qb::http2::Client` keeps a request queued until a stream ends or the server
-     *        raises its limit (Http2StreamLimitEvent) -- it answered it 503 `unavailable`, "Failed to send HTTP/2
-     *        request" (Huly QB-1284).
+     *        stream past it. The persistent `qb::http2::Client` keeps a request queued until a stream leaves the map
+     *        (Http2StreamLeftEvent) or the server raises its limit (Http2StreamLimitEvent) -- it answered it 503
+     *        `unavailable`, "Failed to send HTTP/2 request" (Huly QB-1284).
      */
     [[nodiscard]] bool
     at_peer_stream_limit() const noexcept {
@@ -1833,7 +1924,7 @@ private:
         auto it = _client_streams.find(stream_ref.id);
         if (it != _client_streams.end()
             && (it->second.state == Http2StreamConcreteState::CLOSED || it->second.rst_stream_sent || it->second.rst_stream_received)) {
-            _client_streams.erase(it);
+            _client_streams.forget(it);
         }
     }
 
@@ -2215,7 +2306,7 @@ private:
             // What the server may still send on it: the window the stream had left, which the client never grows again.
             const auto window_left =
                 static_cast<std::uint32_t>(std::clamp<std::int64_t>(it->second.local_window_size, 0, MAX_WINDOW_SIZE_LIMIT));
-            _client_streams.erase(it);
+            _client_streams.forget(it);
             if (in_flight) {
                 _reset_streams.remember(stream_id, window_left);
             }

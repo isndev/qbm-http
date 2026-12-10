@@ -18,6 +18,7 @@
  * @ingroup Http
  */
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -148,6 +149,26 @@ public:
                 std::this_thread::sleep_for(1ms);
         }
         return headers() >= count && acked();
+    }
+
+    /// The HEADERS frames the client wrote on @p stream: its head, then its trailer block if one left.
+    [[nodiscard]] std::size_t
+    blocks_of(std::uint32_t const stream) const {
+        std::size_t n = 0;
+        for (auto const &frame : _frames)
+            n += frame.type == HEADERS && frame.stream == stream ? 1 : 0;
+        return n;
+    }
+
+    /// The streams the client opened so far: the distinct streams of its HEADERS frames (a trailer block is a HEADERS
+    /// frame of a stream already open).
+    [[nodiscard]] std::vector<std::uint32_t>
+    opened() const {
+        std::vector<std::uint32_t> streams;
+        for (auto const &frame : _frames)
+            if (frame.type == HEADERS && std::find(streams.begin(), streams.end(), frame.stream) == streams.end())
+                streams.push_back(frame.stream);
+        return streams;
     }
 
     /// The stream of the @p index-th HEADERS frame the client wrote.
@@ -1018,6 +1039,16 @@ struct Answers {
         : status(n, 0)
         , failure(n)
         , order(n, 0) {}
+    /// Pushes request @p i alone, to @p url.
+    void
+    push_one(qb::http2::Client &client, std::string const &url, std::size_t const i) {
+        EXPECT_TRUE(client.push_request(qb::http::Request{qb::io::uri{url}}, [this, i](qb::http::Response r) {
+            status[i]  = r.status().code();
+            failure[i] = r.failure;
+            order[i]   = ++heard;
+        }));
+    }
+
     void
     push(qb::http2::Client &client, std::string const &url, std::size_t const n) {
         for (std::size_t i = 0; i < n; ++i)
@@ -1354,6 +1385,175 @@ TEST_F(Http2ClientFailure, ALaterSettingsThatDoesNotNameTheLimitLeavesIt) {
     }
     static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
     EXPECT_EQ(after.load(), 1u) << "a SETTINGS that does not name the limit lifted it";
+    EXPECT_EQ(answers.status[0], 200);
+    EXPECT_EQ(answers.status[1], 200);
+}
+
+// ------------------------------------------------------------ a stream that ends after its answer (Huly QB-1284)
+// The server's limit is 1. A, an upload past the stream's window, is answered early -- a complete response, RFC 9113
+// §8.1 --, then its stream ends on the server's side as each case says; B, pushed right after A, waits for the one
+// stream. A stream that ended after its response was delivered left the client's map with nothing told, and B sat to
+// its deadline -- here none (set_request_timeout(0)): for ever. The peer waits for B's HEADERS for 50 times the
+// unblocked control -- the time A's HEADERS took to reach it from A's push -- plus 200 ms, and answers B.
+namespace http2_client_failure_test {
+constexpr std::uint8_t WINDOW_UPDATE = 0x8;
+
+/// What a case of a stream that ends after its answer saw.
+struct StreamLeft {
+    std::atomic<bool>        premise{false}; ///< A's body was read past nothing: the upload was in flight
+    std::atomic<bool>        b_sent{false};  ///< B's HEADERS reached the peer within the bound
+    std::atomic<long long>   control_us{0};  ///< A's push to the peer's read of its HEADERS
+    std::atomic<long long>   pushed_ns{0};   ///< A's push, steady clock
+    std::atomic<long long>   waited_us{0};   ///< the end of A's stream on the peer's side to B's HEADERS
+    std::atomic<std::size_t> a_blocks{0};    ///< the HEADERS frames of A's stream: 2 once a trailer block left
+    std::atomic<std::size_t> resets{0};      ///< the RST_STREAM frames the client wrote
+};
+
+[[nodiscard]] inline long long
+steady_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(steady::now().time_since_epoch()).count();
+}
+
+/// The payload of a WINDOW_UPDATE of @p increment.
+[[nodiscard]] inline std::string
+window(std::uint32_t const increment) {
+    return std::string{
+        static_cast<char>((increment >> 24) & 0x7F), static_cast<char>((increment >> 16) & 0xFF), static_cast<char>((increment >> 8) & 0xFF),
+        static_cast<char>(increment & 0xFF)
+    };
+}
+
+/// The script of the cases: A answered early, then @p end, then B waited for and answered.
+inline Peer::Script
+answered_early_then(StreamLeft &seen, std::function<void(Conn &)> end) {
+    return [&seen, end = std::move(end)](Conn &conn) {
+        if (!conn.until_headers(1))
+            return;
+        seen.control_us = (steady_ns() - seen.pushed_ns.load()) / 1000;
+        static_cast<void>(conn.read_for(100ms)); // the window's worth of A's body
+        seen.premise = conn.count(DATA) > 0;
+        conn.ok_head(conn.stream(0), true); // a complete response before the request ended
+        const auto ended = steady::now();
+        end(conn);
+        const auto bound = std::chrono::microseconds(50 * seen.control_us.load()) + 200ms;
+        while (conn.opened().size() < 2 && steady::now() - ended < bound)
+            static_cast<void>(conn.read_for(1ms));
+        if (const auto streams = conn.opened(); streams.size() >= 2) {
+            seen.waited_us = std::chrono::duration_cast<std::chrono::microseconds>(steady::now() - ended).count();
+            seen.b_sent    = true;
+            conn.ok_head(streams[1], true);
+        }
+        seen.a_blocks = conn.blocks_of(conn.stream(0));
+        seen.resets   = conn.count(RST_STREAM);
+        conn.hold();
+    };
+}
+
+/// A, an upload of 200 KiB (with a trailer section when @p trailers), and B, pushed right after it, on a client with no
+/// request timeout; @p a and @p b their answers.
+inline void
+push_upload_then_get(Peer &peer, StreamLeft &seen, bool const trailers, Answers &answers) {
+    auto client = qb::http2::make_client(peer.url());
+    client->set_verify_peer(false);
+    client->set_auto_reconnect(false);
+    client->set_request_timeout(qb::duration::zero()); // no deadline: a request that waits for ever shows it
+    bool up = false;
+    EXPECT_TRUE(client->connect([&up](bool ok, std::string const &) { up = ok; }));
+    ASSERT_TRUE(pump_until([&] { return up; })) << "the client never connected";
+    ASSERT_TRUE(pump_until([&] { return peer.acked.load(); })) << "the client never applied the peer's SETTINGS";
+    qb::http::Request upload{qb::http::method::POST, qb::io::uri{peer.url("/a")}};
+    upload.body() = std::string(200 * 1024, 'x');
+    if (trailers)
+        upload.trailers().set_header("x-sum", "0");
+    seen.pushed_ns = steady_ns();
+    EXPECT_TRUE(client->push_request(std::move(upload), [&answers](qb::http::Response r) {
+        answers.status[0]  = r.status().code();
+        answers.failure[0] = r.failure;
+        answers.order[0]   = ++answers.heard;
+    }));
+    answers.push_one(*client, peer.url("/b"), 1);
+    EXPECT_TRUE(pump_until([&] { return answers.heard == 2; }, 5s)) << answers.heard << " answered";
+}
+} // namespace http2_client_failure_test
+
+// The server's RST_STREAM(NO_ERROR) after an early complete answer: "stop sending" (RFC 9113 §8.1).
+TEST_F(Http2ClientFailure, ARequestWaitingForAStreamIsSentWhenAnAnsweredUploadsStreamIsReset) {
+    http2_client_failure_test::StreamLeft seen;
+    Peer                                  peer{
+        http2_client_failure_test::answered_early_then(seen,
+                                                       [](Conn &conn) {
+                                                           conn.rst_stream(conn.stream(0), 0x0); // NO_ERROR
+                                                       }),
+        Conn::stream_limit(1)
+    };
+    http2_client_failure_test::Answers answers(2);
+    http2_client_failure_test::push_upload_then_get(peer, seen, false, answers);
+    static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
+    ASSERT_TRUE(seen.premise.load()) << "A's upload was not in flight";
+    EXPECT_TRUE(seen.b_sent.load()) << "B was not sent within " << 50 * seen.control_us.load() / 1000 + 200 << " ms of A's reset";
+    EXPECT_EQ(answers.status[0], 200);
+    EXPECT_EQ(answers.status[1], 200);
+}
+
+// The upload finishing after its early answer: the stream closes when the request's last DATA frame leaves.
+TEST_F(Http2ClientFailure, ARequestWaitingForAStreamIsSentWhenAnAnsweredUploadFinishes) {
+    http2_client_failure_test::StreamLeft seen;
+    Peer                                  peer{
+        http2_client_failure_test::answered_early_then(
+            seen,
+            [](Conn &conn) {
+                conn.frame(http2_client_failure_test::WINDOW_UPDATE, 0, conn.stream(0), http2_client_failure_test::window(1u << 20));
+                conn.frame(http2_client_failure_test::WINDOW_UPDATE, 0, 0, http2_client_failure_test::window(1u << 20));
+            }),
+        Conn::stream_limit(1)
+    };
+    http2_client_failure_test::Answers answers(2);
+    http2_client_failure_test::push_upload_then_get(peer, seen, false, answers);
+    static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
+    ASSERT_TRUE(seen.premise.load()) << "A's upload was not in flight";
+    EXPECT_TRUE(seen.b_sent.load()) << "B was not sent within " << 50 * seen.control_us.load() / 1000 + 200 << " ms of A's window";
+    EXPECT_EQ(answers.status[0], 200);
+    EXPECT_EQ(answers.status[1], 200);
+}
+
+// The same with a trailer section: the stream closes when the trailer block leaves, after the body.
+TEST_F(Http2ClientFailure, ARequestWaitingForAStreamIsSentWhenAnAnsweredUploadsTrailerBlockLeaves) {
+    http2_client_failure_test::StreamLeft seen;
+    Peer                                  peer{
+        http2_client_failure_test::answered_early_then(
+            seen,
+            [](Conn &conn) {
+                conn.frame(http2_client_failure_test::WINDOW_UPDATE, 0, conn.stream(0), http2_client_failure_test::window(1u << 20));
+                conn.frame(http2_client_failure_test::WINDOW_UPDATE, 0, 0, http2_client_failure_test::window(1u << 20));
+            }),
+        Conn::stream_limit(1)
+    };
+    http2_client_failure_test::Answers answers(2);
+    http2_client_failure_test::push_upload_then_get(peer, seen, true, answers);
+    static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
+    ASSERT_TRUE(seen.premise.load()) << "A's upload was not in flight";
+    EXPECT_EQ(seen.a_blocks.load(), 2u) << "no trailer block left on A's stream: the case proves nothing";
+    EXPECT_TRUE(seen.b_sent.load()) << "B was not sent within " << 50 * seen.control_us.load() / 1000 + 200 << " ms of A's window";
+    EXPECT_EQ(answers.status[0], 200);
+    EXPECT_EQ(answers.status[1], 200);
+}
+
+// The client's own reset of an answered stream: a WINDOW_UPDATE of 0 on it is a stream error (RFC 9113 §6.9), which the
+// client answers with a reset of A's stream.
+TEST_F(Http2ClientFailure, ARequestWaitingForAStreamIsSentWhenTheClientResetsAnAnsweredStream) {
+    http2_client_failure_test::StreamLeft seen;
+    Peer                                  peer{
+        http2_client_failure_test::answered_early_then(
+            seen,
+            [](Conn &conn) { conn.frame(http2_client_failure_test::WINDOW_UPDATE, 0, conn.stream(0), http2_client_failure_test::window(0)); }),
+        Conn::stream_limit(1)
+    };
+    http2_client_failure_test::Answers answers(2);
+    http2_client_failure_test::push_upload_then_get(peer, seen, false, answers);
+    static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
+    ASSERT_TRUE(seen.premise.load()) << "A's upload was not in flight";
+    EXPECT_EQ(seen.resets.load(), 1u) << "the client did not reset A\'s stream: the case proves nothing";
+    EXPECT_TRUE(seen.b_sent.load()) << "B was not sent within " << 50 * seen.control_us.load() / 1000 + 200 << " ms of the frame";
     EXPECT_EQ(answers.status[0], 200);
     EXPECT_EQ(answers.status[1], 200);
 }

@@ -612,6 +612,9 @@ public:
     void on(const qb::protocol::http2::Http2GoAwayEvent &event);
     /// The server changed its SETTINGS_MAX_CONCURRENT_STREAMS: what waits past it is sent once under it (Huly QB-1284).
     void on(const qb::protocol::http2::Http2StreamLimitEvent &event);
+    /// A stream left the protocol's map -- whatever ended it, after its response or not: what waits for one is sent (Huly
+    /// QB-1284).
+    void on(const qb::protocol::http2::Http2StreamLeftEvent &event);
     void on(const qb::protocol::http2::Http2PushPromiseEvent &event);
     void on(const qb::protocol::http2::Http2ConnectionErrorEvent &event);
     void on(qb::io::async::event::timeout const &);

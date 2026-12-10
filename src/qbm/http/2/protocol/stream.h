@@ -474,6 +474,14 @@ struct Http2GoAwayEvent {
 };
 
 /**
+ * @brief A stream left the client's map (ClientHttp2Protocol::stream_map::forget()), told once the frame that made it
+ *        leave is applied whole: the persistent client sends what waited for a stream. A stream whose response was
+ *        delivered and that ended later -- the server's RST_STREAM(NO_ERROR) after an early answer, an upload finishing,
+ *        a trailer block leaving, the client's own reset -- freed its slot with nothing told (Huly QB-1284).
+ */
+struct Http2StreamLeftEvent {};
+
+/**
  * @brief The server's limit of concurrent streams as the client applies it changed (RFC 9113 §6.5.2): a SETTINGS frame
  *        changed SETTINGS_MAX_CONCURRENT_STREAMS, or the server's first SETTINGS ended the limit the client assumes until
  *        then (100). Told once that frame is applied and its acknowledgement queued: the persistent client keeps a
