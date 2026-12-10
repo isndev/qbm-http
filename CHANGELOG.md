@@ -1063,9 +1063,11 @@ All notable changes to the qbm-http module are documented here. The format is ba
   now keeps the peer's end, reason 0, as every other end of a peer is told; a response written whole, its peer's reset
   or the loop's kill after it, is still `ResponseTransmitted` -- a 64 KiB response the sockets hold included, its peer
   having read 1 KiB of it (qb-io tells a reset its lingering close reads with no error). On Windows one send takes a
-  whole write while the socket's buffer has room: a single large response is written to the socket as soon as it is
-  handed over, and `out()` holds only what a later write was refused -- back-pressure read from `out()` sees a large
-  write one write late there (measured on Windows: MSVC 19.51, Winsock). The rule is
+  whole write while the socket's buffer has room, and after a large one (1 MiB, 32 MiB) ONE MORE write is still taken
+  whole (1 octet to 1 MiB) before the socket stops being reported writable and the next write is refused: a single
+  large response is written to the socket as soon as it is handed over, and `out()` holds only what a later write was
+  refused -- back-pressure read from `out()` sees a large write two writes late there (measured on Windows: MSVC 19.51,
+  raw Winsock, loopback, a peer reading nothing, 5 of 5 in each setting). The rule is
   `qb::http::detail::closing_reason()`. 3.3.0's server sessions read those ends the same way, by its sources (not
   measured). The system test `http1-unclean-end` holds the cuts and their clean twins over the four HTTP/1.1 client
   paths, the opt-out's two settings, what qb-io tells for each end, the client's own end of a connection whose peer cut
