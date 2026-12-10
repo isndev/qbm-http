@@ -736,3 +736,26 @@ TEST(Http1ClientFailure, ARequestTargetTheClientCannotSendIsRefused) {
         EXPECT_EQ(outcome.failure, qb::http::client_errc::refused) << http1_client_failure_test::name(via) << ": " << outcome.text();
     }
 }
+
+// A push past the persistent client's pending limit is refused unwritten: `unavailable`, 503 (Huly QB-1284; review
+// XH-B's mutants left this value unread).
+TEST(Http1ClientFailure, APushPastThePendingLimitFailsUnavailable) {
+    qb::io::async::init();
+    ScriptPeer                         peer{false, 1, [](int, Conn &conn) {
+                        static_cast<void>(conn.read_request());
+                        static_cast<void>(conn.drain()); // holds the request in flight unanswered until the client ends
+                                            }};
+    http1_client_failure_test::Outcome refused;
+    {
+        auto client = qb::http1::make_client(peer.url());
+        client->set_request_timeout(5s);
+        client->set_max_pending_requests(1); // the request in flight counts
+        EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri{peer.url("/first")}}, [](qb::http::Response) {}));
+        static_cast<void>(client->push_request(qb::http::Request{qb::io::uri{peer.url("/second")}},
+                                               [&refused](qb::http::Response response) { refused.take(std::move(response)); }));
+        EXPECT_TRUE(http1_client_failure_test::pump_until([&] { return refused.count > 0; })) << "the push past the limit never answered";
+    }
+    static_cast<void>(http1_client_failure_test::pump_until([] { return false; }, 30ms));
+    EXPECT_EQ(refused.status, 503) << refused.text();
+    EXPECT_EQ(refused.failure, qb::http::client_errc::unavailable) << refused.text();
+}
