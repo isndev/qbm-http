@@ -384,10 +384,9 @@ TEST_F(Http3ClientFailure, APushAfterTheServersGoawayFailsUnavailable) {
     server->close();
 }
 
-// The server's H3_REQUEST_REJECTED: it processed none of the request -- `not_processed`, 502, the code named (RFC 9114
-// §4.1.1). A live path of a qb server: drain() as the client's handshake completes, the client's request already on its
-// stream and not yet read -- the server's GOAWAY names stream 0, and the request is rejected (http3.h, drain()). The
-// client fails the request on the reset; the GOAWAY's identifier it reads nothing from yet. The premise is observed, not timed:
+// A live path of a qb server: drain() as the client's handshake completes, the client's request already on its stream
+// and not yet read -- the server's GOAWAY names stream 0, and the request is rejected, H3_REQUEST_REJECTED (http3.h,
+// drain()). The GOAWAY comes first: the request fails at it, `not_processed`, 503. The premise is observed, not timed:
 // drain() follows the very pass the client reports connected on, and the handler must not have run -- when the server
 // read the request in that pass already, the attempt proves nothing and is made again, on a fresh server and client.
 TEST_F(Http3ClientFailure, ARequestTheServerRejectedFailsNotProcessed) {
@@ -416,13 +415,156 @@ TEST_F(Http3ClientFailure, ARequestTheServerRejectedFailsNotProcessed) {
         EXPECT_TRUE(pump([&] { return outcome.count > 0; })) << "the client never answered";
         proven = served.load() == 0; // the server never read it: the premise held
         if (proven) {
-            EXPECT_EQ(outcome.status, 502) << outcome.text();
+            EXPECT_EQ(outcome.status, 503) << outcome.text();
             EXPECT_EQ(outcome.failure, client_errc::not_processed) << outcome.text();
-            EXPECT_NE(outcome.body.find("H3_REQUEST_REJECTED"), std::string::npos) << "the code is not named: " << outcome.text();
+            EXPECT_NE(outcome.body.find("GOAWAY"), std::string::npos) << outcome.text();
         }
         client->disconnect();
         pump([] { return false; }, 50ms);
         server->close();
     }
     EXPECT_LT(attempts, 20) << "the premise never held: the server read the request before its drain every time";
+}
+
+// ------------------------------------------------------------------------------------------- a GOAWAY, its identifier
+// The test gives the GOAWAY's identifier: nghttp3 picks its own -- the largest for a shutdown notice, the first request
+// a server has not read for its final GOAWAY -- and a qb server reads a request as it arrives. What a real server does
+// that produces it (RFC 9114 §5.2): a GOAWAY whose identifier is below a request stream the client already opened --
+// one the server will not process. The seam is the one this client already has for its tests (`ClientTestPeer`, a
+// friend declared by client.h, defined here, in the test alone): it calls the private callback nghttp3 calls, with what
+// nghttp3 gives it -- the identifier, nothing else.
+namespace qb::http3 {
+struct ClientTestPeer {
+    static void
+    goaway(Client &client, std::uint64_t const last_stream_id) {
+        client.on_http3_shutdown(0, last_stream_id);
+    }
+    /// The stream close nghttp3 tells the client of, with the code the server's reset carried.
+    static void
+    stream_closed(Client &client, std::uint64_t const stream_id, std::uint64_t const app_error_code) {
+        client.on_http3_stream_closed(stream_id, app_error_code);
+    }
+};
+} // namespace qb::http3
+
+namespace http3_client_failure_test {
+/// The server's side of the requests the GOAWAY cases hold: answered when the test says.
+inline std::vector<std::shared_ptr<H3Ctx>> held;
+
+inline void
+hold_route(qb::http3::Server<> &server) {
+    server.router().get("/later", [](std::shared_ptr<H3Ctx> ctx) { held.push_back(std::move(ctx)); });
+}
+
+/// Answers every request the server holds, 200.
+inline void
+answer_held() {
+    for (auto &ctx : held) {
+        ctx->response().status() = qb::http::status::OK;
+        ctx->response().body()   = "later";
+        ctx->complete();
+    }
+    held.clear();
+}
+} // namespace http3_client_failure_test
+
+// A GOAWAY fails AT ONCE every request in flight on a stream at or above its identifier -- `not_processed`, 503: safe
+// to send again --, the queued one `unavailable`; the one below goes on to its answer (Huly QB-1284, the pilot's (c)).
+TEST_F(Http3ClientFailure, AGoawayFailsAtOnceTheRequestsInFlightAtOrAboveItsIdentifierNotProcessed) {
+    http3_client_failure_test::held.clear();
+    auto server = http3_client_failure_test::server_on(port, http3_client_failure_test::hold_route);
+    ASSERT_TRUE(server);
+    struct Release { // the contexts the server holds go before it does, on any return
+        ~Release() {
+            http3_client_failure_test::held.clear();
+        }
+    } release;
+    std::vector<Outcome> outcomes(4);
+    auto                 client = http3_client_failure_test::client_of(port);
+    client->set_max_concurrent_streams(3); // three on streams 0, 4 and 8, the fourth queued
+    for (std::size_t i = 0; i < outcomes.size(); ++i)
+        ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri(http3_client_failure_test::origin(port) + "/later")},
+                                         [&outcomes, i](qb::http::Response response) { outcomes[i].take(std::move(response)); }));
+    ASSERT_TRUE(pump([] { return http3_client_failure_test::held.size() == 3; })) << "the server never held the three requests";
+    const auto at = http3_client_failure_test::steady::now();
+    qb::http3::ClientTestPeer::goaway(*client, 4);
+    ASSERT_TRUE(pump([&] { return outcomes[1].count > 0 && outcomes[2].count > 0 && outcomes[3].count > 0; }, 1s))
+        << "the requests at or above the identifier were not failed at the GOAWAY";
+    EXPECT_LT(http3_client_failure_test::steady::now() - at, 1s) << "failed by their timer (5 s), not at the GOAWAY";
+    for (const std::size_t i : {1u, 2u}) {
+        EXPECT_EQ(outcomes[i].status, 503) << i << ": " << outcomes[i].text();
+        EXPECT_EQ(outcomes[i].failure, client_errc::not_processed) << i << ": " << outcomes[i].text();
+    }
+    EXPECT_EQ(outcomes[3].status, 503) << "queued: " << outcomes[3].text();
+    EXPECT_EQ(outcomes[3].failure, client_errc::unavailable) << "queued: " << outcomes[3].text();
+    EXPECT_EQ(outcomes[0].count, 0) << "the request below the identifier was failed: " << outcomes[0].text();
+    http3_client_failure_test::answer_held();
+    EXPECT_TRUE(pump([&] { return outcomes[0].count > 0; })) << "the request below the identifier never got its answer";
+    EXPECT_EQ(outcomes[0].status, 200) << outcomes[0].text();
+    EXPECT_FALSE(outcomes[0].failure) << outcomes[0].text();
+    client->disconnect();
+    server->close();
+}
+
+// A later GOAWAY with a smaller identifier fails what it names, at once; one with a LARGER identifier -- a connection
+// error by the RFC (§5.2: "MUST NOT increase"), which nghttp3 refuses on the wire before any callback -- reaches the
+// client through the seam alone, and fails nothing more: what it names was failed already.
+TEST_F(Http3ClientFailure, ALaterGoawayWithASmallerIdentifierFailsWhatItNamesAndALargerOneNothingMore) {
+    http3_client_failure_test::held.clear();
+    auto server = http3_client_failure_test::server_on(port, http3_client_failure_test::hold_route);
+    ASSERT_TRUE(server);
+    struct Release { // the contexts the server holds go before it does, on any return
+        ~Release() {
+            http3_client_failure_test::held.clear();
+        }
+    } release;
+    std::vector<Outcome> outcomes(3);
+    auto                 client = http3_client_failure_test::client_of(port);
+    client->set_max_concurrent_streams(3);
+    for (std::size_t i = 0; i < outcomes.size(); ++i)
+        ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri(http3_client_failure_test::origin(port) + "/later")},
+                                         [&outcomes, i](qb::http::Response response) { outcomes[i].take(std::move(response)); }));
+    ASSERT_TRUE(pump([] { return http3_client_failure_test::held.size() == 3; }));
+    qb::http3::ClientTestPeer::goaway(*client, 8);
+    ASSERT_TRUE(pump([&] { return outcomes[2].count > 0; }, 1s));
+    EXPECT_EQ(outcomes[2].failure, client_errc::not_processed) << outcomes[2].text();
+    qb::http3::ClientTestPeer::goaway(*client, 12); // larger: nothing more
+    pump([] { return false; }, 100ms);
+    EXPECT_EQ(outcomes[0].count + outcomes[1].count, 0) << "a GOAWAY with a larger identifier failed a request below the first one";
+    qb::http3::ClientTestPeer::goaway(*client, 4); // smaller: the request on stream 4
+    ASSERT_TRUE(pump([&] { return outcomes[1].count > 0; }, 1s));
+    EXPECT_EQ(outcomes[1].status, 503) << outcomes[1].text();
+    EXPECT_EQ(outcomes[1].failure, client_errc::not_processed) << outcomes[1].text();
+    EXPECT_EQ(outcomes[0].count, 0) << outcomes[0].text();
+    http3_client_failure_test::answer_held();
+    EXPECT_TRUE(pump([&] { return outcomes[0].count > 0; }));
+    EXPECT_EQ(outcomes[0].status, 200) << outcomes[0].text();
+    client->disconnect();
+    server->close();
+}
+
+// The server's H3_REQUEST_REJECTED on a request's stream: it processed none of it (RFC 9114 §4.1.1, §8.1) --
+// `not_processed`, 502, the code named. A qb server rejects a request only at or above its GOAWAY's identifier, which
+// fails it first (above): the stream's close is given by the seam, with the code, as nghttp3 tells it.
+TEST_F(Http3ClientFailure, AStreamTheServerRejectedFailsNotProcessedNamingTheCode) {
+    http3_client_failure_test::held.clear();
+    auto server = http3_client_failure_test::server_on(port, http3_client_failure_test::hold_route);
+    ASSERT_TRUE(server);
+    struct Release { // the contexts the server holds go before it does, on any return
+        ~Release() {
+            http3_client_failure_test::held.clear();
+        }
+    } release;
+    Outcome outcome;
+    auto    client = http3_client_failure_test::client_of(port);
+    ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri(http3_client_failure_test::origin(port) + "/later")},
+                                     [&](qb::http::Response response) { outcome.take(std::move(response)); }));
+    ASSERT_TRUE(pump([] { return http3_client_failure_test::held.size() == 1; })) << "the request never reached the server";
+    qb::http3::ClientTestPeer::stream_closed(*client, 0, 0x10b); // H3_REQUEST_REJECTED on the request's stream, 0
+    ASSERT_TRUE(pump([&] { return outcome.count > 0; }, 1s));
+    EXPECT_EQ(outcome.status, 502) << outcome.text();
+    EXPECT_EQ(outcome.failure, client_errc::not_processed) << outcome.text();
+    EXPECT_NE(outcome.body.find("H3_REQUEST_REJECTED"), std::string::npos) << "the code is not named: " << outcome.text();
+    client->disconnect();
+    server->close();
 }

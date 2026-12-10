@@ -366,12 +366,12 @@ llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1283-1345	897aafd5a274	Client:
 llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1315-1364	10054719e812	Client::handle_connection_failure(std::string const &error, from who) {
 llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1367-1438	8ee6cd52a734	Client::fail_all_requests(std::string const &error, from who) {
 llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1466-1486	8fe7d0361a51	void
-llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1637-1649	292266d09b9a	Client::on_http3_shutdown(std::uint64_t, std::uint64_t) {
-llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1665-1683	35b584917a14	Client::dispatch(qb::io::async::quic::event::connected const &ev) {
-llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1675-1717	7f47c167fe99	void
-llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1720-1730	8d961451c197	Client::dispatch(qb::io::async::quic::event::stream_data const &ev) {
-llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1720-1783	455ada440ba6	Client::dispatch(qb::io::async::quic::event::stream_data const &ev) {
-llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1786-1813	9737180f1ed7	Client::dispatch(qb::io::async::quic::event::stream_data_acked const ...
+llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1637-1681	292266d09b9a	Client::on_http3_shutdown(std::uint64_t, std::uint64_t) {
+llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1697-1715	35b584917a14	Client::dispatch(qb::io::async::quic::event::connected const &ev) {
+llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1707-1749	7f47c167fe99	void
+llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1752-1762	8d961451c197	Client::dispatch(qb::io::async::quic::event::stream_data const &ev) {
+llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1752-1815	455ada440ba6	Client::dispatch(qb::io::async::quic::event::stream_data const &ev) {
+llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1818-1845	9737180f1ed7	Client::dispatch(qb::io::async::quic::event::stream_data_acked const ...
 llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:257-317	c696390c1ca3	void
 llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:351-378	a5e42bdf9462	Client::connect(ConnectionCallback callback) {
 llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:35-102	a07a2d3e4ebe	namespace {
@@ -612,10 +612,10 @@ llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:1283-1345	897aafd5a274	Client::han
 llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:1315-1364	10054719e812	Client::handle_connection_failure(std::string const &error, from who) {
 llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:1367-1438	8ee6cd52a734	Client::fail_all_requests(std::string const &error, from who) {
 llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:1466-1486	8fe7d0361a51	void
-llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:1637-1649	292266d09b9a	Client::on_http3_shutdown(std::uint64_t, std::uint64_t) {
-llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:1665-1717	048a54617ea7	Client::dispatch(qb::io::async::quic::event::connected const &ev) {
-llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:1720-1783	455ada440ba6	Client::dispatch(qb::io::async::quic::event::stream_data const &ev) {
-llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:1786-1813	9737180f1ed7	Client::dispatch(qb::io::async::quic::event::stream_data_acked const ...
+llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:1637-1681	292266d09b9a	Client::on_http3_shutdown(std::uint64_t, std::uint64_t) {
+llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:1697-1749	048a54617ea7	Client::dispatch(qb::io::async::quic::event::connected const &ev) {
+llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:1752-1815	455ada440ba6	Client::dispatch(qb::io::async::quic::event::stream_data const &ev) {
+llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:1818-1845	9737180f1ed7	Client::dispatch(qb::io::async::quic::event::stream_data_acked const ...
 llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:257-317	c696390c1ca3	void
 llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:351-378	a5e42bdf9462	Client::connect(ConnectionCallback callback) {
 llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:35-102	a07a2d3e4ebe	namespace {
