@@ -1596,6 +1596,8 @@ Client::on(qb::io::async::event::handshake &&) {
 
             handle_connection_success();
         } else {
+            // Read by nothing (Huly QB-1284): switch_protocol() returns null only for a protocol not ok() when made, and
+            // this one's constructor writes its preface and its SETTINGS and refuses nothing (no single request is given).
             handle_connection_failure("Failed to initialize HTTP/2 protocol", qb::http::client_errc::unavailable);
         }
     } else {

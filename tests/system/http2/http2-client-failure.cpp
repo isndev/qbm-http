@@ -302,11 +302,11 @@ class Peer {
 public:
     using Script = std::function<void(Conn &conn)>;
 
-    /// @p settings: the payload of the peer's first SETTINGS (empty by default).
-    explicit Peer(Script script, std::string settings = {})
+    /// @p settings: the payload of the peer's first SETTINGS (empty by default); @p alpn: what its TLS handshake offers.
+    explicit Peer(Script script, std::string settings = {}, std::vector<std::string> alpn = {"h2"})
         : _script(std::move(script))
         , _settings(std::move(settings)) {
-        _listener.init(qb::io::ssl::Context::server(qb::http::test::ssl_cert_path(), qb::http::test::ssl_key_path()).alpn({"h2"}));
+        _listener.init(qb::io::ssl::Context::server(qb::http::test::ssl_cert_path(), qb::http::test::ssl_key_path()).alpn(std::move(alpn)));
         if (_listener.listen_v4(0, "127.0.0.1") != 0 || _listener.set_nonblocking(true) != 0)
             return;
         port    = _listener.local_endpoint().port();
@@ -861,6 +861,41 @@ TEST_F(Http2ClientFailure, ARequestThatWaitsForAConnectionPastItsDeadlineFailsTi
     static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
     EXPECT_EQ(outcome.status, 408) << outcome.text();
     EXPECT_EQ(outcome.failure, client_errc::timeout) << outcome.text();
+}
+
+// The same connection past the client's own connect deadline, before the request's: the request that waited for it was
+// never written, `unavailable`, 503, the text naming the deadline (Huly QB-1284).
+TEST_F(Http2ClientFailure, ARequestThatWaitsForAConnectionPastTheConnectDeadlineFailsUnavailable) {
+    qb::io::tcp::listener silent; // listens, never accepts: the kernel completes the TCP handshake, nothing answers TLS
+    ASSERT_EQ(silent.listen_v4(0, "127.0.0.1"), 0);
+    const auto                         port = silent.local_endpoint().port();
+    http2_client_failure_test::Outcome outcome;
+    const auto                         from = std::chrono::steady_clock::now();
+    {
+        auto client = qb::http2::make_client("https://127.0.0.1:" + std::to_string(port));
+        client->set_verify_peer(false);
+        client->set_auto_reconnect(false);
+        client->set_connect_timeout(300ms);
+        client->set_request_timeout(5s);
+        static_cast<void>(client->push_request(qb::http::Request{qb::io::uri{"https://127.0.0.1:" + std::to_string(port) + "/f"}},
+                                               [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+        EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return outcome.count > 0; }, 4s));
+    }
+    static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
+    EXPECT_GE(std::chrono::steady_clock::now() - from, 250ms) << "answered before the connect's deadline: " << outcome.text();
+    EXPECT_EQ(outcome.status, 503) << outcome.text();
+    EXPECT_EQ(outcome.failure, client_errc::unavailable) << outcome.text();
+    EXPECT_NE(outcome.body.find("Connection timeout"), std::string::npos) << outcome.text();
+}
+
+// A server whose TLS handshake negotiates no h2 (ALPN `http/1.1` alone): the connection never came up for HTTP/2, and
+// the request that waited for it was never written -- `unavailable`, 503, the text naming ALPN (Huly QB-1284).
+TEST_F(Http2ClientFailure, ARequestToAServerThatNegotiatesNoH2FailsUnavailable) {
+    Peer       peer{[](Conn &conn) { conn.hold(); }, {}, {"http/1.1"}};
+    const auto outcome = http2_client_failure_test::fetch(peer, [](qb::http2::Client &client) { client.set_auto_reconnect(false); });
+    EXPECT_EQ(outcome.status, 503) << outcome.text();
+    EXPECT_EQ(outcome.failure, client_errc::unavailable) << outcome.text();
+    EXPECT_NE(outcome.body.find("ALPN"), std::string::npos) << outcome.text();
 }
 
 // A request in flight whose connection ends with no error -- the peer's close_notify and FIN, no GOAWAY -- was written:
