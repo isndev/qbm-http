@@ -1001,8 +1001,11 @@ All notable changes to the qbm-http module are documented here. The format is ba
   was told transmitted. An error that ends the connection before the response was all written now keeps the peer's end,
   reason 0, as every other end of a peer is told; a response written whole, its peer's reset after it, is still
   `ResponseTransmitted`. 3.3.0 read the same ends the same way, by its sources (not measured). The system test
-  `http1-unclean-end` holds the twelve cuts, their clean twins, what qb-io tells for each end, and the two drains; its
-  kill cases run in a Release build on POSIX (libev asserts on a killed descriptor in a build with assertions).
+  `http1-unclean-end` holds the twelve cuts, their clean twins -- a `close_notify` followed by a reset included, which
+  is a clean end --, what qb-io tells for each end, the client's own end of a connection whose peer cut the TLS stream
+  (OpenSSL's fatal alert, then a FIN, as before the fix: the linger of zero a cut sets is not read for a connection its
+  peer ended), and the two drains; its kill cases run in a Release build on POSIX (libev asserts on a killed descriptor
+  in a build with assertions).
 
 - **A `LOG_HTTP_*` statement throws nothing of its own (Huly QB-1283, review 29).** The macros write through qb's
   logger, which builds and queues a line without a throw since this release (qb's CHANGELOG); their `QB_STDOUT_LOGGING`

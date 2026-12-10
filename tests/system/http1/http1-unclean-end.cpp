@@ -57,6 +57,7 @@
 #include "../../shared/loopback_server.h"
 
 #if QB_HAS_SSL
+#include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <qb/io/tcp/ssl/listener.h>
 #include <qb/io/tcp/ssl/socket.h>
@@ -86,6 +87,10 @@ enum class End {
     reset, ///< an RST: a close with a linger of zero and no shutdown first
     bare,  ///< over TLS, a FIN without the close_notify: the stream was cut (RFC 9112 §9.8)
     kill,  ///< none: the peer holds the connection, and the client's loop kills its watcher
+    /// over TLS, its close_notify, then an RST: the alert says the stream is whole before the reset
+    notify_then_reset,
+    /// over TLS, a FIN without the close_notify, its sending side alone: it then reads the client's end
+    bare_half,
 };
 
 [[nodiscard]] inline const char *
@@ -99,6 +104,10 @@ name(End end) {
             return "bare";
         case End::kill:
             return "kill";
+        case End::notify_then_reset:
+            return "notify_then_reset";
+        case End::bare_half:
+            return "bare_half";
     }
     return "?";
 }
@@ -172,6 +181,11 @@ public:
     std::atomic<bool>          ended{false};   ///< the connection was ended as told
     std::atomic<std::uint16_t> client_port{0}; ///< the client's own port on the connection
     std::atomic<bool>          release{false}; ///< the test is done: a held connection ends
+    /// `bare_half`: how the client ended the connection after the peer's half-close -- "fin" (an EOF), "reset" (the read
+    /// failed), "none" (nothing until the deadline) -- and the octets it wrote into it first. Read once `ended` is true.
+    std::string after;
+    std::size_t after_octets = 0;
+    std::string tls_after; ///< `bare_half`: how the client's TLS stream ended, read through the peer's session first
 
 private:
     void
@@ -257,8 +271,80 @@ private:
                     std::this_thread::sleep_for(1ms);
                 static_cast<void>(socket.disconnect());
                 break;
+            case End::notify_then_reset: {
+                if constexpr (requires { socket.close_notify(); })
+                    static_cast<void>(socket.close_notify()); // the alert, written: then the RST
+                struct linger hard{};
+                hard.l_onoff  = 1;
+                hard.l_linger = 0;
+                static_cast<void>(socket.set_optval(SOL_SOCKET, SO_LINGER, hard));
+                socket.close(QB_SD_NONE);
+                break;
+            }
+            case End::bare_half:
+                if constexpr (requires { socket.quiet_shutdown(); })
+                    socket.quiet_shutdown();
+                static_cast<void>(::shutdown(socket.native_handle(), QB_SD_SEND)); // the FIN, no alert; receiving stays open
+#if QB_HAS_SSL
+                if constexpr (requires { socket.ssl_handle(); })
+                    read_the_clients_tls_end(socket.ssl_handle(), deadline);
+#endif
+                read_the_clients_end(socket.native_handle(), deadline);
+                static_cast<void>(socket.disconnect());
+                break;
         }
         ended = true;
+    }
+
+#if QB_HAS_SSL
+    /// Reads the client's TLS stream to its end, through the peer's own session: its close_notify ("close_notify"), an
+    /// alert or an error OpenSSL names (its reason string: "unexpected eof while reading" for a TCP end with no alert),
+    /// or the deadline ("none"). What follows on the socket is read raw after it (`read_the_clients_end()`).
+    void
+    read_the_clients_tls_end(SSL *const session, steady::time_point const deadline) {
+        tls_after = "none";
+        while (session && !release && steady::now() < deadline) {
+            char buffer[512];
+            ERR_clear_error();
+            const int n = SSL_read(session, buffer, static_cast<int>(sizeof(buffer)));
+            if (n > 0)
+                continue; // application data after the cut: counted by nobody, the case asserts on the end alone
+            const int error = SSL_get_error(session, n);
+            if (error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE) {
+                std::this_thread::sleep_for(1ms);
+                continue;
+            }
+            if (error == SSL_ERROR_ZERO_RETURN) {
+                tls_after = "close_notify";
+            } else {
+                const unsigned long first = ERR_peek_error();
+                const char *const   text  = first ? ERR_reason_error_string(first) : nullptr;
+                tls_after                 = text ? text : "SSL_get_error " + std::to_string(error);
+            }
+            return;
+        }
+    }
+#endif
+
+    /// Reads the raw socket until the client's end: an EOF ("fin"), a failed read ("reset"), or the deadline ("none").
+    void
+    read_the_clients_end(::socket_type const handle, steady::time_point const deadline) {
+        after = "none";
+        while (!release && steady::now() < deadline) {
+            char       buffer[512];
+            const auto n = ::recv(handle, buffer, static_cast<int>(sizeof(buffer)), 0);
+            if (n > 0) {
+                after_octets += static_cast<std::size_t>(n);
+            } else if (n == 0) {
+                after = "fin";
+                return;
+            } else if (!qb::io::socket::not_recv_error(qb::io::socket::get_last_errno())) {
+                after = "reset";
+                return;
+            } else {
+                std::this_thread::sleep_for(1ms);
+            }
+        }
     }
 
     bool const            _tls;
@@ -385,8 +471,9 @@ fetch_persistent(Peer &peer, bool const kill) {
         qb::http::Request request{qb::io::uri{peer.url()}};
         EXPECT_TRUE(client->push_request(std::move(request), [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
         EXPECT_TRUE(pump_until([&] { return outcome.count > 0; })) << "the persistent client never answered";
-        if (killer)
+        if (killer) {
             EXPECT_TRUE(killer->read) << "the client's descriptor was not closed after it read the response: the case proves nothing";
+        }
     }
     static_cast<void>(pump_until([] { return false; }, 50ms)); // the client's deferred releases
     return outcome;
@@ -403,8 +490,9 @@ fetch_one_shot(Peer &peer, bool const kill) {
         qb::http::Request{qb::io::uri{peer.url()}}, [outcome](qb::http::async::Reply &&reply) { outcome->take(std::move(reply.response)); }, 5s,
         false);
     EXPECT_TRUE(pump_until([&] { return outcome->count > 0; })) << "the one-shot verb never answered";
-    if (killer)
+    if (killer) {
         EXPECT_TRUE(killer->read) << "the client's descriptor was not closed after it read the response: the case proves nothing";
+    }
     static_cast<void>(pump_until([] { return false; }, 50ms));
     return *outcome;
 }
@@ -418,8 +506,9 @@ fetch_awaited(Peer &peer, bool const kill) {
     Outcome outcome;
     auto    reply = qb::http::run_sync(qb::http::GET(qb::http::Request{qb::io::uri{peer.url()}}, 5s, false));
     outcome.take(std::move(reply.response));
-    if (killer)
+    if (killer) {
         EXPECT_TRUE(killer->read) << "the client's descriptor was not closed after it read the response: the case proves nothing";
+    }
     static_cast<void>(pump_until([] { return false; }, 50ms));
     return outcome;
 }
@@ -673,6 +762,23 @@ TEST(Http1UncleanEnd, QbIoTellsATlsResetAsTheReadsError) {
     EXPECT_EQ(told.error, http1_unclean_end_test::reset_error()) << told.text();
 }
 
+#if !defined(_WIN32)
+// POSIX alone: a reset there leaves what was received before it readable first -- the close_notify included --, where
+// Windows drops what the application has not read yet.
+TEST(Http1UncleanEnd, QbIoTellsATlsCloseNotifyThenAResetAsACleanEnd) {
+    ASSERT_TRUE(qb::http::test::certs_available());
+    qb::io::async::init();
+    Peer       peer{true, End::notify_then_reset};
+    Told const told = http1_unclean_end_test::probe<qb::io::transport::stcp>(peer);
+    std::cout << "[   TOLD   ] TLS close_notify then reset: " << told.text() << '\n';
+    EXPECT_EQ(told.events, 1);
+    EXPECT_EQ(told.octets, HEAD.size() + PIECE.size());
+    EXPECT_EQ(told.reason, 0);
+    EXPECT_FALSE(told.error) << "the alert was read first: the reset after it went unread -- " << told.text();
+    EXPECT_EQ(told.alert_read, 1) << told.text();
+}
+#endif
+
 namespace http1_unclean_end_test {
 class CloseDelimitedTls : public ::testing::TestWithParam<Client> {};
 } // namespace http1_unclean_end_test
@@ -693,6 +799,35 @@ TEST_P(CloseDelimitedTls, FailsTheBodyAnEndWithoutCloseNotifyCut) {
     http1_unclean_end_test::expect_cut(fetch(GetParam(), peer), "close_notify");
     EXPECT_TRUE(peer.ended);
 }
+
+// The cut's 502 is the client's alone: the connection its peer ended is closed as before -- a FIN, never a reset, and no
+// close_notify that would call the cut stream whole. The linger of zero the clients set for a cut is not read for a
+// connection its peer ended (qb-io's end_transport()). What the TLS stream carries before the FIN is OpenSSL's own: the
+// fatal alert its read writes when it meets the unexpected EOF (measured: "decode error", 9dcd22a and this fix alike).
+TEST_P(CloseDelimitedTls, FailsTheBodyAnEndWithoutCloseNotifyCutAndEndsItsSideWithAFin) {
+    ASSERT_TRUE(qb::http::test::certs_available());
+    qb::io::async::init();
+    Peer peer{true, End::bare_half};
+    http1_unclean_end_test::expect_cut(fetch(GetParam(), peer), "close_notify");
+    ASSERT_TRUE(http1_unclean_end_test::pump_until([&] { return peer.ended.load(); })) << "the peer never read the client's end";
+    std::cout << "[   PEER   ] the client's end after the cut: TLS " << peer.tls_after << ", then " << peer.after << " (" << peer.after_octets
+              << " raw octets after the TLS end)\n";
+    EXPECT_NE(peer.tls_after, "close_notify") << "the client called the stream its peer cut whole";
+    EXPECT_NE(peer.tls_after, "none") << "the peer read no end of the client's TLS stream";
+    EXPECT_EQ(peer.after, "fin") << "the client did not end the connection with a FIN";
+    EXPECT_EQ(peer.after_octets, 0u) << "the client wrote into the connection after its TLS end";
+}
+
+#if !defined(_WIN32)
+// The close_notify was read before the reset that follows it: the body is whole (RFC 9112 §9.8), the reset unread.
+// POSIX alone, as QbIoTellsATlsCloseNotifyThenAResetAsACleanEnd.
+TEST_P(CloseDelimitedTls, DeliversTheBodyItsPeerEndedWithItsCloseNotifyThenAReset) {
+    ASSERT_TRUE(qb::http::test::certs_available());
+    qb::io::async::init();
+    Peer peer{true, End::notify_then_reset};
+    http1_unclean_end_test::expect_complete(fetch(GetParam(), peer));
+}
+#endif
 
 TEST_P(CloseDelimitedTls, FailsTheBodyAResetCut) {
     ASSERT_TRUE(qb::http::test::certs_available());
