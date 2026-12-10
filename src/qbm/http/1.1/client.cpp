@@ -881,9 +881,10 @@ Client::detach_failure_cohort(bool fail_pending) {
 void
 Client::fail_retired_requests(failure_cohort &cohort, std::string const &error, qb::http::status active_status,
                               std::string const &pending_error, qb::http::status pending_status, from who, std::error_code const &failure) {
-    // The active request fails with @p failure; a queued one with the connection's error when the system gave one (a
-    // reset ended the connection it waited for), with what its status says otherwise (QB-1284).
-    const auto pending_failure = failure.category() == std::system_category() ? failure : std::error_code{};
+    // The active request fails with @p failure, what ended its connection. A queued one was never written: it fails
+    // `client_errc::unavailable` whatever ended the connection before it -- the value tells an application whether a
+    // request may have reached the server -- and its text may name that end, for people (QB-1284).
+    const std::error_code pending_failure = qb::http::client_errc::unavailable;
     for (auto &callback : cohort.callbacks) {
         if (callback) {
             tell_connect(callback, false, error, who);
@@ -1051,13 +1052,13 @@ Client::handle_disconnected(int reason, std::string const &cut, std::error_code 
     // A connection that ended with an error is named by it (Huly QB-1284): "Connection lost: Connection reset by peer".
     auto       self_guard = weak_from_this().lock();
     const auto lost       = std::string(_intentional_disconnect || reason != 0 ? "Connection closed" : "Connection lost");
-    const auto error      = !cut.empty() ? cut : system_error ? lost + ": " + qb::http::detail::error_text(system_error, message) : lost;
+    const auto ended      = system_error ? lost + ": " + qb::http::detail::error_text(system_error, message) : lost;
+    const auto error      = !cut.empty() ? cut : ended;
     auto       cohort     = detach_failure_cohort(!_auto_reconnect);
     // Retired before any callback, a cut response's included: what one pushes is for the next connection, never this one (QB-1248).
     retire_connection();
     const auto why = failure ? failure : system_error ? system_error : std::error_code(qb::http::client_errc::connection_closed);
-    fail_retired_requests(cohort, error, qb::http::status::BAD_GATEWAY, "Connection lost", qb::http::status::SERVICE_UNAVAILABLE,
-                          from::the_loop, why);
+    fail_retired_requests(cohort, error, qb::http::status::BAD_GATEWAY, ended, qb::http::status::SERVICE_UNAVAILABLE, from::the_loop, why);
     if (!_intentional_disconnect) {
         process_pending_requests(); // as after a timeout: the queue settled inside the close (QB-1246)
     }

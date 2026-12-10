@@ -26,9 +26,12 @@ All notable changes to the qbm-http module are documented here. The format is ba
   a `qb::http::client_errc` otherwise (`refused`, `unavailable`, `timeout`, `body_limit`, `read_cap`,
   `connection_closed`, `protocol`; category `qb::http::client_category()`, "qb.http.client"). An application tells a
   failure the client made from a server's own 502 by that value: the body's text, a system message, varies with the
-  platform and, on Windows, the locale. `qb::http1::Client::set_ignore_tls_truncation()`, the one-shot verbs' last
-  argument `qb::http::tls_truncation` (`check()` by default, `ignore()`) and `RedirectOptions::ignore_tls_truncation`
-  are the opt-out the Fixed entry of QB-1284 describes; `ws::CloseResult::clean` is new.
+  platform and, on Windows, the locale. A request the client never wrote -- queued behind the active one when its
+  connection ended, automatic reconnection off -- fails `unavailable` whatever ended that connection, a reset included:
+  the connection's error is the active request's failure. `qb::http1::Client::set_ignore_tls_truncation()`, the
+  one-shot verbs' last argument `qb::http::tls_truncation` (`check()` by default, `ignore()`) and
+  `RedirectOptions::ignore_tls_truncation` are the opt-out the Fixed entry of QB-1284 describes;
+  `ws::CloseResult::clean` is new.
 
 - **A response body streams on HTTP/2 and HTTP/3 too, and `qb::http::sse` writes Server-Sent Events over the stream
   on every protocol (Huly QB-86, second lot).** The HTTP/2 and HTTP/3 server sessions offer the `streaming_session`

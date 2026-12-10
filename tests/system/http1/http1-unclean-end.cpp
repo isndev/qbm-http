@@ -1364,7 +1364,7 @@ TEST(Http1UncleanEnd, EveryResponseThePersistentClientMakesCarriesItsFailure) {
         EXPECT_EQ(outcome.status, 504) << outcome.text();
         EXPECT_EQ(outcome.failure, client_errc::timeout) << outcome.text();
     }
-    { // a reset: the active request and the one queued behind it fail with the system's error
+    { // a reset: the active request fails with the system's error, the one queued behind it -- never written -- unavailable
         Peer    peer{false, End::reset, "", ""};
         Outcome active, queued;
         {
@@ -1382,7 +1382,7 @@ TEST(Http1UncleanEnd, EveryResponseThePersistentClientMakesCarriesItsFailure) {
         static_cast<void>(http1_unclean_end_test::pump_until([] { return false; }, 50ms));
         EXPECT_EQ(active.failure, http1_unclean_end_test::reset_error()) << active.text();
         EXPECT_EQ(queued.status, 503) << queued.text();
-        EXPECT_EQ(queued.failure, http1_unclean_end_test::reset_error()) << "the queued request: " << queued.text();
+        EXPECT_EQ(queued.failure, client_errc::unavailable) << "the queued request: " << queued.text();
     }
 }
 
