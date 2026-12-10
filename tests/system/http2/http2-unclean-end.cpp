@@ -126,6 +126,11 @@ public:
     std::uint16_t     port = 0;
     std::atomic<bool> headers_read{false}; ///< a HEADERS frame of the client's arrived before the reset
     std::atomic<bool> reset_sent{false};
+#ifdef _WIN32
+    /// The bare end under Windows: the peer read the client's own end before it closed its socket, so that no octet of
+    /// the client's was unread there or arrived after -- no reset left the peer. Read once `reset_sent` holds.
+    std::atomic<bool> clients_end_read{false};
+#endif
 
 private:
     void
@@ -158,6 +163,23 @@ private:
             }
             if (_bare) {
                 socket.quiet_shutdown(); // no close_notify: the client reads a TLS end its peer cut
+#ifdef _WIN32
+                // Under Windows the FIN alone, then the socket read -- and discarded -- to the client's own end, and
+                // only then the close. The client writes on after its HEADERS (its acknowledgement of this peer's
+                // SETTINGS, 31 octets on the wire), and Winsock resets a connection whose socket is shut down for
+                // receiving with octets unread in it, or reached by octets after: the client is told that, and never
+                // reads the end of its stream. Measured on Windows 11, loopback. Raw sockets, 20 of 20 each: after a
+                // shutdown of both directions with 64 octets unread, the other side's read fails with WSAECONNRESET at
+                // once, before any close; with none unread and 64 octets sent after it, with WSAECONNABORTED, unless
+                // the end of stream was read first; after a shutdown of the sending side alone, the socket read to the
+                // other side's end, then closed: the end of stream, every octet read. This case, sixty runs each: with
+                // the ending POSIX keeps, the client named the reset 43 times (31 octets unread at the shutdown, each
+                // time), an abort 9 times (none unread at the shutdown) and the truncation 8 times; with this one, the
+                // truncation 60 of 60, 24 or 55 octets read after the FIN, then the client's own. Not measured: no
+                // packet was captured -- what each socket handed is all that was read.
+                static_cast<void>(::shutdown(socket.native_handle(), QB_SD_SEND)); // the FIN; receiving stays open
+                clients_end_read = read_the_clients_end(socket.native_handle(), deadline);
+#endif
                 static_cast<void>(socket.disconnect());
             } else {
                 reset(socket);
@@ -182,6 +204,23 @@ private:
         }
         return false;
     }
+
+#ifdef _WIN32
+    /// Reads @p handle raw, discarding, until the client's own end -- an EOF, or a read that failed (its reset): true --
+    /// or until @p deadline or the test's release: false.
+    [[nodiscard]] bool
+    read_the_clients_end(::socket_type const handle, steady::time_point const deadline) const {
+        while (!_release && steady::now() < deadline) {
+            char       buffer[512];
+            const auto n = ::recv(handle, buffer, static_cast<int>(sizeof(buffer)), 0);
+            if (n == 0 || (n < 0 && !qb::io::socket::not_recv_error(qb::io::socket::get_last_errno())))
+                return true;
+            if (n < 0)
+                std::this_thread::sleep_for(1ms);
+        }
+        return false;
+    }
+#endif
 
     bool const                 _bare;
     qb::io::tcp::ssl::listener _listener;
@@ -235,6 +274,14 @@ TEST(Http2UncleanEnd, TheClientNamesQbIosMessageWithTheError) {
         ASSERT_TRUE(http2_unclean_end_test::pump_until([&] { return answers != 0; }, 10s)) << "the client never answered";
     }
     ASSERT_TRUE(peer.headers_read) << "the case proves nothing: the request never reached the peer before its end";
+#ifdef _WIN32
+    // The premise under Windows, observed at the peer once the client is gone: it closed its socket only after it had
+    // read the client's own end, so the end the client was told is the peer's FIN -- no reset left the peer.
+    ASSERT_TRUE(http2_unclean_end_test::pump_until([&] { return peer.reset_sent.load(); }, 10s)) << "the peer never ended";
+    ASSERT_TRUE(peer.clients_end_read)
+        << "the case proves nothing: the peer closed its socket before it had read the client's end -- octets of "
+           "the client's unread there, or arriving after, reset the connection under Windows";
+#endif
     EXPECT_NE(body.find("Connection lost"), std::string::npos) << body;
     EXPECT_NE(body.find(http2_unclean_end_test::unexpected_eof_reason()), std::string::npos) << "qb-io's message is not named: " << body;
 }
