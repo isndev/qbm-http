@@ -100,7 +100,7 @@ reset() {
 /// An error of OpenSSL's as qb-io tells a TLS failure ("qb.ssl"): its value is OpenSSL's packed code, any here.
 [[nodiscard]] inline std::error_code
 tls_failure() {
-    return {0x0A000119, qb::io::ssl::error::get_ssl_category()};
+    return {0x0A000119, qb::io::ssl::openssl_category()};
 }
 
 } // namespace http1_clean_end_test
