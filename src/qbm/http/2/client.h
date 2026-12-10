@@ -672,7 +672,8 @@ private:
     /**
      * @brief Fail active streams that the peer explicitly did not process in GOAWAY.
      */
-    void fail_active_requests_after_goaway(uint32_t last_stream_id, const std::string &error_message);
+    void fail_active_requests_after_goaway(uint32_t last_stream_id, const std::string &error_message,
+                                           std::vector<uint32_t> const &responses_begun);
 
     /**
      * @brief Finish a graceful GOAWAY drain once accepted streams are complete.

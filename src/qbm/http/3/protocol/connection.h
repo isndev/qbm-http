@@ -789,6 +789,7 @@ private:
         std::optional<std::uint64_t> expected_content_length;
         bool                         main_headers_seen     = false;
         bool                         response_headers_seen = false;
+        bool                         response_begun        = false; ///< client: a response HEADERS frame or DATA arrived (QB-1284)
         bool                         output_drained        = false;
         /// Set once a body buffer has been handed to nghttp3; @c tx_body must
         /// never be reassigned afterwards (see @c read_data_cb).
@@ -1179,8 +1180,9 @@ private:
     static int
     recv_data_cb(nghttp3_conn *, int64_t stream_id, const uint8_t *data, size_t datalen, void *conn_user_data, void *) {
         return guard_callback([&]() -> int {
-            auto *me = self(conn_user_data);
-            auto &st = me->state_for(static_cast<std::uint64_t>(stream_id));
+            auto *me          = self(conn_user_data);
+            auto &st          = me->state_for(static_cast<std::uint64_t>(stream_id));
+            st.response_begun = true; // DATA on the stream (QB-1284)
             if (st.refused) {
                 // nghttp3 consumed these DATA bytes even though this stream is being
                 // discarded. They are absent from read_stream2's returned byte count.
@@ -1233,7 +1235,8 @@ private:
     static int
     begin_headers_cb(nghttp3_conn *, int64_t stream_id, void *conn_user_data, void *) {
         return guard_callback([&]() -> int {
-            auto &st = self(conn_user_data)->state_for(static_cast<std::uint64_t>(stream_id));
+            auto &st          = self(conn_user_data)->state_for(static_cast<std::uint64_t>(stream_id));
+            st.response_begun = true; // a header section, interim or final: a response begun on a client's stream (QB-1284)
             st.incoming_headers.release();
             st.incoming_header_fields     = 0;
             st.fields_over_limits         = false;
@@ -1918,6 +1921,15 @@ public:
         if (it == _streams.end() || !it->second || !it->second->refused)
             return std::nullopt;
         return it->second->refused_body_limit;
+    }
+
+    /// @brief Whether a response had begun on the client's stream @p stream_id -- a header section, interim or final, or
+    ///        DATA arrived on it: a GOAWAY that places it above its identifier then comes from a server that contradicts
+    ///        itself (Huly QB-1284).
+    [[nodiscard]] bool
+    response_begun(std::uint64_t stream_id) const noexcept {
+        const auto it = _streams.find(stream_id);
+        return it != _streams.end() && it->second && it->second->response_begun;
     }
 
     void

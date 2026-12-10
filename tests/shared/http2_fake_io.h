@@ -250,6 +250,8 @@ struct Http2ClientFakeIO {
     /// The last GOAWAY event's debug data and whether this endpoint sent that GOAWAY (Huly QB-1270).
     std::string         last_goaway_debug;
     std::optional<bool> last_goaway_sent;
+    /// The last GOAWAY event's streams above its identifier on which a response had begun (Huly QB-1284).
+    std::vector<uint32_t> last_goaway_responses_begun;
 
     std::optional<int>                last_status;
     std::optional<std::string>        last_body;
@@ -321,9 +323,10 @@ struct Http2ClientFakeIO {
     void
     on(const h2::Http2GoAwayEvent &event) {
         ++goaway_count;
-        last_goaway_error = event.error_code;
-        last_goaway_debug = event.debug_data;
-        last_goaway_sent  = goaway_sent_by_this_endpoint(event);
+        last_goaway_error           = event.error_code;
+        last_goaway_debug           = event.debug_data;
+        last_goaway_sent            = goaway_sent_by_this_endpoint(event);
+        last_goaway_responses_begun = event.responses_begun;
     }
 
     void

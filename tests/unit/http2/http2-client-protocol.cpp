@@ -2665,12 +2665,15 @@ TEST(HTTP2ClientProtocol, GracefulGoawayAfterStreamsClosedSignalsCleanShutdown) 
 // ===========================================================================
 // GOAWAY implicitly closes streams above last_stream_id.
 //
-// REGRESSION (ASan): stream 3 has a DISPATCHABLE response at GOAWAY time. The
+// REGRESSION (ASan): stream 3 has a response begun at GOAWAY time. The
 // implicit-close loop used to mark CLOSED+rst, then
 // process_complete_response_if_ready() dispatched AND erased the stream context,
 // after which the loop's own erase() operated on an invalidated iterator ->
-// use-after-free. The loop now collects ids first and only erases entries still
-// present. Run under ASan to exercise the regression.
+// use-after-free. The loop collects ids first. And that dispatch handed the begun
+// response over as a complete one (Huly QB-1284): a stream above the last
+// identifier is never completed now -- it leaves the map, named in the event's
+// `responses_begun`, and its request is the client's to fail.
+// Run under ASan to exercise the regression.
 // ===========================================================================
 TEST(HTTP2ClientProtocol, GoawayImplicitlyClosesStreamsAboveLastStreamId) {
     Http2ClientFakeIO                          io;
@@ -2699,11 +2702,11 @@ TEST(HTTP2ClientProtocol, GoawayImplicitlyClosesStreamsAboveLastStreamId) {
 
     EXPECT_EQ(io.goaway_count, 1);
     EXPECT_EQ(io.last_goaway_error, h2::ErrorCode::NO_ERROR);
-    EXPECT_EQ(io.response_count, 1);
-    EXPECT_EQ(io.last_app_id, 3u);
+    EXPECT_EQ(io.response_count, 0) << "a response begun above the GOAWAY's identifier was delivered";
+    EXPECT_EQ(io.last_goaway_responses_begun, std::vector<uint32_t>{3});
 
     protocol.on(make_headers_frame(1, h2::FLAG_END_HEADERS | h2::FLAG_END_STREAM, {{":status", "200"}}));
-    EXPECT_EQ(io.response_count, 2);
+    EXPECT_EQ(io.response_count, 1);
     EXPECT_EQ(io.last_app_id, 1u);
 }
 

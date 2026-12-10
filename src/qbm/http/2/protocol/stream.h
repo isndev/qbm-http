@@ -286,6 +286,7 @@ struct Http2ClientStream : public Http2StreamBase {
     uint32_t           associated_stream_id   = 0;        ///< For pushed streams (unused by client sending requests)
     std::string        method;                            ///< HTTP method for this request (from original request)
     bool               response_dispatched       = false; ///< Response has been dispatched
+    bool               response_begun            = false; ///< A response HEADERS frame or DATA arrived on the stream (QB-1284)
     bool               client_will_send_trailers = false; ///< Client intends to send trailers for the current request
 
     // For sending request body
@@ -458,6 +459,9 @@ struct Http2GoAwayEvent {
     uint32_t    last_stream_id; ///< Last stream ID processed by sender
     std::string debug_data;     ///< Additional debug information
     bool        sent;           ///< true: this endpoint sent the GOAWAY; false: the peer did (Huly QB-1270)
+    /// The client's streams above the last identifier on which a response had begun (a response HEADERS frame, any
+    /// DATA): a server that contradicts itself, whose request the client claims nothing about (Huly QB-1284).
+    std::vector<uint32_t> responses_begun;
 
     /**
      * @brief Construct a GOAWAY event

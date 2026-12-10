@@ -454,6 +454,11 @@ struct ClientTestPeer {
     /// The client connection's own refusal of the response of its one request in flight, as its header callback makes it
     /// for a field past its limits (Huly QB-1284).
     static void discard_response(Client &client);
+    /// Whether a response had begun on the client's stream @p stream_id (the connection's own record).
+    static bool
+    response_begun(Client &client, std::uint64_t const stream_id) {
+        return client._h3 && client._h3->response_begun(stream_id);
+    }
 };
 } // namespace qb::http3
 
@@ -527,6 +532,50 @@ TEST_F(Http3ClientFailure, AGoawayFailsAtOnceTheRequestsInFlightAtOrAboveItsIden
     EXPECT_TRUE(pump([&] { return outcomes[0].count > 0; })) << "the request below the identifier never got its answer";
     EXPECT_EQ(outcomes[0].status, 200) << outcomes[0].text();
     EXPECT_FALSE(outcomes[0].failure) << outcomes[0].text();
+    client->disconnect();
+    server->close();
+}
+
+// A GOAWAY that places above its identifier a stream on which a response had BEGUN -- the server's handler began a
+// streamed response, whose head and a part reached the client -- comes from a server that contradicts itself: the
+// client claims nothing, `connection_closed`, 503, the text saying a response had begun; the request on which nothing
+// was received fails `not_processed` as before (Huly QB-1284).
+TEST_F(Http3ClientFailure, AGoawayOverAResponseBegunFailsConnectionClosedAndOverNothingNotProcessed) {
+    http3_client_failure_test::held.clear();
+    std::vector<std::shared_ptr<void>> begun; // the streamed responses, kept open
+    auto                               server = http3_client_failure_test::server_on(port, [&begun](qb::http3::Server<> &srv) {
+        http3_client_failure_test::hold_route(srv);
+        srv.router().get("/begun", [&begun](std::shared_ptr<http3_client_failure_test::H3Ctx> ctx) {
+            ctx->response().status() = qb::http::status::OK;
+            auto stream              = ctx->begin_stream();
+            (void) stream->write("half");
+            begun.push_back(std::move(stream));
+            http3_client_failure_test::held.push_back(std::move(ctx));
+        });
+    });
+    ASSERT_TRUE(server);
+    struct Release {
+        std::vector<std::shared_ptr<void>> &streams;
+        ~Release() {
+            streams.clear();
+            http3_client_failure_test::held.clear();
+        }
+    } release{begun};
+    std::vector<Outcome> outcomes(2);
+    auto                 client = http3_client_failure_test::client_of(port);
+    ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri(http3_client_failure_test::origin(port) + "/begun")},
+                                     [&outcomes](qb::http::Response response) { outcomes[0].take(std::move(response)); }));
+    ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri(http3_client_failure_test::origin(port) + "/later")},
+                                     [&outcomes](qb::http::Response response) { outcomes[1].take(std::move(response)); }));
+    ASSERT_TRUE(pump([] { return http3_client_failure_test::held.size() == 2; })) << "the server never held the two requests";
+    ASSERT_TRUE(pump([&] { return qb::http3::ClientTestPeer::response_begun(*client, 0); })) << "the begun response never reached the client";
+    qb::http3::ClientTestPeer::goaway(*client, 0);
+    ASSERT_TRUE(pump([&] { return outcomes[0].count > 0 && outcomes[1].count > 0; }, 1s)) << "the GOAWAY failed nothing";
+    EXPECT_EQ(outcomes[0].status, 503) << outcomes[0].text();
+    EXPECT_EQ(outcomes[0].failure, client_errc::connection_closed) << "a response had begun: " << outcomes[0].text();
+    EXPECT_NE(outcomes[0].body.find("a response had begun"), std::string::npos) << outcomes[0].text();
+    EXPECT_EQ(outcomes[1].status, 503) << outcomes[1].text();
+    EXPECT_EQ(outcomes[1].failure, client_errc::not_processed) << "nothing received: " << outcomes[1].text();
     client->disconnect();
     server->close();
 }

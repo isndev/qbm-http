@@ -581,6 +581,39 @@ TEST_F(Http2ClientFailure, AGoawayCarryingAnErrorFailsWhatItDidNotProcessNotProc
     }
 }
 
+// A response BEGUN on a stream -- HEADERS, part of a body, no END_STREAM -- that a GOAWAY then places above its last
+// identifier is never delivered as complete: 3.3.0 handed it over as a 200 with the octets so far and no failure. The
+// server contradicts itself (it began answering what it says it did not process): the client claims nothing --
+// `connection_closed`, 503, the text naming the GOAWAY and that a response had begun. For NO_ERROR and for an error,
+// and the twin whose response declares a content-length its octets fall short of (Huly QB-1284).
+TEST_F(Http2ClientFailure, AResponseBegunOnAStreamAGoawayPlacesAboveItsIdentifierFailsConnectionClosed) {
+    for (const bool declared : {false, true}) {
+        for (const std::uint32_t code : {0x0u, 0x2u}) {
+            SCOPED_TRACE(std::string(declared ? "content-length 10" : "no length") + ", GOAWAY code " + std::to_string(code));
+            Peer       peer{[code, declared](Conn &conn) {
+                if (conn.until_headers()) {
+                    if (declared) // :status 200 (static index 8), content-length (static index 28, literal, indexed): 10
+                        conn.frame(http2_client_failure_test::HEADERS, http2_client_failure_test::END_HEADERS, conn.stream(),
+                                   std::string("\x88\x5c\x02"
+                                               "10",
+                                               5));
+                    else
+                        conn.ok_head(conn.stream());                                       // no END_STREAM
+                    conn.frame(http2_client_failure_test::DATA, 0, conn.stream(), "half"); // part of a body, no END_STREAM
+                    conn.goaway(0, code);                                                  // "I processed no stream above 0"
+                }
+                conn.hold();
+            }};
+            const auto outcome = http2_client_failure_test::fetch(peer, [](qb::http2::Client &client) { client.set_auto_reconnect(false); });
+            EXPECT_EQ(outcome.count, 1) << outcome.text();
+            EXPECT_EQ(outcome.status, 503) << outcome.text();
+            EXPECT_EQ(outcome.failure, client_errc::connection_closed) << outcome.text();
+            EXPECT_NE(outcome.body.find("GOAWAY"), std::string::npos) << outcome.text();
+            EXPECT_NE(outcome.body.find("a response had begun"), std::string::npos) << outcome.text();
+        }
+    }
+}
+
 // A connection error of the server's the client finds -- a DATA frame on stream 0 (RFC 9113 §6.1) -- ends the
 // connection with the client's own GOAWAY: what was in flight fails `protocol`, 503.
 TEST_F(Http2ClientFailure, AConnectionTheClientEndsForAnErrorOfTheServersFailsProtocol) {

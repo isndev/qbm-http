@@ -1213,7 +1213,8 @@ Client::fail_request(uint32_t stream_id, const std::string &error_message, qb::h
 }
 
 void
-Client::fail_active_requests_after_goaway(uint32_t last_stream_id, const std::string &error_message) {
+Client::fail_active_requests_after_goaway(uint32_t last_stream_id, const std::string &error_message,
+                                          std::vector<uint32_t> const &responses_begun) {
     qb::unordered_map<uint32_t, std::unique_ptr<RequestContext>> requests_to_fail;
     for (auto it = _active_requests.begin(); it != _active_requests.end();) {
         const auto &context = it->second;
@@ -1232,8 +1233,15 @@ Client::fail_active_requests_after_goaway(uint32_t last_stream_id, const std::st
         (void) request_id;
         ++_failed_requests;
         // Above the GOAWAY's last stream identifier: the server processed none of them, they may be sent again (RFC 9113
-        // §6.8) -- `not_processed`, told from a request that may have been processed (Huly QB-1284).
-        give(*context, create_error_response(qb::http::status::SERVICE_UNAVAILABLE, error_message, qb::http::client_errc::not_processed));
+        // §6.8) -- `not_processed`, told from a request that may have been processed. One on whose stream a response had
+        // begun has a server that contradicts itself: the client claims nothing -- `connection_closed`, the text saying a
+        // response had begun (Huly QB-1284).
+        const bool begun = std::find(responses_begun.begin(), responses_begun.end(), context->stream_id) != responses_begun.end();
+        give(*context, begun
+                           ? create_error_response(qb::http::status::SERVICE_UNAVAILABLE,
+                                                   error_message + " -- a response had begun on the request's stream",
+                                                   qb::http::client_errc::connection_closed)
+                           : create_error_response(qb::http::status::SERVICE_UNAVAILABLE, error_message, qb::http::client_errc::not_processed));
     }
     arm_request_timeout();
 }
@@ -1657,7 +1665,7 @@ Client::on(const qb::protocol::http2::Http2GoAwayEvent &event) {
     }
     if (event.error_code == qb::protocol::http2::ErrorCode::NO_ERROR) {
         _received_graceful_goaway = true;
-        fail_active_requests_after_goaway(event.last_stream_id, error_msg);
+        fail_active_requests_after_goaway(event.last_stream_id, error_msg, event.responses_begun);
         finish_graceful_goaway_if_drained(); // reached whatever a callback of a request this GOAWAY fails throws: give()
         return;
     }
@@ -1665,7 +1673,7 @@ Client::on(const qb::protocol::http2::Http2GoAwayEvent &event) {
     // `not_processed` first; what it may have processed ends with the connection, `connection_closed`, the GOAWAY's
     // error named in the text. The client's own, for an error of the server's it found: `protocol` (Huly QB-1284).
     if (!event.sent) {
-        fail_active_requests_after_goaway(event.last_stream_id, error_msg);
+        fail_active_requests_after_goaway(event.last_stream_id, error_msg, event.responses_begun);
     }
 
     // A connection this client ends for a flood -- its own GOAWAY(ENHANCE_YOUR_CALM): the queued-reply count, the frames

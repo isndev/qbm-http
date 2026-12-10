@@ -548,6 +548,7 @@ public:
         }
 
         const auto &data_payload = data_event.payload.data_payload;
+        stream.response_begun    = true; // DATA of a response (Huly QB-1284)
         // RFC 9113 §6.1: the ENTIRE DATA frame payload (Pad Length octet + Padding included)
         // counts against flow control, not just the de-padded application bytes. Debit and
         // replenish the full frame size; data_payload (de-padded) is used for the body below.
@@ -1210,19 +1211,20 @@ public:
             if (entry.first > goaway_event.payload.last_stream_id && entry.second.id % 2 != 0) // Client-initiated
                 ids_to_close.push_back(entry.first);
         }
+        // A stream above the last identifier is never completed as a success: the server says it processed none of it, and
+        // a response begun there -- HEADERS, part of a body, no END_STREAM -- was delivered as a complete 200, its failure
+        // empty (in 3.3.0 too). Each leaves the map; the client fails its request with the GOAWAY, `not_processed`, or
+        // `connection_closed` where a response had begun (the server contradicts itself), told by `responses_begun`
+        // (Huly QB-1284).
+        std::vector<uint32_t> responses_begun;
         for (uint32_t stream_id : ids_to_close) {
             auto it = _client_streams.find(stream_id);
             if (it == _client_streams.end())
                 continue;
-            it->second.error_code          = goaway_event.payload.error_code;  // Or a more specific "closed_by_goaway"
-            it->second.rst_stream_received = true;                             // Simulate RST for purpose of closure and error reporting
-            it->second.state               = Http2StreamConcreteState::CLOSED; // Mark as closed
-            process_complete_response_if_ready(it->second);                    // Dispatch whatever we have with an error; may erase the entry
-            // process_complete_response_if_ready() may already have erased the
-            // entry (dispatched + closed). Erase only if it is still present.
-            it = _client_streams.find(stream_id);
-            if (it != _client_streams.end())
-                _client_streams.forget(it);
+            if (it->second.response_begun && !it->second.response_dispatched) {
+                responses_begun.push_back(stream_id);
+            }
+            _client_streams.forget(it);
         }
         for (auto it = _pending_pushed_streams.begin(); it != _pending_pushed_streams.end();) {
             if (it->first > goaway_event.payload.last_stream_id) {
@@ -1237,7 +1239,9 @@ public:
 
         // Dispatch a general GOAWAY event to the IO_Handler
         if constexpr (qb::has_on<IO_Handler, Http2GoAwayEvent>) {
-            this->get_io_handler().on(Http2GoAwayEvent{goaway_event.payload.error_code, goaway_event.payload.last_stream_id, debug_data_str});
+            Http2GoAwayEvent event{goaway_event.payload.error_code, goaway_event.payload.last_stream_id, debug_data_str};
+            event.responses_begun = std::move(responses_begun);
+            this->get_io_handler().on(event);
         }
 
         // An error GOAWAY ended the connection above (FramerBase::not_ok(), which has the qb-io transport close). A NO_ERROR
@@ -2652,6 +2656,7 @@ private:
     void
     process_incoming_headers(Http2ClientStream &stream, const Http2FrameData<HeadersFrame> &headers_event) {
         const bool end_headers = (headers_event.header.flags & FLAG_END_HEADERS) != 0;
+        stream.response_begun  = true; // a response HEADERS frame, interim or final (Huly QB-1284)
         if (stream.end_stream_received) {
             // Half-closed (remote): the server ended the stream, and a HEADERS after its END_STREAM is a stream error of
             // type STREAM_CLOSED (RFC 9113 §5.1), as the server answers the client's. It was PROTOCOL_ERROR, and none at

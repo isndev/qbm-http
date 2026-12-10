@@ -1664,11 +1664,20 @@ Client::on_http3_shutdown(std::uint64_t, std::uint64_t last_stream_id) {
         if (_active_requests.find(stream_id) == _active_requests.end()) {
             continue; // answered under the callback of one before it
         }
+        // One on whose stream a response had begun -- a header section, DATA -- has a server that contradicts itself: the
+        // client claims nothing, `connection_closed`, the text saying so; `not_processed` only when nothing of a response
+        // was received on the stream (Huly QB-1284).
+        const bool begun = _h3 && _h3->response_begun(stream_id);
         qb::http::detail::contained(
             "HTTP/3",
             [&] {
-                fail_request(stream_id, "HTTP/3 server is shutting down: the request was not processed (GOAWAY)",
-                             qb::http::status::SERVICE_UNAVAILABLE, qb::http::client_errc::not_processed);
+                if (begun) {
+                    fail_request(stream_id, "HTTP/3 server is shutting down (GOAWAY): a response had begun on the request's stream",
+                                 qb::http::status::SERVICE_UNAVAILABLE, qb::http::client_errc::connection_closed);
+                } else {
+                    fail_request(stream_id, "HTTP/3 server is shutting down: the request was not processed (GOAWAY)",
+                                 qb::http::status::SERVICE_UNAVAILABLE, qb::http::client_errc::not_processed);
+                }
             },
             "request a GOAWAY failed");
         if (_h3 && is_connected()) {

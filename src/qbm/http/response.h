@@ -66,7 +66,9 @@ enum class client_errc {
     /// 503 for the application's own `disconnect()`; HTTP/2: 503 -- its end, `disconnect()`, the client's destruction,
     /// and a GOAWAY carrying an error for a stream at or below its last identifier, that error named in the text;
     /// HTTP/3: 503 -- every end of its connection (QUIC tells no error), `disconnect()`, the client's destruction, a
-    /// connection that ended during the request's submission once its stream was opened
+    /// connection that ended during the request's submission once its stream was opened; HTTP/2 and HTTP/3: 503 for a
+    /// stream on which a response had begun and which a GOAWAY then places above its identifier (a server that
+    /// contradicts itself: the client claims nothing), the text saying so
     connection_closed,
     /// The client cannot take the server's response: 502 -- one its protocol refused (a malformed head or framing, while
     /// the request was still being written included; on HTTP/2 the stream the client reset for it), a protocol switch
@@ -74,9 +76,10 @@ enum class client_errc {
     /// malformed response, a field or a section past its limits); HTTP/2 and HTTP/3: 503 for the connection the client
     /// ended for an error of the server's
     protocol,
-    /// The server says it did not process the request: safe to send again. HTTP/2: 502 for RST_STREAM(REFUSED_STREAM)
-    /// (RFC 9113 §8.7), 503 for a stream above a GOAWAY's last stream identifier (§6.8); HTTP/3: 502 for
-    /// H3_REQUEST_REJECTED (RFC 9114 §4.1.1), 503 for a request at or above a GOAWAY's identifier (§5.2)
+    /// The server says it did not process the request, and nothing of a response was received on its stream: safe to
+    /// send again. HTTP/2: 502 for RST_STREAM(REFUSED_STREAM) (RFC 9113 §8.7), 503 for a stream above a GOAWAY's last
+    /// stream identifier (§6.8); HTTP/3: 502 for H3_REQUEST_REJECTED (RFC 9114 §4.1.1), 503 for a request at or above a
+    /// GOAWAY's identifier (§5.2). A stream on which a response had begun is `connection_closed` there
     not_processed,
     /// The server reset the request's stream with another code, named in the text: the request may have been
     /// processed. HTTP/2 and HTTP/3: 502

@@ -37,18 +37,21 @@ All notable changes to the qbm-http module are documented here. The format is ba
   so the value alone does not tell them apart there. Each says what the application may do: `unavailable` (never
   written) and `not_processed` (the server says it processed none of it: HTTP/2's REFUSED_STREAM, a stream above a
   GOAWAY's last identifier, HTTP/3's H3_REQUEST_REJECTED and a request at or above an HTTP/3 GOAWAY's identifier,
-  failed at the GOAWAY) are safe to send again; `stream_reset` (the server reset the stream with another code, named in
-  the text), `connection_closed`, a connection's error and `timeout` may have been processed; on HTTP/3, whose QUIC
-  events carry no error, a written request whose connection ended is `connection_closed`; `cancelled` is a request the
-  application gave up. An application tells a failure the client made from a server's own 502 by that value: the body's
-  text, a system message, varies with the platform and, on Windows, the locale. A request the client never wrote --
-  queued behind the active one when its connection ended, automatic reconnection off -- fails `unavailable` whatever
-  ended that connection, a reset included: the connection's error is the active request's failure. A response the
-  client cannot take is `protocol`, 502: one its protocol refused, while the request was still being written included
-  (it read `connection_closed` there), and one whose `Content-Encoding` it cannot decode, which both HTTP/1.1 clients
-  answered 400, the status of a request the client refused. The cost: `Response` is 16 octets larger on every path, a
-  server's included (232 with AppleClang 21 and libc++), and `qb::http::event::disconnected` is 224 octets where
-  3.3.0's was 4 -- a value handed to `on()`, and what an application event that carries it grows by.
+  failed at the GOAWAY) are safe to send again; `not_processed` also says that nothing of a response was received on
+  the request's stream -- a stream on which a response had begun (a response HEADERS frame, any DATA) and which a
+  GOAWAY then places above its identifier comes from a server that contradicts itself, and fails `connection_closed`,
+  503, the text saying a response had begun, on HTTP/2 and HTTP/3; `stream_reset` (the server reset the stream with
+  another code, named in the text), `connection_closed`, a connection's error and `timeout` may have been processed; on
+  HTTP/3, whose QUIC events carry no error, a written request whose connection ended is `connection_closed`;
+  `cancelled` is a request the application gave up. An application tells a failure the client made from a server's own
+  502 by that value: the body's text, a system message, varies with the platform and, on Windows, the locale. A request
+  the client never wrote -- queued behind the active one when its connection ended, automatic reconnection off -- fails
+  `unavailable` whatever ended that connection, a reset included: the connection's error is the active request's
+  failure. A response the client cannot take is `protocol`, 502: one its protocol refused, while the request was still
+  being written included (it read `connection_closed` there), and one whose `Content-Encoding` it cannot decode, which
+  both HTTP/1.1 clients answered 400, the status of a request the client refused. The cost: `Response` is 16 octets
+  larger on every path, a server's included (232 with AppleClang 21 and libc++), and `qb::http::event::disconnected` is
+  224 octets where 3.3.0's was 4 -- a value handed to `on()`, and what an application event that carries it grows by.
   `qb::http1::Client::set_ignore_tls_truncation()`, the one-shot verbs' last argument `qb::http::tls_truncation`
   (`check()` by default, `ignore()`) and `RedirectOptions::ignore_tls_truncation` are the opt-out the Fixed entry of
   QB-1284 describes; `ws::CloseResult::clean` is new. A wss application sees one end it did not: a server that skips
@@ -1025,6 +1028,16 @@ All notable changes to the qbm-http module are documented here. The format is ba
   the entry says: the coroutine `connect()` for a host that is not an address, which completes `false` once.
 
 ### Fixed
+
+- **An HTTP/2 response a GOAWAY cut is never delivered as complete (Huly QB-1284).** A response begun on a stream --
+  HEADERS, part of a body, no END_STREAM -- that a GOAWAY then placed above its last stream identifier was handed to
+  the application as a 200 with the octets received so far and no failure, by 3.3.0 already; with a declared
+  content-length the length check, which an error GOAWAY had turned off, did not catch it either. A stream above a
+  GOAWAY's last identifier is never completed as a success now: the request fails `connection_closed`, 503, the text
+  naming the GOAWAY and that a response had begun -- and `not_processed`, as before, where nothing of a response had
+  arrived. The HTTP/3 client, which failed such a stream `not_processed`, fails it `connection_closed` too. The system
+  tests `http2-client-failure` (NO_ERROR and an error, with and without a content-length) and `http3-client-failure` (a
+  streamed response begun, a request on which nothing arrived) hold it.
 
 - **The HTTP/2 client keeps a request past the server's stream limit queued until a stream leaves (Huly QB-1284).** A
   request past the server's SETTINGS_MAX_CONCURRENT_STREAMS -- any server whose limit is under the client's own,
