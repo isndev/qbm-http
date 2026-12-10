@@ -283,8 +283,9 @@ TEST(HTTP2ClientProtocol, TheStreamMapHoldsTheOpenStreamsAloneAndTheStreamLimitR
             request.uri()    = qb::io::uri("https://example.test/held");
             ASSERT_TRUE(client.send_request(std::move(request), open)) << "round " << round << ", request " << open;
             EXPECT_EQ(peer::stream_map_size(client), open);
-            if (open == 1 || open == 99 || open == 100)
+            if (open == 1 || open == 99 || open == 100) {
                 EXPECT_EQ(client.at_peer_stream_limit(), open == 100) << open << " streams open of a limit of 100";
+            }
         }
         for (std::uint32_t i = 0; i < 100; ++i) {
             client.on(make_headers_frame(first + 2 * i, h2::FLAG_END_HEADERS, {{":status", "200"}}));
