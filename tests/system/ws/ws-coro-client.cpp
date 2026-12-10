@@ -652,7 +652,7 @@ using steady = std::chrono::steady_clock;
 
 /// The peer's answer to the client's Close -- or, for the last two, its own end right after the handshake, unprompted:
 /// its Close frame then a FIN, or a FIN alone.
-enum class Answer { echo_then_fin, reset, fin_without_close, hold, close_first_then_fin, fin_first };
+enum class Answer { echo_then_fin, reset, fin_without_close, hold, close_first_then_fin, fin_first, close_first_then_reset_unread };
 
 /// The peer: one connection, its handshake answered (101), then the client's Close frame read and @p answer given.
 class ClosingPeer {
@@ -677,6 +677,8 @@ public:
     std::uint16_t     port = 0;
     std::atomic<bool> close_read{false}; ///< the client's Close frame arrived before the peer answered it
     std::atomic<bool> release{false};
+    std::atomic<bool> go{false};          ///< close_first_then_reset_unread: the client's output is past what the sockets hold
+    std::atomic<bool> close_heard{false}; ///< close_first_then_reset_unread: the client read the peer's Close frame
 
 private:
     void
@@ -704,6 +706,22 @@ private:
                                          "Sec-WebSocket-Accept: "
                                          + qb::protocol::detail::compute_accept_key(key) + "\r\n\r\n";
             write_all(socket, accepted, deadline);
+            if (_answer == Answer::close_first_then_reset_unread) {
+                // Reads nothing more: what the client writes stays in the sockets. Once the test says the client's output
+                // is past what they hold, its Close frame; once the client read it, a reset (Huly QB-1284).
+                while (!go && !release && steady::now() < deadline)
+                    std::this_thread::sleep_for(1ms);
+                static constexpr char close_frame[] = {static_cast<char>(0x88), 0x02, 0x03, static_cast<char>(0xE8)}; // 1000
+                write_all(socket, std::string_view(close_frame, sizeof(close_frame)), deadline);
+                while (!close_heard && !release && steady::now() < deadline)
+                    std::this_thread::sleep_for(1ms);
+                struct linger hard{};
+                hard.l_onoff  = 1;
+                hard.l_linger = 0;
+                static_cast<void>(socket.set_optval(SOL_SOCKET, SO_LINGER, hard));
+                socket.close(QB_SD_NONE);
+                return;
+            }
             if (_answer == Answer::close_first_then_fin || _answer == Answer::fin_first) {
                 if (_answer == Answer::close_first_then_fin) {
                     static constexpr char close_frame[] = {static_cast<char>(0x88), 0x02, 0x03, static_cast<char>(0xE8)}; // 1000
@@ -740,6 +758,7 @@ private:
                     break;
                 case Answer::close_first_then_fin:
                 case Answer::fin_first:
+                case Answer::close_first_then_reset_unread:
                     break; // answered above
             }
             return;
@@ -954,4 +973,39 @@ TEST(WsCoroClientClose, AReconnectedClientJudgesItsNextCloseOnItsOwnEnd) {
     ASSERT_TRUE(second.close_read) << "the case proves nothing: the client's Close never reached the second peer";
     EXPECT_TRUE(result->ok);
     EXPECT_FALSE(result->clean) << "the second peer reset before its Close frame: the first connection's Close was kept";
+}
+
+// The peer's Close received, and this side's echo NEVER written: queued behind a message the peer never read, larger than
+// both sockets hold, when the peer resets. RFC 6455 §7.1.4: the connection is closed cleanly once BOTH endpoints sent and
+// received a Close frame -- this side's half did not leave, so the close is not clean (Huly QB-1284, review XH-B).
+TEST(WsCoroClientClose, APeersCloseWhoseEchoIsNeverWrittenIsNoCleanClose) {
+    ws_coro_close_clean_test::ClosingPeer peer{ws_coro_close_clean_test::Answer::close_first_then_reset_unread};
+    qb::http::ws::coro_client<>           ws;
+    const std::string                     url  = "ws://127.0.0.1:" + std::to_string(peer.port) + "/";
+    bool                                  gone = false, closed_frame = false;
+    auto                                  read = [&]() -> qb::io::async::task<bool> {
+        if (!(co_await ws.connect(std::string_view{url})).ok)
+            co_return false;
+        qb::http::ws::MessageBinary big; // 32 MiB: past what a loopback socket pair holds on any of the three systems
+        big << std::string(32u << 20u, 'x');
+        ws << big;
+        peer.go = true;
+        for (;;) {
+            auto frame = co_await ws.receive();
+            if (frame.kind == qb::http::ws::IncomingFrame::Kind::Close) {
+                closed_frame     = true;
+                peer.close_heard = true; // the echo is queued behind the message: now the reset
+            }
+            if (frame.kind == qb::http::ws::IncomingFrame::Kind::Disconnected)
+                break;
+        }
+        gone = true;
+        co_return true;
+    };
+    ASSERT_TRUE(qb::http::ws::run_sync(read()) && gone) << "the connection never ended";
+    ASSERT_TRUE(closed_frame) << "the case proves nothing: the peer's Close frame never arrived";
+    const auto result = ws_coro_close_clean_test::close_now(ws);
+    ASSERT_TRUE(result.has_value()) << "close_async() after the end never answered";
+    EXPECT_TRUE(result->ok) << "ok keeps its meaning: the connection is closed";
+    EXPECT_FALSE(result->clean) << "the echo of the peer's Close never left: no closing handshake, no clean close";
 }
