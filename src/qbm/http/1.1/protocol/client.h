@@ -178,8 +178,9 @@ public:
     }
 
     /// The answer a one-shot request gets when its response failed: 502, the bound or the end that cut it as its text/plain body
-    /// -- or, before a response began, the error the connection ended with (`Connection lost: ` and its message) --, and
-    /// `Response::failure` the error it failed with (Huly QB-1284).
+    /// -- or, when no cut is named and the connection ended with an error (before a response began, or after a head under
+    /// a reason of the io's own), that error (`Connection lost: ` and its message) --, and `Response::failure` the error it
+    /// failed with (Huly QB-1284).
     [[nodiscard]] qb::http::Response
     failed_response(qb::io::async::event::disconnected const &event, bool ignore_tls_truncation = false) const {
         qb::http::Response response{qb::http::status::BAD_GATEWAY};

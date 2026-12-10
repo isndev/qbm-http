@@ -168,8 +168,9 @@ TEST(Http1CleanEnd, TheRuleIsTheEndsReasonAndErrorAloneAndTheOptOutToleratesTheT
 }
 
 // A reason of the io's own -- a protocol error, the application's disconnect() -- is the end's cause even when the loop's
-// kill adds an error to it (qb-io: "a kill under a reason: refused all the same"): no connection error is named, and the
-// failure is that error (Huly QB-1284).
+// kill adds an error to it (qb-io: "a kill under a reason: refused all the same"): cut_by() names no cut, and the failure is
+// that error. The clients name the error in their bodies all the same -- the one-shot verbs `Connection lost: ` and its
+// message (failed_response()), the persistent client `Connection closed: ` and it -- (Huly QB-1284).
 TEST(Http1CleanEnd, AReasonOfTheIosOwnNamesNoConnectionErrorEvenWithAnError) {
     FakeIO<PlainSocket>                             io;
     qb::protocol::http::client<FakeIO<PlainSocket>> protocol(io);

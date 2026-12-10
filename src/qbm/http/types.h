@@ -933,7 +933,7 @@ constexpr char sep = ' ';
  * the application to react appropriately based on the reason.
  */
 enum DisconnectedReason : int {
-    ByUser = 0,          ///< Disconnected by user request
+    ByUser = 0,          ///< Reason 0: the peer's end; an application's disconnect() is told 1 (Huly QB-1284)
     ByTimeout,           ///< Disconnected due to timeout
     ResponseTransmitted, ///< Disconnected after the whole response was written to the socket -- not that the peer read it
     ServerError,         ///< Disconnected due to server error

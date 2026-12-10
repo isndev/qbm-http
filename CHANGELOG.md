@@ -16,13 +16,13 @@ All notable changes to the qbm-http module are documented here. The format is ba
   that the event stays trivially copyable and trivially destructible as in 3.3.0 and an application event that carries
   it still compiles where qb requires that -- filled wherever the module builds the event: reason 0 is
   `DisconnectedReason::ByUser` and also the peer's end, and `error_code` tells a reset from a FIN; `ByUser` keeps its
-  value, and the application's own `disconnect()` is told 1, qb-io's `user_initiated`, whatever it passes (qb-io reads
-  0 as no reason). A session's default log line names the error -- `connection error: ` and its message, with qb-io's
-  -- and says `by user, or by the peer` for a reason of 0 with none, where it said `by user` for both.
-  `qb::http::Response::failure`, a `std::error_code`, is empty for a response a server sent and set on every response a
-  client makes itself -- `qb::http1::Client`, the one-shot verbs, awaited or not, the redirect follower,
-  `qb::http2::Client`, `qb::http3::Client`: the error qb-io told for a connection error (a reset:
-  `std::errc::connection_reset`; over TLS `qb::io::ssl::error::stream_truncated` for a stream ended without
+  value, and the application's own `disconnect()` is told 1, qb-io's `user_initiated`, when it passes nothing or 0
+  (qb-io reads 0 as no reason), any other reason as it passes it. A session's default log line names the error --
+  `connection error: ` and its message, with qb-io's -- and says `by user, or by the peer` for a reason of 0 with none,
+  where it said `by user` for both. `qb::http::Response::failure`, a `std::error_code`, is empty for a response a
+  server sent and set on every response a client makes itself -- `qb::http1::Client`, the one-shot verbs, awaited or
+  not, the redirect follower, `qb::http2::Client`, `qb::http3::Client`: the error qb-io told for a connection error (a
+  reset: `std::errc::connection_reset`; over TLS `qb::io::ssl::error::stream_truncated` for a stream ended without
   `close_notify`, OpenSSL's error for a TLS failure), a `qb::http::client_errc` otherwise (`refused`, `unavailable`,
   `timeout`, `body_limit`, `read_cap`, `connection_closed`, `protocol`, `not_processed`, `stream_reset`, `cancelled`;
   category `qb::http::client_category()`, "qb.http.client", defined in the library -- one instance, which an
@@ -1063,14 +1063,14 @@ All notable changes to the qbm-http module are documented here. The format is ba
   whole write while the socket's buffer has room: a single large response is written to the socket as soon as it is
   handed over, and `out()` holds only what a later write was refused -- back-pressure read from `out()` sees a large
   write one write late there (measured on Windows: MSVC 19.51, Winsock). The rule is
-  `qb::http::detail::closing_reason()`. 3.3.0 read the same ends the same way, by its sources (not measured). The
-  system test `http1-unclean-end` holds the cuts and their clean twins over the four HTTP/1.1 client paths, the
-  opt-out's two settings, what qb-io tells for each end, the client's own end of a connection whose peer cut the TLS
-  stream, the FIN-then-reset outcomes, the drain's ends, the server's event and every failure's value; the test drives
-  the client's loop one pass at a time and observes each reset's and kill's premise between two passes -- the octets
-  seen in the client's socket, then seen gone, or the reset seen there before any read --, never by a delay; its kill
-  cases run in a Release build on POSIX (libev asserts on a killed descriptor in a build with assertions). The unit
-  test `http1-clean-end` holds each arm of the rules on its own.
+  `qb::http::detail::closing_reason()`. 3.3.0's server sessions read those ends the same way, by its sources (not
+  measured). The system test `http1-unclean-end` holds the cuts and their clean twins over the four HTTP/1.1 client
+  paths, the opt-out's two settings, what qb-io tells for each end, the client's own end of a connection whose peer cut
+  the TLS stream, the FIN-then-reset outcomes, the drain's ends, the server's event and every failure's value; the test
+  drives the client's loop one pass at a time and observes each reset's and kill's premise between two passes -- the
+  octets seen in the client's socket, then seen gone, or the reset seen there before any read --, never by a delay; its
+  kill cases run in a Release build on POSIX (libev asserts on a killed descriptor in a build with assertions). The
+  unit test `http1-clean-end` holds each arm of the rules on its own.
 
 - **The HTTP/2 client and server session name the error their connection ended with, and a WebSocket coroutine's
   `close_async()` says whether the close was clean (Huly QB-1284).** The HTTP/2 client failed every request of a

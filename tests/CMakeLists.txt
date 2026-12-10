@@ -101,7 +101,7 @@ qhttp_test(unit http1-parse-limits     unit/http1/http1-parse-limits.cpp     EXT
 qhttp_test(unit http1-request-smuggling unit/http1/http1-request-smuggling.cpp EXTRA_LABELS http1)
 qhttp_test(unit http1-serialization unit/http1/http1-serialization.cpp EXTRA_LABELS http1)
 qhttp_test(unit http1-protocol-framing unit/http1/http1-protocol-framing.cpp EXTRA_LABELS http1)
-# What ends a close-delimited response cleanly, judged from the event and the TLS session alone (Huly QB-1284).
+# What ends a close-delimited response cleanly, judged from the disconnection event alone (Huly QB-1284).
 qhttp_test(unit http1-clean-end unit/http1/http1-clean-end.cpp EXTRA_LABELS http1)
 # llhttp-link-names (Huly QB-1139): qbm-http's llhttp fork and Node's http_parser linked in one program each run their
 # own code. The fork links as qb_ + its upstream name; the stand-in defines the two C names the two parsers share
