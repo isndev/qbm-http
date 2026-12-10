@@ -2488,4 +2488,76 @@ TEST(Http1UncleanEnd, ASessionsDefaultLogLineTellsAResetByItsErrorAndNotAsByUser
     EXPECT_EQ(reset.find("by user"), std::string::npos) << reset;
     EXPECT_NE(fin.find("-> by user, or by the peer"), std::string::npos) << fin;
 }
+
+#if QB_HAS_SSL
+namespace http1_unclean_end_test {
+
+class QuietTlsSession;
+using QuietTlsServer = qb::http::ssl::Server<QuietTlsSession>;
+
+inline std::atomic<int> quiet_tls_ended{0}; ///< sessions destroyed: each logged its end first
+
+/// A TLS session with no handler of `qb::http::event::disconnected`: the base logs its end (INFO).
+class QuietTlsSession : public qb::http::use<QuietTlsSession>::ssl::session<QuietTlsServer> {
+public:
+    using Base = qb::http::use<QuietTlsSession>::ssl::session<QuietTlsServer>;
+
+    explicit QuietTlsSession(QuietTlsServer &server)
+        : Base(server) {}
+
+    ~QuietTlsSession() {
+        ++quiet_tls_ended;
+    }
+};
+
+} // namespace http1_unclean_end_test
+
+// The default line names qb-io's message with its error (Huly QB-1284): a TLS client that ends an idle connection with a
+// FIN and no close_notify is told as `stream_truncated`, OpenSSL's reason for it as the message -- matched in the
+// wording of the OpenSSL that runs.
+TEST(Http1UncleanEnd, ATlsSessionsDefaultLogLineNamesQbIosMessage) {
+    ASSERT_TRUE(qb::http::test::certs_available());
+    http1_unclean_end_test::quiet_tls_ended = 0;
+    std::string received;
+    const auto  log = http1_unclean_end_test::log_of([&received] {
+        qb::http::test::ServerThread<http1_unclean_end_test::QuietTlsServer> server([](http1_unclean_end_test::QuietTlsServer &srv) {
+            srv.router().get("/ping", [](auto ctx) {
+                ctx->response().status() = qb::http::status::OK;
+                ctx->response().body()   = "pong";
+                ctx->complete();
+            });
+            return srv.listen(qb::io::uri{"tcp://127.0.0.1:0"},
+                              qb::io::ssl::Context::server(qb::http::test::ssl_cert_path(), qb::http::test::ssl_key_path()));
+        });
+        ASSERT_TRUE(server.ready());
+        qb::io::tcp::ssl::socket socket{qb::io::ssl::Context::client()};
+        socket.set_insecure(); // the test's self-signed identity
+        ASSERT_EQ(socket.connect_v4("127.0.0.1", server.port()), 0);
+        const std::string request = "GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        ASSERT_EQ(socket.write(request.data(), request.size()), static_cast<int>(request.size()));
+        static_cast<void>(socket.set_nonblocking(true));
+        const auto deadline = http1_unclean_end_test::steady::now() + 5s;
+        while (received.find("pong") == std::string::npos && http1_unclean_end_test::steady::now() < deadline) {
+            char      buffer[512];
+            const int n = socket.read(buffer, sizeof(buffer));
+            if (n > 0)
+                received.append(buffer, static_cast<std::size_t>(n));
+            else
+                std::this_thread::sleep_for(1ms);
+        }
+        socket.quiet_shutdown(); // no close_notify: the idle session reads a TLS end its peer cut
+        static_cast<void>(socket.disconnect());
+        while (http1_unclean_end_test::quiet_tls_ended == 0 && http1_unclean_end_test::steady::now() < deadline)
+            std::this_thread::sleep_for(1ms);
+    });
+    std::string line;
+    if (const auto at = log.find("HTTP/1.1 session disconnected"); at != std::string::npos)
+        line = log.substr(at, log.find('\n', at) - at);
+    std::cout << "[  LOGGED  ] a TLS end without close_notify: \"" << line << "\"\n";
+    ASSERT_NE(received.find("pong"), std::string::npos) << "the case proves nothing: the response never came -- " << received;
+    EXPECT_NE(line.find("-> connection error: "), std::string::npos) << line;
+    EXPECT_NE(line.find(http1_unclean_end_test::unexpected_eof_reason()), std::string::npos)
+        << "the default line does not name qb-io's message: " << line;
+}
+#endif
 #endif
