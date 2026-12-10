@@ -19,25 +19,27 @@ All notable changes to the qbm-http module are documented here. The format is ba
   value, and the application's own `disconnect()` is told 1, qb-io's `user_initiated`, whatever it passes (qb-io reads
   0 as no reason). A session's default log line names the error -- `connection error: ` and its message, with qb-io's
   -- and says `by user, or by the peer` for a reason of 0 with none, where it said `by user` for both.
-  `qb::http::Response::failure`, a `std::error_code`, is empty for a response a server sent and set on every response
-  the HTTP/1.1 clients and the HTTP/2 client make themselves -- `qb::http1::Client`, the one-shot verbs, awaited or
-  not, the redirect follower, `qb::http2::Client`: the error qb-io told for a connection error (a reset:
+  `qb::http::Response::failure`, a `std::error_code`, is empty for a response a server sent and set on every response a
+  client makes itself -- `qb::http1::Client`, the one-shot verbs, awaited or not, the redirect follower,
+  `qb::http2::Client`, `qb::http3::Client`: the error qb-io told for a connection error (a reset:
   `std::errc::connection_reset`; over TLS `qb::io::ssl::error::stream_truncated` for a stream ended without
   `close_notify`, OpenSSL's error for a TLS failure), a `qb::http::client_errc` otherwise (`refused`, `unavailable`,
   `timeout`, `body_limit`, `read_cap`, `connection_closed`, `protocol`, `not_processed`, `stream_reset`, `cancelled`;
   category `qb::http::client_category()`, "qb.http.client"; values are appended, never renumbered). Each says what the
   application may do: `unavailable` (never written) and `not_processed` (the server says it processed none of it:
-  HTTP/2's REFUSED_STREAM, a stream above a GOAWAY's last identifier) are safe to send again; `stream_reset` (the
-  server reset the stream with another code, named in the text), `connection_closed`, a connection's error and
-  `timeout` may have been processed. An application tells a failure the client made from a server's own 502 by that
-  value: the body's text, a system message, varies with the platform and, on Windows, the locale. A request the client
-  never wrote -- queued behind the active one when its connection ended, automatic reconnection off -- fails
-  `unavailable` whatever ended that connection, a reset included: the connection's error is the active request's
-  failure. A response the client cannot take is `protocol`, 502: one its protocol refused, while the request was still
-  being written included (it read `connection_closed` there), and one whose `Content-Encoding` it cannot decode, which
-  both HTTP/1.1 clients answered 400, the status of a request the client refused. The cost: `Response` is 16 octets
-  larger on every path, a server's included (232 with AppleClang 21 and libc++), and `qb::http::event::disconnected` is
-  224 octets where 3.3.0's was 4 -- a value handed to `on()`, and what an application event that carries it grows by.
+  HTTP/2's REFUSED_STREAM, a stream above a GOAWAY's last identifier, HTTP/3's H3_REQUEST_REJECTED) are safe to send
+  again; `stream_reset` (the server reset the stream with another code, named in the text), `connection_closed`, a
+  connection's error and `timeout` may have been processed; on HTTP/3, whose QUIC events carry no error, a written
+  request whose connection ended is `connection_closed`; `cancelled` is a request the application gave up. An
+  application tells a failure the client made from a server's own 502 by that value: the body's text, a system message,
+  varies with the platform and, on Windows, the locale. A request the client never wrote -- queued behind the active
+  one when its connection ended, automatic reconnection off -- fails `unavailable` whatever ended that connection, a
+  reset included: the connection's error is the active request's failure. A response the client cannot take is
+  `protocol`, 502: one its protocol refused, while the request was still being written included (it read
+  `connection_closed` there), and one whose `Content-Encoding` it cannot decode, which both HTTP/1.1 clients answered
+  400, the status of a request the client refused. The cost: `Response` is 16 octets larger on every path, a server's
+  included (232 with AppleClang 21 and libc++), and `qb::http::event::disconnected` is 224 octets where 3.3.0's was 4
+  -- a value handed to `on()`, and what an application event that carries it grows by.
   `qb::http1::Client::set_ignore_tls_truncation()`, the one-shot verbs' last argument `qb::http::tls_truncation`
   (`check()` by default, `ignore()`) and `RedirectOptions::ignore_tls_truncation` are the opt-out the Fixed entry of
   QB-1284 describes; `ws::CloseResult::clean` is new.
