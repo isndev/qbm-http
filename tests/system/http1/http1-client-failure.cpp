@@ -695,3 +695,44 @@ TEST(Http1ClientFailure, AResponseTheParserRefusesWhileAnUploadIsQueuedFailsProt
         EXPECT_EQ(outcome.failure, qb::http::client_errc::protocol) << http1_client_failure_test::name(via) << ": " << outcome.text();
     }
 }
+
+// A request whose deadline passes while it waits in the persistent client's queue, behind one in flight: `timeout`,
+// 408 -- never written, but its deadline is its own (Huly QB-1284; review XH-B's mutants left this value unread).
+TEST(Http1ClientFailure, AQueuedRequestWhoseDeadlinePassesFailsTimeout) {
+    qb::io::async::init();
+    ScriptPeer                         peer{false, 1, [](int, Conn &conn) {
+                        static_cast<void>(conn.read_request());
+                        static_cast<void>(conn.drain()); // holds the request in flight unanswered until the client ends
+                                            }};
+    http1_client_failure_test::Outcome queued;
+    {
+        auto client = qb::http1::make_client(peer.url());
+        client->set_request_timeout(5s); // the request in flight outlives the case
+        EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri{peer.url("/first")}}, [](qb::http::Response) {}));
+        client->set_request_timeout(200ms); // the queued request's own deadline, armed at its push
+        EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri{peer.url("/second")}},
+                                         [&queued](qb::http::Response response) { queued.take(std::move(response)); }));
+        EXPECT_TRUE(http1_client_failure_test::pump_until([&] { return queued.count > 0; })) << "the queued request never answered";
+    }
+    static_cast<void>(http1_client_failure_test::pump_until([] { return false; }, 30ms));
+    EXPECT_EQ(queued.status, 408) << queued.text();
+    EXPECT_EQ(queued.failure, qb::http::client_errc::timeout) << queued.text();
+}
+
+// A request-target the client cannot send -- a control byte in the query -- is refused where it is pushed: `refused`,
+// 400, on the persistent client and the one-shot verb (Huly QB-1284).
+TEST(Http1ClientFailure, ARequestTargetTheClientCannotSendIsRefused) {
+    qb::io::async::init();
+    for (const auto via : {Via::persistent, Via::one_shot}) {
+        ScriptPeer peer{false, 1, [](int, Conn &conn) {
+                            static_cast<void>(conn.read_request());
+                            conn.disconnect();
+                        }};
+        const auto outcome = http1_client_failure_test::fetch(via, peer.url(), false, [&peer](qb::http::Request &request) {
+            request.uri() = qb::io::uri{peer.url("/f?a\x01"
+                                                 "b")};
+        });
+        EXPECT_EQ(outcome.status, 400) << http1_client_failure_test::name(via) << ": " << outcome.text();
+        EXPECT_EQ(outcome.failure, qb::http::client_errc::refused) << http1_client_failure_test::name(via) << ": " << outcome.text();
+    }
+}
