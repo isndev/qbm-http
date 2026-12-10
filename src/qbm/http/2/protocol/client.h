@@ -168,7 +168,12 @@ public:
     friend struct ProtocolTestPeer;
 
 private:
-    // Stream management
+    // Stream management. A stream leaves the map once it is closed: both halves ended -- its response completed after its
+    // request (process_complete_response_if_ready()), its request after its response (the resumed send, the trailer
+    // block) --, reset either way (send_rst_stream(), a RST_STREAM received), past a GOAWAY's last identifier, or refused
+    // where it was sent; reset() empties it. What it holds is open, so its size bounds the streams at_peer_stream_limit()
+    // counts (Huly QB-1284). A pushed stream that completes stays half-closed (remote): unreachable, the client
+    // advertising SETTINGS_ENABLE_PUSH = 0.
     qb::unordered_map<uint32_t, Http2ClientStream> _client_streams;
     uint32_t                                       _next_client_stream_id    = 1;
     uint32_t                                       _last_initiated_stream_id = 0;
@@ -1431,6 +1436,12 @@ public:
      */
     [[nodiscard]] bool
     at_peer_stream_limit() const noexcept {
+        // The streams counted are a part of the map, which holds only streams not closed (_client_streams): under the
+        // limit by its size, they are under it with no walk -- every request a server's limit leaves room for. The walk
+        // ran once per request sent in 3.3.0, and twice here before this exit (Huly QB-1284).
+        if (_client_streams.size() < _peer_max_concurrent_streams) {
+            return false;
+        }
         return get_active_stream_count(false) >= _peer_max_concurrent_streams;
     }
 

@@ -253,7 +253,49 @@ struct qb::protocol::http2::ProtocolTestPeer<qb::protocol::http2::ClientHttp2Pro
     set_last_promised_stream_id(qb::protocol::http2::ClientHttp2Protocol<Http2ClientFakeIO> &protocol, uint32_t id) {
         protocol._last_promised_stream_id = id;
     }
+
+    /// The streams the client's map holds: what at_peer_stream_limit() reads before it walks (Huly QB-1284).
+    static std::size_t
+    stream_map_size(qb::protocol::http2::ClientHttp2Protocol<Http2ClientFakeIO> const &protocol) {
+        return protocol._client_streams.size();
+    }
+
+    /// As if the server's SETTINGS had set SETTINGS_MAX_CONCURRENT_STREAMS to @p limit.
+    static void
+    set_peer_stream_limit(qb::protocol::http2::ClientHttp2Protocol<Http2ClientFakeIO> &protocol, uint32_t limit) {
+        protocol._peer_max_concurrent_streams = limit;
+    }
 };
+
+// The stream map holds the streams not closed, and its size is what at_peer_stream_limit() reads before it walks (Huly
+// QB-1284): one, 99 and 100 streams open under a limit of 100 -- the server's limit reached at 100 alone --, and every
+// stream answered leaves the map, so a connection's map does not grow with the requests it has carried.
+TEST(HTTP2ClientProtocol, TheStreamMapHoldsTheOpenStreamsAloneAndTheStreamLimitReadsIt) {
+    using peer = h2::ProtocolTestPeer<h2::ClientHttp2Protocol<Http2ClientFakeIO>>;
+    Http2ClientFakeIO                          io;
+    h2::ClientHttp2Protocol<Http2ClientFakeIO> client(io);
+    peer::set_peer_stream_limit(client, 100);
+    for (std::uint32_t round = 0; round < 2; ++round) { // the second round: on a connection that carried 100 requests
+        const std::uint32_t first = 200 * round + 1;    // the round's first stream identifier
+        for (std::uint32_t open = 1; open <= 100; ++open) {
+            qb::http::Request request;
+            request.method() = qb::http::method::GET;
+            request.uri()    = qb::io::uri("https://example.test/held");
+            ASSERT_TRUE(client.send_request(std::move(request), open)) << "round " << round << ", request " << open;
+            EXPECT_EQ(peer::stream_map_size(client), open);
+            if (open == 1 || open == 99 || open == 100)
+                EXPECT_EQ(client.at_peer_stream_limit(), open == 100) << open << " streams open of a limit of 100";
+        }
+        for (std::uint32_t i = 0; i < 100; ++i) {
+            client.on(make_headers_frame(first + 2 * i, h2::FLAG_END_HEADERS, {{":status", "200"}}));
+            client.on(make_data_frame(first + 2 * i, h2::FLAG_END_STREAM, "ok"));
+        }
+        ASSERT_TRUE(client.ok());
+        EXPECT_EQ(io.response_count, static_cast<int>(100 * (round + 1)));
+        EXPECT_EQ(peer::stream_map_size(client), 0u) << "an answered stream stayed in the map";
+        EXPECT_FALSE(client.at_peer_stream_limit());
+    }
+}
 
 // ===========================================================================
 // Construction: client preface + initial SETTINGS frame.
