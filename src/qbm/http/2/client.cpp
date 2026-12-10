@@ -896,6 +896,7 @@ Client::withdraw(std::uint64_t request_id, std::uint64_t batch_id) noexcept {
         }
         const auto pass = this->protocol_pass(); // a member function of the protocol, outside the read loop (send_pending())
         if (_h2_protocol->cancel_request(stream_id, false)) {
+            // Its callback is `dropped`, set above: this answer, and its `cancelled`, have no reader (Huly QB-1284).
             (void) fail_request(stream_id, "Stream error: RST_STREAM sent by client: request given up by the client",
                                 qb::http::status::BAD_GATEWAY, qb::http::client_errc::cancelled);
         }
@@ -1035,7 +1036,9 @@ Client::send_pending(from who, bool a_throw_is_kept) {
             // A refusal: the client's own answer when a push brought us here, the loop's otherwise. A field HTTP/1.1
             // cannot write is the request's own fault: 400, naming it, as the two other clients answer -- nothing was
             // encoded or sent for it, and the connection serves on. Any other refusal is the connection's: 503 (Huly
-            // QB-1191: such a field was dropped, and the request sent without it).
+            // QB-1191: such a field was dropped, and the request sent without it). The 503 is a request the protocol refused
+            // to open a stream for -- past the server's SETTINGS_MAX_CONCURRENT_STREAMS, which the loop above does not
+            // read: never written, `unavailable` (Huly QB-1284).
             _failed_requests++;
             auto refusal = field_refusal.empty()
                                ? create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "Failed to send HTTP/2 request",
@@ -1134,7 +1137,8 @@ Client::handle_connection_failure(const std::string &error_message, std::error_c
         for (auto &callback : callbacks) {
             tell_connect(callback, false, error_message, from::the_loop);
         }
-        // No request is in flight on a connection that failed to come up: every one this fails was never written.
+        // No request is in flight on a connection that failed to come up: every one this fails was never written -- the
+        // first @p failure, a request in flight's, has no reader here (Huly QB-1284).
         fail_detached(std::move(failed), "Connection failed: " + error_message, from::the_loop, failure, failure);
     }
 
@@ -1253,6 +1257,8 @@ Client::finish_graceful_goaway_if_drained() {
         return;
     }
 
+    // Drained: no request is in flight (the guard above), so the in-flight value below has no reader -- every request this
+    // fails was never written, `unavailable` (Huly QB-1284).
     if (!_pending_requests.empty()) { // the loop's failures: what a callback of one throws is contained where it is called
         fail_all_requests(stream_ids_exhausted ? "HTTP/2 connection used its last stream identifier and automatic reconnection is disabled"
                                                : "Server sent GOAWAY and automatic reconnection is disabled",
@@ -1496,6 +1502,8 @@ Client::attempt_reconnection() {
     if (_reconnect_policy.max_attempts >= 0 && _reconnect_attempts >= _reconnect_policy.max_attempts) {
         LOG_HTTP_WARN_PA(_client_id, "Reconnection attempts exhausted (" << _reconnect_attempts << " of " << _reconnect_policy.max_attempts
                                                                          << "); giving up until the next connect()");
+        // Not connected: no request is in flight, the in-flight value has no reader -- what this fails was never
+        // written, `unavailable` (Huly QB-1284).
         fail_all_requests("Reconnection attempts exhausted (" + std::to_string(_reconnect_attempts) + ")",
                           qb::http::client_errc::connection_closed);
         return;
@@ -1606,7 +1614,8 @@ Client::on(const qb::protocol::http2::Http2StreamErrorEvent &event) {
     // once every request in flight ended so, it heard its own 408 at its deadline without having been sent (Huly QB-1246).
     // Who ended the stream says what the request fails with (Huly QB-1284): the client's own reset -- a body past its
     // limit, a response it refused, a request it gave up --, or the server's: REFUSED_STREAM says it processed none of
-    // the request (RFC 9113 §8.7), any other code that it may have.
+    // the request (RFC 9113 §8.7), any other code that it may have. The client's own CANCEL is told here by none of its
+    // resets today (withdraw() and the timer's pass reset without telling the handler): that arm reads nothing yet.
     namespace h2       = qb::protocol::http2;
     const auto failure = event.sent ? event.body_limit                            ? make_error_code(qb::http::client_errc::body_limit)
                                       : event.error_code == h2::ErrorCode::CANCEL ? make_error_code(qb::http::client_errc::cancelled)
@@ -1671,6 +1680,8 @@ Client::on(const qb::protocol::http2::Http2PushPromiseEvent &event) {
     }
 }
 
+/// No protocol of this module raises Http2ConnectionErrorEvent (`git grep`: its struct and two handlers alone): kept for
+/// the protocol's contract, its `protocol` has no reader today (Huly QB-1284).
 void
 Client::on(const qb::protocol::http2::Http2ConnectionErrorEvent &event) {
     LOG_HTTP_ERROR_PA(_client_id, "HTTP/2 connection error: " << event.message);

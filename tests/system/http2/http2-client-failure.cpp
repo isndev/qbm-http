@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -173,6 +174,13 @@ public:
         static_cast<void>(_socket.disconnect());
     }
 
+    /// Ends the connection cleanly: the TLS close_notify, then the FIN -- an end qb-io tells with no error.
+    void
+    end() {
+        static_cast<void>(_socket.close_notify());
+        static_cast<void>(_socket.disconnect());
+    }
+
     /// Reads what the client writes until it ends the connection.
     void
     hold() {
@@ -267,8 +275,10 @@ class Peer {
 public:
     using Script = std::function<void(Conn &conn)>;
 
-    explicit Peer(Script script)
-        : _script(std::move(script)) {
+    /// @p settings: the payload of the peer's first SETTINGS (empty by default).
+    explicit Peer(Script script, std::string settings = {})
+        : _script(std::move(script))
+        , _settings(std::move(settings)) {
         _listener.init(qb::io::ssl::Context::server(qb::http::test::ssl_cert_path(), qb::http::test::ssl_key_path()).alpn({"h2"}));
         if (_listener.listen_v4(0, "127.0.0.1") != 0 || _listener.set_nonblocking(true) != 0)
             return;
@@ -312,7 +322,7 @@ private:
                     std::this_thread::sleep_for(1ms);
             }
             Conn conn{socket, release, deadline};
-            conn.frame(SETTINGS, 0, 0, {});
+            conn.frame(SETTINGS, 0, 0, _settings);
             _script(conn);
             answered = true;
             return;
@@ -320,6 +330,7 @@ private:
     }
 
     Script                     _script;
+    std::string                _settings;
     qb::io::tcp::ssl::listener _listener;
     std::thread                _thread; // last: started once every member it reads is built
 };
@@ -679,4 +690,246 @@ TEST_F(Http2ClientFailure, APushPastThePendingLimitFailsUnavailable) {
     static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
     EXPECT_EQ(outcomes[2].status, 503) << outcomes[2].text();
     EXPECT_EQ(outcomes[2].failure, client_errc::unavailable) << outcomes[2].text();
+}
+
+// ------------------------------------------------------------------------------------- every site that sets a value
+// One case per site the arm mutants found unread (Huly QB-1284): the rule from both sides -- what was never written reads
+// `unavailable` (or `refused`, the client's own refusal), what was written never does.
+
+// The client destroyed under a request in flight: that request fails `connection_closed` (it was written); the one
+// queued behind it, never written, `unavailable`; a push its callback makes while the client is destroyed -- a single
+// request and a batch -- is answered at once, `unavailable`, never queued.
+TEST_F(Http2ClientFailure, TheClientsDestructionFailsWhatItWroteConnectionClosedAndAnswersAPushFromItsCallbacksUnavailable) {
+    std::atomic<bool>                  read{false};
+    Peer                               peer{[&read](Conn &conn) {
+        read = conn.until_headers();
+        conn.hold();
+    }};
+    http2_client_failure_test::Outcome in_flight, queued, pushed;
+    std::vector<qb::http::Response>    batch;
+    bool                               batch_heard = false;
+    {
+        auto        client = qb::http2::make_client(peer.url());
+        auto *const raw    = client.get();
+        client->set_verify_peer(false);
+        client->set_max_concurrent_streams(1);
+        client->set_auto_reconnect(false);
+        EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri{peer.url("/first")}}, [&, raw](qb::http::Response response) {
+            in_flight.take(std::move(response));
+            // under the destructor: answered here, unwritten
+            static_cast<void>(raw->push_request(qb::http::Request{qb::io::uri{peer.url("/pushed")}},
+                                                [&pushed](qb::http::Response answer) { pushed.take(std::move(answer)); }));
+            std::vector<qb::http::Request> members;
+            members.emplace_back(qb::io::uri{peer.url("/a")});
+            members.emplace_back(qb::io::uri{peer.url("/b")});
+            static_cast<void>(raw->push_requests(std::move(members), [&](std::vector<qb::http::Response> answers) {
+                batch       = std::move(answers);
+                batch_heard = true;
+            }));
+        }));
+        EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri{peer.url("/second")}},
+                                         [&queued](qb::http::Response response) { queued.take(std::move(response)); }));
+        ASSERT_TRUE(http2_client_failure_test::pump_until([&] { return read.load(); })) << "the peer never read the first request";
+    } // the client's destruction
+    static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
+    EXPECT_EQ(in_flight.status, 503) << in_flight.text();
+    EXPECT_EQ(in_flight.failure, client_errc::connection_closed) << "in flight: " << in_flight.text();
+    EXPECT_EQ(queued.failure, client_errc::unavailable) << "queued: " << queued.text();
+    EXPECT_EQ(pushed.count, 1) << pushed.text();
+    EXPECT_EQ(pushed.status, 503) << pushed.text();
+    EXPECT_EQ(pushed.failure, client_errc::unavailable) << "pushed under the destructor: " << pushed.text();
+    ASSERT_TRUE(batch_heard) << "the batch pushed under the destructor was not answered";
+    ASSERT_EQ(batch.size(), 2u);
+    for (auto const &member : batch) {
+        EXPECT_EQ(member.status().code(), 503);
+        EXPECT_EQ(member.failure, client_errc::unavailable);
+    }
+}
+
+// What the client refuses where it is pushed, before writing anything: `refused`, 400 -- a request-target it cannot
+// send (a SP in the query), another origin than its own.
+TEST_F(Http2ClientFailure, EachRequestTheClientRefusesWhereItIsPushedIsRefused) {
+    for (char const *url : {"https://127.0.0.1:9/f?a b", "https://127.0.0.2:9/f"}) {
+        SCOPED_TRACE(url);
+        http2_client_failure_test::Outcome outcome;
+        {
+            auto client = qb::http2::make_client("https://127.0.0.1:9");
+            static_cast<void>(client->push_request(qb::http::Request{qb::io::uri{url}},
+                                                   [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+            EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return outcome.count > 0; }));
+        }
+        static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
+        EXPECT_EQ(outcome.status, 400) << outcome.text();
+        EXPECT_EQ(outcome.failure, client_errc::refused) << outcome.text();
+    }
+}
+
+// A batch member past the client's pending limit is answered at its index, never written: `unavailable`, 503.
+TEST_F(Http2ClientFailure, ABatchMemberPastThePendingLimitFailsUnavailable) {
+    Peer                            peer{[](Conn &conn) {
+        static_cast<void>(conn.until_headers());
+        conn.hold();
+    }};
+    std::vector<qb::http::Response> responses;
+    bool                            heard = false;
+    {
+        auto client = qb::http2::make_client(peer.url());
+        client->set_verify_peer(false);
+        client->set_max_concurrent_streams(1);
+        client->set_max_pending_requests(1);
+        client->set_request_timeout(1s);
+        std::vector<qb::http::Request> requests;
+        for (int i = 0; i < 3; ++i)
+            requests.emplace_back(qb::io::uri{peer.url("/" + std::to_string(i))});
+        static_cast<void>(client->push_requests(std::move(requests), [&](std::vector<qb::http::Response> answers) {
+            responses = std::move(answers);
+            heard     = true;
+        }));
+        EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return heard; }, 8s)) << "the batch was never answered";
+    }
+    static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
+    ASSERT_EQ(responses.size(), 3u);
+    EXPECT_EQ(responses[1].status().code(), 503);
+    EXPECT_EQ(responses[1].failure, client_errc::unavailable) << "the member past the limit";
+}
+
+// A field the request's encoding refuses when it is sent -- a header value no HTTP/1.1 peer could receive -- is the
+// request's own fault: `refused`, 400, nothing written for it, the connection serving on.
+TEST_F(Http2ClientFailure, AFieldRefusedWhenTheRequestIsSentFailsRefused) {
+    Peer                               peer{[](Conn &conn) { conn.hold(); }};
+    http2_client_failure_test::Outcome outcome;
+    {
+        auto client = qb::http2::make_client(peer.url());
+        client->set_verify_peer(false);
+        qb::http::Request request{qb::io::uri{peer.url("/f")}};
+        request.set_header("X-Broken", "a\r\nb: c");
+        static_cast<void>(
+            client->push_request(std::move(request), [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+        EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return outcome.count > 0; }));
+    }
+    static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
+    EXPECT_EQ(outcome.status, 400) << outcome.text();
+    EXPECT_EQ(outcome.failure, client_errc::refused) << outcome.text();
+}
+
+// A request whose connection never comes up -- the TCP handshake made, the TLS one never answered -- reaches its
+// deadline queued: `timeout`, 408, never written (the one value of a queued request besides `unavailable`, told by the
+// value alone on HTTP/2 no more than in flight: 408 both).
+TEST_F(Http2ClientFailure, ARequestThatWaitsForAConnectionPastItsDeadlineFailsTimeout) {
+    qb::io::tcp::listener silent; // listens, never accepts: the kernel completes the TCP handshake, nothing answers TLS
+    ASSERT_EQ(silent.listen_v4(0, "127.0.0.1"), 0);
+    const auto                         port = silent.local_endpoint().port();
+    http2_client_failure_test::Outcome outcome;
+    {
+        auto client = qb::http2::make_client("https://127.0.0.1:" + std::to_string(port));
+        client->set_verify_peer(false);
+        client->set_auto_reconnect(false);
+        client->set_connect_timeout(5s);
+        client->set_request_timeout(300ms);
+        static_cast<void>(client->push_request(qb::http::Request{qb::io::uri{"https://127.0.0.1:" + std::to_string(port) + "/f"}},
+                                               [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+        EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return outcome.count > 0; }, 4s));
+    }
+    static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
+    EXPECT_EQ(outcome.status, 408) << outcome.text();
+    EXPECT_EQ(outcome.failure, client_errc::timeout) << outcome.text();
+}
+
+// A request in flight whose connection ends with no error -- the peer's close_notify and FIN, no GOAWAY -- was written:
+// it fails `connection_closed`, 503, never `unavailable`.
+TEST_F(Http2ClientFailure, ARequestInFlightWhoseConnectionEndsWithNoErrorFailsConnectionClosed) {
+    std::atomic<bool> read{false};
+    Peer              peer{[&read](Conn &conn) {
+        read = conn.until_headers();
+        conn.end();
+    }};
+    const auto        outcome = http2_client_failure_test::fetch(peer, [](qb::http2::Client &client) { client.set_auto_reconnect(false); });
+    ASSERT_TRUE(read.load()) << "the case proves nothing: the peer ended before it read the request";
+    EXPECT_EQ(outcome.status, 503) << outcome.text();
+    EXPECT_EQ(outcome.failure, client_errc::connection_closed) << outcome.text();
+}
+
+// A push awaited from a callback of a close -- the application's disconnect() failing what it carried -- is answered
+// at once, never written: `unavailable`, 503, a single request and a batch alike (both awaited inside that callback).
+TEST_F(Http2ClientFailure, APushAwaitedFromACallbackOfACloseFailsUnavailable) {
+    std::atomic<bool>                  read{false};
+    Peer                               peer{[&read](Conn &conn) {
+        read = conn.until_headers();
+        conn.hold();
+    }};
+    http2_client_failure_test::Outcome single;
+    std::vector<qb::http::Response>    batch;
+    bool                               single_done = false, batch_done = false;
+    std::shared_ptr<qb::http2::Client> client = qb::http2::make_client(peer.url());
+    client->set_verify_peer(false);
+    client->set_auto_reconnect(false);
+    auto const awaited_single = [&]() -> qb::io::async::task<void> {
+        auto response = co_await client->push_request(qb::http::Request{qb::io::uri{peer.url("/again")}});
+        single.take(std::move(response));
+        single_done = true;
+    };
+    auto const awaited_batch = [&]() -> qb::io::async::task<void> {
+        std::vector<qb::http::Request> members;
+        members.emplace_back(qb::io::uri{peer.url("/a")});
+        batch      = co_await client->push_requests(std::move(members));
+        batch_done = true;
+    };
+    std::optional<qb::io::async::task<void>> first, second;
+    EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri{peer.url("/first")}}, [&](qb::http::Response) {
+        first.emplace(awaited_single()); // inside the close's failure callback, both
+        first->handle().resume();
+        second.emplace(awaited_batch());
+        second->handle().resume();
+    }));
+    ASSERT_TRUE(http2_client_failure_test::pump_until([&] { return read.load(); })) << "the peer never read the first request";
+    client->disconnect();
+    EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return single_done && batch_done; })) << "the awaited pushes were not answered";
+    client.reset();
+    static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
+    EXPECT_EQ(single.status, 503) << single.text();
+    EXPECT_EQ(single.failure, client_errc::unavailable) << single.text();
+    ASSERT_EQ(batch.size(), 1u);
+    EXPECT_EQ(batch[0].status().code(), 503);
+    EXPECT_EQ(batch[0].failure, client_errc::unavailable);
+}
+
+// A server that allows one stream at a time (SETTINGS_MAX_CONCURRENT_STREAMS = 1, RFC 9113 §5.1.2) and two requests
+// pushed on a connection that is up: the second, past the server's limit, is one the protocol refuses to open a stream
+// for -- never written: `unavailable`, 503, "Failed to send HTTP/2 request" -- while the first is answered. (The client
+// does not queue it for a stream to end: a behaviour of its own, held as it is here, not a value of this lot's.)
+TEST_F(Http2ClientFailure, ARequestPastTheServersStreamLimitFailsUnavailableNeverWritten) {
+    std::string one_stream("\x00\x03\x00\x00\x00\x01", 6); // SETTINGS_MAX_CONCURRENT_STREAMS = 1
+    Peer        peer{
+        [](Conn &conn) {
+            if (!conn.until_headers(1))
+                return;
+            conn.ok_head(conn.stream(0), true);
+            if (!conn.until_headers(2))
+                return;
+            conn.ok_head(conn.stream(1), true);
+            conn.hold();
+        },
+        one_stream
+    };
+    http2_client_failure_test::Outcome first, second;
+    {
+        auto client = qb::http2::make_client(peer.url());
+        client->set_verify_peer(false);
+        client->set_auto_reconnect(false);
+        client->set_request_timeout(3s);
+        bool up = false;
+        EXPECT_TRUE(client->connect([&up](bool ok, std::string const &) { up = ok; }));
+        ASSERT_TRUE(http2_client_failure_test::pump_until([&] { return up; })) << "the client never connected";
+        static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 50ms)); // the server's SETTINGS read
+        EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri{peer.url("/first")}},
+                                         [&first](qb::http::Response response) { first.take(std::move(response)); }));
+        EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri{peer.url("/second")}},
+                                         [&second](qb::http::Response response) { second.take(std::move(response)); }));
+        EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return first.count > 0 && second.count > 0; }, 6s));
+    }
+    static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
+    EXPECT_EQ(first.status, 200) << first.text();
+    EXPECT_EQ(second.status, 503) << "the request past the server's limit: " << second.text();
+    EXPECT_EQ(second.failure, client_errc::unavailable) << second.text();
+    EXPECT_EQ(second.body, "Failed to send HTTP/2 request") << second.text();
 }
