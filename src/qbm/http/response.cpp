@@ -29,6 +29,57 @@
 
 namespace qb::http {
 
+namespace {
+struct client_category_t final : std::error_category {
+    [[nodiscard]] const char *
+    name() const noexcept override {
+        return "qb.http.client";
+    }
+    [[nodiscard]] std::string
+    message(int value) const override {
+        switch (static_cast<client_errc>(value)) {
+            case client_errc::refused:
+                return "request refused by the client";
+            case client_errc::unavailable:
+                return "request could not be sent";
+            case client_errc::timeout:
+                return "request timed out";
+            case client_errc::body_limit:
+                return "response body exceeds the client's limit";
+            case client_errc::read_cap:
+                return "response exceeds the connection's read buffer cap";
+            case client_errc::connection_closed:
+                return "connection closed before the response completed";
+            case client_errc::protocol:
+                return "response refused by the client";
+            case client_errc::not_processed:
+                return "request not processed by the server";
+            case client_errc::stream_reset:
+                return "request's stream reset by the server";
+            case client_errc::cancelled:
+                return "request cancelled";
+        }
+        return "unknown HTTP client error";
+    }
+};
+
+/// Holds its category for the life of the process: constant-initialized where `std::error_category`'s constructor is
+/// `constexpr`, never destroyed -- the shape of qb-io's own categories (qb/io/tcp/ssl/error.cpp).
+union immortal_client_category {
+    client_category_t category;
+
+    constexpr immortal_client_category() noexcept
+        : category() {}
+    ~immortal_client_category() {}
+};
+} // namespace
+
+std::error_category const &
+client_category() noexcept {
+    static immortal_client_category instance;
+    return instance.category;
+}
+
 void
 Response::parse_set_cookie_headers() {
     _cookies.clear();
