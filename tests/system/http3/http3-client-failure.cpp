@@ -1526,7 +1526,7 @@ connected_on(std::uint16_t const port, std::unique_ptr<qb::io::quic::backend> ba
     client->set_backend(std::move(backend));
     up = false;
     if (client->connect([&up](bool ok, std::string const &) { up = ok; }))
-        static_cast<void>(pump([&] { return up; }, 3s));
+        static_cast<void>(pump([&] { return up; }));
     return client;
 }
 } // namespace http3_client_failure_test
@@ -1630,7 +1630,7 @@ TEST_F(Http3ClientFailure, AnOpenTheTransportRefusesWithACreditLeftFailsThatRequ
     } catch (std::exception const &error) {
         thrown = error.what();
     }
-    ASSERT_TRUE(pump([&] { return refused.count > 0; }, 2s)) << "never answered";
+    ASSERT_TRUE(pump([&] { return refused.count > 0; })) << "never answered";
     EXPECT_EQ(thrown, "") << "the push threw";
     EXPECT_TRUE(pushed);
     EXPECT_EQ(probe->opens, 1);
@@ -1640,7 +1640,7 @@ TEST_F(Http3ClientFailure, AnOpenTheTransportRefusesWithACreditLeftFailsThatRequ
     EXPECT_TRUE(client->is_connected()) << "the refusal closed the connection";
     ASSERT_TRUE(client->push_request(http3_client_failure_test::get(port, "/ok"),
                                      [&next](qb::http::Response response) { next.take(std::move(response)); }));
-    ASSERT_TRUE(pump([&] { return next.count > 0; }, 3s)) << "the next request was never answered";
+    ASSERT_TRUE(pump([&] { return next.count > 0; })) << "the next request was never answered";
     EXPECT_EQ(next.status, 200) << next.text();
     client->disconnect();
     server->close();
@@ -1659,24 +1659,23 @@ TEST_F(Http3ClientFailure, ABackendThatDoesNotTellTheCreditGatesNothing) {
     bool    up      = false;
     auto    client  = http3_client_failure_test::connected_on(port, std::move(backend), up);
     ASSERT_TRUE(up) << "never connected";
-    client->set_request_timeout(1500ms);
     ASSERT_FALSE(client->bidirectional_streams_left().has_value()) << "the case proves nothing: the credit is told";
     ASSERT_TRUE(client->push_request(http3_client_failure_test::get(port, "/ok"),
                                      [&first](qb::http::Response response) { first.take(std::move(response)); }));
-    ASSERT_TRUE(pump([&] { return first.count > 0; }, 3s)) << "never answered";
+    ASSERT_TRUE(pump([&] { return first.count > 0; })) << "never answered";
     EXPECT_EQ(first.status, 200) << first.text();
     EXPECT_FALSE(first.failure) << first.text();
     probe->refuse = 1;
     ASSERT_TRUE(client->push_request(http3_client_failure_test::get(port, "/ok"),
                                      [&refused](qb::http::Response response) { refused.take(std::move(response)); }));
-    ASSERT_TRUE(pump([&] { return refused.count > 0; }, 3s)) << "never answered";
+    ASSERT_TRUE(pump([&] { return refused.count > 0; })) << "never answered";
     EXPECT_EQ(refused.status, 503) << refused.text();
     EXPECT_EQ(refused.failure, client_errc::unavailable) << refused.text();
     EXPECT_EQ(refused.body, "HTTP/3 request stream not opened: the backend refuses this stream") << refused.text();
     EXPECT_TRUE(client->is_connected());
     ASSERT_TRUE(client->push_request(http3_client_failure_test::get(port, "/ok"),
                                      [&next](qb::http::Response response) { next.take(std::move(response)); }));
-    ASSERT_TRUE(pump([&] { return next.count > 0; }, 3s)) << "never answered";
+    ASSERT_TRUE(pump([&] { return next.count > 0; })) << "never answered";
     EXPECT_EQ(next.status, 200) << next.text();
     client->disconnect();
     server->close();
