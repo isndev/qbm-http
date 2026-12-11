@@ -22,12 +22,14 @@
 
 #include <cerrno>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <type_traits>
+#include <utility>
 
 #include <gtest/gtest.h>
 
@@ -339,9 +341,29 @@ TEST(Http1CleanEnd, AFailureIsAValueOfItsOwnCategoryThatAResetClears) {
     EXPECT_EQ(response.failure.message(), "request timed out");
     for (int value = 1; value <= static_cast<int>(qb::http::client_errc::cancelled); ++value)
         EXPECT_NE(qb::http::client_category().message(value), "unknown HTTP client error") << value;
-    // Appended, never renumbered: an application may store or compare the number (Huly QB-1284, the pilot's Q1).
-    static_assert(static_cast<int>(qb::http::client_errc::protocol) == 7 && static_cast<int>(qb::http::client_errc::not_processed) == 8
-                  && static_cast<int>(qb::http::client_errc::stream_reset) == 9 && static_cast<int>(qb::http::client_errc::cancelled) == 10);
+    // Appended, never renumbered: an application may store or compare the number (Huly QB-1284). Every value is pinned
+    // with its message -- a swap of two values, or of two messages, goes red.
+    using qb::http::client_errc;
+    static constexpr std::pair<client_errc, std::string_view> pinned[] = {
+        {client_errc::refused, "request refused by the client"},
+        {client_errc::unavailable, "request could not be sent"},
+        {client_errc::timeout, "request timed out"},
+        {client_errc::body_limit, "response body exceeds the client's limit"},
+        {client_errc::read_cap, "response exceeds the connection's read buffer cap"},
+        {client_errc::connection_closed, "connection closed before the response completed"},
+        {client_errc::protocol, "response refused by the client"},
+        {client_errc::not_processed, "request not processed by the server"},
+        {client_errc::stream_reset, "request's stream reset by the server"},
+        {client_errc::cancelled, "request cancelled"},
+    };
+    static_assert(std::size(pinned) == static_cast<std::size_t>(client_errc::cancelled), "a value with no pin");
+    for (std::size_t i = 0; i != std::size(pinned); ++i) {
+        EXPECT_EQ(static_cast<int>(pinned[i].first), static_cast<int>(i) + 1) << pinned[i].second;
+        EXPECT_EQ(qb::http::client_category().message(static_cast<int>(i) + 1), pinned[i].second) << i + 1;
+        EXPECT_EQ(make_error_code(pinned[i].first).message(), pinned[i].second) << i + 1;
+    }
+    EXPECT_EQ(qb::http::client_category().message(0), "unknown HTTP client error");
+    EXPECT_EQ(qb::http::client_category().message(static_cast<int>(std::size(pinned)) + 1), "unknown HTTP client error");
     qb::http::Response copy = response;
     EXPECT_EQ(copy.failure, qb::http::client_errc::timeout) << "a copy keeps it";
     response.reset();

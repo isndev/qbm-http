@@ -120,6 +120,9 @@ server_on(std::uint16_t const port, std::function<void(qb::http3::Server<> &)> c
     return server;
 }
 
+/// Whether @p client read a GOAWAY of its server (the client's own record; defined after the test peer).
+[[nodiscard]] bool read_a_goaway(qb::http3::Client const &client);
+
 /// A client of @p port, verifying nothing (the test's self-signed identity).
 inline std::shared_ptr<qb::http3::Client>
 client_of(std::uint16_t const port) {
@@ -258,7 +261,7 @@ TEST_F(Http3ClientFailure, ARequestTheApplicationCancelsFailsCancelled) {
                                                            [&](qb::http::Response response) { in_flight.take(std::move(response)); });
     ASSERT_NE(in_flight_id, 0u);
     EXPECT_TRUE(pump([&] { return client->is_connected(); })) << "the client never connected";
-    http3_client_failure_test::pump([] { return false; }, 100ms); // the request on its stream
+    ASSERT_TRUE(pump([&] { return client->get_active_request_count() == 1; })) << "the case proves nothing: the request never left the queue";
     EXPECT_TRUE(client->cancel_request(in_flight_id));
     EXPECT_TRUE(pump([&] { return in_flight.count > 0; }));
     EXPECT_EQ(queued.status, 499) << queued.text();
@@ -282,7 +285,7 @@ TEST_F(Http3ClientFailure, TheApplicationsDisconnectFailsInFlightConnectionClose
     ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri(http3_client_failure_test::origin(port) + "/hold")},
                                      [&](qb::http::Response response) { queued.take(std::move(response)); }));
     EXPECT_TRUE(pump([&] { return client->is_connected(); })) << "the client never connected";
-    http3_client_failure_test::pump([] { return false; }, 100ms); // the first request on its stream
+    ASSERT_TRUE(pump([&] { return client->get_active_request_count() == 1; })) << "the case proves nothing: the request never left the queue";
     client->disconnect();
     EXPECT_TRUE(pump([&] { return in_flight.count > 0 && queued.count > 0; }));
     EXPECT_EQ(in_flight.status, 503) << in_flight.text();
@@ -307,7 +310,7 @@ TEST_F(Http3ClientFailure, TheApplicationsDisconnectAnswersEachMemberOfABatchWit
         heard     = true;
     }));
     EXPECT_TRUE(pump([&] { return client->is_connected(); })) << "the client never connected";
-    http3_client_failure_test::pump([] { return false; }, 100ms); // the first member on its stream
+    ASSERT_TRUE(pump([&] { return client->get_active_request_count() == 1; })) << "the case proves nothing: the first member never left";
     client->disconnect();
     EXPECT_TRUE(pump([&] { return heard; }));
     ASSERT_EQ(responses.size(), 2u);
@@ -367,16 +370,18 @@ TEST_F(Http3ClientFailure, APushPastThePendingLimitFailsUnavailable) {
 // refused unwritten -- `unavailable`, 503. With nothing in flight the connection closes once the GOAWAY is acknowledged,
 // and the next push is served on a new one (graceful_shutdown() serves what arrives afterwards).
 TEST_F(Http3ClientFailure, APushAfterTheServersGoawayFailsUnavailable) {
-    auto server = http3_client_failure_test::server_on(port);
+    int  routed = 0; // the server read the held request: its side of the connection is up, and graceful_shutdown() reaches it
+    auto server = http3_client_failure_test::server_on(port, [&routed](qb::http3::Server<> &srv) {
+        srv.router().get("/counted-hold", [&routed](std::shared_ptr<http3_client_failure_test::H3Ctx>) { ++routed; });
+    });
     ASSERT_TRUE(server);
     Outcome held, refused;
     auto    client = http3_client_failure_test::client_of(port);
-    ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri(http3_client_failure_test::origin(port) + "/hold")},
+    ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri(http3_client_failure_test::origin(port) + "/counted-hold")},
                                      [&](qb::http::Response response) { held.take(std::move(response)); }));
-    EXPECT_TRUE(pump([&] { return client->is_connected(); })) << "the client never connected";
-    http3_client_failure_test::pump([] { return false; }, 100ms); // the held request on its stream
+    ASSERT_TRUE(pump([&] { return routed == 1; })) << "the server never read the held request";
     server->graceful_shutdown();
-    http3_client_failure_test::pump([] { return false; }, 300ms); // the client reads the notice, then the final GOAWAY
+    ASSERT_TRUE(pump([&] { return http3_client_failure_test::read_a_goaway(*client); })) << "the client never read the notice";
     static_cast<void>(client->push_request(qb::http::Request{qb::io::uri(http3_client_failure_test::origin(port) + "/ok")},
                                            [&](qb::http::Response response) { refused.take(std::move(response)); }));
     EXPECT_TRUE(pump([&] { return refused.count > 0; }));
@@ -386,46 +391,40 @@ TEST_F(Http3ClientFailure, APushAfterTheServersGoawayFailsUnavailable) {
     server->close();
 }
 
-// A live path of a qb server: drain() as the client's handshake completes, the client's request already on its stream
-// and not yet read -- the server's GOAWAY names stream 0, and the request is rejected, H3_REQUEST_REJECTED (http3.h,
-// drain()). The GOAWAY comes first: the request fails at it, `not_processed`, 503. The premise is observed, not timed:
-// drain() follows the very pass the client reports connected on, and the handler must not have run -- when the server
-// read the request in that pass already, the attempt proves nothing and is made again, on a fresh server and client.
+// A live path of a qb server: drain() while the server has not completed the connection's handshake -- it serves
+// nothing then: its GOAWAY names stream 0 and every request on the connection is rejected, H3_REQUEST_REJECTED, never
+// routed (http3.h, drain()). The order is forced, not raced: drain() is called from the client's connect callback,
+// which runs inside the client's own handshake completion, before the server has read the client's Finished; the
+// request, pushed before the connection, is submitted after that callback. The server processed none of it (its
+// handler never ran): `not_processed` -- 503 at the GOAWAY, or 502 at the stream's H3_REQUEST_REJECTED, whichever the
+// client reads first (both measured, the GOAWAY 9 times in 10). It was retried up to twenty times for its premise.
 TEST_F(Http3ClientFailure, ARequestTheServerRejectedFailsNotProcessed) {
-    int attempts = 0;
-    for (bool proven = false; !proven && attempts < 20; ++attempts) {
-        const auto       p = qb::http::test::ephemeral_udp_port();
-        std::atomic<int> served{0};
-        auto             server = http3_client_failure_test::server_on(p, [&served](qb::http3::Server<> &srv) {
-            srv.router().get("/counted", [&served](std::shared_ptr<http3_client_failure_test::H3Ctx> ctx) {
-                ++served;
-                ctx->response().status() = qb::http::status::OK;
-                ctx->complete();
-            });
+    std::atomic<int> served{0};
+    auto             server = http3_client_failure_test::server_on(port, [&served](qb::http3::Server<> &srv) {
+        srv.router().get("/counted", [&served](std::shared_ptr<http3_client_failure_test::H3Ctx> ctx) {
+            ++served;
+            ctx->response().status() = qb::http::status::OK;
+            ctx->complete();
         });
-        ASSERT_TRUE(server);
-        Outcome outcome;
-        auto    client = http3_client_failure_test::client_of(p);
-        client->set_auto_reconnect(false);
-        ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri(http3_client_failure_test::origin(p) + "/counted")},
-                                         [&](qb::http::Response response) { outcome.take(std::move(response)); }));
-        const auto deadline = http3_client_failure_test::steady::now() + 5s;
-        while (!client->is_connected() && http3_client_failure_test::steady::now() < deadline)
-            qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT);
-        ASSERT_TRUE(client->is_connected()) << "the client never connected";
-        server->drain(2s); // the pass the client connected on: its request is on its stream
-        EXPECT_TRUE(pump([&] { return outcome.count > 0; })) << "the client never answered";
-        proven = served.load() == 0; // the server never read it: the premise held
-        if (proven) {
-            EXPECT_EQ(outcome.status, 503) << outcome.text();
-            EXPECT_EQ(outcome.failure, client_errc::not_processed) << outcome.text();
-            EXPECT_NE(outcome.body.find("GOAWAY"), std::string::npos) << outcome.text();
-        }
-        client->disconnect();
-        pump([] { return false; }, 50ms);
-        server->close();
-    }
-    EXPECT_LT(attempts, 20) << "the premise never held: the server read the request before its drain every time";
+    });
+    ASSERT_TRUE(server);
+    Outcome outcome;
+    bool    drained_in_the_callback = false;
+    auto    client                  = http3_client_failure_test::client_of(port);
+    client->set_auto_reconnect(false);
+    ASSERT_TRUE(client->connect([&](bool ok, std::string const &) {
+        if (ok)
+            drained_in_the_callback = server->drain(2s); // inside the client's handshake completion
+    }));
+    ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri(http3_client_failure_test::origin(port) + "/counted")},
+                                     [&](qb::http::Response response) { outcome.take(std::move(response)); }));
+    EXPECT_TRUE(pump([&] { return outcome.count > 0; })) << "the client never answered";
+    ASSERT_TRUE(drained_in_the_callback) << "the drain was not called from the connect callback";
+    EXPECT_EQ(served.load(), 0) << "the server routed the request: the case proves nothing";
+    EXPECT_EQ(outcome.failure, client_errc::not_processed) << outcome.text();
+    client->disconnect();
+    static_cast<void>(pump([] { return false; }, 50ms));
+    server->close();
 }
 
 // ------------------------------------------------------------------------------------------- a GOAWAY, its identifier
@@ -462,6 +461,11 @@ struct ClientTestPeer {
     response_begun(Client &client, std::uint64_t const stream_id) {
         return client._h3 && client._h3->response_begun(stream_id);
     }
+    /// Whether the client read a GOAWAY: it opens no stream more.
+    static bool
+    remote_shutdown(Client const &client) {
+        return client._remote_shutdown;
+    }
     /// The requests waiting in the client's queue, and those on a stream (Huly QB-1284).
     static std::size_t
     queued(Client const &client) {
@@ -491,6 +495,11 @@ struct qb::protocol::http3::ConnectionTestPeer<qb::protocol::http3::connection<q
                                                       connection._anchor.get(), nullptr));
     }
 };
+
+bool
+http3_client_failure_test::read_a_goaway(qb::http3::Client const &client) {
+    return qb::http3::ClientTestPeer::remote_shutdown(client);
+}
 
 void
 qb::http3::ClientTestPeer::library_refuses(Client &client) {
@@ -528,7 +537,9 @@ answer_held() {
 } // namespace http3_client_failure_test
 
 // A GOAWAY fails AT ONCE every request in flight on a stream at or above its identifier -- `not_processed`, 503: safe
-// to send again --, the queued one `unavailable`; the one below goes on to its answer (Huly QB-1284, the pilot's (c)).
+// to send again --, the queued one `unavailable`; the one below goes on to its answer (Huly QB-1284). What this holds is
+// the CLIENT's mapping of a GOAWAY's identifier (on_http3_shutdown()): the server here did run the handlers of the
+// requests the GOAWAY names; a server that really processed none of a request is ARequestTheServerRejectedFailsNotProcessed.
 TEST_F(Http3ClientFailure, AGoawayFailsAtOnceTheRequestsInFlightAtOrAboveItsIdentifierNotProcessed) {
     http3_client_failure_test::held.clear();
     auto server = http3_client_failure_test::server_on(port, http3_client_failure_test::hold_route);
@@ -566,9 +577,10 @@ TEST_F(Http3ClientFailure, AGoawayFailsAtOnceTheRequestsInFlightAtOrAboveItsIden
 }
 
 // A GOAWAY that places above its identifier a stream on which a response had BEGUN -- the server's handler began a
-// streamed response, whose head and a part reached the client, or its head alone -- comes from a server that contradicts itself: the
-// client claims nothing, `connection_closed`, 503, the text saying a response had begun; the request on which nothing
-// was received fails `not_processed` as before (Huly QB-1284).
+// streamed response, whose head and a part reached the client, or its head alone -- comes from a server that contradicts
+// itself: the client claims nothing, `connection_closed`, 503, the text saying a response had begun; the request on
+// which nothing was received fails `not_processed` as before (Huly QB-1284). The GOAWAY is the test's, through
+// ClientTestPeer: what this holds is the client's mapping of it, on requests whose handlers ran.
 TEST_F(Http3ClientFailure, AGoawayOverAResponseBegunFailsConnectionClosedAndOverNothingNotProcessed) {
     http3_client_failure_test::held.clear();
     std::vector<std::shared_ptr<void>> begun; // the streamed responses, kept open
@@ -715,7 +727,8 @@ TEST_F(Http3ClientFailure, TheClientsDestructionFailsWhatItWroteConnectionClosed
         ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri(origin + "/hold")},
                                          [&](qb::http::Response response) { queued.take(std::move(response)); }));
         EXPECT_TRUE(pump([&] { return client->is_connected(); })) << "the client never connected";
-        http3_client_failure_test::pump([] { return false; }, 100ms); // the first request on its stream
+        ASSERT_TRUE(pump([&] { return client->get_active_request_count() == 1; }))
+            << "the case proves nothing: the request never left the queue";
     } // the client's destruction
     http3_client_failure_test::pump([] { return false; }, 30ms);
     EXPECT_EQ(in_flight.status, 503) << in_flight.text();
@@ -825,7 +838,10 @@ TEST_F(Http3ClientFailure, ARequestWhoseSubmissionClosesItsConnectionFailsConnec
 // server sends none of those (it bounds what it sends by the limits the client reads with: a value of 8193 octets, 101
 // fields, a content-length its body contradicts -- each measured, the server cancels the stream, H3_REQUEST_CANCELLED),
 // so the test applies the client connection's own discard_response() to a request in flight, through its test peer
-// (Huly QB-1284).
+// (Huly QB-1284). The real path was tried first: a client whose own field limits are under what the server may send --
+// none can be made, the client's limits being protocol_limits' constants, the ones the qb server bounds what it sends
+// by. What this holds is the client's mapping of its own refusal (refused_by_this_side()); the limit checks of the
+// header callback that call discard_response() are not run by it.
 TEST_F(Http3ClientFailure, AResponseTheClientRefusesForItsFieldsFailsProtocol) {
     auto server = http3_client_failure_test::server_on(port);
     ASSERT_TRUE(server);
@@ -877,8 +893,7 @@ TEST_F(Http3ClientFailure, ARequestInFlightFailsConnectionClosedAtTheServersClos
         ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri(http3_client_failure_test::origin(port) + "/hold")},
                                          [&](qb::http::Response response) { outcome.take(std::move(response)); }));
         EXPECT_TRUE(pump([&] { return client->is_connected(); })) << "the client never connected";
-        http3_client_failure_test::pump([] { return false; }, 100ms); // the request on its stream
-        ASSERT_EQ(client->get_active_request_count(), 1u) << "the case proves nothing: the request is not in flight";
+        ASSERT_TRUE(pump([&] { return client->get_active_request_count() == 1; })) << "the case proves nothing: the request is not in flight";
         if (protocol_error)
             qb::http3::ClientTestPeer::protocol_error(*client);
         else
