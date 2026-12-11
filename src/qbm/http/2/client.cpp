@@ -1635,8 +1635,12 @@ Client::on(const qb::protocol::http2::Http2StreamErrorEvent &event) {
     // limit, a response it refused, a request it gave up --, or the server's: REFUSED_STREAM says it processed none of
     // the request (RFC 9113 §8.7), any other code that it may have. The client's own CANCEL is told here by none of its
     // resets today (withdraw() and the timer's pass reset without telling the handler): that arm reads nothing yet.
-    namespace h2       = qb::protocol::http2;
+    namespace h2 = qb::protocol::http2;
+    // The client's reset of its own REQUEST -- a trailer section it could not send: past the server's limit in force when
+    // it left, or unencodable -- is `refused`, the text naming the trailers: the server sent nothing wrong. It read
+    // `protocol`, "the response refused by the client" (Huly QB-1284).
     const auto failure = event.sent ? event.body_limit                            ? make_error_code(qb::http::client_errc::body_limit)
+                                      : event.own_request                         ? make_error_code(qb::http::client_errc::refused)
                                       : event.error_code == h2::ErrorCode::CANCEL ? make_error_code(qb::http::client_errc::cancelled)
                                                                                   : make_error_code(qb::http::client_errc::protocol)
                          : event.error_code == h2::ErrorCode::REFUSED_STREAM ? make_error_code(qb::http::client_errc::not_processed)

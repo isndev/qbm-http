@@ -429,6 +429,9 @@ struct Http2StreamErrorEvent {
     std::string message;            ///< Error description
     bool        sent       = false; ///< true: this endpoint reset the stream; false: the peer did (Huly QB-1284)
     bool        body_limit = false; ///< this endpoint's reset of a response body past its limit (Huly QB-1284)
+    /// This endpoint's reset of its own REQUEST: a trailer section past the server's SETTINGS_MAX_HEADER_LIST_SIZE in
+    /// force when it leaves, or one that fails to encode -- the server sent nothing wrong (Huly QB-1284)
+    bool own_request = false;
 
     /**
      * @brief Construct a stream error event

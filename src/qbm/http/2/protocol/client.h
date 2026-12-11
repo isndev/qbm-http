@@ -2272,10 +2272,11 @@ private:
      * @param debug_message Optional debug message
      * @param tell_the_handler false: the io handler is not told of the reset (cancel_request())
      * @param body_limit true for the reset of a response body past the client's limit (Http2StreamErrorEvent::body_limit)
+     * @param own_request true for the reset of the client's own request: its trailer section (Http2StreamErrorEvent::own_request)
      */
     void
     send_rst_stream(uint32_t stream_id, ErrorCode error_code, const std::string &debug_message = "", bool tell_the_handler = true,
-                    bool body_limit = false) noexcept {
+                    bool body_limit = false, bool own_request = false) noexcept {
         if (!this->ok() || stream_id == 0)
             return;
 
@@ -2317,6 +2318,7 @@ private:
                 Http2StreamErrorEvent stream_error_event{
                     stream_id, error_code, "RST_STREAM sent by client: " + debug_message, true, body_limit
                 };
+                stream_error_event.own_request = own_request;
                 // Check if IO_Handler has the 'on' method for this event type
                 if constexpr (qb::has_on<IO_Handler, Http2StreamErrorEvent>) {
                     this->get_io_handler().on(stream_error_event);
@@ -3146,11 +3148,13 @@ private:
     [[nodiscard]] bool
     encode_trailer_section(uint32_t stream_id, const std::vector<hpack::HeaderField> &fields, std::vector<uint8_t> &encoded) noexcept {
         if (!fits_peer_header_list(stream_id, fields)) {
-            send_rst_stream(stream_id, ErrorCode::INTERNAL_ERROR, "Trailer section past the server's SETTINGS_MAX_HEADER_LIST_SIZE");
+            send_rst_stream(stream_id, ErrorCode::INTERNAL_ERROR, "Trailer section past the server's SETTINGS_MAX_HEADER_LIST_SIZE", true,
+                            false, true); // its own request (Huly QB-1284)
             return false;
         }
         if (!fields.empty() && !_hpack_encoder.encode(fields, encoded)) {
-            send_rst_stream(stream_id, ErrorCode::COMPRESSION_ERROR, "HPACK encoding failed for trailers");
+            send_rst_stream(stream_id, ErrorCode::COMPRESSION_ERROR, "HPACK encoding failed for trailers", true, false,
+                            true); // its own request (Huly QB-1284)
             return false;
         }
         return true;
@@ -3176,7 +3180,8 @@ private:
     [[nodiscard]] bool
     queue_trailer_section(Http2ClientStream &stream, std::vector<hpack::HeaderField> &&fields) noexcept {
         if (!fits_peer_header_list(stream.id, fields)) {
-            send_rst_stream(stream.id, ErrorCode::INTERNAL_ERROR, "Trailer section past the server's SETTINGS_MAX_HEADER_LIST_SIZE");
+            send_rst_stream(stream.id, ErrorCode::INTERNAL_ERROR, "Trailer section past the server's SETTINGS_MAX_HEADER_LIST_SIZE", true,
+                            false, true); // its own request (Huly QB-1284)
             return false;
         }
         stream.queued_trailer_fields = std::move(fields);

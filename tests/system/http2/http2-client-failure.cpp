@@ -1591,6 +1591,43 @@ TEST_F(Http2ClientFailure, ARequestWaitingForAStreamIsSentWhenTheClientResetsAnA
     EXPECT_EQ(answers.status[1], 200);
 }
 
+// A stream the client resets for its own REQUEST -- a trailer section past the server's SETTINGS_MAX_HEADER_LIST_SIZE
+// in force when it leaves (the server lowered it while the body waited for the window) -- is not "the response refused":
+// the server sent nothing wrong, the request is what the client cannot finish. `refused`, the status 3.3.0 gave a stream
+// error (502), the text naming the trailers and the limit; it read `protocol` (Huly QB-1284).
+TEST_F(Http2ClientFailure, ARequestWhoseTrailersTheClientCannotSendFailsRefused) {
+    std::atomic<bool>                  lowered{false};
+    Peer                               peer{[&](Conn &conn) {
+        if (!conn.until_headers(1))
+            return;
+        static_cast<void>(conn.read_for(100ms)); // the window's worth of the body
+        conn.frame(http2_client_failure_test::SETTINGS, 0, 0, std::string("\x00\x06", 2) + std::string("\x00\x00\x00\x08", 4)); // 8
+        if (!conn.until_acks(2))
+            return;
+        lowered = true;
+        conn.frame(http2_client_failure_test::WINDOW_UPDATE, 0, conn.stream(0), http2_client_failure_test::window(1u << 20));
+        conn.frame(http2_client_failure_test::WINDOW_UPDATE, 0, 0, http2_client_failure_test::window(1u << 20));
+        conn.hold();
+    }};
+    http2_client_failure_test::Outcome outcome;
+    {
+        auto client = qb::http2::make_client(peer.url());
+        client->set_verify_peer(false);
+        client->set_auto_reconnect(false);
+        client->set_request_timeout(4s);
+        qb::http::Request upload{qb::http::method::POST, qb::io::uri{peer.url("/a")}};
+        upload.body() = std::string(200 * 1024, 'x');
+        upload.trailers().set_header("x-sum", "0123456789abcdef0123456789abcdef");
+        EXPECT_TRUE(client->push_request(std::move(upload), [&outcome](qb::http::Response r) { outcome.take(std::move(r)); }));
+        EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return outcome.count > 0; }, 8s)) << outcome.text();
+    }
+    static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
+    ASSERT_TRUE(lowered.load()) << "the case proves nothing: the server's limit was not lowered";
+    EXPECT_EQ(outcome.status, 502) << outcome.text();
+    EXPECT_EQ(outcome.failure, client_errc::refused) << outcome.text();
+    EXPECT_NE(outcome.body.find("Trailer section past the server's SETTINGS_MAX_HEADER_LIST_SIZE"), std::string::npos) << outcome.text();
+}
+
 // A request waiting for a stream keeps its deadline: under a limit of 0 it never gets one, and its deadline passes in the
 // queue -- `timeout`, 408, never written. (With a stream in flight under a limit of 1 the request in flight, older, times
 // out first and its reset frees the stream: the request that waited is then sent -- measured, 16 of 50.)

@@ -48,7 +48,9 @@ enum class client_errc {
     /// The client refused the request before writing it: send it again only changed. 400 -- a scheme other than http or
     /// https, a request-target it cannot send, a URI with no host, another origin than the persistent client's, a body it
     /// cannot code (an unknown `Content-Encoding`), a field its serializer refuses; a redirect to a scheme other than
-    /// http or https
+    /// http or https. One site refuses a request whose head and body have left: HTTP/2's reset of its own stream for a
+    /// trailer section past the server's SETTINGS_MAX_HEADER_LIST_SIZE in force when it leaves, or one that fails to
+    /// encode, 502 -- there `refused` promises nothing about processing
     refused = 1,
     /// The request was never written: safe to send again. 503 -- no connection could be made (refused, unreachable, its
     /// deadline, a TLS handshake refused: the cause named in the text, OpenSSL's reason for a handshake), a persistent
