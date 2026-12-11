@@ -550,6 +550,9 @@ private:
     qb::unordered_map<stream_key, std::shared_ptr<SessionType>, stream_key_hash> _sessions;
     qb::unordered_set<std::uint64_t>                                             _shutdown_connections;
     std::vector<std::uint64_t>                                                   _closed_connections;
+    /// The engines of a generation that ended (end_generation()): out of `_connections` at once -- no lookup finds them
+    /// --, destroyed by the reap, never under a read.
+    std::vector<std::unique_ptr<h3_connection>> _ended_engines;
     /// Connections sent the shutdown notice that wait for their final GOAWAY (Huly QB-91), and its timer.
     qb::unordered_map<std::uint64_t, qb::mono_time> _noticed_connections;
     std::unique_ptr<qb::http::detail::loop_timer>   _notice_timer;
@@ -924,9 +927,10 @@ protected:
      *          a `listen()` again counts connection ids from 1, and the server kept the old ones' state: a new connection
      *          met the former peer's engine -- its first request failed, H3_STREAM_CREATION_ERROR --, and its close
      *          cancelled the former peer's request. Now every session is cancelled as its own close cancels it, every
-     *          engine goes to the reap -- never freed under a read --, and the graceful shutdown forgets them, its notice
-     *          timer stopped. A peer's close told after it finds nothing of its own, and is told to the application once,
-     *          as before; `close()`, which tells the listener's close first, cancels the sessions there.
+     *          engine leaves the map at once -- no lookup finds it, a new connection reusing its id gets a fresh one --
+     *          and is destroyed by the reap, never under a read; the graceful shutdown forgets them, its notice timer
+     *          stopped. A peer's close told after it finds nothing of its own, and is told to the application once, as
+     *          before; `close()`, which tells the listener's close first, cancels the sessions there.
      */
     void
     end_generation() {
@@ -938,11 +942,11 @@ protected:
         _noticed_connections.clear();
         if (_notice_timer)
             _notice_timer->stop();
-        _closed_connections.reserve(_closed_connections.size() + _connections.size()); // the one allocation, first
-        for (auto const &[connection_id, _] : _connections) {
-            if (!closing(connection_id))
-                _closed_connections.push_back(connection_id);
+        _ended_engines.reserve(_ended_engines.size() + _connections.size()); // the one allocation, first
+        for (auto &[connection_id, engine] : _connections) {
+            _ended_engines.push_back(std::move(engine));
         }
+        _connections.clear();
     }
 
     void
@@ -951,6 +955,7 @@ protected:
             _connections.erase(connection_id);
         }
         _closed_connections.clear();
+        _ended_engines.clear();
         if (_drain.pending() && !_drain_aborting && _connections.empty()) {
             _drain.report(qb::http::drain_outcome::drained, "HTTP/3");
         }

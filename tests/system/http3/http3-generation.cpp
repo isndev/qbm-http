@@ -71,6 +71,12 @@ struct ServerTestPeer {
     engines(internal::server<Derived, Session> const &server) {
         return server._connections.size();
     }
+    /// The engines of an ended generation the reap has not destroyed yet.
+    template <typename Derived, typename Session>
+    static std::size_t
+    ended(internal::server<Derived, Session> const &server) {
+        return server._ended_engines.size();
+    }
     template <typename Derived, typename Session>
     static std::size_t
     sessions(internal::server<Derived, Session> const &server) {
@@ -464,12 +470,13 @@ TEST_F(Http3Generation, ABackendReplacedOnALiveServerEndsItsGeneration) {
               << ", sessions " << ServerTestPeer::sessions(*server) << "; held cancelled " << server->held.front()->is_cancelled() << std::endl;
     EXPECT_EQ(server->hooks(), "") << "a replaced backend tells no close";
     EXPECT_EQ(ServerTestPeer::sessions(*server), 0u);
+    EXPECT_EQ(ServerTestPeer::engines(*server), 0u) << "the former engine is still found by its id";
+    EXPECT_EQ(ServerTestPeer::ended(*server), 1u) << "the former engine was destroyed outside the reap";
     EXPECT_TRUE(server->held.front()->is_cancelled()) << "the former peer's request outlived its generation";
-    static_cast<void>(pump([] { return false; }, 50ms));
-    EXPECT_EQ(ServerTestPeer::engines(*server), 0u) << "the former engine was never reaped";
-    server->close();
+    server->close(); // a backend no start returned on: nothing drained, the former engine waits for the next reap
     ASSERT_TRUE(http3_generation_test::listen(*server, port));
     http3_generation_test::a_new_client_is_served(*server, port, former);
+    EXPECT_EQ(ServerTestPeer::ended(*server), 0u) << "the reap of the next generation's first drain left the former engine";
     server->held.clear();
     peer->disconnect();
     server->close();

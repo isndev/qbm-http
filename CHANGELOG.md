@@ -1077,14 +1077,15 @@ All notable changes to the qbm-http module are documented here. The format is ba
   cancelled the former peer's request; a former notice or final GOAWAY could reach the new connection. 3.3.0 has the
   `set_backend()` way and the same server (read, not run). Now the listener's close and a replaced backend end the
   generation: every session is cancelled as its own close cancels it -- one routed when the generation ends is
-  cancelled once its context is attached --, every engine goes to the reap, never freed under a read, and the
-  graceful shutdown forgets the connections, its notice timer stopped. The moment moved for `close()`, which tells the
-  listener's close first: the sessions are cancelled there, before the application's `on(connection_closed)` for
-  connection 0, no longer at each peer's close later in the same batch -- an application that counted its sessions
-  inside that hook reads none --; the hooks keep their count and their order. The system test `http3-generation`
-  holds it: the listener's close told alone, with a graceful shutdown before it, under way and past its final GOAWAY;
-  a backend replaced on a live server and from inside a handler; `close()`, the loop's kill and a restart from a
-  handler, the hooks written out; each followed by a new client reusing the id, served by a fresh engine.
+  cancelled once its context is attached --, every engine leaves the server's map at once -- no lookup finds it --
+  and is destroyed by the reap, never under a read, and the graceful shutdown forgets the connections, its notice
+  timer stopped. The moment moved for `close()`, which tells the listener's close first: the sessions are cancelled
+  there, before the application's `on(connection_closed)` for connection 0, no longer at each peer's close later in
+  the same batch -- an application that counted its sessions inside that hook reads none --; the hooks keep their
+  count and their order. The system test `http3-generation` holds it: the listener's close told alone, with a graceful
+  shutdown before it, under way and past its final GOAWAY; a backend replaced on a live server and from inside a
+  handler; `close()`, the loop's kill and a restart from a handler, the hooks written out; each followed by a new
+  client reusing the id, served by a fresh engine.
 
 - **An HTTP/2 response a GOAWAY cut is never delivered as complete (Huly QB-1284).** A response begun on a stream --
   HEADERS, part of a body, no END_STREAM -- that a GOAWAY then placed above its last stream identifier was handed to

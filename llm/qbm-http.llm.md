@@ -439,7 +439,7 @@ If QUIC closes synchronously during request submission, the request already remo
 
 The connection's `drain()` is one call of the QUIC endpoint that owns it (`endpoint::call_scope`, qb Huly QB-1283): what an endpoint handler throws under its sends goes on only once nghttp3 has been told how many bytes went (`nghttp3_conn_add_write_offset`), so nghttp3 never writes them again; a `static_assert` holds the client and the server to that scope. _(src/qbm/http/3/protocol/connection.h:2335-2355)_
 
-A QUIC endpoint ends its connections three ways -- each one's close, its listener's own close (connection 0: after each peer's close, or alone), a replaced backend (`set_backend()` on a live endpoint, or a start after a close: `backend_replaced()`) --, and a `listen()` again counts ids from 1. The HTTP/3 server ends the whole generation at the two last (`end_generation()`): every session cancelled -- one still routed, once its context is attached --, every engine reaped, never under a read, the graceful shutdown's entries and timer dropped; a new connection reusing an id gets a fresh engine. On `close()` the sessions are cancelled at connection 0's close, before its `on(connection_closed)`. The HTTP/3 client's connection ends with a replaced backend: nothing told inside `set_backend()`, not connected from there, a `connect()` held; on its turn in flight `connection_closed`, queued `unavailable`, each once. _(src/qbm/http/3/http3.h:145,785,816,932; src/qbm/http/3/client.cpp:690,696)_
+A QUIC endpoint ends its connections three ways -- each one's close, its listener's own close (connection 0: after each peer's close, or alone), a replaced backend (`set_backend()` on a live endpoint, or a start after a close: `backend_replaced()`) --, and a `listen()` again counts ids from 1. The HTTP/3 server ends the whole generation at the two last (`end_generation()`): every session cancelled -- one still routed, once its context is attached --, every engine reaped, never under a read, the graceful shutdown's entries and timer dropped; a new connection reusing an id gets a fresh engine. On `close()` the sessions are cancelled at connection 0's close, before its `on(connection_closed)`. The HTTP/3 client's connection ends with a replaced backend: nothing told inside `set_backend()`, not connected from there, a `connect()` held; on its turn in flight `connection_closed`, queued `unavailable`, each once. _(src/qbm/http/3/http3.h:145,788,819,936; src/qbm/http/3/client.cpp:690,696)_
 
 ```cpp
 #ifdef QBM_HTTP_HAS_HTTP3
@@ -595,7 +595,7 @@ A client kept in static storage is destroyed at process exit AFTER its thread's 
   field count, `413` body (or an h1 chunk); h1 with `Connection: close` and the close after its delivery, h2 on the
   stream then `RST_STREAM(NO_ERROR)`, h3 on the stream then STOP_SENDING(`H3_NO_ERROR`) (Huly QB-168, QB-94; until 3.3
   h1 closed with no answer, h2 had no field limits and h3 reset the stream). _(1.1/http.h:1001-1003; 2/http2.h:1262-1264;
-  3/http3.h:986-988)_
+  3/http3.h:991-993)_
 - An h1 request whose framing is refused is answered `400`, then closed (RFC 9112 §6.3; QB-1248): a `Content-Length`
   llhttp refuses (past 2^64-1, not a number, twice, beside `Transfer-Encoding`), `chunked` named twice or not last, a
   chunk size llhttp refuses (not hexadecimal, past 2^64-1), a framing field in the trailer section; `501` for a coding before a final `chunked`
@@ -623,7 +623,7 @@ A client kept in static storage is destroyed at process exit AFTER its thread's 
   aggregate fallback. HTTP/3 drain disables native admission of new Initial packets; pre-existing handshakes and
   legacy backends without admission control retain the final stream-0 GOAWAY fallback (QB-1098).
   `graceful_shutdown()` does not disable admission and serves connections made afterwards; the dual stack
-  reports once for both sides. _(2/http2.h:1404; 3/http3.h:639-728,1084-1139; 3/dual_stack.h:322)_
+  reports once for both sides. _(2/http2.h:1404; 3/http3.h:642-731,1089-1144; 3/dual_stack.h:322)_
 - `verify_peer` defaults to `true`; disable only for trusted/self-signed endpoints, and set it before connecting on persistent clients.
 - Validation `validate()` mutates the request; type-gated rules pass silently for the wrong kind (assert `type` first).
 - `PRE_ROUTING` is observable only via `router().add_lifecycle_hook(...)`, not a per-context hook.
