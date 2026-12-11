@@ -77,8 +77,8 @@ enum class client_errc {
     /// The client cannot take the server's response: 502 -- one its protocol refused (a malformed head or framing, while
     /// the request was still being written included; on HTTP/2 the stream the client reset for it), a protocol switch
     /// the request did not offer, a `Content-Encoding` it cannot decode; HTTP/3: the stream the client refused (a
-    /// malformed response, a field or a section past its limits); HTTP/2 and HTTP/3: 503 for the connection the client
-    /// ended for an error of the server's
+    /// malformed response -- its own validator's or nghttp3's --, a field or a section past its limits); HTTP/2 and
+    /// HTTP/3: 503 for the connection the client ended for an error of the server's
     protocol,
     /// The server says it did not process the request, and nothing of a response was received on its stream: safe to
     /// send again. HTTP/2: 502 for RST_STREAM(REFUSED_STREAM) (RFC 9113 §8.7), 503 for a stream above a GOAWAY's last

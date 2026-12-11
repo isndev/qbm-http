@@ -54,16 +54,18 @@ All notable changes to the qbm-http module are documented here. The format is ba
   behind the active one when its connection ended, automatic reconnection off -- fails `unavailable` whatever ended
   that connection, a reset included: the connection's error is the active request's failure. A response the client
   cannot take is `protocol`, 502: one its protocol refused, while the request was still being written included (it read
-  `connection_closed` there), and one whose `Content-Encoding` it cannot decode, which both HTTP/1.1 clients answered
-  400, the status of a request the client refused. The cost: `Response` is 16 octets larger on every path, a server's
-  included (232 with AppleClang 21 and libc++), and `qb::http::event::disconnected` is 224 octets where 3.3.0's was 4
-  -- a value handed to `on()`, and what an application event that carries it grows by.
-  `qb::http1::Client::set_ignore_tls_truncation()`, the one-shot verbs' last argument `qb::http::tls_truncation`
-  (`check()` by default, `ignore()`) and `RedirectOptions::ignore_tls_truncation` are the opt-out the Fixed entry of
-  QB-1284 describes; `ws::CloseResult::clean` is new. A wss application sees one end it did not: a server that skips
-  `close_notify` after the closing handshake ends the transport with `stream_truncated`, which its `on_disconnected`
-  reads -- harmless there: a WebSocket's end is judged by its Close frames, as `CloseResult::clean` judges it on the
-  coroutine client and session.
+  `connection_closed` there), on HTTP/3 a stream nghttp3 itself finds malformed and asks the client to stop and reset,
+  H3_MESSAGE_ERROR (it read `stream_reset`, the server's reset), and one whose `Content-Encoding` it cannot decode,
+  which both HTTP/1.1 clients answered 400, the status of a request the client refused. The cost: `Response` is 16
+  octets larger on every path, a server's included (232 with AppleClang 21 and libc++), and
+  `qb::http::event::disconnected` is 224 octets where 3.3.0's was 4 -- a value handed to `on()`, and what an
+  application event that carries it grows by. `qb::http1::Client::set_ignore_tls_truncation()`, the one-shot verbs'
+  last argument `qb::http::tls_truncation` (`check()` by default, `ignore()`) and
+  `RedirectOptions::ignore_tls_truncation` are the opt-out the Fixed entry of QB-1284 describes;
+  `ws::CloseResult::clean` is new. A wss application sees one end it did not: a server that skips `close_notify` after
+  the closing handshake ends the transport with `stream_truncated`, which its `on_disconnected` reads -- harmless
+  there: a WebSocket's end is judged by its Close frames, as `CloseResult::clean` judges it on the coroutine client and
+  session.
 
 - **A response body streams on HTTP/2 and HTTP/3 too, and `qb::http::sse` writes Server-Sent Events over the stream
   on every protocol (Huly QB-86, second lot).** The HTTP/2 and HTTP/3 server sessions offer the `streaming_session`

@@ -455,6 +455,8 @@ struct ClientTestPeer {
     /// The client connection's own refusal of the response of its one request in flight, as its header callback makes it
     /// for a field past its limits (Huly QB-1284).
     static void discard_response(Client &client);
+    /// nghttp3's own refusal of the stream of the client's one request in flight (Huly QB-1284).
+    static void library_refuses(Client &client);
     /// Whether a response had begun on the client's stream @p stream_id (the connection's own record).
     static bool
     response_begun(Client &client, std::uint64_t const stream_id) {
@@ -474,11 +476,28 @@ struct ClientTestPeer {
 
 template <>
 struct qb::protocol::http3::ConnectionTestPeer<qb::protocol::http3::connection<qb::http3::Client>> {
+    using Connection = qb::protocol::http3::connection<qb::http3::Client>;
     static void
-    discard_response(qb::protocol::http3::connection<qb::http3::Client> &connection, std::uint64_t const stream_id) {
+    discard_response(Connection &connection, std::uint64_t const stream_id) {
         connection.discard_response(stream_id, connection.state_for(stream_id));
     }
+    /// What nghttp3 does for a stream it finds malformed: it asks the owner, through its two callbacks, to send
+    /// STOP_SENDING and to reset the stream, H3_MESSAGE_ERROR -- the callbacks called as nghttp3 calls them.
+    static void
+    library_refuses(Connection &connection, std::uint64_t const stream_id) {
+        static_cast<void>(Connection::stop_sending_cb(connection._conn, static_cast<int64_t>(stream_id), NGHTTP3_H3_MESSAGE_ERROR,
+                                                      connection._anchor.get(), nullptr));
+        static_cast<void>(Connection::reset_stream_cb(connection._conn, static_cast<int64_t>(stream_id), NGHTTP3_H3_MESSAGE_ERROR,
+                                                      connection._anchor.get(), nullptr));
+    }
 };
+
+void
+qb::http3::ClientTestPeer::library_refuses(Client &client) {
+    ASSERT_TRUE(client._h3);
+    ASSERT_EQ(client._active_requests.size(), 1u);
+    qb::protocol::http3::ConnectionTestPeer<Client::h3_connection>::library_refuses(*client._h3, client._active_requests.begin()->first);
+}
 
 void
 qb::http3::ClientTestPeer::discard_response(Client &client) {
@@ -816,6 +835,27 @@ TEST_F(Http3ClientFailure, AResponseTheClientRefusesForItsFieldsFailsProtocol) {
                                      [&](qb::http::Response response) { outcome.take(std::move(response)); }));
     ASSERT_TRUE(pump([&] { return client->get_active_request_count() == 1; })) << "the request never left";
     qb::http3::ClientTestPeer::discard_response(*client);
+    EXPECT_TRUE(pump([&] { return outcome.count > 0; })) << "the client never answered";
+    EXPECT_EQ(outcome.status, 502) << outcome.text();
+    EXPECT_EQ(outcome.failure, client_errc::protocol) << outcome.text();
+    client->disconnect();
+    server->close();
+}
+
+// A response nghttp3 itself refuses -- a stream it finds malformed: it asks the client, through its stop_sending and
+// reset_stream callbacks, to stop the stream and reset it, H3_MESSAGE_ERROR -- is this side's refusal: `protocol`, 502,
+// as the client's own discard. It read as the server's reset, `stream_reset` "(H3_MESSAGE_ERROR)" (Huly QB-1284). A qb
+// server sends nothing nghttp3 finds malformed, so the test calls the two callbacks as nghttp3 calls them, through the
+// connection's test peer.
+TEST_F(Http3ClientFailure, AResponseNghttp3ItselfRefusesFailsProtocol) {
+    auto server = http3_client_failure_test::server_on(port);
+    ASSERT_TRUE(server);
+    Outcome outcome;
+    auto    client = http3_client_failure_test::client_of(port);
+    ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri(http3_client_failure_test::origin(port) + "/hold")},
+                                     [&](qb::http::Response response) { outcome.take(std::move(response)); }));
+    ASSERT_TRUE(pump([&] { return client->get_active_request_count() == 1; })) << "the request never left";
+    qb::http3::ClientTestPeer::library_refuses(*client);
     EXPECT_TRUE(pump([&] { return outcome.count > 0; })) << "the client never answered";
     EXPECT_EQ(outcome.status, 502) << outcome.text();
     EXPECT_EQ(outcome.failure, client_errc::protocol) << outcome.text();

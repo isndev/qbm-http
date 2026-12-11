@@ -1454,10 +1454,25 @@ private:
         });
     }
 
+    // nghttp3's own decision: "the library asks application to send STOP_SENDING" / "to reset stream" (nghttp3.h, the
+    // two callbacks' documentation) -- a stream it found malformed, H3_MESSAGE_ERROR. On a client's stream that is this
+    // side's refusal of the response, as refuse_stream()'s: marked refused, the request fails `protocol`; read as the
+    // server's reset, it failed `stream_reset` (Huly QB-1284). Which reads of nghttp3 make these calls is read from its
+    // header alone: its source is not on the host this was written on. A server's stream is left as it was.
+    void
+    refused_by_the_library(std::uint64_t const stream_id) {
+        const auto it = _streams.find(stream_id);
+        if (_role == role::client && it != _streams.end() && it->second && !it->second->refused) {
+            it->second->refused            = true;
+            it->second->refused_body_limit = false;
+        }
+    }
+
     static int
     stop_sending_cb(nghttp3_conn *, int64_t stream_id, uint64_t app_error_code, void *conn_user_data, void *) {
         return guard_callback([&]() -> int {
             auto *me = self(conn_user_data);
+            me->refused_by_the_library(static_cast<std::uint64_t>(stream_id));
             me->_owner.stop_http3_stream(me->_connection_id, static_cast<std::uint64_t>(stream_id), app_error_code);
             return 0;
         });
@@ -1467,6 +1482,7 @@ private:
     reset_stream_cb(nghttp3_conn *, int64_t stream_id, uint64_t app_error_code, void *conn_user_data, void *) {
         return guard_callback([&]() -> int {
             auto *me = self(conn_user_data);
+            me->refused_by_the_library(static_cast<std::uint64_t>(stream_id));
             me->_owner.reset_http3_stream(me->_connection_id, static_cast<std::uint64_t>(stream_id), app_error_code);
             return 0;
         });
