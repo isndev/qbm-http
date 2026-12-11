@@ -750,7 +750,7 @@ private:
                 std::size_t total = in.size() - (in.find("\r\n\r\n") + 4);
                 while (!release && steady::now() < deadline) {
                     char       buffer[65536];
-                    const auto n = ::recv(socket.native_handle(), buffer, sizeof(buffer), 0);
+                    const auto n = ::recv(socket.native_handle(), buffer, static_cast<int>(sizeof(buffer)), 0); // Winsock's length: an int
                     if (n > 0) {
                         total += static_cast<std::size_t>(n);
                         received = total;

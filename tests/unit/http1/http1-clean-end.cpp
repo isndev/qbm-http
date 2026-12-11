@@ -379,6 +379,7 @@ namespace http1_clean_end_test {
 // held an appended value. The MSVC arm is compiled by the Windows gate alone.
 #if defined(_MSC_VER) && !defined(__clang__)
 #pragma warning(push)
+#pragma warning(1 : 4062) // off by default: a level turns it on
 #pragma warning(error : 4062)
 #else
 #pragma GCC diagnostic push
