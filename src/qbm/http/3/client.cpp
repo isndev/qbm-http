@@ -1279,9 +1279,9 @@ Client::submit_pending(from who, std::uint64_t own_request, std::uint64_t own_ba
             try {
                 // Submitted, it was written on its stream when the connection ended under it; its stream opened and its
                 // submission cut short by an exception, bytes of it may have reached the transport before the cut --
-                // either may have been processed: `connection_closed` (unsent_value()). `unavailable` here for the transport's
-                // refusal of the stream when what the backend queued before it threw -- drained at once by qb-io -- ended
-                // the connection: nothing of the request was written. The engine refuses before it drains (Huly QB-1284).
+                // either may have been processed: `connection_closed` (unsent_value()). Neither -- `unavailable` -- is an arm
+                // no case reaches, nor any path by reading: nothing between the pass's test of the connection and here can end
+                // it -- prepare_request() is const, qb-io's open_stream() drains nothing, the engine refuses before its drain (Huly QB-1284).
                 settle("HTTP/3 connection closed during request submission", unsent_value(submitted, opened, static_cast<bool>(cut_short)));
             } catch (...) {
                 if (!transition_error) {
