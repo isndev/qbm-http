@@ -1818,12 +1818,6 @@ public:
     }
 
     /**
-     * @brief Handles close events
-     * @param event Close event containing the status code and reason
-     *
-     * Forwards WebSocket close events to the parent class if it has a handler.
-     */
-    /**
      * @brief Handles the end of what was queued: everything this side wrote has left (qb-io's eos)
      *
      * Forwarded to the derived class if it has a handler: the coroutine client completes there a `close_async()` that
@@ -1839,6 +1833,12 @@ public:
         }
     }
 
+    /**
+     * @brief Handles close events
+     * @param event Close event containing the status code and reason
+     *
+     * Forwards WebSocket close events to the parent class if it has a handler.
+     */
     void
     on(closed &&event) {
         if (!_close_sent) {

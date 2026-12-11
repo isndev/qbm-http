@@ -1055,19 +1055,20 @@ All notable changes to the qbm-http module are documented here. The format is ba
   content-length the length check, which an error GOAWAY had turned off, did not catch it either. A stream above a
   GOAWAY's last identifier is never completed as a success now: the request fails `connection_closed`, 503, the text
   naming the GOAWAY and that a response had begun -- and `not_processed`, as before, where nothing of a response had
-  arrived. The HTTP/3 client, which failed such a stream `not_processed`, fails it `connection_closed` too. The system
-  tests `http2-client-failure` (NO_ERROR and an error, with and without a content-length) and `http3-client-failure` (a
-  streamed response begun, a request on which nothing arrived) hold it.
+  arrived. The HTTP/3 client fails such a stream `connection_closed` too -- 3.3.0 failed only the requests still queued
+  at a GOAWAY, and one in flight waited for the connection's end. The system tests `http2-client-failure` (NO_ERROR and
+  an error, with and without a content-length) and `http3-client-failure` (a streamed response begun, a request on
+  which nothing arrived) hold it.
 
 - **The HTTP/3 client keeps a request past the server's QUIC stream credit queued until the server raises it (Huly
   QB-1284).** A QUIC server gives a credit of bidirectional streams -- cumulative, raised by MAX_STREAMS as streams end
   (RFC 9000 §4.6) --, 100 by default on a qb server. A request past it -- the 101st on a connection whose server
   answers none of the hundred, the third against a credit of two pushed before the first two end, a push from the
   connect callback on a server whose initial credit is 0 -- had its stream's open refused by the transport
-  (NGTCP2_ERR_STREAM_ID_BLOCKED), by 3.3.0: `push_request()` threw `std::runtime_error` "ngtcp2 stream open failed with
-  -206" when the push ran the submission, and the client took the refusal for a submission cut short and closed the
-  connection -- every request on it failed 503 `connection_closed`, "HTTP/3 submission cut short by an exception". The
-  client's pass now stops at the credit (`endpoint::bidirectional_streams_left()`), as the HTTP/2 client's stops at the
+  (NGTCP2_ERR_STREAM_ID_BLOCKED): in 3.3.0 `push_request()` threw `std::runtime_error` "ngtcp2 stream open failed with
+  -206" when the push ran the submission, and the request was dropped, its callback never called, the connection kept
+  (read on 3.3.0's code, not run). The client's pass now stops at the credit (`endpoint::bidirectional_streams_left()`),
+  as the HTTP/2 client's stops at the
   server's stream limit: the request waits in the queue -- its deadline (408 `timeout`, "while pending"), the pending
   bound and the `unavailable` of a GOAWAY or a close apply unchanged -- and is sent when qb-io tells the credit raised
   (`event::stream_limit_raised`: the initial credit, told after `connected`, and each MAX_STREAMS). A submission whose
@@ -1126,7 +1127,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   and a TLS end with its alert still deliver it. A FIN followed by a reset, in clear, is told as the system tells it,
   and nothing tells that body from a cut one: delivered when the end of stream is read first, as 3.3.0 did; failed,
   naming the reset, when the reset is read first -- macOS hands the octets, then `ECONNRESET`, never the end of stream
-  (measured: the review found 118 of 120 such bodies failed where 3.3.0 delivered them), Windows reads it as it reads a
+  (measured: 118 of 120 such bodies failed where 3.3.0 delivered them), Windows reads it as it reads a
   FIN alone -- the octets, then the end of stream, no error -- and delivers the body (measured on Windows, MSVC 19.51:
   only a reset ALONE drops what was not read) --, where 3.3.0 delivered the body; Linux reads the end of stream first
   (by reading, not measured). Some servers end a close-delimited TLS response without the alert (curl with OpenSSL 3
@@ -1135,7 +1136,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   hop of a redirect, another origin included, as `verify_peer` -- give up that check alone, off by default: they
   tolerate `stream_truncated` and no other error -- a reset, a TLS failure, the loop's kill still fail the request. The
   module reads no TLS state of its own: a first version of this fix asked OpenSSL's `SSL_RECEIVED_SHUTDOWN`, which a
-  peer's fatal alert sets too, and the review measured a body such an alert cut delivered as a 200 (TLS 1.3 and 1.2,
+  peer's fatal alert sets too, and a body such an alert cut was measured delivered as a 200 (TLS 1.3 and 1.2,
   OpenSSL 4.1 and 3.5). Failures that were failures already name their error too: a body of declared length or chunked
   a reset cut once its head was read (the persistent client said `Connection lost`, the one-shot verbs a bare 502), and
   a request a connection error ends before any response (`Connection lost: ` and the message -- what a client meets on

@@ -37,9 +37,9 @@ namespace qb::http {
  *        protocol's, named per client where they differ. Values are appended, never renumbered.
  * @details The one rule an application can rely on -- `safe_to_send_again()` reads it --: `unavailable` and
  *          `not_processed` are the only values of an application's request no server processed -- safe to send again
- *          --; every other failure of a request that was written may have been processed. On the redirect follower's reply, a chain with an
- * answered hop
- *          (`RedirectReply::hops` not empty: a server processed the request) ends with neither: `connection_closed`.
+ *          --; every other failure of a request that was written may have been processed. On the redirect follower's
+ *          reply, a chain with an answered hop (`RedirectReply::hops` not empty: a server processed the request) ends
+ *          with neither: `connection_closed`.
  *          Three values can be of a request that was not written, each told by its status: `refused` -- the client
  *          never sent it: 400 --, `cancelled` -- the application gave it up --, and `timeout` of a request still queued
  *          -- HTTP/1.1: 408 queued, 504 once written; HTTP/2 and HTTP/3 give 408 for both, so the value alone does not
@@ -48,8 +48,8 @@ namespace qb::http {
 enum class client_errc {
     /// The client refused the request before writing it: send it again only changed. 400 -- a scheme other than http or
     /// https, a request-target it cannot send, a URI with no host, another origin than the persistent client's, a body it
-    /// cannot code (an unknown `Content-Encoding`), a field its serializer refuses; a redirect to a scheme other than
-    /// http or https. One site refuses a request whose head and body have left: HTTP/2's reset of its own stream for a
+    /// cannot code (an unknown `Content-Encoding`), a field its serializer refuses (a redirect to another scheme is no
+    /// hop: the chain ends at the redirect). One site refuses a request whose head and body have left: HTTP/2's reset of its own stream for a
     /// trailer section past the server's SETTINGS_MAX_HEADER_LIST_SIZE in force when it leaves, or one that fails to
     /// encode, 502 -- there `refused` promises nothing about processing
     refused = 1,
