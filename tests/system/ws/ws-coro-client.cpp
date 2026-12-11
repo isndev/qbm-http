@@ -1053,25 +1053,16 @@ TEST(WsCoroClientClose, APeersCloseWhoseEchoIsNeverWrittenIsNoCleanClose) {
     ws_coro_close_clean_test::ClosingPeer peer{ws_coro_close_clean_test::Answer::close_first_then_reset_unread};
     qb::http::ws::coro_client<>           ws;
     const std::string                     url  = "ws://127.0.0.1:" + std::to_string(peer.port) + "/";
-    bool                                  gone = false, closed_frame = false, refused = false;
+    bool                                  gone = false, closed_frame = false;
+    std::size_t                           filled = 0, unwritten_at_the_end = 0;
     auto                                  read = [&]() -> qb::io::async::task<bool> {
         if (!(co_await ws.connect(std::string_view{url})).ok)
             co_return false;
-        qb::http::ws::MessageBinary big; // 32 MiB: past what a loopback socket pair holds on Linux and macOS
-        big << std::string(32u << 20u, 'x');
-        ws << big;
-        // Windows takes a whole send() into the kernel whatever its size, and one more send after it: the 32 MiB can all
-        // leave, and the echo after them. Write until this side's own buffer keeps bytes the sockets refused -- the echo
-        // is then queued behind them on every system.
-        for (int more = 0;; ++more) {
-            co_await qb::io::async::sleep(20ms); // a write pass
-            refused = ws.has_pending_write();
-            if (refused || more == 8)
-                break;
-            qb::http::ws::MessageBinary filler;
-            filler << std::string(1u << 20u, 'y');
-            ws << filler;
-        }
+        // Octets the sockets refused, kept -- observed, never assumed from a size (fill_until_kept()): the echo is queued
+        // behind them on every system.
+        filled = co_await ws_coro_close_clean_test::fill_until_kept(ws);
+        if (filled == 0)
+            co_return false;
         peer.go = true;
         for (;;) {
             auto frame = co_await ws.receive();
@@ -1079,15 +1070,18 @@ TEST(WsCoroClientClose, APeersCloseWhoseEchoIsNeverWrittenIsNoCleanClose) {
                 closed_frame     = true;
                 peer.close_heard = true; // the echo is queued behind the message: now the reset
             }
-            if (frame.kind == qb::http::ws::IncomingFrame::Kind::Disconnected)
+            if (frame.kind == qb::http::ws::IncomingFrame::Kind::Disconnected) {
+                unwritten_at_the_end = ws.out().size(); // what this side still held when the transport ended
                 break;
+            }
         }
         gone = true;
         co_return true;
     };
     ASSERT_TRUE(qb::http::ws::run_sync(read()) && gone) << "the connection never ended";
-    ASSERT_TRUE(refused) << "the case proves nothing: the sockets took every byte written, the echo could leave after them";
     ASSERT_TRUE(closed_frame) << "the case proves nothing: the peer's Close frame never arrived";
+    ASSERT_GT(unwritten_at_the_end, 0u)
+        << "the case proves nothing: this side's output had drained, its echo with it, when the transport ended";
     const auto result = ws_coro_close_clean_test::close_now(ws);
     ASSERT_TRUE(result.has_value()) << "close_async() after the end never answered";
     EXPECT_TRUE(result->ok) << "ok keeps its meaning: the connection is closed";

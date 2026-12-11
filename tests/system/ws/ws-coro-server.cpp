@@ -848,6 +848,10 @@ TEST_F(WsCoroServer, APeersCloseWhoseEchoTheTransportFailsUnderIsNoCleanClose) {
 // A close_async() the peer's own Close finds with the session's Close still queued (the peer has read nothing of it)
 // waits: `clean` once the output drains (the transport wrote it), not `clean` when the transport fails first -- and a
 // close_async() asked after the end answers the same (Huly QB-1284). It answered `clean` at the peer's Close.
+// The drain's event (qb-io's eos) is told by hand, here and below: through a real transport none can single it out.
+// After the peer's Close the WebSocket protocol is no longer ok, and qb-io ends the transport right after this side's
+// output drains: that end judges the close too, and gives the same `clean` -- with or without the eos the session
+// forwards, as the client's twin measured (ws.h, at the forwarding).
 TEST_F(WsCoroServer, ACloseThePeersOwnCloseFindsUnwrittenIsCleanOnlyOnceItLeaves) {
     for (const bool drained : {true, false}) {
         SCOPED_TRACE(drained ? "the output drains" : "the transport fails first");
