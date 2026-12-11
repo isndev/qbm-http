@@ -1396,6 +1396,123 @@ public:
 private:
     Altered _how;
 };
+/// A client's QUIC backend of the application's own (`set_backend()`): every operation forwarded to the native one,
+/// `local_streams_left()` NOT overridden -- its default: no value, the credit not told, as a backend written against
+/// 3.3.0's interface is --, and the open of a bidirectional stream refused on demand.
+class ForwardingBackend : public qb::io::quic::backend {
+protected:
+    std::unique_ptr<qb::io::quic::backend> _native = qb::io::quic::make_native_backend();
+
+public:
+    int refuse = 0; ///< how many opens of a bidirectional stream to refuse from now
+    int opens  = 0; ///< the opens of a bidirectional stream asked
+
+    void
+    configure(qb::io::quic::settings const &config) override {
+        _native->configure(config);
+    }
+    void
+    start_server(qb::io::endpoint const &local, std::vector<std::string> const &alpn, qb::io::quic::tls_config const &tls) override {
+        _native->start_server(local, alpn, tls);
+    }
+    void
+    start_client(qb::io::endpoint const &local, qb::io::endpoint const &remote, std::vector<std::string> const &alpn,
+                 qb::io::quic::tls_config const &tls) override {
+        _native->start_client(local, remote, alpn, tls);
+    }
+    void
+    on_udp_datagram(qb::io::quic::packet_view packet) override {
+        _native->on_udp_datagram(packet);
+    }
+    void
+    on_timeout(std::chrono::steady_clock::time_point now) override {
+        _native->on_timeout(now);
+    }
+    std::chrono::steady_clock::time_point
+    next_timeout() const override {
+        return _native->next_timeout();
+    }
+    bool
+    wants_write() const noexcept override {
+        return _native->wants_write();
+    }
+    std::vector<qb::io::quic::packet>
+    drain_packets() override {
+        return _native->drain_packets();
+    }
+    std::vector<qb::io::quic::backend_event>
+    drain_events() override {
+        return _native->drain_events();
+    }
+    std::uint64_t
+    open_stream(qb::io::quic::stream_direction direction) override {
+        return open_stream(0, direction);
+    }
+    std::uint64_t
+    open_stream(std::uint64_t id, qb::io::quic::stream_direction direction) override {
+        if (direction == qb::io::quic::stream_direction::bidirectional) {
+            ++opens;
+            if (refuse > 0) {
+                --refuse;
+                throw std::runtime_error("the backend refuses this stream");
+            }
+        }
+        return _native->open_stream(id, direction);
+    }
+    void
+    send_stream_data(std::uint64_t id, std::uint64_t stream, std::span<const std::byte> bytes, bool fin) override {
+        _native->send_stream_data(id, stream, bytes, fin);
+    }
+    void
+    extend_stream_credit(std::uint64_t id, std::uint64_t stream, std::uint64_t bytes) override {
+        _native->extend_stream_credit(id, stream, bytes);
+    }
+    void
+    reset_stream(std::uint64_t id, std::uint64_t stream, std::uint64_t code) override {
+        _native->reset_stream(id, stream, code);
+    }
+    void
+    stop_stream(std::uint64_t id, std::uint64_t stream, std::uint64_t code) override {
+        _native->stop_stream(id, stream, code);
+    }
+    void
+    send_datagram(std::uint64_t id, std::span<const std::byte> bytes) override {
+        _native->send_datagram(id, bytes);
+    }
+    void
+    close_connection(std::uint64_t id, std::uint64_t code, std::string_view reason) override {
+        _native->close_connection(id, code, reason);
+    }
+    void
+    close(std::uint64_t code, std::string_view reason) override {
+        _native->close(code, reason);
+    }
+    qb::io::quic::stats
+    current_stats() const noexcept override {
+        return _native->current_stats();
+    }
+};
+
+/// The same backend telling its credit: the native one's (a value).
+class TellingCredit final : public ForwardingBackend {
+public:
+    std::optional<std::uint64_t>
+    local_streams_left(std::uint64_t id, qb::io::quic::stream_direction direction) const noexcept override {
+        return _native->local_streams_left(id, direction);
+    }
+};
+
+/// A client of @p port on @p backend, connected; @p up says whether it came up.
+inline std::shared_ptr<qb::http3::Client>
+connected_on(std::uint16_t const port, std::unique_ptr<qb::io::quic::backend> backend, bool &up) {
+    auto client = client_of(port);
+    client->set_auto_reconnect(false);
+    client->set_backend(std::move(backend));
+    up = false;
+    if (client->connect([&up](bool ok, std::string const &) { up = ok; }))
+        static_cast<void>(pump([&] { return up; }, 3s));
+    return client;
+}
 } // namespace http3_client_failure_test
 
 TEST_F(Http3ClientFailure, WhatNghttp3RefusesOfARealServerIsThisSidesRefusal) {
@@ -1437,4 +1554,79 @@ TEST_F(Http3ClientFailure, WhatNghttp3RefusesOfARealServerIsThisSidesRefusal) {
         server->close();
         static_cast<void>(pump([] { return false; }, 20ms));
     }
+}
+
+// The open's refusal with a credit left -- a QUIC backend that refuses the stream for a reason of its own, through the
+// suite's `set_backend()` seam --: that request alone fails `unavailable`, 503, "HTTP/3 request stream not opened" and
+// the backend's reason -- nothing of it was written: safe to send again --, the push does not throw, the connection is
+// kept, and the next request is answered (Huly QB-1284).
+TEST_F(Http3ClientFailure, AnOpenTheTransportRefusesWithACreditLeftFailsThatRequestAloneUnavailable) {
+    auto server = http3_client_failure_test::server_on(port);
+    ASSERT_TRUE(server);
+    Outcome refused, next; // before the client
+    auto    backend = std::make_unique<http3_client_failure_test::TellingCredit>();
+    auto   *probe   = backend.get();
+    bool    up      = false;
+    auto    client  = http3_client_failure_test::connected_on(port, std::move(backend), up);
+    ASSERT_TRUE(up) << "never connected";
+    ASSERT_NE(client->bidirectional_streams_left(), std::optional<std::uint64_t>{0}) << "the case proves nothing: no credit left";
+    probe->refuse = 1;
+    std::string thrown;
+    bool        pushed = false;
+    try {
+        pushed = client->push_request(http3_client_failure_test::get(port, "/ok"),
+                                      [&refused](qb::http::Response response) { refused.take(std::move(response)); });
+    } catch (std::exception const &error) {
+        thrown = error.what();
+    }
+    ASSERT_TRUE(pump([&] { return refused.count > 0; }, 2s)) << "never answered";
+    EXPECT_EQ(thrown, "") << "the push threw";
+    EXPECT_TRUE(pushed);
+    EXPECT_EQ(probe->opens, 1);
+    EXPECT_EQ(refused.status, 503) << refused.text();
+    EXPECT_EQ(refused.failure, client_errc::unavailable) << refused.text();
+    EXPECT_EQ(refused.body, "HTTP/3 request stream not opened: the backend refuses this stream") << refused.text();
+    EXPECT_TRUE(client->is_connected()) << "the refusal closed the connection";
+    ASSERT_TRUE(client->push_request(http3_client_failure_test::get(port, "/ok"),
+                                     [&next](qb::http::Response response) { next.take(std::move(response)); }));
+    ASSERT_TRUE(pump([&] { return next.count > 0; }, 3s)) << "the next request was never answered";
+    EXPECT_EQ(next.status, 200) << next.text();
+    client->disconnect();
+    server->close();
+}
+
+// A QUIC backend that does not tell its credit (no value: `local_streams_left()` not overridden, as one written against
+// 3.3.0's interface) tells no raise either: the pass is not gated by the credit -- the request is sent and answered;
+// an open such a backend refuses fails that request alone, `unavailable`, and the next is sent. Read as a credit of 0,
+// every request waited for a raise never told, to its deadline: 408 "while pending" (Huly QB-1284).
+TEST_F(Http3ClientFailure, ABackendThatDoesNotTellTheCreditGatesNothing) {
+    auto server = http3_client_failure_test::server_on(port);
+    ASSERT_TRUE(server);
+    Outcome first, refused, next; // before the client
+    auto    backend = std::make_unique<http3_client_failure_test::ForwardingBackend>();
+    auto   *probe   = backend.get();
+    bool    up      = false;
+    auto    client  = http3_client_failure_test::connected_on(port, std::move(backend), up);
+    ASSERT_TRUE(up) << "never connected";
+    client->set_request_timeout(1500ms);
+    ASSERT_FALSE(client->bidirectional_streams_left().has_value()) << "the case proves nothing: the credit is told";
+    ASSERT_TRUE(client->push_request(http3_client_failure_test::get(port, "/ok"),
+                                     [&first](qb::http::Response response) { first.take(std::move(response)); }));
+    ASSERT_TRUE(pump([&] { return first.count > 0; }, 3s)) << "never answered";
+    EXPECT_EQ(first.status, 200) << first.text();
+    EXPECT_FALSE(first.failure) << first.text();
+    probe->refuse = 1;
+    ASSERT_TRUE(client->push_request(http3_client_failure_test::get(port, "/ok"),
+                                     [&refused](qb::http::Response response) { refused.take(std::move(response)); }));
+    ASSERT_TRUE(pump([&] { return refused.count > 0; }, 3s)) << "never answered";
+    EXPECT_EQ(refused.status, 503) << refused.text();
+    EXPECT_EQ(refused.failure, client_errc::unavailable) << refused.text();
+    EXPECT_EQ(refused.body, "HTTP/3 request stream not opened: the backend refuses this stream") << refused.text();
+    EXPECT_TRUE(client->is_connected());
+    ASSERT_TRUE(client->push_request(http3_client_failure_test::get(port, "/ok"),
+                                     [&next](qb::http::Response response) { next.take(std::move(response)); }));
+    ASSERT_TRUE(pump([&] { return next.count > 0; }, 3s)) << "never answered";
+    EXPECT_EQ(next.status, 200) << next.text();
+    client->disconnect();
+    server->close();
 }

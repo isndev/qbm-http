@@ -1070,12 +1070,16 @@ All notable changes to the qbm-http module are documented here. The format is ba
   bound and the `unavailable` of a GOAWAY or a close apply unchanged -- and is sent when qb-io tells the credit raised
   (`event::stream_limit_raised`: the initial credit, told after `connected`, and each MAX_STREAMS). A submission whose
   stream the transport still refuses fails its own request 503 `unavailable` -- nothing of it written -- and closes
-  nothing; `push_request()` never throws for it. One function decides the value of every request a pass leaves unsent:
+  nothing; `push_request()` never throws for it. A QUIC backend that does not tell its credit -- one of the
+  application's own (`set_backend()`) whose `local_streams_left()` answers no value, and so tells no raise either --
+  gates nothing: its requests are sent, and an open it refuses fails that request alone. One function decides the value
+  of every request a pass leaves unsent:
   a submission cut short under a read, whose stream was opened, fails `connection_closed` as one cut short elsewhere --
   it answered `unavailable` (held by reading: only an allocation inside the submission reaches it). The system test
   `http3-client-failure` holds three requests against a credit of two, the credit raised late with the order observed,
-  the deadline and the GOAWAY of a request that waits for the credit, the 101st request, and a push from the connect
-  callback against a credit of 100 and of 0.
+  the deadline and the GOAWAY of a request that waits for the credit, the 101st request, a push from the connect
+  callback against a credit of 100 and of 0, an open the transport refuses with a credit left, and a backend that does
+  not tell its credit.
 
 - **The HTTP/2 client keeps a request past the server's stream limit queued until a stream leaves (Huly QB-1284).** A
   request past the server's SETTINGS_MAX_CONCURRENT_STREAMS -- any server whose limit is under the client's own,

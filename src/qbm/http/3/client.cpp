@@ -1119,9 +1119,16 @@ Client::submit_pending(from who, std::uint64_t own_request, std::uint64_t own_ba
     // The pass stops at the client's own bound and at the server's QUIC stream credit (RFC 9000 §4.6): a request past
     // the credit waits in the queue -- its deadline, the pending bound, `unavailable` at a GOAWAY or a close --, sent when
     // qb-io tells the credit raised (dispatch(stream_limit_raised)). The open past it threw (NGTCP2_ERR_STREAM_ID_BLOCKED):
-    // the push threw, and the connection closed with every request on it (Huly QB-1284).
+    // the push threw, and the connection closed with every request on it (Huly QB-1284). The credit as the transport
+    // tells it: a value -- what is left, 0 included -- gates the pass, and at 0 a request waits; no value -- a QUIC
+    // backend that does not tell its credit, and so tells no raise either -- gates nothing: the open is tried, and one
+    // it refuses fails that request alone (below). Read as 0, such a backend's requests waited for a raise never told.
+    const auto credit_allows_an_open = [this] {
+        const std::optional<std::uint64_t> left = bidirectional_streams_left(0);
+        return !left.has_value() || *left != 0;
+    };
     while (_h3 && is_connected() && !_remote_shutdown && !_pending_requests.empty() && _active_requests.size() < _max_concurrent_streams
-           && bidirectional_streams_left(0) != 0) {
+           && credit_allows_an_open()) {
         // A prior iteration's submit_request / reset_stream drains output; a >TX-cap send can
         // have reentrantly scheduled a connection teardown (deferred until the read unwinds —
         // see dispatch(stream_data)). Stop enqueuing onto a connection that is going away: the

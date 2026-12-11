@@ -362,16 +362,16 @@ llm/qbm-http.llm.api.md	src/qbm/http/2/protocol/server.h:3620-3620	8f791ff59b70	
 llm/qbm-http.llm.api.md	src/qbm/http/2/protocol/server.h:3780-3780	1f6a917ec213	fits_peer_header_list(uint32_t stream_id, const std::vector<qb::proto...
 llm/qbm-http.llm.api.md	src/qbm/http/2/protocol/server.h:3887-3887	c1392b3bbb68	on_stream_frame_error(ErrorCode error_code, const std::string &messag...
 llm/qbm-http.llm.api.md	src/qbm/http/2/protocol/server.h:67-67	ae8950d5071e	is_hop_by_hop(const std::string &header_name) {
-llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1333-1395	897aafd5a274	Client::handle_connection_success(std::string const &alpn) {
-llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1365-1414	10054719e812	Client::handle_connection_failure(std::string const &error, from who) {
-llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1417-1488	8ee6cd52a734	Client::fail_all_requests(std::string const &error, from who) {
-llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1516-1536	8fe7d0361a51	void
-llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1687-1740	292266d09b9a	Client::on_http3_shutdown(std::uint64_t, std::uint64_t) {
-llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1756-1774	35b584917a14	Client::dispatch(qb::io::async::quic::event::connected const &ev) {
-llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1766-1808	7f47c167fe99	void
-llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1811-1821	8d961451c197	Client::dispatch(qb::io::async::quic::event::stream_data const &ev) {
-llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1811-1874	455ada440ba6	Client::dispatch(qb::io::async::quic::event::stream_data const &ev) {
-llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1877-1915	9737180f1ed7	Client::dispatch(qb::io::async::quic::event::stream_data_acked const ...
+llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1340-1402	897aafd5a274	Client::handle_connection_success(std::string const &alpn) {
+llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1372-1421	10054719e812	Client::handle_connection_failure(std::string const &error, from who) {
+llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1424-1495	8ee6cd52a734	Client::fail_all_requests(std::string const &error, from who) {
+llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1523-1543	8fe7d0361a51	void
+llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1694-1747	292266d09b9a	Client::on_http3_shutdown(std::uint64_t, std::uint64_t) {
+llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1763-1781	35b584917a14	Client::dispatch(qb::io::async::quic::event::connected const &ev) {
+llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1773-1815	7f47c167fe99	void
+llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1818-1828	8d961451c197	Client::dispatch(qb::io::async::quic::event::stream_data const &ev) {
+llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1818-1881	455ada440ba6	Client::dispatch(qb::io::async::quic::event::stream_data const &ev) {
+llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1884-1922	9737180f1ed7	Client::dispatch(qb::io::async::quic::event::stream_data_acked const ...
 llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:257-317	c696390c1ca3	void
 llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:351-378	a5e42bdf9462	Client::connect(ConnectionCallback callback) {
 llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:35-102	a07a2d3e4ebe	namespace {
@@ -382,7 +382,7 @@ llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:786-794	feae7434619d	if (_remo
 llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:850-885	d002cf42b33a	auto active = std::find_if(_active_requests.begin(), _active_requests...
 llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:908-931	54e80a001abb	if (_destroying || _remote_shutdown) { // while destroying: as push_r...
 llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:950-961	d90ff9978837	// The bound counts queued + active requests whatever queued them: ea...
-llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1013-1330	11f0cd378764	Client::withdraw(std::uint64_t request_id, std::uint64_t batch_id) no...
+llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1013-1337	11f0cd378764	Client::withdraw(std::uint64_t request_id, std::uint64_t batch_id) no...
 llm/qbm-http.llm.api.md	src/qbm/http/3/client.h:143-143	b5d9130b44cc	class Client
 llm/qbm-http.llm.api.md	src/qbm/http/3/dual_stack.h:227-253	e15188a14076	dual_stack_server(dual_stack_server const &)            = delete;
 llm/qbm-http.llm.api.md	src/qbm/http/3/protocol/connection.h:102-102	848630313cb4	sent_field_name_fits(std::string_view name) noexcept {
@@ -608,14 +608,14 @@ llm/qbm-http.llm.md	src/qbm/http/2/protocol/server.h:3908-3908	a3f05c0a97f6	stat
 llm/qbm-http.llm.md	src/qbm/http/2/protocol/server.h:646-646	f93d1b0ed276	this->start_reset_window(*stream_ptr, end_stream && end_headers); // ...
 llm/qbm-http.llm.md	src/qbm/http/2/protocol/server.h:979-990	ad91050eb4d3	if (!pushed && stream_id <= _highest_client_stream_id) {
 llm/qbm-http.llm.md	src/qbm/http/2/protocol/stream.h:464-464	c81df0d312d4	bool        sent;           ///< true: this endpoint sent the GOAWAY;...
-llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:1333-1395	897aafd5a274	Client::handle_connection_success(std::string const &alpn) {
-llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:1365-1414	10054719e812	Client::handle_connection_failure(std::string const &error, from who) {
-llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:1417-1488	8ee6cd52a734	Client::fail_all_requests(std::string const &error, from who) {
-llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:1516-1536	8fe7d0361a51	void
-llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:1687-1740	292266d09b9a	Client::on_http3_shutdown(std::uint64_t, std::uint64_t) {
-llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:1756-1808	048a54617ea7	Client::dispatch(qb::io::async::quic::event::connected const &ev) {
-llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:1811-1874	455ada440ba6	Client::dispatch(qb::io::async::quic::event::stream_data const &ev) {
-llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:1877-1915	9737180f1ed7	Client::dispatch(qb::io::async::quic::event::stream_data_acked const ...
+llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:1340-1402	897aafd5a274	Client::handle_connection_success(std::string const &alpn) {
+llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:1372-1421	10054719e812	Client::handle_connection_failure(std::string const &error, from who) {
+llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:1424-1495	8ee6cd52a734	Client::fail_all_requests(std::string const &error, from who) {
+llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:1523-1543	8fe7d0361a51	void
+llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:1694-1747	292266d09b9a	Client::on_http3_shutdown(std::uint64_t, std::uint64_t) {
+llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:1763-1815	048a54617ea7	Client::dispatch(qb::io::async::quic::event::connected const &ev) {
+llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:1818-1881	455ada440ba6	Client::dispatch(qb::io::async::quic::event::stream_data const &ev) {
+llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:1884-1922	9737180f1ed7	Client::dispatch(qb::io::async::quic::event::stream_data_acked const ...
 llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:257-317	c696390c1ca3	void
 llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:351-378	a5e42bdf9462	Client::connect(ConnectionCallback callback) {
 llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:35-102	a07a2d3e4ebe	namespace {
@@ -625,7 +625,7 @@ llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:590-695	55eaefaa7ab7	Client::disco
 llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:786-794	feae7434619d	if (_remote_shutdown) {
 llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:850-885	d002cf42b33a	auto active = std::find_if(_active_requests.begin(), _active_requests...
 llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:908-931	54e80a001abb	if (_destroying || _remote_shutdown) { // while destroying: as push_r...
-llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:1013-1330	11f0cd378764	Client::withdraw(std::uint64_t request_id, std::uint64_t batch_id) no...
+llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:1013-1337	11f0cd378764	Client::withdraw(std::uint64_t request_id, std::uint64_t batch_id) no...
 llm/qbm-http.llm.md	src/qbm/http/3/protocol/connection.h:2335-2355	9e469a3395ca	/**
 llm/qbm-http.llm.md	src/qbm/http/coro.h:182-218	eaafced3fe87	~http_awaiter() {
 llm/qbm-http.llm.md	src/qbm/http/coro.h:232-259	898def4c2bda	using awaiter = http_awaiter<T, std::function<void(std::function<void...
