@@ -55,11 +55,14 @@ enum class client_errc {
     /// The request was never written: safe to send again. 503 -- no connection could be made (refused, unreachable, its
     /// deadline, a TLS handshake refused: the cause named in the text, OpenSSL's reason for a handshake), a persistent
     /// client not connected (automatic reconnection off) or gone (a push awaited after its destruction), its pending
-    /// limit reached, its connection closing, a request queued behind the one in flight when that connection ended;
-    /// https in a build without TLS
+    /// limit reached, its connection closing, a request queued behind the one in flight when that connection ended --
+    /// the connection's last stream identifier used or a GOAWAY read with reconnection off, the reconnection attempts
+    /// exhausted --; https in a build without TLS. HTTP/2: a header list past the server's SETTINGS_MAX_HEADER_LIST_SIZE
+    /// (safe to send again, and refused again unchanged). HTTP/3: a request queued or pushed once the server is shutting
+    /// down (its GOAWAY), a stream the transport would not open
     unavailable,
     /// The request's deadline passed: it may have been processed. HTTP/1.1: 504 once written, 408 while queued; HTTP/2
-    /// and HTTP/3: 408
+    /// and HTTP/3: 408 for both -- the text says which: "while pending" is a request that never left the queue
     timeout,
     /// The response body exceeded the client's limit -- on HTTP/2 and HTTP/3 the client reset the stream for it: 502
     body_limit,

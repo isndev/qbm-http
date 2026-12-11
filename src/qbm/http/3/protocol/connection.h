@@ -1912,20 +1912,6 @@ public:
     }
 
     /**
-     * @brief Tell the HTTP/3 engine that the QUIC stream has closed.
-     *
-     * nghttp3 has no view of the transport: it frees a stream, and fires its @c stream_close
-     * callback, only when it is told. Without this call the state kept beside each stream — the
-     * request, the response and the body copy nghttp3 reads from — lives as long as the
-     * connection, and ::is_drained can never report a served connection drained.
-     *
-     * Safe to call from a transport event delivered while an engine call is on the stack: the
-     * close is then parked and replayed when that call unwinds.
-     *
-     * @param stream_id      QUIC stream that closed.
-     * @param app_error_code Application error code the stream closed with (0 when it finished).
-     */
-    /**
      * @brief How this side ended @p stream_id, while its state lives -- before close_stream(): nothing for a stream this
      *        side did not refuse; true for a body past the owner's limit, false for any other refusal (refuse_stream(),
      *        discard_response()). The client tells its own reset from the peer's by it (Huly QB-1284).
@@ -1947,6 +1933,20 @@ public:
         return it != _streams.end() && it->second && it->second->response_begun;
     }
 
+    /**
+     * @brief Tell the HTTP/3 engine that the QUIC stream has closed.
+     *
+     * nghttp3 has no view of the transport: it frees a stream, and fires its @c stream_close
+     * callback, only when it is told. Without this call the state kept beside each stream — the
+     * request, the response and the body copy nghttp3 reads from — lives as long as the
+     * connection, and ::is_drained can never report a served connection drained.
+     *
+     * Safe to call from a transport event delivered while an engine call is on the stack: the
+     * close is then parked and replayed when that call unwinds.
+     *
+     * @param stream_id      QUIC stream that closed.
+     * @param app_error_code Application error code the stream closed with (0 when it finished).
+     */
     void
     close_stream(std::uint64_t stream_id, std::uint64_t app_error_code) {
         if (!_conn) {

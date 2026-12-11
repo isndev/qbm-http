@@ -1827,7 +1827,10 @@ public:
      * @brief Handles the end of what was queued: everything this side wrote has left (qb-io's eos)
      *
      * Forwarded to the derived class if it has a handler: the coroutine client completes there a `close_async()` that
-     * waited for its own Close frame to leave (Huly QB-1284).
+     * waited for its own Close frame to leave (Huly QB-1284). After the peer's Close the transport ends right after
+     * this drain and gives the same `clean`, so no case tells the two apart: this completes the waiter as soon as its
+     * Close has left, not held to the transport's end. Kept on purpose -- removing it delays the answer, it does not
+     * change it.
      */
     void
     on(::qb::io::async::event::eos &&event) {
