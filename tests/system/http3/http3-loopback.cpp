@@ -2823,12 +2823,11 @@ TEST_F(Http3LoopbackTest, ARunSyncOfConnectFromTheFailureCallbackOfARequestWhose
     server->router().compile();
     ASSERT_TRUE(server->listen(qb::io::uri(https_origin(port)), cert_path(), key_path()));
 
-    int                       calls    = 0;
-    bool                      returned = false;
-    std::string               answer;
-    std::chrono::milliseconds took{0};
-    qb::http3::ConnectResult  result{true, "not returned"};
-    auto                      client = qb::http3::make_client(https_origin(port));
+    int                      calls    = 0;
+    bool                     returned = false;
+    std::string              answer;
+    qb::http3::ConnectResult result{true, "not returned"};
+    auto                     client = qb::http3::make_client(https_origin(port));
     client->set_verify_peer(false);
     client->set_auto_reconnect(false);
     client->set_request_timeout(qb::duration::zero());
@@ -2841,11 +2840,9 @@ TEST_F(Http3LoopbackTest, ARunSyncOfConnectFromTheFailureCallbackOfARequestWhose
     upload.body() = std::string(256 * 1024, 'x');
     ASSERT_TRUE(client->push_request(std::move(upload), [&](qb::http::Response response) {
         ++calls;
-        answer                           = response.body().as<std::string>();
-        const auto               started = std::chrono::steady_clock::now();
+        answer = response.body().as<std::string>();
         qb::http::test::watchdog bound("run_sync(connect()) from a failure callback of a submission that closed its connection", 5s);
         result   = qb::io::async::run_sync(client->connect());
-        took     = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
         returned = true;
     }));
     ASSERT_TRUE(pump([&] { return calls != 0; }));
@@ -2853,8 +2850,10 @@ TEST_F(Http3LoopbackTest, ARunSyncOfConnectFromTheFailureCallbackOfARequestWhose
     EXPECT_EQ(answer, "HTTP/3 connection closed during request submission") << "the submission's own answer";
     EXPECT_TRUE(returned);
     EXPECT_FALSE(result.ok);
+    // "At once" is held by the facts, not by a time: only the refusal under a failure callback answers "HTTP/3
+    // connection is closing"; an attempt that went on answers `true` or "HTTP/3 connection timeout", and one that hung
+    // ends the process at the watchdog. A bound of 1 s told nothing more, and a loaded host could miss it.
     EXPECT_EQ(result.error_message, "HTTP/3 connection is closing");
-    EXPECT_LT(took, 1s);
     const auto settle = std::chrono::steady_clock::now() + 100ms;
     while (std::chrono::steady_clock::now() < settle) {
         qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT);
