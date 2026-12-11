@@ -1216,3 +1216,195 @@ TEST_F(Http3ClientFailure, ARequestPushedFromTheConnectCallbackNeverThrowsAndWai
         static_cast<void>(pump([] { return false; }, 20ms));
     }
 }
+
+// ------------------------------------------------------------------- what nghttp3 refuses of a real server (live)
+// AResponseNghttp3ItselfRefusesFailsProtocol calls nghttp3's stop_sending / reset_stream callbacks as nghttp3 calls them.
+// Here a real server's bytes are changed under its QUIC backend, so that the client's nghttp3 (1.19.0 on this host)
+// meets what it refuses: a body past its content-length and an upper-case field name -- a malformed response (RFC
+// 9114 §4.1.2) -- end the read with H3_MESSAGE_ERROR (0x10e): the client closes the connection for it, `protocol`, 503
+// (measured: nghttp3 1.19.0 makes them a read error, not a stream error); a unidirectional stream of a type it does not
+// know is stopped through its stop_sending callback, H3_STREAM_CREATION_ERROR (0x103), seen at the server, and the
+// request goes on. The callbacks are reached live there, on a stream no request lives on (Huly QB-1284).
+namespace http3_client_failure_test {
+enum class Altered { body_past_its_length, upper_case_field_name, unknown_unidirectional_stream };
+
+/// The native QUIC backend of a server, its sends on the client's first request stream altered by @p how.
+class AlteredSends final : public qb::io::quic::backend {
+    std::unique_ptr<qb::io::quic::backend> _native = qb::io::quic::make_native_backend();
+
+public:
+    explicit AlteredSends(Altered const how)
+        : _how(how) {}
+
+    int                                        altered = 0;
+    std::uint64_t                              unknown = ~std::uint64_t{0}; ///< the unidirectional stream opened
+    std::vector<std::pair<int, std::uint64_t>> unknown_events;              ///< (kind, code) the server read on it
+
+    void
+    configure(qb::io::quic::settings const &config) override {
+        _native->configure(config);
+    }
+    void
+    start_server(qb::io::endpoint const &local, std::vector<std::string> const &alpn, qb::io::quic::tls_config const &tls) override {
+        _native->start_server(local, alpn, tls);
+    }
+    void
+    start_client(qb::io::endpoint const &local, qb::io::endpoint const &remote, std::vector<std::string> const &alpn,
+                 qb::io::quic::tls_config const &tls) override {
+        _native->start_client(local, remote, alpn, tls);
+    }
+    void
+    on_udp_datagram(qb::io::quic::packet_view packet) override {
+        _native->on_udp_datagram(packet);
+    }
+    void
+    on_timeout(std::chrono::steady_clock::time_point now) override {
+        _native->on_timeout(now);
+    }
+    std::chrono::steady_clock::time_point
+    next_timeout() const override {
+        return _native->next_timeout();
+    }
+    bool
+    wants_write() const noexcept override {
+        return _native->wants_write();
+    }
+    std::vector<qb::io::quic::packet>
+    drain_packets() override {
+        return _native->drain_packets();
+    }
+    std::vector<qb::io::quic::backend_event>
+    drain_events() override {
+        auto events = _native->drain_events();
+        for (auto const &event : events)
+            if (unknown != ~std::uint64_t{0} && event.stream_id == unknown)
+                unknown_events.emplace_back(static_cast<int>(event.type), event.error_code);
+        return events;
+    }
+    std::uint64_t
+    open_stream(qb::io::quic::stream_direction direction) override {
+        return _native->open_stream(direction);
+    }
+    std::uint64_t
+    open_stream(std::uint64_t id, qb::io::quic::stream_direction direction) override {
+        return _native->open_stream(id, direction);
+    }
+    void
+    send_stream_data(std::uint64_t id, std::uint64_t stream, std::span<const std::byte> bytes, bool fin) override {
+        if (stream != 0) {
+            _native->send_stream_data(id, stream, bytes, fin);
+            return;
+        }
+        switch (_how) {
+            case Altered::body_past_its_length:
+                if (fin && altered++ == 0) {
+                    _native->send_stream_data(id, stream, bytes, false);
+                    static constexpr std::byte one_more[] = {std::byte{0x00}, std::byte{0x01}, std::byte{'x'}}; // DATA, 1 octet
+                    _native->send_stream_data(id, stream, one_more, true);
+                    return;
+                }
+                break;
+            case Altered::upper_case_field_name:
+                if (altered++ == 0) { // HEADERS: QPACK prefix 0 0, :status 200 (static index 25), literal name "X-Up" = "v"
+                    static constexpr std::byte section[] = {std::byte{0x01}, std::byte{0x0a}, std::byte{0x00}, std::byte{0x00},
+                                                            std::byte{0xd9}, std::byte{0x24}, std::byte{'X'},  std::byte{'-'},
+                                                            std::byte{'U'},  std::byte{'p'},  std::byte{0x01}, std::byte{'v'}};
+                    _native->send_stream_data(id, stream, section, false);
+                }
+                return; // the server's own response is not sent
+            case Altered::unknown_unidirectional_stream:
+                if (altered++ == 0) {
+                    unknown                            = _native->open_stream(id, qb::io::quic::stream_direction::unidirectional);
+                    static constexpr std::byte typed[] = {std::byte{0x40}, std::byte{0x54}, std::byte{'z'}}; // stream type 0x54
+                    _native->send_stream_data(id, unknown, typed, false);
+                }
+                break;
+        }
+        _native->send_stream_data(id, stream, bytes, fin);
+    }
+    void
+    extend_stream_credit(std::uint64_t id, std::uint64_t stream, std::uint64_t bytes) override {
+        _native->extend_stream_credit(id, stream, bytes);
+    }
+    void
+    reset_stream(std::uint64_t id, std::uint64_t stream, std::uint64_t code) override {
+        _native->reset_stream(id, stream, code);
+    }
+    void
+    stop_stream(std::uint64_t id, std::uint64_t stream, std::uint64_t code) override {
+        _native->stop_stream(id, stream, code);
+    }
+    void
+    send_datagram(std::uint64_t id, std::span<const std::byte> bytes) override {
+        _native->send_datagram(id, bytes);
+    }
+    void
+    close_connection(std::uint64_t id, std::uint64_t code, std::string_view reason) override {
+        _native->close_connection(id, code, reason);
+    }
+    void
+    close(std::uint64_t code, std::string_view reason) override {
+        _native->close(code, reason);
+    }
+    qb::io::quic::stats
+    current_stats() const noexcept override {
+        return _native->current_stats();
+    }
+    std::optional<qb::duration>
+    smoothed_rtt(std::uint64_t id) const noexcept override {
+        return _native->smoothed_rtt(id);
+    }
+    bool
+    set_accepting_connections(bool accepting) noexcept override {
+        return _native->set_accepting_connections(accepting);
+    }
+    std::uint64_t
+    local_streams_left(std::uint64_t id, qb::io::quic::stream_direction direction) const noexcept override {
+        return _native->local_streams_left(id, direction);
+    }
+
+private:
+    Altered _how;
+};
+} // namespace http3_client_failure_test
+
+TEST_F(Http3ClientFailure, WhatNghttp3RefusesOfARealServerIsThisSidesRefusal) {
+    using http3_client_failure_test::Altered;
+    for (const auto how : {Altered::body_past_its_length, Altered::upper_case_field_name, Altered::unknown_unidirectional_stream}) {
+        SCOPED_TRACE(static_cast<int>(how));
+        port                                             = qb::http::test::ephemeral_udp_port();
+        http3_client_failure_test::AlteredSends *backend = nullptr;
+        auto                                     server = http3_client_failure_test::server_on(port, [&backend, how](qb::http3::Server<> &srv) {
+            auto altered = std::make_unique<http3_client_failure_test::AlteredSends>(how);
+            backend      = altered.get();
+            srv.set_backend(std::move(altered));
+        });
+        ASSERT_TRUE(server);
+        Outcome outcome; // before the client, which answers at its end
+        auto    client = http3_client_failure_test::client_of(port);
+        client->set_auto_reconnect(false);
+        ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri(http3_client_failure_test::origin(port) + "/ok")},
+                                         [&](qb::http::Response response) { outcome.take(std::move(response)); }));
+        ASSERT_TRUE(pump([&] { return outcome.count > 0; })) << "the client never answered";
+        ASSERT_GT(backend->altered, 0) << "the case proves nothing: the server's sends were not altered";
+        if (how != Altered::unknown_unidirectional_stream) {
+            EXPECT_EQ(outcome.status, 503) << outcome.text();
+            EXPECT_EQ(outcome.failure, client_errc::protocol) << outcome.text();
+            EXPECT_EQ(outcome.body, "HTTP/3 protocol read error (270)") << outcome.text(); // H3_MESSAGE_ERROR, 0x10e
+            EXPECT_FALSE(client->is_connected());
+        } else {
+            EXPECT_EQ(outcome.status, 200) << outcome.text();
+            EXPECT_FALSE(outcome.failure) << outcome.text();
+            EXPECT_TRUE(pump([&] {
+                for (auto const &[kind, code] : backend->unknown_events)
+                    if (kind == static_cast<int>(qb::io::quic::backend_event::kind::stream_closed) && code == 0x103)
+                        return true;
+                return false;
+            })) << "the client's nghttp3 never stopped the stream of an unknown type (H3_STREAM_CREATION_ERROR)";
+            EXPECT_TRUE(client->is_connected());
+        }
+        client->disconnect();
+        server->close();
+        static_cast<void>(pump([] { return false; }, 20ms));
+    }
+}
