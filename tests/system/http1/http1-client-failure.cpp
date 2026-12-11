@@ -1155,7 +1155,10 @@ TEST(Http1ClientFailure, AConnectThatTimesOutFailsTheRequestUnavailable) {
     static_cast<void>(http1_client_failure_test::pump_until([] { return false; }, 30ms));
     EXPECT_EQ(outcome.status, 503) << outcome.text();
     EXPECT_EQ(outcome.failure, qb::http::client_errc::unavailable) << outcome.text();
-    EXPECT_NE(outcome.body.find("timed out"), std::string::npos) << "the text names the deadline: " << outcome.text();
+    // The connector's own deadline is ETIMEDOUT (WSAETIMEDOUT on Windows), worded by the system: "Connection timed out"
+    // on POSIX, a sentence with no "timed out" in it on Windows -- the needle is that wording, never a word of it.
+    const std::string deadline = std::error_code(ETIMEDOUT, std::system_category()).message();
+    EXPECT_NE(outcome.body.find(deadline), std::string::npos) << "the text names the deadline (\"" << deadline << "\"): " << outcome.text();
 }
 #else
 // https in a build without TLS: refused where it is asked, never written -- `unavailable`, 503, on the one-shot verb.
