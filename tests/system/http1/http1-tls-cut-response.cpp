@@ -377,6 +377,22 @@ park(std::shared_ptr<qb::http::ResponseStream<Session>> stream, int left = 500) 
     qb::io::async::callback([stream = std::move(stream), left]() mutable { park<Session>(std::move(stream), left - 1); }, 10ms);
 }
 
+/**
+ * @brief Extracts the session from its server; the next owner writes NEXT_OWNER on the socket it got, then disconnect()s.
+ * @note A function, not a captureless lambda copied into the handlers: g++-14 at -O3 read that empty closure, passed as
+ *       `this` through act_when_released()'s inlined callbacks, as maybe-uninitialized (-Werror).
+ */
+template <typename Session>
+void
+extract_and_end(std::weak_ptr<Session> const &weak) {
+    auto session = weak.lock();
+    if (!session)
+        return;
+    auto [socket, found] = session->server().extractSession(session->id());
+    g_extracted          = found && socket.write(NEXT_OWNER.data(), NEXT_OWNER.size()) == static_cast<int>(NEXT_OWNER.size()) ? 1 : 0;
+    static_cast<void>(socket.disconnect());
+}
+
 /// A content coding that codes its first piece as itself and fails on the second (`code()`), or at `finish()`.
 struct FailingCoder final : qb::http::stream_filter {
     bool fail_at_finish = false;
@@ -568,16 +584,7 @@ install_routes(qb::http::Router<Session> &router) {
     });
 
     // --- the session extracted: its socket goes on with a next owner, which writes and ends the connection ------
-    // Extracts the session from its server; the next owner writes NEXT_OWNER on the socket it got, then disconnect()s.
-    const auto extract_and_end = [](std::weak_ptr<Session> const &weak) {
-        auto session = weak.lock();
-        if (!session)
-            return;
-        auto [socket, found] = session->server().extractSession(session->id());
-        g_extracted          = found && socket.write(NEXT_OWNER.data(), NEXT_OWNER.size()) == static_cast<int>(NEXT_OWNER.size()) ? 1 : 0;
-        static_cast<void>(socket.disconnect());
-    };
-    // Under a live stream: the declared length is not reached, nothing is queued.
+    // extract_and_end() above. Under a live stream: the declared length is not reached, nothing is queued.
     router.get("/declared/extracted-live", [=](std::shared_ptr<Ctx> ctx) {
         stream_then(ctx, 2 * PIECE.size(), [=, weak = std::weak_ptr<Session>(ctx->session())](Held stream) {
             extract_and_end(weak);
