@@ -408,10 +408,11 @@ TEST_F(Http3Generation, TheListenersCloseToldAloneEndsItsGeneration) {
         const auto former = server->connected_ids.at(0);
         if (stage != shutdown::none) {
             server->graceful_shutdown();
-            if (stage == shutdown::noticed)
+            if (stage == shutdown::noticed) {
                 ASSERT_EQ(ServerTestPeer::noticed(*server), 1u) << "the case proves nothing: no notice under way";
-            else
+            } else {
                 ASSERT_TRUE(pump([&] { return ServerTestPeer::shutting_down(*server) == 1; })) << "the final GOAWAY never went";
+            }
         }
         server->heard.clear();
         server->drops_peer_closes = true;
@@ -521,8 +522,9 @@ TEST_F(Http3Generation, TheThreeRealEndsTellEachPeerOnceAndServeTheNextGeneratio
         EXPECT_EQ(ServerTestPeer::sessions(*server), 0u);
         for (auto const &ctx : server->held)
             EXPECT_TRUE(ctx->is_cancelled());
-        if (how != end::restart_from_a_handler)
+        if (how != end::restart_from_a_handler) {
             ASSERT_TRUE(http3_generation_test::listen(*server, port));
+        }
         http3_generation_test::a_new_client_is_served(*server, port, first);
         server->held.clear();
         a->disconnect();
