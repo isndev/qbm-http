@@ -1090,12 +1090,30 @@ Client::process_pending_requests(from who, std::uint64_t own_request, std::uint6
     }
 }
 
+namespace {
+/// The value of a request whose submission did not leave it in flight, for every arm of the pass (Huly QB-1284): one of
+/// its stream may have reached the server -- submitted, or its stream opened and its submission cut short by an
+/// exception, bytes of it handed to the transport before the cut -- is `connection_closed`; one of which nothing was
+/// written -- no stream opened, or the engine's refusal before it queued anything -- `unavailable`. The arm of a
+/// submission cut short under a read answered `unavailable` where the arm above it answered `connection_closed`.
+[[nodiscard]] std::error_code
+unsent_value(bool const submitted, bool const opened, bool const cut_short) noexcept {
+    return submitted || (opened && cut_short) ? make_error_code(qb::http::client_errc::connection_closed)
+                                              : make_error_code(qb::http::client_errc::unavailable);
+}
+} // namespace
+
 void
 Client::submit_pending(from who, std::uint64_t own_request, std::uint64_t own_batch, bool a_throw_is_kept) {
     if (!_h3 || !is_connected() || _remote_shutdown) {
         return;
     }
-    while (_h3 && is_connected() && !_remote_shutdown && !_pending_requests.empty() && _active_requests.size() < _max_concurrent_streams) {
+    // The pass stops at the client's own bound and at the server's QUIC stream credit (RFC 9000 §4.6): a request past
+    // the credit waits in the queue -- its deadline, the pending bound, `unavailable` at a GOAWAY or a close --, sent when
+    // qb-io tells the credit raised (dispatch(stream_limit_raised)). The open past it threw (NGTCP2_ERR_STREAM_ID_BLOCKED):
+    // the push threw, and the connection closed with every request on it (Huly QB-1284).
+    while (_h3 && is_connected() && !_remote_shutdown && !_pending_requests.empty() && _active_requests.size() < _max_concurrent_streams
+           && bidirectional_streams_left(0) != 0) {
         // A prior iteration's submit_request / reset_stream drains output; a >TX-cap send can
         // have reentrantly scheduled a connection teardown (deferred until the read unwinds —
         // see dispatch(stream_data)). Stop enqueuing onto a connection that is going away: the
@@ -1124,6 +1142,7 @@ Client::submit_pending(from who, std::uint64_t own_request, std::uint64_t own_ba
         const auto         attempt_epoch = _connect_epoch;
         std::exception_ptr cut_short;
         std::string        field_refusal; // a field HTTP/1.1 cannot write: no stream is opened for the request (Huly QB-1191)
+        std::string        not_opened;    // the transport refused the request's stream: nothing of it written (Huly QB-1284)
         try {
             // Its sections first, then its stream: a request refused for a field opens none, so that nothing of it is
             // written. Such a field was dropped, and the request sent without it. What prepare_request() fails at -- an
@@ -1139,9 +1158,21 @@ Client::submit_pending(from who, std::uint64_t own_request, std::uint64_t own_ba
                     return {};
                 }
             }();
+            // The transport's refusal of the stream -- past the credit, which the pass reads first, or any other: it
+            // opens nothing and the connection goes on -- fails this request alone, `unavailable`, and closes nothing.
+            // Taken for a submission cut short, it closed the connection, and the push threw (Huly QB-1284).
+            std::optional<qb::io::async::quic::stream> request_stream;
             if (!unprepared && prepared.field_refusal.empty()) [[likely]] {
-                auto stream    = open_bidirectional_stream(0);
-                ctx->stream_id = stream.id();
+                try {
+                    request_stream.emplace(open_bidirectional_stream(0));
+                } catch (std::exception const &refusal) {
+                    not_opened = refusal.what();
+                } catch (...) {
+                    not_opened = "unknown error";
+                }
+            }
+            if (request_stream) [[likely]] {
+                ctx->stream_id = request_stream->id();
                 stream_id      = ctx->stream_id;
                 opened         = true;
                 struct SubmitGuard {
@@ -1155,7 +1186,7 @@ Client::submit_pending(from who, std::uint64_t own_request, std::uint64_t own_ba
                     }
                 } guard(_submit_depth);
                 submitted = _h3->submit_prepared(stream_id, ctx->request, std::move(prepared));
-            } else if (!unprepared) {
+            } else if (!unprepared && not_opened.empty()) {
                 field_refusal = std::move(prepared.field_refusal);
             }
         } catch (...) {
@@ -1181,7 +1212,7 @@ Client::submit_pending(from who, std::uint64_t own_request, std::uint64_t own_ba
         }
         // The request this pass was writing: taken back, or refused -- an answer the client gives by itself, through the
         // queue of what is owed, as every refusal of a push.
-        const auto settle = [&](const char *why, std::error_code const &failure) {
+        const auto settle = [&](std::string const &why, std::error_code const &failure) {
             ++_failed_requests;
             if (thrown_at_its_own_call) {
                 ctx.reset(); // unanswered: the exception is its outcome
@@ -1232,14 +1263,10 @@ Client::submit_pending(from who, std::uint64_t own_request, std::uint64_t own_ba
             try {
                 // Submitted, it was written on its stream when the connection ended under it; its stream opened and its
                 // submission cut short by an exception, bytes of it may have reached the transport before the cut --
-                // either may have been processed: `connection_closed`. `unavailable` only when no stream was opened for
-                // it, nothing of it written (QB-1284): the cut answered `unavailable` for a request whose head had left.
-                // That arm is held by no case: it is reached today only when open_bidirectional_stream() throws -- qb-io's
-                // refusal of a stream past the server's QUIC stream credit (NGTCP2_ERR_STREAM_ID_BLOCKED, measured), which
-                // this client does not yet wait for (Huly QB-1284).
-                settle("HTTP/3 connection closed during request submission", submitted || (opened && cut_short)
-                                                                                 ? make_error_code(qb::http::client_errc::connection_closed)
-                                                                                 : make_error_code(qb::http::client_errc::unavailable));
+                // either may have been processed: `connection_closed` (unsent_value()). `unavailable` here only for an
+                // engine refusal (nothing queued) whose own drain lost the connection: held by no case, by reading (Huly
+                // QB-1284). The transport's refusal of the stream no longer comes here: it closes nothing (below).
+                settle("HTTP/3 connection closed during request submission", unsent_value(submitted, opened, static_cast<bool>(cut_short)));
             } catch (...) {
                 if (!transition_error) {
                     transition_error = std::current_exception();
@@ -1255,9 +1282,18 @@ Client::submit_pending(from who, std::uint64_t own_request, std::uint64_t own_ba
             // connection. Settled first, then -- on a connection that stays -- its stream abandoned the way the client
             // cancels any request (RFC 9114 section 4.1), in a try of its own: sharing one with the refusal, a reset that
             // threw left the request unanswered (Huly QB-1246). A request refused for a field had no stream opened.
+            // A submission cut short under a read -- its close deferred to the read's end -- had its stream opened:
+            // `connection_closed`, as the arm above answers it (unsent_value()); the engine's refusal and the transport's
+            // refusal of the stream wrote nothing: `unavailable` (Huly QB-1284). The cut under a read is held by no case:
+            // the endpoint's hooks that throw into a send (its reap, a close it delivers) run at its outermost drain --
+            // under a read, the read's own, once the read has returned --, so only an allocation inside the submission
+            // reaches it.
             std::exception_ptr heard_error; // what the callback of the refusal throws reaches the caller of the push, as before
             try {
-                settle("Failed to submit HTTP/3 request", qb::http::client_errc::unavailable);
+                settle(not_opened.empty()
+                           ? std::string(cut_short ? "HTTP/3 request submission cut short by an exception" : "Failed to submit HTTP/3 request")
+                           : "HTTP/3 request stream not opened: " + not_opened,
+                       unsent_value(false, opened, static_cast<bool>(cut_short)));
             } catch (...) {
                 heard_error = std::current_exception();
             }
@@ -1836,6 +1872,17 @@ Client::dispatch(qb::io::async::quic::event::stream_data_acked const &ev) {
         EventLifetime lifetime{*this};
         _h3->add_ack_offset(ev.id, ev.bytes);
     }
+}
+
+void
+Client::dispatch(qb::io::async::quic::event::stream_limit_raised const &ev) {
+    // The server's credit of bidirectional streams -- its initial one, told after `connected`, or a MAX_STREAMS -- raised:
+    // what waited for it is submitted now (Huly QB-1284). Its own control and QPACK streams are unidirectional.
+    if (ev.direction != qb::io::quic::stream_direction::bidirectional) {
+        return;
+    }
+    EventLifetime lifetime{*this};
+    process_pending_requests();
 }
 
 void

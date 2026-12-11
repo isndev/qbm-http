@@ -1045,6 +1045,26 @@ All notable changes to the qbm-http module are documented here. The format is ba
   tests `http2-client-failure` (NO_ERROR and an error, with and without a content-length) and `http3-client-failure` (a
   streamed response begun, a request on which nothing arrived) hold it.
 
+- **The HTTP/3 client keeps a request past the server's QUIC stream credit queued until the server raises it (Huly
+  QB-1284).** A QUIC server gives a credit of bidirectional streams -- cumulative, raised by MAX_STREAMS as streams end
+  (RFC 9000 §4.6) --, 100 by default on a qb server. A request past it -- the 101st on a connection whose server
+  answers none of the hundred, the third against a credit of two pushed before the first two end, a push from the
+  connect callback on a server whose initial credit is 0 -- had its stream's open refused by the transport
+  (NGTCP2_ERR_STREAM_ID_BLOCKED), by 3.3.0: `push_request()` threw `std::runtime_error` "ngtcp2 stream open failed with
+  -206" when the push ran the submission, and the client took the refusal for a submission cut short and closed the
+  connection -- every request on it failed 503 `connection_closed`, "HTTP/3 submission cut short by an exception". The
+  client's pass now stops at the credit (`endpoint::bidirectional_streams_left()`), as the HTTP/2 client's stops at the
+  server's stream limit: the request waits in the queue -- its deadline (408 `timeout`, "while pending"), the pending
+  bound and the `unavailable` of a GOAWAY or a close apply unchanged -- and is sent when qb-io tells the credit raised
+  (`event::stream_limit_raised`: the initial credit, told after `connected`, and each MAX_STREAMS). A submission whose
+  stream the transport still refuses fails its own request 503 `unavailable` -- nothing of it written -- and closes
+  nothing; `push_request()` never throws for it. One function decides the value of every request a pass leaves unsent:
+  a submission cut short under a read, whose stream was opened, fails `connection_closed` as one cut short elsewhere --
+  it answered `unavailable` (held by reading: only an allocation inside the submission reaches it). The system test
+  `http3-client-failure` holds three requests against a credit of two, the credit raised late with the order observed,
+  the deadline and the GOAWAY of a request that waits for the credit, the 101st request, and a push from the connect
+  callback against a credit of 100 and of 0.
+
 - **The HTTP/2 client keeps a request past the server's stream limit queued until a stream leaves (Huly QB-1284).** A
   request past the server's SETTINGS_MAX_CONCURRENT_STREAMS -- any server whose limit is under the client's own,
   `set_max_concurrent_streams()`, 100 by default -- was refused where it was sent and answered 503 `unavailable`,

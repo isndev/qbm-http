@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <iostream>
 #include <memory>
 #include <optional>
 #include <string>
@@ -459,6 +460,15 @@ struct ClientTestPeer {
     response_begun(Client &client, std::uint64_t const stream_id) {
         return client._h3 && client._h3->response_begun(stream_id);
     }
+    /// The requests waiting in the client's queue, and those on a stream (Huly QB-1284).
+    static std::size_t
+    queued(Client const &client) {
+        return client._pending_requests.size();
+    }
+    static std::size_t
+    in_flight(Client const &client) {
+        return client._active_requests.size();
+    }
 };
 } // namespace qb::http3
 
@@ -896,4 +906,243 @@ TEST_F(Http3ClientFailure, ARequestWithNoHostIsRefused) {
     EXPECT_EQ(outcome.status, 400) << outcome.text();
     EXPECT_EQ(outcome.failure, client_errc::refused) << outcome.text();
     EXPECT_EQ(outcome.body, "HTTP/3 request URI is missing a host") << outcome.text();
+}
+
+// ----------------------------------------------------------------------------------- the server's QUIC stream credit
+// A request opens a bidirectional QUIC stream, and the server gives a credit of them -- cumulative, raised by MAX_STREAMS
+// as streams end (RFC 9000 §4.6). A pass that opened past it had qb-io's open throw (NGTCP2_ERR_STREAM_ID_BLOCKED): the
+// push threw, and the connection was closed with everything on it. The pass now stops at the credit, as HTTP/2's stops
+// at the server's stream limit: what waits is queued -- its deadline, the pending bound, `unavailable` at a GOAWAY or a
+// close --, and sent when qb-io tells the credit raised (Huly QB-1284).
+namespace http3_client_failure_test {
+/// A server whose credit is @p credit streams at a time, with a route whose requests it holds until the test answers.
+inline std::unique_ptr<qb::http3::Server<>>
+server_with_credit(std::uint16_t const port, std::uint64_t const credit, std::vector<std::shared_ptr<H3Ctx>> &waiting) {
+    return server_on(port, [credit, &waiting](qb::http3::Server<> &srv) {
+        auto settings             = srv.settings();
+        settings.max_streams_bidi = credit;
+        srv.set_settings(settings);
+        srv.router().get("/held", [&waiting](std::shared_ptr<H3Ctx> ctx) { waiting.push_back(std::move(ctx)); });
+    });
+}
+
+inline void
+answer(std::shared_ptr<H3Ctx> const &ctx) {
+    ctx->response().status() = qb::http::status::OK;
+    ctx->response().body()   = "answered";
+    ctx->complete();
+}
+
+[[nodiscard]] inline qb::http::Request
+get(std::uint16_t const port, std::string const &path) {
+    return qb::http::Request{qb::io::uri(origin(port) + path)};
+}
+} // namespace http3_client_failure_test
+
+// Three requests against a credit of two: the third waits, and is sent once a stream ends -- the three answered, on one
+// connection, nothing thrown.
+TEST_F(Http3ClientFailure, ThreeRequestsAgainstACreditOfTwoAreAllAnswered) {
+    std::vector<std::shared_ptr<http3_client_failure_test::H3Ctx>> waiting;
+    auto                                                           server = http3_client_failure_test::server_with_credit(port, 2, waiting);
+    ASSERT_TRUE(server);
+    auto                 client = http3_client_failure_test::client_of(port);
+    std::vector<Outcome> outcomes(3);
+    int                  connected = 0;
+    ASSERT_TRUE(client->connect([&connected](bool ok, std::string const &) { connected += ok ? 1 : 0; }));
+    for (std::size_t i = 0; i != 3; ++i) {
+        ASSERT_NO_THROW(
+            ASSERT_TRUE(client->push_request(http3_client_failure_test::get(port, "/ok"),
+                                             [&outcomes, i](qb::http::Response response) { outcomes[i].take(std::move(response)); })));
+    }
+    EXPECT_TRUE(pump([&] { return outcomes[0].count + outcomes[1].count + outcomes[2].count == 3; })) << "not every request was answered";
+    for (auto const &outcome : outcomes) {
+        EXPECT_EQ(outcome.status, 200) << outcome.text();
+        EXPECT_FALSE(outcome.failure) << outcome.text();
+    }
+    EXPECT_EQ(connected, 1);
+    EXPECT_TRUE(client->is_connected()) << "the connection was lost";
+    client->disconnect();
+    server->close();
+}
+
+// The order forced: two requests the server holds take the credit, the third is pushed on the connected client and is
+// observed queued, its stream unopened (the server read two), the credit at 0; it stays so while nothing ends. The
+// server answers one: the stream ends, MAX_STREAMS raises the credit, and the third is sent and answered.
+TEST_F(Http3ClientFailure, ARequestPastTheCreditWaitsUntilTheServerRaisesIt) {
+    std::vector<std::shared_ptr<http3_client_failure_test::H3Ctx>> waiting;
+    auto                                                           server = http3_client_failure_test::server_with_credit(port, 2, waiting);
+    ASSERT_TRUE(server);
+    auto                 client = http3_client_failure_test::client_of(port);
+    std::vector<Outcome> outcomes(3);
+    for (std::size_t i = 0; i != 2; ++i) {
+        ASSERT_TRUE(client->push_request(http3_client_failure_test::get(port, "/held"),
+                                         [&outcomes, i](qb::http::Response response) { outcomes[i].take(std::move(response)); }));
+    }
+    ASSERT_TRUE(pump([&] { return waiting.size() == 2; })) << "the server never held the two requests";
+    ASSERT_NO_THROW(ASSERT_TRUE(client->push_request(http3_client_failure_test::get(port, "/ok"),
+                                                     [&outcomes](qb::http::Response response) { outcomes[2].take(std::move(response)); })));
+    EXPECT_EQ(client->bidirectional_streams_left(), 0u);
+    EXPECT_EQ(qb::http3::ClientTestPeer::queued(*client), 1u) << "the third is not queued";
+    EXPECT_EQ(qb::http3::ClientTestPeer::in_flight(*client), 2u);
+    static_cast<void>(pump([] { return false; }, 100ms)); // nothing ends: the third stays queued
+    EXPECT_EQ(qb::http3::ClientTestPeer::queued(*client), 1u);
+    EXPECT_EQ(outcomes[2].count, 0) << outcomes[2].text();
+    EXPECT_TRUE(client->is_connected());
+    http3_client_failure_test::answer(waiting[0]);
+    EXPECT_TRUE(pump([&] { return outcomes[2].count > 0; })) << "the third was not sent when the credit was raised";
+    EXPECT_EQ(outcomes[0].status, 200) << outcomes[0].text();
+    EXPECT_EQ(outcomes[2].status, 200) << outcomes[2].text();
+    EXPECT_FALSE(outcomes[2].failure) << outcomes[2].text();
+    http3_client_failure_test::answer(waiting[1]);
+    EXPECT_TRUE(pump([&] { return outcomes[1].count > 0; }));
+    EXPECT_EQ(outcomes[1].status, 200) << outcomes[1].text();
+    client->disconnect();
+    server->close();
+}
+
+// A request waiting for the credit keeps its deadline: 408, `timeout`, "while pending" -- its stream never opened (the
+// server read two requests). Its deadline is shorter than the two in flight, so nothing ends before it.
+TEST_F(Http3ClientFailure, ARequestWaitingForTheCreditKeepsItsDeadline) {
+    std::vector<std::shared_ptr<http3_client_failure_test::H3Ctx>> waiting;
+    auto                                                           server = http3_client_failure_test::server_with_credit(port, 2, waiting);
+    ASSERT_TRUE(server);
+    auto                 client = http3_client_failure_test::client_of(port);
+    std::vector<Outcome> outcomes(3);
+    for (std::size_t i = 0; i != 2; ++i) {
+        ASSERT_TRUE(client->push_request(http3_client_failure_test::get(port, "/held"),
+                                         [&outcomes, i](qb::http::Response response) { outcomes[i].take(std::move(response)); }));
+    }
+    ASSERT_TRUE(pump([&] { return waiting.size() == 2; })) << "the server never held the two requests";
+    client->set_request_timeout(300ms); // the third's deadline: the two in flight keep 5 s
+    ASSERT_NO_THROW(ASSERT_TRUE(client->push_request(http3_client_failure_test::get(port, "/ok"),
+                                                     [&outcomes](qb::http::Response response) { outcomes[2].take(std::move(response)); })));
+    ASSERT_EQ(qb::http3::ClientTestPeer::queued(*client), 1u) << "the third is not queued";
+    EXPECT_TRUE(pump([&] { return outcomes[2].count > 0; }, 2s)) << "the deadline was not kept";
+    EXPECT_EQ(outcomes[2].status, 408) << outcomes[2].text();
+    EXPECT_EQ(outcomes[2].failure, client_errc::timeout) << outcomes[2].text();
+    EXPECT_NE(outcomes[2].body.find("while pending"), std::string::npos) << outcomes[2].text();
+    EXPECT_EQ(waiting.size(), 2u) << "the third reached the server";
+    EXPECT_EQ(outcomes[0].count + outcomes[1].count, 0);
+    client->disconnect();
+    server->close();
+}
+
+// The server's GOAWAY while a request waits for the credit: it fails `unavailable`, 503 -- never written --, the two in
+// flight below the GOAWAY's identifier go on to their answers.
+TEST_F(Http3ClientFailure, ARequestWaitingForTheCreditFailsUnavailableAtAGoaway) {
+    std::vector<std::shared_ptr<http3_client_failure_test::H3Ctx>> waiting;
+    auto                                                           server = http3_client_failure_test::server_with_credit(port, 2, waiting);
+    ASSERT_TRUE(server);
+    auto                 client = http3_client_failure_test::client_of(port);
+    std::vector<Outcome> outcomes(3);
+    for (std::size_t i = 0; i != 2; ++i) {
+        ASSERT_TRUE(client->push_request(http3_client_failure_test::get(port, "/held"),
+                                         [&outcomes, i](qb::http::Response response) { outcomes[i].take(std::move(response)); }));
+    }
+    ASSERT_TRUE(pump([&] { return waiting.size() == 2; })) << "the server never held the two requests";
+    ASSERT_NO_THROW(ASSERT_TRUE(client->push_request(http3_client_failure_test::get(port, "/ok"),
+                                                     [&outcomes](qb::http::Response response) { outcomes[2].take(std::move(response)); })));
+    ASSERT_EQ(qb::http3::ClientTestPeer::queued(*client), 1u) << "the third is not queued";
+    server->graceful_shutdown(); // its notice first: a GOAWAY naming the largest identifier
+    EXPECT_TRUE(pump([&] { return outcomes[2].count > 0; }, 2s)) << "the GOAWAY failed nothing";
+    EXPECT_EQ(outcomes[2].status, 503) << outcomes[2].text();
+    EXPECT_EQ(outcomes[2].failure, client_errc::unavailable) << outcomes[2].text();
+    EXPECT_EQ(waiting.size(), 2u) << "the third reached the server";
+    http3_client_failure_test::answer(waiting[0]);
+    http3_client_failure_test::answer(waiting[1]);
+    EXPECT_TRUE(pump([&] { return outcomes[0].count > 0 && outcomes[1].count > 0; }));
+    EXPECT_EQ(outcomes[0].status, 200) << outcomes[0].text();
+    EXPECT_EQ(outcomes[1].status, 200) << outcomes[1].text();
+    client->disconnect();
+    server->close();
+}
+
+// The server's default credit, 100, and a server that holds its MAX_STREAMS back -- it answers none of the hundred --,
+// the client's own bound above it: the 101st request waits, the connection kept; one answer raises the credit by one, and
+// the 101st is sent.
+TEST_F(Http3ClientFailure, TheHundredAndFirstRequestWaitsForAServerThatHoldsItsCreditBack) {
+    std::vector<std::shared_ptr<http3_client_failure_test::H3Ctx>> waiting;
+    auto server = http3_client_failure_test::server_on(port, [&waiting](qb::http3::Server<> &srv) {
+        srv.router().get("/held", [&waiting](std::shared_ptr<http3_client_failure_test::H3Ctx> ctx) { waiting.push_back(std::move(ctx)); });
+    });
+    ASSERT_TRUE(server);
+    auto client = http3_client_failure_test::client_of(port);
+    client->set_max_concurrent_streams(200); // the client's own bound is not the one met
+    std::vector<Outcome> outcomes(101);
+    for (std::size_t i = 0; i != 100; ++i) {
+        ASSERT_TRUE(client->push_request(http3_client_failure_test::get(port, "/held"),
+                                         [&outcomes, i](qb::http::Response response) { outcomes[i].take(std::move(response)); }));
+    }
+    ASSERT_TRUE(pump([&] { return waiting.size() == 100; })) << "the server never held the hundred requests";
+    ASSERT_NO_THROW(ASSERT_TRUE(client->push_request(http3_client_failure_test::get(port, "/held"),
+                                                     [&outcomes](qb::http::Response response) { outcomes[100].take(std::move(response)); })));
+    EXPECT_EQ(qb::http3::ClientTestPeer::queued(*client), 1u) << "the 101st is not queued";
+    static_cast<void>(pump([] { return false; }, 100ms));
+    EXPECT_EQ(waiting.size(), 100u);
+    EXPECT_TRUE(client->is_connected()) << "the connection was lost";
+    http3_client_failure_test::answer(waiting[0]);
+    EXPECT_TRUE(pump([&] { return waiting.size() == 101; })) << "the 101st was not sent when the credit was raised";
+    for (std::size_t i = 1; i != waiting.size(); ++i)
+        http3_client_failure_test::answer(waiting[i]);
+    EXPECT_TRUE(pump([&] {
+        int answered = 0;
+        for (auto const &outcome : outcomes)
+            answered += outcome.count;
+        return answered == 101;
+    })) << "not every request was answered";
+    for (auto const &outcome : outcomes)
+        EXPECT_EQ(outcome.status, 200) << outcome.text();
+    client->disconnect();
+    server->close();
+}
+
+// A request pushed from the connect callback. Measured here, the credit already reads the server's when the callback
+// runs (qb-io tells its initial event after `connected`, but ngtcp2 has applied the server's transport parameters): the
+// request is sent at once and answered. A server whose initial credit is 0 forces the other order -- nothing to open
+// when the callback pushes --: the request waits in the queue, the push does not throw (it threw, "ngtcp2 stream open
+// failed with -206"), and with no credit ever given its deadline answers it, 408 "while pending", the connection kept.
+TEST_F(Http3ClientFailure, ARequestPushedFromTheConnectCallbackNeverThrowsAndWaitsForACredit) {
+    for (const std::uint64_t credit : {std::uint64_t{100}, std::uint64_t{0}}) {
+        SCOPED_TRACE(credit);
+        std::vector<std::shared_ptr<http3_client_failure_test::H3Ctx>> waiting;
+        auto server = http3_client_failure_test::server_with_credit(port, credit, waiting);
+        ASSERT_TRUE(server);
+        auto client = http3_client_failure_test::client_of(port);
+        client->set_request_timeout(300ms);
+        Outcome       outcome;
+        bool          pushed            = false;
+        std::size_t   queued_after_push = 99;
+        std::uint64_t credit_read       = 99;
+        std::string   thrown;
+        ASSERT_TRUE(client->connect([&](bool ok, std::string const &) {
+            if (!ok)
+                return;
+            credit_read = client->bidirectional_streams_left();
+            try {
+                pushed = client->push_request(http3_client_failure_test::get(port, "/ok"),
+                                              [&outcome](qb::http::Response response) { outcome.take(std::move(response)); });
+            } catch (std::exception const &error) {
+                thrown = error.what();
+            }
+            queued_after_push = qb::http3::ClientTestPeer::queued(*client);
+        }));
+        EXPECT_TRUE(pump([&] { return outcome.count > 0; }, 2s)) << "the request was never answered";
+        EXPECT_EQ(thrown, "") << "the push threw";
+        EXPECT_TRUE(pushed);
+        EXPECT_EQ(credit_read, credit) << "the credit the callback read";
+        if (credit != 0) {
+            EXPECT_EQ(queued_after_push, 0u);
+            EXPECT_EQ(outcome.status, 200) << outcome.text();
+            EXPECT_FALSE(outcome.failure) << outcome.text();
+        } else {
+            EXPECT_EQ(queued_after_push, 1u) << "the request did not wait for a credit";
+            EXPECT_EQ(outcome.status, 408) << outcome.text();
+            EXPECT_EQ(outcome.failure, client_errc::timeout) << outcome.text();
+            EXPECT_NE(outcome.body.find("while pending"), std::string::npos) << outcome.text();
+            EXPECT_TRUE(client->is_connected()) << "the connection was lost";
+        }
+        client->disconnect();
+        server->close();
+        static_cast<void>(pump([] { return false; }, 20ms));
+    }
 }

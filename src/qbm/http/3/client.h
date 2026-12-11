@@ -130,7 +130,9 @@ struct ClientTestPeer;
  * A Client owns one QUIC connection to a single @c https origin and
  * multiplexes requests over it. Requests issued before the connection is
  * established are queued and flushed on connect; concurrency is bounded by the
- * peer's stream limit (see set_max_concurrent_streams()). Both callback-based
+ * client's own limit (set_max_concurrent_streams()) and by the server's QUIC
+ * stream credit: a request past it waits in the queue until the server raises it
+ * (MAX_STREAMS). Both callback-based
  * and coroutine-awaiter APIs are provided. The client must be owned via
  * @c std::shared_ptr (it derives from @c std::enable_shared_from_this) so that
  * deferred timeout/connect callbacks can safely re-acquire it; use
@@ -469,6 +471,8 @@ protected:
     void dispatch(qb::io::async::quic::event::stream_data_acked const &ev) override;
     /// QUIC: stream closed; route to on_http3_stream_closed().
     void dispatch(qb::io::async::quic::event::stream_closed const &ev) override;
+    /// QUIC: the server raised the stream credit (MAX_STREAMS, or its initial one); submit what waited for it.
+    void dispatch(qb::io::async::quic::event::stream_limit_raised const &ev) override;
 
 private:
     /// Validate scheme and capture base URI/host from @p uri.
