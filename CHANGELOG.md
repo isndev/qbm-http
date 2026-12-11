@@ -1178,8 +1178,9 @@ All notable changes to the qbm-http module are documented here. The format is ba
   `ws::CloseResult` -- of `coro_client::close_async()` and `coro_session::close_async()` -- told `ok` for a close whose
   handshake completed and for a reset before the peer's Close frame or a FIN with none alike, in 3.3.0 already: its new
   `clean` field is true only once both Close frames were exchanged before the transport ended -- the peer's received,
-  this side's written; a transport that failed with this side's Close (its echo of the peer's) still unwritten is not
-  clean (RFC 6455 §7.1.4) --; a `close_async()` already waiting when the peer's own Close arrives is completed `clean`
+  this side's written; a transport that ended with this side's Close (its echo of the peer's) still unwritten is not
+  clean (RFC 6455 §7.1.4), whatever ended it, a failure or no error at all (the application's own `disconnect()`) --;
+  a `close_async()` already waiting when the peer's own Close arrives is completed `clean`
   once this side's Close has left the output, and not `clean` if the transport ends first (it was told `clean` at the
   peer's Close with 30 MiB unwritten, and `not clean` when asked again: one judgment now, for every waiter and a later
   call; the common path, nothing queued, completes at once as before) --, on a connection made again judged on its own

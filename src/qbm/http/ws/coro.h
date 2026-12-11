@@ -128,8 +128,8 @@ struct IncomingFrame {
  * @details `ok` is false when the close failed -- a protocol error, a `connect()` that replaced the connection --, true
  *          once the connection is closed, whatever closed it. `clean` says whether it was closed CLEANLY in RFC 6455's
  *          sense (§7.1.4): the closing handshake completed -- both Close frames: the peer's received, this side's
- *          written -- before the transport ended. A transport that ended first -- a reset, a FIN with no Close frame, or
- *          one that failed with this side's Close (its echo) still unwritten -- is `ok` and not `clean` (Huly QB-1284).
+ *          written -- before the transport ended. A transport that ended first -- a reset, a FIN with no Close frame, any
+ *          end, an error or none (`disconnect()`), with this side's Close still unwritten -- is `ok`, not `clean` (QB-1284).
  *          A close_async() the peer's own Close finds with this side's Close still queued is completed once that Close
  *          has left (`clean`) or at the transport's end if that comes first (not `clean`): one judgment for every
  *          waiter and for a later call. 3.3.0 told those ends `ok` alone, like a clean one.
@@ -387,14 +387,14 @@ public:
     }
 
     void
-    on(disconnected &&event) {
+    on(disconnected &&) {
         _disconnected       = true;
         _close_sent         = false;
         _close_awaits_drain = false;
         // Both Close frames make the closing handshake (RFC 6455 §7.1.4): the peer's received, this side's -- its echo, or
-        // its own -- written. A transport that failed with output left unwritten took this side's Close with it: the
-        // peer's alone is no clean close (Huly QB-1284).
-        _closed_cleanly = _close_received && !(event.error_code && this->out().size() != 0);
+        // its own, the last frame queued -- written. A transport that ended with output left unwritten -- failed, or ended
+        // with no error by the application's own disconnect() -- took this side's Close with it: no clean close (QB-1284).
+        _closed_cleanly = _close_received && this->out().size() == 0;
         // Fire pending completions with a failure so coroutines don't hang
         // when the transport is yanked from under them. `coro_client` is a
         // leaf type: no further forwarding to the base's CRTP `on()` is
@@ -932,11 +932,11 @@ public:
     }
 
     void
-    on(qb::io::async::event::disconnected &&event) {
+    on(qb::io::async::event::disconnected &&) {
         _disconnected       = true;
         _close_awaits_drain = false;
         _close_sent         = false;
-        _closed_cleanly     = _close_received && !(event.error_code && this->out().size() != 0); // both Close frames (QB-1284)
+        _closed_cleanly     = _close_received && this->out().size() == 0; // both Close frames, this side's written (QB-1284)
 
         IncomingFrame frame;
         frame.kind = IncomingFrame::Kind::Disconnected;

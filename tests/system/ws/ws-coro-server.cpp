@@ -758,17 +758,19 @@ TEST_F(WsCoroServer, CloseConsumerWaitsWithoutPublishingAnotherClose) {
         EXPECT_EQ(std::string(session.out().cbegin(), session.out().size()), close_wire)
             << "close_async after the Close notification must only wait, never republish Close";
 
+        session.out().reset(); // the transport wrote the session's Close, then the end comes: no error, the server draining
         session.on(qb::io::async::event::disconnected{static_cast<int>(qb::http::DisconnectedReason::ServerDraining)});
         for (int turn = 0; turn != 16 && !task.handle().done(); ++turn)
             qb::io::async::coro_scheduler().run_ready();
         ASSERT_TRUE(task.handle().done());
         EXPECT_NO_THROW(task.await_resume());
         EXPECT_TRUE(close_ok);
-        EXPECT_TRUE(close_clean) << "the peer's Close frame came before the end: a clean close (RFC 6455 §7.1.4, QB-1284)";
+        EXPECT_TRUE(close_clean)
+            << "the peer's Close frame came before the end, and the session's left: a clean close (RFC 6455 §7.1.4, QB-1284)";
         EXPECT_EQ(completions, 1);
         EXPECT_EQ(close_frames, 1);
         EXPECT_EQ(after_close.kind, qb::http::ws::IncomingFrame::Kind::Disconnected);
-        EXPECT_EQ(std::string(session.out().cbegin(), session.out().size()), close_wire);
+        EXPECT_EQ(session.out().size(), 0u) << "a Close was published after the end";
     }
 }
 
@@ -807,12 +809,14 @@ TEST_F(WsCoroServer, ACloseThePeersCloseFrameAnswersIsCleanAndOneTheTransportEnd
     }
 }
 
-// The peer's Close received, and the session's echo never written -- still in its output when the transport fails
-// under it: no closing handshake (RFC 6455 §7.1.4), `ok` and not `clean`; the same echo, the transport ending with no
-// error, is a clean close (Huly QB-1284).
+// The peer's Close received, and the session's echo never written -- still in its output when the transport ends under
+// it, failed or with no error (the application's own end): no closing handshake (RFC 6455 §7.1.4), `ok` and not
+// `clean`; the same echo written -- the output drained --, then an end with no error, is a clean close (Huly QB-1284).
 TEST_F(WsCoroServer, APeersCloseWhoseEchoTheTransportFailsUnderIsNoCleanClose) {
-    for (const bool failed : {true, false}) {
-        SCOPED_TRACE(failed);
+    enum class End { failed, no_error_unwritten, no_error_written };
+    for (const End end : {End::failed, End::no_error_unwritten, End::no_error_written}) {
+        SCOPED_TRACE(static_cast<int>(end));
+        const bool      failed = end != End::no_error_written; // the echo never left
         EchoCoroServer  server;
         EchoCoroSession session(server);
         auto           *protocol = install_close_probe_protocol(session);
@@ -820,10 +824,13 @@ TEST_F(WsCoroServer, APeersCloseWhoseEchoTheTransportFailsUnderIsNoCleanClose) {
         qb::http::ws::MessageClose peer(qb::http::ws::CloseStatus::Normal, "bye");
         session.on(EchoCoroSession::WS_Protocol::close{peer.size(), peer.data().cbegin(), peer});
         ASSERT_NE(session.out().size(), 0u) << "the case proves nothing: the session's echo is not queued";
-        if (failed)
+        if (end == End::failed)
             session.on(qb::io::async::event::disconnected{0, std::error_code(ECONNRESET, std::system_category())});
-        else
+        else {
+            if (end == End::no_error_written)
+                session.out().reset(); // the transport wrote the echo
             session.on(qb::io::async::event::disconnected{0});
+        }
         std::optional<qb::http::ws::CloseResult> result;
         auto                                     close = [&]() -> qb::io::async::task<void> {
             result = co_await session.close_async(qb::http::ws::CloseStatus::Normal, "after the end");
@@ -834,7 +841,7 @@ TEST_F(WsCoroServer, APeersCloseWhoseEchoTheTransportFailsUnderIsNoCleanClose) {
             qb::io::async::coro_scheduler().run_ready();
         ASSERT_TRUE(result.has_value()) << "close_async() after the end never answered";
         EXPECT_TRUE(result->ok);
-        EXPECT_EQ(result->clean, !failed) << "the echo of the peer's Close is " << (failed ? "unwritten" : "not refused");
+        EXPECT_EQ(result->clean, !failed) << "the echo of the peer's Close is " << (failed ? "unwritten" : "written");
     }
 }
 
@@ -886,6 +893,48 @@ TEST_F(WsCoroServer, ACloseThePeersOwnCloseFindsUnwrittenIsCleanOnlyOnceItLeaves
         ASSERT_TRUE(again.has_value());
         EXPECT_EQ(again->clean, result->clean) << "two answers for one closing differ";
     }
+}
+
+// The same order, then the transport ends with NO error -- the application's own disconnect(), a server's close --
+// while the session's Close is still queued: it never left, the waiter is told `ok` and not `clean`, and a later call
+// agrees. It was told `clean`: unwritten output made an end not clean only when that end carried an error (Huly
+// QB-1284).
+TEST_F(WsCoroServer, ACloseThePeersOwnCloseFindsUnwrittenThenAnEndWithNoErrorIsNoCleanClose) {
+    EchoCoroServer  server;
+    EchoCoroSession session(server);
+    auto           *protocol = install_close_probe_protocol(session);
+    ASSERT_NE(protocol, nullptr);
+    std::optional<qb::http::ws::CloseResult> result;
+    auto                                     close = [&]() -> qb::io::async::task<void> {
+        result = co_await session.close_async(qb::http::ws::CloseStatus::Normal, "bye");
+    };
+    auto task = close();
+    task.handle().resume();
+    ASSERT_NE(session.out().size(), 0u) << "the case proves nothing: the session's Close is not queued";
+    qb::http::ws::MessageClose peer(qb::http::ws::CloseStatus::Normal, "my own");
+    session.on(EchoCoroSession::WS_Protocol::close{peer.size(), peer.data().cbegin(), peer});
+    for (int turn = 0; turn != 16 && !result.has_value(); ++turn)
+        qb::io::async::coro_scheduler().run_ready();
+    EXPECT_FALSE(result.has_value()) << "told at the peer's Close with the session's own still queued";
+    ASSERT_NE(session.out().size(), 0u) << "the case proves nothing: the session's Close left";
+    session.on(qb::io::async::event::disconnected{1}); // an end with no error code, the session's Close still queued
+    for (int turn = 0; turn != 16 && !result.has_value(); ++turn)
+        qb::io::async::coro_scheduler().run_ready();
+    ASSERT_TRUE(result.has_value()) << "the close never completed";
+    EXPECT_TRUE(result->ok);
+    EXPECT_FALSE(result->clean) << "the session's Close never left (the transport ended first): no clean close";
+    for (int turn = 0; turn != 16 && !task.handle().done(); ++turn)
+        qb::io::async::coro_scheduler().run_ready();
+    std::optional<qb::http::ws::CloseResult> again;
+    auto                                     ask = [&]() -> qb::io::async::task<void> {
+        again = co_await session.close_async(qb::http::ws::CloseStatus::Normal, "after the end");
+    };
+    auto later = ask();
+    later.handle().resume();
+    for (int turn = 0; turn != 16 && !again.has_value(); ++turn)
+        qb::io::async::coro_scheduler().run_ready();
+    ASSERT_TRUE(again.has_value());
+    EXPECT_EQ(again->clean, result->clean) << "two answers for one closing differ";
 }
 
 TEST_F(WsCoroServer, CloseAwaiterDuringServerDrainWaitsForTheExistingHandshake) {

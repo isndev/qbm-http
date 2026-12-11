@@ -1146,6 +1146,95 @@ TEST(WsCoroClientClose, ACloseAskedBeforeThePeersOwnCloseAndNeverWrittenIsNoClea
     EXPECT_EQ(after->clean, result->clean) << "two answers for one closing differ";
 }
 
+// close_async() asked first -- this side's Close queued behind octets the socket refused --, the peer's own Close
+// arrives, then the APPLICATION ends the transport: disconnect(), an end with no error code. This side's Close never
+// left: the waiter is told `ok` and not `clean`, and a later call agrees. It was told `clean`: unwritten output made an
+// end not clean only when that end carried an error (Huly QB-1284).
+TEST(WsCoroClientClose, ACloseAskedBeforeThePeersOwnCloseThenTheClientsDisconnectIsNoCleanClose) {
+    ws_coro_close_clean_test::ClosingPeer    peer{ws_coro_close_clean_test::Answer::close_first_then_reset_unread};
+    std::optional<qb::http::ws::CloseResult> result; // what the client's completions write: before the client
+    bool                                     gone                        = false;
+    bool                                     told_before_the_disconnect  = false;
+    std::size_t                              unwritten_at_the_disconnect = 0;
+    qb::http::ws::coro_client<>              ws;
+    const std::string                        url     = "ws://127.0.0.1:" + std::to_string(peer.port) + "/";
+    auto                                     closing = [&]() -> qb::io::async::task<void> {
+        result = co_await ws.close_async();
+    };
+    qb::io::async::task<void> close_task;
+    auto                      run = [&]() -> qb::io::async::task<bool> {
+        if (!(co_await ws.connect(std::string_view{url})).ok)
+            co_return false;
+        if (co_await ws_coro_close_clean_test::fill_until_kept(ws) == 0) // octets the socket refused, kept
+            co_return false;
+        peer.go    = true;      // the peer sends its own Close frame now
+        close_task = closing(); // this side's Close queued behind what the socket refused
+        close_task.handle().resume();
+        for (;;) {
+            auto frame = co_await ws.receive();
+            if (frame.kind == qb::http::ws::IncomingFrame::Kind::Close) {
+                told_before_the_disconnect  = result.has_value();
+                unwritten_at_the_disconnect = ws.out().size();
+                ws.disconnect(); // the application's own end of the transport, this side's Close still queued
+            }
+            if (frame.kind == qb::http::ws::IncomingFrame::Kind::Disconnected)
+                break;
+        }
+        gone = true;
+        co_return true;
+    };
+    ASSERT_TRUE(qb::http::ws::run_sync(run()) && gone) << "the connection never ended";
+    for (int turn = 0; turn != 64 && !result.has_value(); ++turn) {
+        qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT);
+        qb::io::async::coro_scheduler().run_ready();
+    }
+    ASSERT_TRUE(result.has_value()) << "the close never completed";
+    ASSERT_GT(unwritten_at_the_disconnect, 0u) << "the case proves nothing: this side's Close had been written";
+    EXPECT_FALSE(told_before_the_disconnect) << "told at the peer's Close with this side's own still queued";
+    EXPECT_TRUE(result->ok);
+    EXPECT_FALSE(result->clean) << "this side's Close never left -- the client's own disconnect() ended the transport first";
+    const auto after = ws_coro_close_clean_test::close_now(ws);
+    ASSERT_TRUE(after.has_value());
+    EXPECT_EQ(after->clean, result->clean) << "two answers for one closing differ";
+    peer.release = true;
+}
+
+// No close_async() waiting: the peer's Close arrives while this side's output keeps octets the socket refused -- its echo
+// is queued behind them --, the application calls disconnect() at the Close frame, then asks close_async(): not
+// `clean`, the echo never left (Huly QB-1284).
+TEST(WsCoroClientClose, APeersCloseWhoseEchoTheClientsOwnDisconnectDropsIsNoCleanClose) {
+    ws_coro_close_clean_test::ClosingPeer peer{ws_coro_close_clean_test::Answer::close_first_then_reset_unread};
+    bool                                  gone                        = false;
+    std::size_t                           unwritten_at_the_disconnect = 0;
+    qb::http::ws::coro_client<>           ws;
+    const std::string                     url = "ws://127.0.0.1:" + std::to_string(peer.port) + "/";
+    auto                                  run = [&]() -> qb::io::async::task<bool> {
+        if (!(co_await ws.connect(std::string_view{url})).ok)
+            co_return false;
+        if (co_await ws_coro_close_clean_test::fill_until_kept(ws) == 0)
+            co_return false;
+        peer.go = true;
+        for (;;) {
+            auto frame = co_await ws.receive();
+            if (frame.kind == qb::http::ws::IncomingFrame::Kind::Close) {
+                unwritten_at_the_disconnect = ws.out().size(); // the echo is queued behind them
+                ws.disconnect();
+            }
+            if (frame.kind == qb::http::ws::IncomingFrame::Kind::Disconnected)
+                break;
+        }
+        gone = true;
+        co_return true;
+    };
+    ASSERT_TRUE(qb::http::ws::run_sync(run()) && gone) << "the connection never ended";
+    ASSERT_GT(unwritten_at_the_disconnect, 0u) << "the case proves nothing: nothing was queued";
+    const auto result = ws_coro_close_clean_test::close_now(ws);
+    ASSERT_TRUE(result.has_value()) << "close_async() after the end never answered";
+    EXPECT_TRUE(result->ok);
+    EXPECT_FALSE(result->clean) << "the echo of the peer's Close never left: no closing handshake, no clean close";
+    peer.release = true;
+}
+
 // The same order -- this side's Close queued behind what the socket refused, the peer's own Close --, the peer then
 // reading everything and holding the connection: this side's Close leaves, and the close completes -- both Close
 // frames, `clean`.
