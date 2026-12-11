@@ -35,12 +35,14 @@ namespace qb::http {
  *        system's (`std::errc::connection_reset`, ...), over TLS `qb::io::ssl::error::stream_truncated` or OpenSSL's --,
  *        and the request may have been processed. Each value says what the application may do; the status is the
  *        protocol's, named per client where they differ. Values are appended, never renumbered.
- * @details The one rule an application can rely on: `unavailable` and `not_processed` are the only values of a request
- *          the server did not process -- safe to send again --; every other failure of a request that was written may
- *          have been processed. Three values can be of a request that was not written, each told by its status:
- *          `refused` -- the client never sent it: 400 --, `cancelled` -- the application gave it up --, and `timeout`
- *          of a request still queued -- HTTP/1.1: 408 queued, 504 once written; HTTP/2 and HTTP/3 give 408 for both,
- *          so the value alone does not tell a queued timeout from an in-flight one there.
+ * @details The one rule an application can rely on: `unavailable` and `not_processed` are the only values of an
+ *          application's request no server processed -- safe to send again --; every other failure of a request that
+ *          was written may have been processed. On the redirect follower's reply, a chain with an answered hop
+ *          (`RedirectReply::hops` not empty: a server processed the request) ends with neither: `connection_closed`.
+ *          Three values can be of a request that was not written, each told by its status: `refused` -- the client
+ *          never sent it: 400 --, `cancelled` -- the application gave it up --, and `timeout` of a request still queued
+ *          -- HTTP/1.1: 408 queued, 504 once written; HTTP/2 and HTTP/3 give 408 for both, so the value alone does not
+ *          tell a queued timeout from an in-flight one there.
  */
 enum class client_errc {
     /// The client refused the request before writing it: send it again only changed. 400 -- a scheme other than http or

@@ -1166,3 +1166,105 @@ TEST(Http1ClientFailure, AnHttpsRequestInABuildWithoutTlsFailsUnavailable) {
     EXPECT_EQ(outcome.failure, qb::http::client_errc::unavailable) << outcome.text();
 }
 #endif
+
+// ------------------------------------------------------------------------- a redirect chain's last value (Huly QB-1284)
+namespace http1_client_failure_test {
+/// What a redirect chain answered: the terminal reply and how many hops it recorded.
+struct Chain {
+    Outcome     terminal;
+    std::size_t hops      = 99;
+    int         processed = 0;
+};
+
+/// A POST to a first server that processes it and answers 303 to @p next, followed with cross-origin allowed.
+inline Chain
+follow_a_303_to(std::string const &next) {
+    Chain                     chain;
+    std::atomic<int>          processed{0};
+    ScriptPeer                origin{false, 1, [&](int, Conn &conn) {
+                          const auto request = conn.read_request();
+                          if (request.rfind("POST /a", 0) == 0)
+                              ++processed; // the order is placed
+                          static_cast<void>(conn.write("HTTP/1.1 303 See Other\r\nLocation: " + next + "\r\nContent-Length: 0\r\n\r\n"));
+                          conn.disconnect();
+                                     }};
+    auto                      outcome = std::make_shared<Outcome>();
+    auto                      hops    = std::make_shared<std::size_t>(99);
+    qb::http::RedirectOptions options;
+    options.allow_cross_origin = true;
+    qb::http::Request request{qb::http::method::POST, qb::io::uri{origin.url("/a")}};
+    request.body() = "order=1";
+    qb::http::REQUEST(
+        std::move(request),
+        [outcome, hops](qb::http::async::RedirectReply &&reply) {
+            *hops = reply.hops.size();
+            outcome->take(std::move(reply.response));
+        },
+        5s, true, options);
+    EXPECT_TRUE(pump_until([&] { return outcome->count > 0; })) << "the redirect follower never answered";
+    static_cast<void>(pump_until([] { return false; }, 30ms));
+    chain.terminal  = *outcome;
+    chain.hops      = *hops;
+    chain.processed = processed.load();
+    return chain;
+}
+} // namespace http1_client_failure_test
+
+// A POST the first server processed -- it answered 303 --, whose next hop cannot connect: the application's request WAS
+// processed, so the terminal reply is never `unavailable` (it was, and a retry on "not processed" sent the POST again):
+// `connection_closed`, the status kept (503), the text naming the hop, why, and the hops answered.
+TEST(Http1ClientFailure, ARedirectChainWithAnAnsweredHopNeverEndsUnavailable) {
+    qb::io::async::init();
+    const auto chain =
+        http1_client_failure_test::follow_a_303_to("http://127.0.0.1:" + std::to_string(http1_client_failure_test::closed_port()) + "/b");
+    ASSERT_EQ(chain.processed, 1) << "the case proves nothing: the first server did not process the POST";
+    EXPECT_EQ(chain.hops, 1u);
+    EXPECT_EQ(chain.terminal.status, 503) << chain.terminal.text();
+    EXPECT_EQ(chain.terminal.failure, qb::http::client_errc::connection_closed) << chain.terminal.text();
+    EXPECT_EQ(chain.terminal.body.rfind("Redirect hop 2 failed after 1 answered hop(s): ", 0), 0u) << chain.terminal.text();
+}
+
+// A first hop that cannot connect: no hop answered, nothing processed -- `unavailable`, as before.
+TEST(Http1ClientFailure, ARedirectChainWhoseFirstHopCannotConnectFailsUnavailable) {
+    qb::io::async::init();
+    auto                      outcome = std::make_shared<http1_client_failure_test::Outcome>();
+    auto                      hops    = std::make_shared<std::size_t>(99);
+    qb::http::RedirectOptions options;
+    options.allow_cross_origin = true;
+    qb::http::REQUEST(
+        qb::http::Request{
+            qb::http::method::POST, qb::io::uri{"http://127.0.0.1:" + std::to_string(http1_client_failure_test::closed_port()) + "/a"}
+        },
+        [outcome, hops](qb::http::async::RedirectReply &&reply) {
+            *hops = reply.hops.size();
+            outcome->take(std::move(reply.response));
+        },
+        5s, true, options);
+    EXPECT_TRUE(http1_client_failure_test::pump_until([&] { return outcome->count > 0; }));
+    EXPECT_EQ(*hops, 0u);
+    EXPECT_EQ(outcome->status, 503) << outcome->text();
+    EXPECT_EQ(outcome->failure, qb::http::client_errc::unavailable) << outcome->text();
+}
+
+// A Location of another scheme is no hop: the follower stops there and the terminal reply is the 303 itself, the
+// server's, with no failure -- a hop refused for its scheme is reached by no chain.
+TEST(Http1ClientFailure, ARedirectToAnotherSchemeEndsTheChainAtTheRedirect) {
+    qb::io::async::init();
+    const auto chain = http1_client_failure_test::follow_a_303_to("ftp://127.0.0.1/b");
+    ASSERT_EQ(chain.processed, 1);
+    EXPECT_EQ(chain.hops, 0u);
+    EXPECT_EQ(chain.terminal.status, 303) << chain.terminal.text();
+    EXPECT_FALSE(chain.terminal.failure) << chain.terminal.text();
+}
+
+#if !QB_HAS_SSL
+// Without TLS in the build, a 303 to https: the hop cannot be made, after a hop answered -- `connection_closed`, 503.
+TEST(Http1ClientFailure, ARedirectChainToHttpsInABuildWithoutTlsNeverEndsUnavailable) {
+    qb::io::async::init();
+    const auto chain = http1_client_failure_test::follow_a_303_to("https://127.0.0.1:9/b");
+    ASSERT_EQ(chain.processed, 1);
+    EXPECT_EQ(chain.hops, 1u);
+    EXPECT_EQ(chain.terminal.status, 503) << chain.terminal.text();
+    EXPECT_EQ(chain.terminal.failure, qb::http::client_errc::connection_closed) << chain.terminal.text();
+}
+#endif

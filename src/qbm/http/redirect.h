@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -125,6 +126,18 @@ class redirect_state : public std::enable_shared_from_this<redirect_state<Comple
         async::RedirectReply result{std::move(*_pending), std::move(_hops)};
         _pending.reset();
         _logical.reset();
+        // A chain with an answered hop: a server processed the application's request (it answered a redirect), so the
+        // terminal failure is never one of the two values that say it was not -- `unavailable`, `not_processed` --: a
+        // POST answered 303 whose next hop could not connect read 503 `unavailable`, and an application that sends
+        // again what was not processed sent the POST again. `connection_closed`, the text naming the hop that failed,
+        // why, and how many were answered; the status stays (Huly QB-1284).
+        if (!result.hops.empty()
+            && (result.response.failure == client_errc::unavailable || result.response.failure == client_errc::not_processed)) {
+            const auto why          = result.response.body().template as<std::string>();
+            result.response.failure = make_error_code(client_errc::connection_closed);
+            result.response.body()  = "Redirect hop " + std::to_string(result.hops.size() + 1) + " failed after "
+                                      + std::to_string(result.hops.size()) + " answered hop(s): " + why;
+        }
         // Outside the planning catch: user exceptions never cause another completion.
         _complete(std::move(result));
     }
