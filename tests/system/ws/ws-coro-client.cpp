@@ -660,8 +660,9 @@ enum class Answer {
     close_first_then_fin,
     fin_first,
     close_first_then_reset_unread,
-    echo_then_hold,               ///< the client's Close read and answered, the connection then held open
-    close_first_then_fin_read_all ///< its own Close, then a FIN, then everything the client wrote read (Huly QB-1284)
+    echo_then_hold,                ///< the client's Close read and answered, the connection then held open
+    close_first_then_fin_read_all, ///< its own Close, then a FIN, then everything the client wrote read (Huly QB-1284)
+    close_first_then_read_all_held ///< its own Close, then everything the client wrote read, the connection held open
 };
 
 /// The peer: one connection, its handshake answered (101), then the client's Close frame read and @p answer given.
@@ -734,23 +735,26 @@ private:
                 socket.close(QB_SD_NONE);
                 return;
             }
-            if (_answer == Answer::close_first_then_fin_read_all) {
+            if (_answer == Answer::close_first_then_fin_read_all || _answer == Answer::close_first_then_read_all_held) {
                 // Reads nothing until the test says the client's output is past what the sockets hold; then its own Close
-                // frame; once the client read it, a FIN (no reset), and then everything the client wrote, read to its end.
+                // frame; once the client read it, a FIN (no reset) -- or none, the connection held --, and then everything
+                // the client wrote, read to its end (or until released).
                 while (!go && !release && steady::now() < deadline)
                     std::this_thread::sleep_for(1ms);
                 static constexpr char close_frame[] = {static_cast<char>(0x88), 0x02, 0x03, static_cast<char>(0xE8)}; // 1000
                 write_all(socket, std::string_view(close_frame, sizeof(close_frame)), deadline);
                 while (!close_heard && !release && steady::now() < deadline)
                     std::this_thread::sleep_for(1ms);
-                static_cast<void>(::shutdown(socket.native_handle(), QB_SD_SEND)); // a FIN: no reset
+                if (_answer == Answer::close_first_then_fin_read_all)
+                    static_cast<void>(::shutdown(socket.native_handle(), QB_SD_SEND)); // a FIN: no reset
                 std::size_t total = in.size() - (in.find("\r\n\r\n") + 4);
                 while (!release && steady::now() < deadline) {
                     char       buffer[65536];
                     const auto n = ::recv(socket.native_handle(), buffer, sizeof(buffer), 0);
-                    if (n > 0)
+                    if (n > 0) {
                         total += static_cast<std::size_t>(n);
-                    else if (n == 0 || !qb::io::socket::not_recv_error(qb::io::socket::get_last_errno()))
+                        received = total;
+                    } else if (n == 0 || !qb::io::socket::not_recv_error(qb::io::socket::get_last_errno()))
                         break;
                     else
                         std::this_thread::sleep_for(1ms);
@@ -804,6 +808,7 @@ private:
                 case Answer::close_first_then_fin:
                 case Answer::fin_first:
                 case Answer::close_first_then_fin_read_all:
+                case Answer::close_first_then_read_all_held:
                 case Answer::close_first_then_reset_unread:
                     break; // answered above
             }
@@ -1109,13 +1114,13 @@ TEST(WsCoroClientClose, ACloseAskedBeforeThePeersOwnCloseAndNeverWrittenIsNoClea
 // The same order -- this side's Close queued behind 32 MiB, the peer's own Close --, the peer then ending with a FIN
 // and reading everything: this side's Close left before the transport ended -- both Close frames, `clean`.
 TEST(WsCoroClientClose, ACloseAskedBeforeThePeersOwnCloseIsCleanOnceItHasLeft) {
-    ws_coro_close_clean_test::ClosingPeer    peer{ws_coro_close_clean_test::Answer::close_first_then_fin_read_all};
+    ws_coro_close_clean_test::ClosingPeer    peer{ws_coro_close_clean_test::Answer::close_first_then_read_all_held};
     qb::http::ws::coro_client<>              ws;
     const std::string                        url          = "ws://127.0.0.1:" + std::to_string(peer.port) + "/";
     const std::size_t                        message_size = 32u << 20u;
     std::optional<qb::http::ws::CloseResult> result;
-    bool                                     gone    = false;
-    auto                                     closing = [&]() -> qb::io::async::task<void> {
+    bool                                     closed_frame = false;
+    auto                                     closing      = [&]() -> qb::io::async::task<void> {
         result = co_await ws.close_async();
     };
     qb::io::async::task<void> close_task;
@@ -1126,30 +1131,41 @@ TEST(WsCoroClientClose, ACloseAskedBeforeThePeersOwnCloseIsCleanOnceItHasLeft) {
         big << std::string(message_size, 'x');
         ws << big;
         peer.go    = true;
-        close_task = closing(); // started: this side's Close queued, its completion waits
+        close_task = closing(); // started: this side's Close queued behind the message
         close_task.handle().resume();
         for (;;) {
             auto frame = co_await ws.receive();
-            if (frame.kind == qb::http::ws::IncomingFrame::Kind::Close)
-                peer.close_heard = true;
+            if (frame.kind == qb::http::ws::IncomingFrame::Kind::Close) {
+                closed_frame     = true;
+                peer.close_heard = true; // the peer reads everything now, and holds the connection
+                break;
+            }
             if (frame.kind == qb::http::ws::IncomingFrame::Kind::Disconnected)
                 break;
         }
-        gone = true;
-        co_return true;
+        co_return closed_frame;
     };
-    ASSERT_TRUE(qb::http::ws::run_sync(run()) && gone) << "the connection never ended";
-    for (int turn = 0; turn != 64 && !result.has_value(); ++turn) {
+    ASSERT_TRUE(qb::http::ws::run_sync(run())) << "the peer's Close never arrived";
+    EXPECT_FALSE(result.has_value()) << "told at the peer's Close with this side's own still queued";
+    for (const auto until = ws_coro_close_clean_test::steady::now() + 8s;
+         !result.has_value() && ws_coro_close_clean_test::steady::now() < until;) {
         qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT);
         qb::io::async::coro_scheduler().run_ready();
     }
-    for (const auto until = ws_coro_close_clean_test::steady::now() + 5s; !peer.read_all && ws_coro_close_clean_test::steady::now() < until;)
-        std::this_thread::sleep_for(1ms); // the peer counts what it read, to the end of the stream
-    peer.release = true;
-    ASSERT_TRUE(result.has_value());
-    EXPECT_GT(peer.received.load(), message_size) << "the case proves nothing: the peer did not read this side's Close";
+    ASSERT_TRUE(result.has_value()) << "the close never completed while the peer read everything and held the connection";
+    EXPECT_TRUE(ws.out().size() == 0) << "completed with this side's output not drained";
     EXPECT_TRUE(result->ok);
-    EXPECT_TRUE(result->clean) << "this side's Close left before the end: both Close frames";
+    EXPECT_TRUE(result->clean) << "this side's Close left: both Close frames";
+    for (const auto until = ws_coro_close_clean_test::steady::now() + 5s;
+         peer.received.load() <= message_size && ws_coro_close_clean_test::steady::now() < until;)
+        std::this_thread::sleep_for(1ms); // what the kernel holds reaches the peer
+    peer.release = true;
+    ws.disconnect();
+    for (int turn = 0; turn != 64; ++turn) {
+        qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT);
+        qb::io::async::coro_scheduler().run_ready();
+    }
+    EXPECT_GT(peer.received.load(), message_size) << "the case proves nothing: the peer did not read this side's Close";
 }
 
 // The common path is not slowed: this side's Close written, the peer's answer finds nothing queued and completes the
