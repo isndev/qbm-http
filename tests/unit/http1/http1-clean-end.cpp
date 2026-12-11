@@ -376,7 +376,7 @@ namespace http1_clean_end_test {
 // this file whatever the target's flags: GCC and Clang by the diagnostic pragma (-Wswitch), MSVC by C4062, both made
 // errors around this one function. The module's headers are a system include for the tests, where a warning of the
 // predicate's own switch is never shown, and -Werror is on only where QB_TESTS_WERROR is (CI's default): neither
-// held an appended value. The MSVC arm is compiled by the Windows gate alone.
+// held an appended value. The MSVC arm is compiled by the Windows gate alone. No value: a number no name carries.
 #if defined(_MSC_VER) && !defined(__clang__)
 #pragma warning(push)
 #pragma warning(1 : 4062) // off by default: a level turns it on
@@ -385,7 +385,7 @@ namespace http1_clean_end_test {
 #pragma GCC diagnostic push
 #pragma GCC diagnostic error "-Wswitch"
 #endif
-[[nodiscard]] constexpr bool
+[[nodiscard]] constexpr std::optional<bool>
 safe_to_send_again_by_name(qb::http::client_errc const value) noexcept {
     switch (value) {
         case qb::http::client_errc::unavailable:
@@ -401,40 +401,53 @@ safe_to_send_again_by_name(qb::http::client_errc const value) noexcept {
         case qb::http::client_errc::cancelled:
             return false;
     }
-    return false;
+    return std::nullopt;
 }
 #if defined(_MSC_VER) && !defined(__clang__)
 #pragma warning(pop)
 #else
 #pragma GCC diagnostic pop
 #endif
+
+/// The first and the last value of `client_errc`, by name: the test below reads every value between them. A value
+/// appended after `last_value` has its answer written above (or the file does not build), and then refuses to build
+/// here until `last_value` names it: the bound moves with the enumeration, and no value is left out of the comparison.
+constexpr auto first_value = qb::http::client_errc::refused;
+constexpr auto last_value  = qb::http::client_errc::cancelled;
+[[nodiscard]] constexpr qb::http::client_errc
+value_at(int const number) noexcept {
+    return static_cast<qb::http::client_errc>(number);
+}
+static_assert(!safe_to_send_again_by_name(value_at(static_cast<int>(first_value) - 1)), "a value before first_value: move the bound");
+static_assert(!safe_to_send_again_by_name(value_at(static_cast<int>(last_value) + 1)), "a value after last_value: move the bound");
 } // namespace http1_clean_end_test
 
-// The one rule of the values, read by one function (Huly QB-1284): every value with its answer -- true for
-// `unavailable` and `not_processed` alone --; a code of another category carrying the same numbers, false (a
-// connection error qb-io told is not the client's answer); no failure, false; a number the category does not carry,
-// false. Each answer is this test's own, by name (safe_to_send_again_by_name(): an appended value refuses to build
-// until its answer is written there), and the table below repeats them as data.
+// The one rule of the values, read by one function (Huly QB-1284): for every value from the first to the last, the
+// header's safe_to_send_again() answers what this test's own switch answers by name (safe_to_send_again_by_name():
+// an appended value refuses to build until its answer is written there and the bound names it) -- true for
+// `unavailable` and `not_processed` alone today --; a code of another category carrying the same number, false (a
+// connection error qb-io told is not the client's answer); no failure, false; a number no value carries, false.
 TEST(Http1CleanEnd, SafeToSendAgainIsTheRuleOfTheValues) {
-    using qb::http::client_errc;
-    static constexpr std::pair<client_errc, bool> answers[] = {
-        {client_errc::refused, false},    {client_errc::unavailable, true},   {client_errc::timeout, false},
-        {client_errc::body_limit, false}, {client_errc::read_cap, false},     {client_errc::connection_closed, false},
-        {client_errc::protocol, false},   {client_errc::not_processed, true}, {client_errc::stream_reset, false},
-        {client_errc::cancelled, false},
-    };
-    static_assert(std::size(answers) == static_cast<std::size_t>(client_errc::cancelled), "a value with no answer");
-    for (auto const &[value, safe] : answers) {
-        EXPECT_EQ(http1_clean_end_test::safe_to_send_again_by_name(value), safe) << make_error_code(value).message();
-        EXPECT_EQ(qb::http::safe_to_send_again(make_error_code(value)), safe) << make_error_code(value).message();
+    using http1_clean_end_test::first_value;
+    using http1_clean_end_test::last_value;
+    using http1_clean_end_test::value_at;
+    int compared = 0;
+    for (int number = static_cast<int>(first_value); number <= static_cast<int>(last_value); ++number) {
+        const auto value = value_at(number);
+        const auto named = http1_clean_end_test::safe_to_send_again_by_name(value);
+        ASSERT_TRUE(named.has_value()) << number << ": a number between the first and the last value that no value carries";
+        EXPECT_EQ(qb::http::safe_to_send_again(make_error_code(value)), *named) << make_error_code(value).message();
         // the same number in another category: not the client's answer
-        EXPECT_FALSE(qb::http::safe_to_send_again(std::error_code(static_cast<int>(value), std::generic_category())))
-            << static_cast<int>(value);
-        EXPECT_FALSE(qb::http::safe_to_send_again(std::error_code(static_cast<int>(value), std::system_category()))) << static_cast<int>(value);
+        EXPECT_FALSE(qb::http::safe_to_send_again(std::error_code(number, std::generic_category()))) << number;
+        EXPECT_FALSE(qb::http::safe_to_send_again(std::error_code(number, std::system_category()))) << number;
+        ++compared;
     }
+    EXPECT_EQ(compared, static_cast<int>(last_value) - static_cast<int>(first_value) + 1);
+    EXPECT_TRUE(qb::http::safe_to_send_again(make_error_code(qb::http::client_errc::unavailable)));
+    EXPECT_TRUE(qb::http::safe_to_send_again(make_error_code(qb::http::client_errc::not_processed)));
     EXPECT_FALSE(qb::http::safe_to_send_again(std::error_code{})) << "no failure";
-    EXPECT_FALSE(qb::http::safe_to_send_again(std::error_code(0, qb::http::client_category())));
-    EXPECT_FALSE(qb::http::safe_to_send_again(std::error_code(static_cast<int>(std::size(answers)) + 1, qb::http::client_category())));
+    EXPECT_FALSE(qb::http::safe_to_send_again(std::error_code(static_cast<int>(first_value) - 1, qb::http::client_category())));
+    EXPECT_FALSE(qb::http::safe_to_send_again(std::error_code(static_cast<int>(last_value) + 1, qb::http::client_category())));
     qb::http::Response response;
     EXPECT_FALSE(qb::http::safe_to_send_again(response.failure)) << "a response a server sent";
 }

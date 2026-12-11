@@ -111,9 +111,9 @@ make_error_code(client_errc value) noexcept {
 /// The one rule of `client_errc`'s values (its @details), as the one function that reads it: true for `unavailable`
 /// and `not_processed` -- no server processed the application's request: safe to send again --, false for every other
 /// value, for a code of another category (a connection error qb-io told: the request may have been processed) and for
-/// no failure. A queued HTTP/1.1 timeout stays false: the value alone does not tell it from one written. Every value is
-/// answered by name, with no default, here and in the module's own unit test: an appended value refuses to build there
-/// until its answer is written (Huly QB-1284).
+/// no failure. A queued HTTP/1.1 timeout stays false: the value alone does not tell it from one written. The module's
+/// unit test answers every value by name and compares each, from the first to the last, with this function: a value
+/// appended refuses to build there until its answer and the test's bound are written, and fails it if they differ (Huly QB-1284).
 [[nodiscard]] inline bool
 safe_to_send_again(std::error_code const &failure) noexcept {
     if (!failure || failure.category() != client_category()) {
