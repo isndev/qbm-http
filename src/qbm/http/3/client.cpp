@@ -1102,8 +1102,9 @@ namespace {
 /// The value of a request whose submission did not leave it in flight, for every arm of the pass (Huly QB-1284): one of
 /// its stream may have reached the server -- submitted, or its stream opened and its submission cut short by an
 /// exception, bytes of it handed to the transport before the cut -- is `connection_closed`; one of which nothing was
-/// written -- no stream opened, or the engine's refusal before it queued anything -- `unavailable`. The arm of a
-/// submission cut short under a read answered `unavailable` where the arm above it answered `connection_closed`.
+/// written -- no stream opened, or the engine's refusal, which comes before any drain (a refusal of the trailer section
+/// comes once the header section is queued in the engine, still unwritten) -- `unavailable`. The arm of a submission
+/// cut short under a read answered `unavailable` where the arm above it answered `connection_closed`.
 [[nodiscard]] std::error_code
 unsent_value(bool const submitted, bool const opened, bool const cut_short) noexcept {
     return submitted || (opened && cut_short) ? make_error_code(qb::http::client_errc::connection_closed)
@@ -1278,9 +1279,9 @@ Client::submit_pending(from who, std::uint64_t own_request, std::uint64_t own_ba
             try {
                 // Submitted, it was written on its stream when the connection ended under it; its stream opened and its
                 // submission cut short by an exception, bytes of it may have reached the transport before the cut --
-                // either may have been processed: `connection_closed` (unsent_value()). `unavailable` here only for an
-                // engine refusal (nothing queued) whose own drain lost the connection: held by no case, by reading (Huly
-                // QB-1284). The transport's refusal of the stream no longer comes here: it closes nothing (below).
+                // either may have been processed: `connection_closed` (unsent_value()). `unavailable` here for the transport's
+                // refusal of the stream when what the backend queued before it threw -- drained at once by qb-io -- ended
+                // the connection: nothing of the request was written. The engine refuses before it drains (Huly QB-1284).
                 settle("HTTP/3 connection closed during request submission", unsent_value(submitted, opened, static_cast<bool>(cut_short)));
             } catch (...) {
                 if (!transition_error) {
