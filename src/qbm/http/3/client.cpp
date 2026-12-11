@@ -393,12 +393,13 @@ Client::connect_from(ConnectionCallback callback, std::chrono::steady_clock::tim
     // back for was asked (start_deferred_connect()).
     const auto                    began = asked == std::chrono::steady_clock::time_point{} ? std::chrono::steady_clock::now() : asked;
     std::vector<qb::io::endpoint> candidates;
+    std::error_code               resolution; // the resolver's answer for a name that resolved to no address (Huly QB-1284)
     try {
-        candidates = qb::io::tcp::resolve_endpoints(_base_uri.af(), _host, _base_uri.u_port());
+        candidates = qb::io::tcp::resolve_endpoints(_base_uri.af(), _host, _base_uri.u_port(), resolution);
     } catch (...) {
         // the lookup could not allocate its answer: no address
     }
-    return dial(std::move(candidates), std::move(callback), began);
+    return dial(std::move(candidates), std::move(callback), began, resolution);
 }
 
 std::error_code
@@ -408,7 +409,8 @@ Client::ended_in_flight() const noexcept {
 }
 
 bool
-Client::dial(std::vector<qb::io::endpoint> candidates, ConnectionCallback callback, std::chrono::steady_clock::time_point began) {
+Client::dial(std::vector<qb::io::endpoint> candidates, ConnectionCallback callback, std::chrono::steady_clock::time_point began,
+             std::error_code const &resolution) {
     auto       owner             = weak_from_this().lock();
     const bool heard_by_callback = static_cast<bool>(callback);
     if (heard_by_callback) {
@@ -424,9 +426,14 @@ Client::dial(std::vector<qb::io::endpoint> candidates, ConnectionCallback callba
     _refused_at_start          = 0;
     _connect_candidates        = std::move(candidates);
     const char *failure        = nullptr;
+    std::string resolver_said; // the resolver's own sentence, when it gave one: the failure names it (Huly QB-1284)
     if (_connect_candidates.empty()) {
         failure = "Unable to start QUIC connection";
-        LOG_HTTP_WARN_PA(_client_id, "HTTP/3 connection to " << _host << " cannot start: the host resolves to no address");
+        if (resolution) {
+            resolver_said = std::string(failure) + ": " + resolution.message();
+        }
+        LOG_HTTP_WARN_PA(_client_id, "HTTP/3 connection to " << _host << " cannot start: the host resolves to no address"
+                                                             << (resolution ? " (" + resolution.message() + ")" : std::string()));
     } else if (_connect_timeout > qb::duration::zero() && std::chrono::steady_clock::now() >= _connect_deadline) {
         failure = "HTTP/3 connection timeout"; // the lookup outlasted it: nothing is dialled
     } else if (!start_attempt()) {
@@ -437,21 +444,22 @@ Client::dial(std::vector<qb::io::endpoint> candidates, ConnectionCallback callba
         arm_connect_timeout();
         return true;
     }
+    const std::string said = resolver_said.empty() ? std::string(failure) : resolver_said;
     if (!owner) {
         // No shared owner to hear for on a later turn (a plain object, not make_client()'s): the return value alone, and
         // its own callback dropped unheard. What was already waiting hears.
         if (heard_by_callback) {
             _connection_callbacks.pop_back();
         }
-        close_failed_transport(failure);
-        handle_connection_failure(failure, qb::http::client_errc::unavailable); // nothing was in flight: no connection came up
+        close_failed_transport(said);
+        handle_connection_failure(said, qb::http::client_errc::unavailable); // nothing was in flight: no connection came up
         return false;
     }
     // An attempt that cannot start is a connection that failed, heard as one: through the callback, on a later turn of the
     // loop, as on the HTTP/1.1 and HTTP/2 clients, whose connector delivers it so. It answered this call by its return value
     // alone, and ran the failure of what was waiting from inside the call -- where a request whose callback pushes it back
     // dialled again, without end (Huly QB-1246).
-    qb::io::async::defer([weak_self = weak_from_this(), epoch, error = std::string(failure)] {
+    qb::io::async::defer([weak_self = weak_from_this(), epoch, error = said] {
         auto self = weak_self.lock();
         if (!self || self->_connect_epoch != epoch || !self->_is_connecting) {
             return; // a disconnect(), or a connection, since

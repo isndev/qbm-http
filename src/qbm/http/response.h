@@ -120,11 +120,13 @@ error_text(std::error_code const &error, std::string_view message) {
     return text.append(" (").append(message).append(")");
 }
 
-/// What a connect that failed told its completion (Huly QB-1284, qb-io's connector since 3.4), to NAME it: a TLS handshake
-/// that failed -- the never-open socket carries what it recorded, `tls_failure()` and OpenSSL's reason
-/// `tls_failure_message()` --, else the connect's own error, the thread's last error the connector sets just before the
-/// call. The requests the connection was for fail `client_errc::unavailable` whatever it says: never written, safe to send
-/// again -- the cause is the text's, the value says whether the server may have processed them.
+/// What a connect that failed told its completion (Huly QB-1284, qb-io's connector since 3.4), to NAME it: the connect's
+/// own error, handed TYPED to a completion that takes `(Socket &&, std::error_code const &)` -- what TLS recorded, the
+/// resolver's answer for a name that resolved to no address (`qb::io::resolver_category()`), the system's error of the
+/// attempt that ended the run -- and, for a TLS handshake that failed, OpenSSL's reason the never-open socket carries
+/// (`tls_failure_message()`). No slot of the thread is read: a call between the failure and the completion cannot move
+/// the text. The requests the connection was for fail `client_errc::unavailable` whatever it says: never written, safe to
+/// send again -- the cause is the text's, the value says whether the server may have processed them.
 struct failed_connect {
     std::error_code error;   ///< The handshake's, else the system's; empty when the completion was told nothing.
     std::string     message; ///< OpenSSL's reason for a handshake's error; empty otherwise.
@@ -136,28 +138,26 @@ struct failed_connect {
     }
 };
 
-/// Read @p socket, the never-open one a failed connect hands its completion, and @p system_error, the thread's last error
-/// read FIRST in that completion -- before any call that may set another.
+/// Read @p code, the error a failed connect hands its typed completion, and @p socket, the never-open socket beside it,
+/// for OpenSSL's reason when that error is the TLS failure the socket recorded.
 template <typename Socket>
 [[nodiscard]] failed_connect
-failed_connect_of(Socket const &socket, int const system_error) {
+failed_connect_of(Socket const &socket, std::error_code const &code) {
     failed_connect told;
+    told.error = code;
     if constexpr (requires {
                       { socket.tls_failure() } -> std::convertible_to<std::error_code>;
                       { socket.tls_failure_message() } -> std::convertible_to<std::string>;
                   }) {
-        if (std::error_code const failure = socket.tls_failure()) {
+        if (std::error_code const failure = socket.tls_failure(); failure && (!told.error || told.error == failure)) {
             told.error = failure;
             try {
                 told.message = socket.tls_failure_message();
             } catch (...) {
                 // the reason could not be kept: the error alone
             }
-            return told;
         }
     }
-    if (system_error != 0)
-        told.error = std::error_code(system_error, std::system_category());
     return told;
 }
 } // namespace detail

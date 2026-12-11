@@ -39,6 +39,7 @@
 #include <qb/io/tcp/listener.h>
 #include <qb/io/tcp/ssl/error.h>
 #include <qb/io/tcp/ssl/listener.h>
+#include <qb/io/tcp/socket.h>
 #include <qb/io/tcp/ssl/socket.h>
 #include <qbm/http/http.h>
 
@@ -52,6 +53,13 @@
 using namespace std::chrono_literals;
 
 namespace http2_client_failure_test {
+
+/// The system's resolver keeps a descriptor of its own from its first use (macOS: its connection to mDNSResponder): made
+/// at the binary's start, so that no case's census meets it as a descriptor the case left (Huly QB-1284).
+inline const bool resolver_used_once = [] {
+    static_cast<void>(qb::io::tcp::resolve_endpoints(AF_INET, std::string(70, 'b') + ".com", 443));
+    return true;
+}();
 
 using steady = std::chrono::steady_clock;
 
@@ -778,6 +786,27 @@ TEST_F(Http2ClientFailure, AConnectionWhoseTlsHandshakeIsRefusedFailsUnavailable
     EXPECT_EQ(outcome.status, 503) << outcome.text();
     EXPECT_EQ(outcome.failure, client_errc::unavailable) << outcome.text();
     EXPECT_NE(outcome.body.find("certificate verify failed"), std::string::npos) << "OpenSSL's reason is not named: " << outcome.text();
+}
+
+// A name the resolver refuses -- a label of 70 octets, past DNS's 63: no server is asked -- never connects: `unavailable`,
+// 503, the text the resolver's own sentence, which qb-io hands the completion typed (Huly QB-1284).
+TEST_F(Http2ClientFailure, ANameTheResolverRefusesFailsUnavailableInTheResolversWords) {
+    const std::string name = std::string(70, 'b') + ".com";
+    std::error_code   said;
+    ASSERT_TRUE(qb::io::tcp::resolve_endpoints(AF_INET, name, 443, said).empty());
+    ASSERT_TRUE(said) << "the resolver answered nothing";
+    http2_client_failure_test::Outcome outcome;
+    {
+        auto client = qb::http2::make_client("https://" + name);
+        client->set_auto_reconnect(false);
+        EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri{"https://" + name + "/f"}},
+                                         [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+        EXPECT_TRUE(http2_client_failure_test::pump_until([&] { return outcome.count > 0; }));
+    }
+    static_cast<void>(http2_client_failure_test::pump_until([] { return false; }, 30ms));
+    EXPECT_EQ(outcome.status, 503) << outcome.text();
+    EXPECT_EQ(outcome.failure, client_errc::unavailable) << outcome.text();
+    EXPECT_NE(outcome.body.find(said.message()), std::string::npos) << "the resolver's sentence is not named: " << outcome.text();
 }
 
 // A push awaited on a client that is gone by the time it is awaited: never written -- `unavailable`, 503.

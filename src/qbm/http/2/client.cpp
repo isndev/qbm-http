@@ -938,7 +938,7 @@ Client::start_connection() {
     auto                                       weak_self = weak_from_this();
     qb::io::async::tcp::connect<qb::io::transport::stcp::transport_io_type>(
         std::move(socket), _base_uri,
-        [weak_self, epoch](qb::io::transport::stcp::transport_io_type &&transport_socket) {
+        [weak_self, epoch](qb::io::transport::stcp::transport_io_type &&transport_socket, std::error_code const &code) {
             auto self = weak_self.lock();
             if (!self) {
                 return;
@@ -951,9 +951,8 @@ Client::start_connection() {
             }
             self->_connector_pending = false;
             if (!transport_socket.is_open() || !transport_socket.ssl_handle()) {
-                // The connect's error: the thread's last error is the connector's for this call alone, read before the
-                // log or anything else sets another (Huly QB-1284).
-                auto const failed = qb::http::detail::failed_connect_of(transport_socket, qb::io::socket::get_last_errno());
+                // The connect's error, typed: no slot of the thread is read (Huly QB-1284).
+                auto const failed = qb::http::detail::failed_connect_of(transport_socket, code);
                 self->handle_connection_failure(failed.error ? "TCP/SSL connection failed: " + failed.text()
                                                              : std::string("TCP/SSL connection failed"),
                                                 qb::http::client_errc::unavailable);

@@ -28,32 +28,40 @@ All notable changes to the qbm-http module are documented here. The format is ba
   category `qb::http::client_category()`, "qb.http.client", defined in the library -- one instance, which an
   application that hides inline symbols compares equal too --; values are appended, never renumbered). A connection
   that could not be made -- refused, unreachable, its deadline, a TLS handshake refused -- fails every request that
-  waited for it `unavailable`, 503, on every client and path, its cause named in the text: OpenSSL's reason for a
-  handshake ("certificate verify failed: ..."), the system's error otherwise (qb-io's connector hands both since its
-  3.4 contract). The one rule the values give: `unavailable` and `not_processed` are the only values of an
-  application's request no server processed -- safe to send again --, which the redirect follower's reply keeps: a
-  chain with an answered hop (`RedirectReply::hops` not empty) never ends with either -- a POST answered 303 whose next
-  hop could not connect read 503 `unavailable` -- but `connection_closed`, the status kept, the text naming the hop
-  that failed, why, and the hops answered; every other failure of a request that was written may have been processed.
-  Three can be of a request not written, each told by its status: `refused` (400 -- and 502 at the one site where the
-  head and body had left: an HTTP/2 stream the client resets for its own trailer section, past the server's
-  SETTINGS_MAX_HEADER_LIST_SIZE in force when it leaves or unencodable, which read `protocol`, "the response refused";
-  `refused` promises nothing about processing there), `cancelled`, and `timeout` of a request still queued -- HTTP/1.1
-  408 queued against 504 written; HTTP/2 and HTTP/3 give 408 for both, so the value alone does not tell them apart
-  there. Each says what the application may do: `unavailable` (never written) and `not_processed` (the server says it
-  processed none of it: HTTP/2's REFUSED_STREAM, a stream above a GOAWAY's last identifier, HTTP/3's
-  H3_REQUEST_REJECTED and a request at or above an HTTP/3 GOAWAY's identifier, failed at the GOAWAY) are safe to send
-  again; `not_processed` also says that nothing of a response was received on the request's stream -- a stream on which
-  a response had begun (a response HEADERS frame, any DATA) and which a GOAWAY then places above its identifier comes
-  from a server that contradicts itself, and fails `connection_closed`, 503, the text saying a response had begun, on
-  HTTP/2 and HTTP/3; `stream_reset` (the server reset the stream with another code, named in the text),
-  `connection_closed`, a connection's error and `timeout` may have been processed; on HTTP/3, whose QUIC events carry
-  no error, a written request whose connection ended is `connection_closed`; `cancelled` is a request the application
-  gave up. An application tells a failure the client made from a server's own 502 by that value: the body's text, a
-  system message, varies with the platform and, on Windows, the locale. A request the client never wrote -- queued
-  behind the active one when its connection ended, automatic reconnection off -- fails `unavailable` whatever ended
-  that connection, a reset included: the connection's error is the active request's failure. A response the client
-  cannot take is `protocol`, 502: one its protocol refused, while the request was still being written included (it read
+  waited for it `unavailable`, 503, on every client and path, its cause named in the text -- the connect's own error,
+  which qb-io's connector hands its completion typed since 3.4, never read from the thread's error slot: OpenSSL's
+  reason for a handshake ("certificate verify failed: ..."), the resolver's own sentence for a name that resolves to no
+  address (`qb::io::resolver_category()`, on POSIX; the HTTP/3 client, which resolves the host itself, too), the
+  system's error otherwise. A 3.3.0 application read the same 503 with no cause named -- "Connection failed", "TCP/SSL
+  connection failed", an empty body on the one-shot verbs, HTTP/3's "Unable to start QUIC connection" --; one written
+  against this release's earlier candidates read "Can't assign requested address" (EADDRNOTAVAIL, the slot's stand-in:
+  an `EAI_*` code cannot travel in errno) for a name the resolver refused, and HTTP/3 "Unable to start QUIC connection"
+  alone; a call between the failure and the completion that set the slot -- "Operation timed out" read for a refusal,
+  measured with a socket whose `is_open()` sets it -- no longer moves the text. The value, `unavailable`, is unchanged.
+  The one rule the values give: `unavailable` and `not_processed` are the only values of an application's request no
+  server processed -- safe to send again --, which the redirect follower's reply keeps: a chain with an answered hop
+  (`RedirectReply::hops` not empty) never ends with either -- a POST answered 303 whose next hop could not connect read
+  503 `unavailable` -- but `connection_closed`, the status kept, the text naming the hop that failed, why, and the hops
+  answered; every other failure of a request that was written may have been processed. Three can be of a request not
+  written, each told by its status: `refused` (400 -- and 502 at the one site where the head and body had left: an
+  HTTP/2 stream the client resets for its own trailer section, past the server's SETTINGS_MAX_HEADER_LIST_SIZE in force
+  when it leaves or unencodable, which read `protocol`, "the response refused"; `refused` promises nothing about
+  processing there), `cancelled`, and `timeout` of a request still queued -- HTTP/1.1 408 queued against 504 written;
+  HTTP/2 and HTTP/3 give 408 for both, so the value alone does not tell them apart there. Each says what the
+  application may do: `unavailable` (never written) and `not_processed` (the server says it processed none of it:
+  HTTP/2's REFUSED_STREAM, a stream above a GOAWAY's last identifier, HTTP/3's H3_REQUEST_REJECTED and a request at or
+  above an HTTP/3 GOAWAY's identifier, failed at the GOAWAY) are safe to send again; `not_processed` also says that
+  nothing of a response was received on the request's stream -- a stream on which a response had begun (a response
+  HEADERS frame, any DATA) and which a GOAWAY then places above its identifier comes from a server that contradicts
+  itself, and fails `connection_closed`, 503, the text saying a response had begun, on HTTP/2 and HTTP/3;
+  `stream_reset` (the server reset the stream with another code, named in the text), `connection_closed`, a
+  connection's error and `timeout` may have been processed; on HTTP/3, whose QUIC events carry no error, a written
+  request whose connection ended is `connection_closed`; `cancelled` is a request the application gave up. An
+  application tells a failure the client made from a server's own 502 by that value: the body's text, a system message,
+  varies with the platform and, on Windows, the locale. A request the client never wrote -- queued behind the active
+  one when its connection ended, automatic reconnection off -- fails `unavailable` whatever ended that connection, a
+  reset included: the connection's error is the active request's failure. A response the client cannot take is
+  `protocol`, 502: one its protocol refused, while the request was still being written included (it read
   `connection_closed` there), on HTTP/3 a stream nghttp3 itself finds malformed and asks the client to stop and reset,
   H3_MESSAGE_ERROR (it read `stream_reset`, the server's reset), and one whose `Content-Encoding` it cannot decode,
   which both HTTP/1.1 clients answered 400, the status of a request the client refused. The cost: `Response` is 16

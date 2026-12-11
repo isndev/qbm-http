@@ -18,6 +18,7 @@
  */
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -426,6 +427,19 @@ fetch(Via const via, std::string const &url, bool const ignore = false, std::fun
     return {};
 }
 
+/// A host name the resolver refuses by itself: a label of 70 octets, past the 63 DNS allows -- no server is asked.
+[[nodiscard]] inline std::string
+a_name_the_resolver_refuses() {
+    return std::string(70, 'b') + ".com";
+}
+
+/// The system's resolver keeps a descriptor of its own from its first use (macOS: its connection to mDNSResponder): made
+/// at the binary's start, so that no case's census meets it as a descriptor the case left.
+inline const bool resolver_used_once = [] {
+    static_cast<void>(qb::io::tcp::resolve_endpoints(AF_INET, a_name_the_resolver_refuses(), 80));
+    return true;
+}();
+
 /// A port nothing listens on: one a listener held and closed, so that a connection to it is refused at once (a port
 /// bound and not listened drops the SYN on macOS: a timeout, not a refusal).
 [[nodiscard]] inline std::uint16_t
@@ -644,6 +658,25 @@ TEST_P(Vias, AConnectionWhoseTlsHandshakeIsRefusedFailsUnavailableNamingTheHands
     EXPECT_NE(outcome.body.find("certificate verify failed"), std::string::npos) << "OpenSSL's reason is not named: " << outcome.text();
 }
 #endif
+
+// A name the resolver refuses -- a label of 70 octets, past DNS's 63: refused by the resolver itself, nothing asked of a
+// server -- never connects: `unavailable`, 503, the text the resolver's own sentence (qb-io hands the completion the
+// resolver's answer, typed: `qb::io::resolver_category()`, "qb.resolver", on POSIX). The thread's slot carried
+// EADDRNOTAVAIL there, "Can't assign requested address" -- an EAI_* code cannot travel in errno (Huly QB-1284).
+TEST_P(Vias, ANameTheResolverRefusesFailsUnavailableInTheResolversWords) {
+    qb::io::async::init();
+    const auto      name = http1_client_failure_test::a_name_the_resolver_refuses();
+    std::error_code said;
+    ASSERT_TRUE(qb::io::tcp::resolve_endpoints(AF_INET, name, 80, said).empty());
+    ASSERT_TRUE(said) << "the resolver answered nothing";
+#if !defined(_WIN32)
+    EXPECT_STREQ(said.category().name(), "qb.resolver") << said.message();
+#endif
+    const auto outcome = http1_client_failure_test::fetch(GetParam(), "http://" + name + "/f");
+    EXPECT_EQ(outcome.status, 503) << outcome.text();
+    EXPECT_EQ(outcome.failure, qb::http::client_errc::unavailable) << outcome.text();
+    EXPECT_NE(outcome.body.find(said.message()), std::string::npos) << "the resolver's sentence is not named: " << outcome.text();
+}
 
 INSTANTIATE_TEST_SUITE_P(Http1ClientFailure, Vias, ::testing::Values(Via::persistent, Via::one_shot, Via::awaited, Via::redirected),
                          http1_client_failure_test::via_name);
@@ -1271,3 +1304,55 @@ TEST(Http1ClientFailure, ARedirectChainToHttpsInABuildWithoutTlsNeverEndsUnavail
     EXPECT_EQ(chain.terminal.failure, qb::http::client_errc::connection_closed) << chain.terminal.text();
 }
 #endif
+
+// ------------------------------------------------------------- a connect's error, not the thread's slot (Huly QB-1284)
+namespace http1_client_failure_test {
+/// A TCP socket whose is_open() leaves ETIMEDOUT in the thread's error slot: a call between the connect's failure and
+/// what its completion reads -- the one-shot session's completion calls is_open() first.
+class polluting_socket : public qb::io::tcp::socket {
+public:
+    polluting_socket()                                        = default;
+    polluting_socket(polluting_socket &&) noexcept            = default;
+    polluting_socket &operator=(polluting_socket &&) noexcept = default;
+
+    [[nodiscard]] bool
+    is_open() const {
+        const bool open = qb::io::tcp::socket::is_open();
+#ifdef _WIN32
+        ::WSASetLastError(WSAETIMEDOUT);
+#else
+        errno = ETIMEDOUT;
+#endif
+        return open;
+    }
+};
+/// The plain TCP transport over that socket.
+class polluting_tcp : public qb::io::stream<polluting_socket> {
+public:
+    static constexpr bool
+    is_secure() noexcept {
+        return false;
+    }
+};
+} // namespace http1_client_failure_test
+
+// A refused connect, its completion's first call leaving ETIMEDOUT in the thread's slot: the text names the refusal --
+// the connect's own error, handed typed --, not the slot's "timed out". Read from the slot, the text moved with it.
+TEST(Http1ClientFailure, AConnectFailureIsNamedByItsOwnErrorWhateverTheThreadsSlotHoldsAfter) {
+    qb::io::async::init();
+    const auto port = http1_client_failure_test::closed_port();
+    ASSERT_NE(port, 0) << "no port to close";
+    auto              outcome = std::make_shared<http1_client_failure_test::Outcome>();
+    qb::http::Request request{qb::io::uri{"http://127.0.0.1:" + std::to_string(port) + "/f"}};
+    request.set_header("host", "127.0.0.1:" + std::to_string(port));
+    auto answer = [outcome](qb::http::async::Reply &&reply) {
+        outcome->take(std::move(reply.response));
+    };
+    (new qb::http::async::session<decltype(answer), http1_client_failure_test::polluting_tcp>(std::move(answer), request))->connect(5s);
+    EXPECT_TRUE(http1_client_failure_test::pump_until([&] { return outcome->count > 0; })) << "never answered";
+    const std::string slot = std::error_code(ETIMEDOUT, std::system_category()).message();
+    EXPECT_EQ(outcome->status, 503) << outcome->text();
+    EXPECT_EQ(outcome->failure, qb::http::client_errc::unavailable) << outcome->text();
+    EXPECT_NE(outcome->body.find(qb::http::test::refused_text()), std::string::npos) << "the refusal is not named: " << outcome->text();
+    EXPECT_EQ(outcome->body.find(slot), std::string::npos) << "the text moved with the thread's slot: " << outcome->text();
+}

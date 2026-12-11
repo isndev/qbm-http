@@ -550,7 +550,8 @@ private:
     /// Arm the one-shot connect-timeout callback, for what is left of the connect timeout.
     void arm_connect_timeout();
     /// connect() once the host is resolved: dials @p candidates in turn, under the connect timeout counted from @p began.
-    bool dial(std::vector<qb::io::endpoint> candidates, ConnectionCallback callback, std::chrono::steady_clock::time_point began);
+    bool dial(std::vector<qb::io::endpoint> candidates, ConnectionCallback callback, std::chrono::steady_clock::time_point began,
+              std::error_code const &resolution = {});
     /// Dials the next address that takes an attempt, and arms its share; false when none is left.
     [[nodiscard]] bool start_attempt();
     /// What kept this connect() from starting any attempt, for the log: no socket, or a first datagram the network refused.

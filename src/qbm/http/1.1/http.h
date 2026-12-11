@@ -1588,10 +1588,10 @@ public:
 
         qb::io::async::tcp::connect<typename Transport::transport_io_type>(
             _request.uri(),
-            [this, timeout, remote_uri = _request.uri().source()](auto &&transport) {
+            [this, timeout, remote_uri = _request.uri().source()](auto &&transport, std::error_code const &code) {
                 if (!transport.is_open()) {
-                    // The connect's error first: the thread's last error is the connector's for this call alone.
-                    auto const failed = qb::http::detail::failed_connect_of(transport, qb::io::socket::get_last_errno());
+                    // The connect's error, typed: no slot of the thread is read (Huly QB-1284).
+                    auto const failed = qb::http::detail::failed_connect_of(transport, code);
                     LOG_HTTP_ERROR("HTTP/1.1 client connection failed to " << remote_uri
                                                                            << (failed.error ? ": " + failed.text() : std::string()));
                     Response response;

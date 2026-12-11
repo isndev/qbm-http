@@ -33,6 +33,7 @@
 
 #include <qb/io/async.h>
 #include <qb/io/async/coroutine.h>
+#include <qb/io/tcp/socket.h>
 #include <qbm/http/http.h>
 
 #include "../../shared/loopback_server.h"
@@ -41,6 +42,13 @@
 using namespace std::chrono_literals;
 
 namespace http3_client_failure_test {
+
+/// The system's resolver keeps a descriptor of its own from its first use (macOS: its connection to mDNSResponder): made
+/// at the binary's start, so that no case's census meets it as a descriptor the case left (Huly QB-1284).
+inline const bool resolver_used_once = [] {
+    static_cast<void>(qb::io::tcp::resolve_endpoints(AF_INET, std::string(70, 'b') + ".com", 443));
+    return true;
+}();
 
 using steady    = std::chrono::steady_clock;
 using H3Session = qb::http3::DefaultSession;
@@ -948,6 +956,28 @@ TEST_F(Http3ClientFailure, APushAwaitedFromACallbackOfACloseFailsUnavailable) {
     ASSERT_EQ(batch.size(), 1u);
     EXPECT_EQ(batch[0].failure, client_errc::unavailable);
     server->close();
+}
+
+// A name the resolver refuses -- a label of 70 octets, past DNS's 63: no server is asked -- never connects: `unavailable`,
+// 503, the text the resolver's own sentence: the client resolves the host itself, and keeps the resolver's answer (Huly
+// QB-1284). It said "Unable to start QUIC connection" alone.
+TEST_F(Http3ClientFailure, ANameTheResolverRefusesFailsUnavailableInTheResolversWords) {
+    const std::string name = std::string(70, 'b') + ".com";
+    std::error_code   said;
+    ASSERT_TRUE(qb::io::tcp::resolve_endpoints(AF_INET, name, port, said).empty());
+    ASSERT_TRUE(said) << "the resolver answered nothing";
+    Outcome outcome; // before the client, which answers at its end
+    {
+        auto client = qb::http3::make_client("https://" + name + ":" + std::to_string(port));
+        client->set_verify_peer(false);
+        client->set_auto_reconnect(false);
+        ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri("https://" + name + ":" + std::to_string(port) + "/f")},
+                                         [&](qb::http::Response response) { outcome.take(std::move(response)); }));
+        EXPECT_TRUE(pump([&] { return outcome.count > 0; }));
+    }
+    EXPECT_EQ(outcome.status, 503) << outcome.text();
+    EXPECT_EQ(outcome.failure, client_errc::unavailable) << outcome.text();
+    EXPECT_NE(outcome.body.find(said.message()), std::string::npos) << "the resolver's sentence is not named: " << outcome.text();
 }
 
 // A client whose origin names no host ("https:///") turns a relative request into one with none: `refused`, 400, "HTTP/3

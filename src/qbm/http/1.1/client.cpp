@@ -91,14 +91,13 @@ public:
         auto alive = std::weak_ptr<bool>(_alive);
         qb::io::async::tcp::connect<typename Transport::transport_io_type>(
             uri,
-            [this, alive, timeout](auto &&socket) {
+            [this, alive, timeout](auto &&socket, std::error_code const &code) {
                 auto guard = alive.lock();
                 if (!guard || !*guard) {
                     return;
                 }
-                // The connect's error first: the thread's last error is the connector's for this call alone (Huly QB-1284).
-                auto const failed      = socket.is_open() ? qb::http::detail::failed_connect{}
-                                                          : qb::http::detail::failed_connect_of(socket, qb::io::socket::get_last_errno());
+                // The connect's error, typed: no slot of the thread is read (Huly QB-1284).
+                auto const failed = socket.is_open() ? qb::http::detail::failed_connect{} : qb::http::detail::failed_connect_of(socket, code);
                 auto       owner_guard = _owner.weak_from_this().lock();
                 if (!socket.is_open()) {
                     _owner.handle_connection_failure(failed.error ? "Connection failed: " + failed.text() : std::string("Connection failed"),
