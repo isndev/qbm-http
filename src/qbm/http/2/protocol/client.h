@@ -2627,7 +2627,9 @@ private:
         // this point `stream` may be dangling (see above) — use only locals.
         try {
             if (rst_received) {
-                // Dispatch error response
+                // Dispatch error response. An arm no case reaches, nor any path by reading (Huly QB-1284): the flag is set at
+                // one place, the RST_STREAM handler, which closes that stream by id -- forgotten, the flag set -- before it
+                // returns; this function's three callers reach a stream found in the map, and DATA on a reset stream returns first.
                 if constexpr (qb::has_on<IO_Handler, qb::http::Response, uint64_t, ErrorCode>) {
                     this->get_io_handler().on(std::move(response), app_request_id, err_code);
                 } else if constexpr (qb::has_on<IO_Handler, qb::http::Response, uint64_t>) {
