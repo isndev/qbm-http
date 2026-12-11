@@ -1092,7 +1092,7 @@ class server
         if constexpr (qb::has_on<Derived, event::disconnected>) {
             static_cast<Derived &>(*this).on(detail::forwarded_disconnection(event));
         }
-        // Named by its error when it has one -- the loop's kill (Huly QB-1284, review XH-B's F10).
+        // Named by its error when it has one -- the loop's kill (Huly QB-1284: it said the reason alone).
         LOG_HTTP_WARN("HTTP/1.1 server disconnected. Reason: "
                       << event.reason
                       << (event.error_code ? ", " + qb::http::detail::error_text(event.error_code, event.message) : std::string()));
@@ -1578,7 +1578,7 @@ public:
      * @param timeout Connection timeout (zero: none); @p verify_peer whether TLS verifies the server's certificate;
      *        @p truncation whether a close-delimited response over TLS may end without the server's close_notify
      *        (`tls_truncation::ignore()`: the truncation check given up; a reset or an error still fails it) -- the type
-     *        the verbs take, so that it cannot be swapped with @p verify_peer (Huly QB-1284, review XH-B's F13)
+     *        the verbs take, so that it cannot be swapped with @p verify_peer, a `bool` beside it (Huly QB-1284)
      */
     void
     connect(qb::duration timeout = qb::duration::zero(), bool verify_peer = true, tls_truncation truncation = tls_truncation::check()) {

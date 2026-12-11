@@ -1048,7 +1048,7 @@ TEST(WsCoroClientClose, AReconnectedClientJudgesItsNextCloseOnItsOwnEnd) {
 
 // The peer's Close received, and this side's echo NEVER written: queued behind bytes the peer never read and the sockets
 // refused, when the peer resets. RFC 6455 §7.1.4: the connection is closed cleanly once BOTH endpoints sent and received a
-// Close frame -- this side's half did not leave, so the close is not clean (Huly QB-1284, review XH-B).
+// Close frame -- this side's half did not leave, so the close is not clean (Huly QB-1284).
 TEST(WsCoroClientClose, APeersCloseWhoseEchoIsNeverWrittenIsNoCleanClose) {
     ws_coro_close_clean_test::ClosingPeer peer{ws_coro_close_clean_test::Answer::close_first_then_reset_unread};
     qb::http::ws::coro_client<>           ws;

@@ -186,7 +186,7 @@ TEST_F(Http3ClientFailure, ABodyPastTheClientsLimitFailsBodyLimit) {
 
 // A complete response is delivered whatever the server does to the stream afterwards: a 413 it answers while the
 // request's body still flows, then the end of its reading of that body (STOP_SENDING, H3_NO_ERROR) -- the 413 is the
-// server's, with no failure (the pilot's decision (b)).
+// server's, with no failure (a response the server sent stays its own).
 TEST_F(Http3ClientFailure, AResponseTheServerAnswersBeforeTheUploadEndsIsDelivered) {
     auto server = http3_client_failure_test::server_on(port, [](qb::http3::Server<> &srv) {
         qb::http::request_limits limits;

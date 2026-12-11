@@ -212,8 +212,8 @@ private:
     /// error: close_after_deliver() marks the protocol not ok, and qb-io reads nothing more -- a peer's FIN or octets are
     /// read once the output is delivered, and end the connection then, the end of this close --; a write the socket
     /// refuses carries its error, the loop's kill EBADF; the linger that follows ends with no error whatever ends it. A
-    /// reader checks it in qb-io's io.h: close_after_deliver(), the dispatch's not-ok path, begin_linger() (review XH-B's
-    /// F10).
+    /// reader checks it in qb-io's io.h: close_after_deliver(), the dispatch's not-ok path, begin_linger() (Huly
+    /// QB-1284).
     void
     close_after_delivering() {
         _closed_after_delivering = true;

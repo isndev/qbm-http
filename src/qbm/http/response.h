@@ -98,7 +98,7 @@ enum class client_errc {
 
 /// The category of `client_errc`: "qb.http.client". Defined in the library, out of line: a category is compared by its
 /// address, and an inline one has an instance in every image that hides inline symbols -- a failure the library made
-/// compared false with the application's own value (review XH-B's F2). Constant-initialized and never destroyed, as qb-io's
+/// compared false with the application's own value. Constant-initialized and never destroyed, as qb-io's
 /// categories are: usable at any time, before or after `main()` (Huly QB-1284).
 [[nodiscard]] std::error_category const &client_category() noexcept;
 

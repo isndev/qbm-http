@@ -393,7 +393,7 @@ public:
         _close_awaits_drain = false;
         // Both Close frames make the closing handshake (RFC 6455 §7.1.4): the peer's received, this side's -- its echo, or
         // its own -- written. A transport that failed with output left unwritten took this side's Close with it: the
-        // peer's alone is no clean close (Huly QB-1284, review XH-B).
+        // peer's alone is no clean close (Huly QB-1284).
         _closed_cleanly = _close_received && !(event.error_code && this->out().size() != 0);
         // Fire pending completions with a failure so coroutines don't hang
         // when the transport is yanked from under them. `coro_client` is a

@@ -809,7 +809,7 @@ TEST_F(WsCoroServer, ACloseThePeersCloseFrameAnswersIsCleanAndOneTheTransportEnd
 
 // The peer's Close received, and the session's echo never written -- still in its output when the transport fails
 // under it: no closing handshake (RFC 6455 §7.1.4), `ok` and not `clean`; the same echo, the transport ending with no
-// error, is a clean close (Huly QB-1284, review XH-B).
+// error, is a clean close (Huly QB-1284).
 TEST_F(WsCoroServer, APeersCloseWhoseEchoTheTransportFailsUnderIsNoCleanClose) {
     for (const bool failed : {true, false}) {
         SCOPED_TRACE(failed);

@@ -409,7 +409,7 @@ private:
                 if constexpr (requires { socket.ssl_handle(); }) {
                     // A record no key of this session wrote, read from memory in place of the socket: the peer's OpenSSL
                     // refuses it and writes the FATAL alert the refusal calls for to the socket -- an alert of this
-                    // session, as a TLS server sends one when it aborts. No close_notify follows (review XH-A's F1).
+                    // session, as a TLS server sends one when it aborts. No close_notify follows (Huly QB-1284).
                     static unsigned char forged[5 + 32];
                     std::fill(std::begin(forged), std::end(forged), static_cast<unsigned char>(0xAA));
                     forged[0]      = 0x17; // application data, TLS 1.2 framing, 32 octets
@@ -1170,7 +1170,7 @@ TEST_P(CloseDelimitedPlain, FailsNamingTheResetABodyWhoseResetArrivedBeforeAnyOc
 #endif
 }
 
-// A FIN, then a reset (Huly QB-1284, review XH-A's F2): the body is whole on the wire, then the connection errs. Read in
+// A FIN, then a reset (Huly QB-1284): the body is whole on the wire, then the connection errs. Read in
 // order, the end of stream first, it is delivered: 3.3.0's outcome, kept.
 TEST_P(CloseDelimitedPlain, DeliversTheBodyWhoseEndOfStreamWasReadBeforeAReset) {
     qb::io::async::init();
@@ -1252,7 +1252,7 @@ TEST_P(NamedError, ATlsRequestAResetEndedBeforeAnyResponseFailsNamingTheError) {
 }
 #endif
 
-// A server's own 502 is told from one the client made by a value, not a text (Huly QB-1284, review XH-A's F7): its
+// A server's own 502 is told from one the client made by a value, not a text (Huly QB-1284): its
 // body says what a client's would, its failure is empty.
 TEST_P(NamedError, AServersOwn502WhateverItsBodyCarriesNoFailure) {
     qb::io::async::init();
@@ -1268,9 +1268,9 @@ TEST_P(NamedError, AServersOwn502WhateverItsBodyCarriesNoFailure) {
 }
 
 // A response the protocol refuses -- a chunk size that is no number -- after its head: the client fails it with
-// `client_errc::protocol`, naming no bound it did not meet (the body limit applies to a body the close delimits, review
-// XH-A's N1) and no end it did not see (qb-io ends the connection with its own reason, `protocol_error`: no TLS check
-// is made of it, N2/N3).
+// `client_errc::protocol`, naming no bound it did not meet (the body limit applies to a body the close delimits)
+// and no end it did not see (qb-io ends the connection with its own reason, `protocol_error`: no TLS check is made of
+// it).
 TEST_P(NamedError, AResponseTheProtocolRefusesFailsAsSuchNamingNoLimitAndNoTlsEnd) {
     qb::io::async::init();
     for (const bool tls : {false, true}) {
@@ -1278,7 +1278,7 @@ TEST_P(NamedError, AResponseTheProtocolRefusesFailsAsSuchNamingNoLimitAndNoTlsEn
         if (tls)
             continue;
 #else
-        if (tls) { // asserted, as every other TLS case of this file: a TLS half skipped in silence proves nothing (review XH-B, F12)
+        if (tls) { // asserted, as every other TLS case of this file: a TLS half skipped in silence proves nothing
             ASSERT_TRUE(qb::http::test::certs_available());
         }
 #endif
@@ -1827,7 +1827,7 @@ TEST_P(CloseDelimitedTls, DeliversTheBodyAnEndWithoutCloseNotifyEndedOnceTheChec
 }
 
 // A fatal alert of the peer's session, then a FIN, no close_notify -- what a TLS server sends when it aborts: the body is
-// cut, named by OpenSSL's error (review XH-A's F1: SSL_RECEIVED_SHUTDOWN, which such an alert sets, was read as the
+// cut, named by OpenSSL's error (Huly QB-1284: SSL_RECEIVED_SHUTDOWN, which such an alert sets, was read as the
 // close_notify, and the cut body delivered as a 200). TLS 1.3 and 1.2.
 TEST_P(CloseDelimitedTls, FailsTheBodyAFatalAlertCut) {
     ASSERT_TRUE(qb::http::test::certs_available());
@@ -1918,7 +1918,7 @@ public:
             ctx->response().set_header("Connection", "close");
             ctx->complete();
         });
-        router().get("/medium", [](auto ctx) { // 64 KiB: what the two sockets hold between them (review XH-A's W3)
+        router().get("/medium", [](auto ctx) { // 64 KiB: what the two sockets hold between them
             ctx->response().status() = qb::http::status::OK;
             ctx->response().body()   = std::string(std::size_t{64} << 10, 'x');
             ctx->response().set_header("Connection", "close");
@@ -2083,8 +2083,8 @@ reset_under_the_last_of_a_pipeline() {
 
 } // namespace http1_unclean_end_test
 
-// `ResponseTransmitted` means the whole response was written to the socket -- all a server can know (Huly QB-1284,
-// review XH-A's F3). A peer that resets while the response is still being written to it: not told so.
+// `ResponseTransmitted` means the whole response was written to the socket -- all a server can know (Huly
+// QB-1284). A peer that resets while the response is still being written to it: not told so.
 TEST(Http1UncleanEnd, ASessionWhoseLastResponseWasNotAllWrittenToTheSocketWhenItsPeerResetIsNotToldResponseTransmitted) {
 #ifdef _WIN32
     // Winsock takes one send() whole: a last response stays queued only behind writes its peer did not read.
@@ -2112,7 +2112,7 @@ TEST(Http1UncleanEnd, ASessionWhoseLastResponseWasNotAllWrittenToTheSocketWhenIt
 
 // The pin of what the rule does not say: a 64 KiB response the two sockets hold whole, the peer reading 1 KiB of it
 // and resetting -- told `ResponseTransmitted`, written to the socket; the reset, read by the lingering close, is told
-// with no error by qb-io (review XH-A's W3, kept green on purpose).
+// with no error by qb-io (Huly QB-1284: a pin of what qb-io tells, kept green on purpose).
 TEST(Http1UncleanEnd, ASessionWhosePeerReadPartOfALastResponseTheSocketsHeldThenResetIsToldResponseTransmitted) {
     const auto after = http1_unclean_end_test::reset_after("/medium", 1024, false);
     std::cout << "[   TOLD   ] reset after 1 KiB of 64 KiB: " << after.read << " octets read, " << after.pending << " still queued, reason "

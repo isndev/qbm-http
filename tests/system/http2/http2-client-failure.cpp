@@ -141,7 +141,7 @@ public:
     }
 
     /// Reads what the client wrote until @p count HEADERS frames and its acknowledgement of the peer's SETTINGS have
-    /// arrived: everything it writes before an answer, read (review XH-B's F1).
+    /// arrived: everything it writes before an answer, read: the client's write never meets the peer's end.
     bool
     until_headers(std::size_t const count = 1) {
         while (!(headers() >= count && acked()) && !_release && steady::now() < _deadline) {
@@ -534,7 +534,7 @@ TEST_F(Http2ClientFailure, ABodyPastTheClientsLimitFailsBodyLimit) {
 }
 
 // A complete response is delivered whatever happens to its stream afterwards: RST_STREAM(NO_ERROR) after END_STREAM
-// (RFC 9113 §8.1) leaves it a 200 the server sent, with no failure (the pilot's decision (b); a pin).
+// (RFC 9113 §8.1) leaves it a 200 the server sent, with no failure (a pin: what was delivered whole stays so).
 TEST_F(Http2ClientFailure, ACompleteResponseIsDeliveredWhateverResetsItsStreamAfterwards) {
     Peer       peer{[](Conn &conn) {
         if (conn.until_headers()) {
@@ -565,7 +565,7 @@ TEST_F(Http2ClientFailure, AStreamAboveAGracefulGoawaysLastIdentifierFailsNotPro
 }
 
 // A GOAWAY carrying an error: a stream above its last identifier was not processed (`not_processed`); one at or below
-// may have been, and ends with the connection -- `connection_closed`, 503, the GOAWAY's code named (the pilot's Q2).
+// may have been, and ends with the connection -- `connection_closed`, 503, the GOAWAY's code named (Huly QB-1284).
 TEST_F(Http2ClientFailure, AGoawayCarryingAnErrorFailsWhatItDidNotProcessNotProcessedAndTheRestConnectionClosed) {
     for (const std::uint32_t last : {0u, 1u}) {
         Peer       peer{[last](Conn &conn) {

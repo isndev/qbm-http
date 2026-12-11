@@ -103,8 +103,8 @@ reset(qb::io::tcp::ssl::socket &socket) {
 /// A TLS server peer, ALPN h2, on its own thread: one connection, the client's preface answered with an empty SETTINGS,
 /// and once a HEADERS frame of the client's AND its acknowledgement of that SETTINGS have arrived, the connection reset
 /// (or ended with a bare FIN). Ended before the acknowledgement, the client's write of it met the reset first
-/// ("Broken pipe"), or left octets unread at a FIN, which the peer's close turned into a reset (review XH-B's F1: 11 red
-/// in 1000 iterations): the case's premise -- everything the client writes read, then the end -- is observed, not timed.
+/// ("Broken pipe"), or left octets unread at a FIN, which the peer's close turned into a reset (11 red in
+/// 1000 iterations): the case's premise -- everything the client writes read, then the end -- is observed, not timed.
 class ResettingH2Peer {
 public:
     /// @p bare: the peer ends with a FIN and no close_notify instead of a reset.
@@ -419,8 +419,8 @@ TEST(Http2UncleanEnd, TheServerSessionLogsTheErrorItsConnectionEndedWith) {
 }
 
 // The session's own close after its last response -- `close_after_deliver()`, here the HTTP/1.1 fallback's one exchange
-// -- ends with reason 0 and no error, as a peer's end does: it was logged "Disconnected by peer." at WARN (review XH-A's
-// F9). It is told as the session's own, at INFO.
+// -- ends with reason 0 and no error, as a peer's end does: it was logged "Disconnected by peer." at WARN (Huly
+// QB-1284). It is told as the session's own, at INFO.
 TEST(Http2UncleanEnd, TheServerSessionTellsItsOwnCloseAfterDeliveringApartFromThePeers) {
     ASSERT_TRUE(qb::http::test::certs_available());
     const std::string cert = qb::http::test::ssl_cert_path().string();
@@ -468,7 +468,7 @@ TEST(Http2UncleanEnd, TheServerSessionTellsItsOwnCloseAfterDeliveringApartFromTh
     EXPECT_EQ(line.find("Disconnected by peer"), std::string::npos) << line;
 }
 
-// The client's own line for the end of its connection names the error it ended with (review XH-B's F10): it said the
+// The client's own line for the end of its connection names the error it ended with (Huly QB-1284): it said the
 // reason alone, "Disconnected (reason: 0)", for a reset as for a clean end.
 TEST(Http2UncleanEnd, TheClientLogsTheErrorItsConnectionEndedWith) {
     ASSERT_TRUE(qb::http::test::certs_available());
@@ -497,7 +497,7 @@ TEST(Http2UncleanEnd, TheClientLogsTheErrorItsConnectionEndedWith) {
 }
 
 // The same close after an HTTP/1.1 request the session refuses -- a header section past its limits, answered 431
-// `Connection: close` (http1_refuse_request()) -- is the session's own too, told at INFO (review XH-B's F10: no case read
+// `Connection: close` (http1_refuse_request()) -- is the session's own too, told at INFO (Huly QB-1284: no case read
 // this call of close_after_delivering()).
 TEST(Http2UncleanEnd, TheServerSessionTellsItsOwnCloseAfterARefusedHttp1Request) {
     ASSERT_TRUE(qb::http::test::certs_available());
@@ -620,7 +620,7 @@ TEST(Http2UncleanEnd, AServerWhoseLoopKillsItsListenerIsToldTheError) {
         EXPECT_EQ(srv.error, EBADF) << "the server was not told the listener's error";
 #ifdef QB_WITH_LOGGING
     });
-    // Its line names the error too (review XH-B's F10): it said "Reason: 0" alone.
+    // Its line names the error too (Huly QB-1284): it said "Reason: 0" alone.
     std::string line;
     if (const auto at = log.find("HTTP/2 server disconnected"); at != std::string::npos)
         line = log.substr(at, log.find('\n', at) - at);

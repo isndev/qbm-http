@@ -107,7 +107,7 @@ tls_failure() {
 
 // The one-shot session's connect() takes the verbs' type for the truncation opt-out, `tls_truncation`, where it took a
 // second `bool` beside `verify_peer`: a `bool` in that place no longer compiles, so the two cannot be swapped (Huly
-// QB-1284, review XH-B's F13).
+// QB-1284).
 using reply_callback = void (*)(qb::http::async::Reply &&);
 template <typename Session>
 concept connects_with_a_bool = requires(Session &session) { session.connect(qb::duration::zero(), true, true); };
@@ -142,7 +142,7 @@ TEST(Http1CleanEnd, OverPlainTcpThePeersEndWithNoErrorIsCleanAndAnErrorIsACut) {
     EXPECT_EQ(protocol.cut_by(peer_end(reset())), "HTTP/1.1 response cut by a connection error: " + reset().message());
 }
 
-// The rule is the event's alone (Huly QB-1284, review XH-A's F1): qb-io tells, the protocol decides. The peer's end with no
+// The rule is the event's alone (Huly QB-1284): qb-io tells, the protocol decides. The peer's end with no
 // error is clean -- over TLS qb-io tells the close_notify so, and nothing else --; any error cuts the body: a TLS end
 // without close_notify (`stream_truncated`), a TLS failure (OpenSSL's, "qb.ssl"), a reset. The opt-out tolerates the
 // truncation alone, and only for the body the close delimits.
@@ -214,7 +214,7 @@ TEST(Http1CleanEnd, TheModulesEventIsWhatQbIoToldWhole) {
     EXPECT_EQ(forwarded.message, "the end, in the test's own words");
 }
 
-// The message is a fixed inline string (Huly QB-1284, review XH-B's F6): one longer than its capacity is truncated to
+// The message is a fixed inline string (Huly QB-1284): one longer than its capacity is truncated to
 // it, a prefix of what qb-io told, and the conversion does not throw.
 TEST(Http1CleanEnd, TheModulesEventTruncatesAMessagePastItsCapacity) {
     qb::io::async::event::disconnected told;
@@ -279,7 +279,7 @@ public:
 
 } // namespace http1_clean_end_test
 
-// The module's event stays an event (Huly QB-1284, review XH-B's F6): trivially copyable and trivially destructible as
+// The module's event stays an event (Huly QB-1284): trivially copyable and trivially destructible as
 // in 3.3.0, so an application event that carries it is one qb takes where it requires that -- a QoS-0 event, sent from
 // one actor to another, whose three fields arrive as they left.
 TEST(Http1CleanEnd, AnApplicationEventCarriesTheModulesEventWhereQbRequiresATrivialOne) {

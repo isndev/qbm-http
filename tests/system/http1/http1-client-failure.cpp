@@ -450,7 +450,7 @@ using http1_client_failure_test::Vias;
 // ------------------------------------------------------------------------------------- a request that was never written
 // A request queued behind the active one was never written: without reconnection it fails `client_errc::unavailable`,
 // 503, whatever ended the connection before it -- a reset included. The value tells an application whether a request
-// may have reached the server; the connection's error is the ACTIVE request's failure (Huly QB-1284, review XH-B's F4).
+// may have reached the server; the connection's error is the ACTIVE request's failure (Huly QB-1284).
 TEST(Http1ClientFailure, AQueuedRequestThatWasNeverWrittenFailsUnavailableWhateverEndedTheConnection) {
     qb::io::async::init();
     using qb::http::client_errc;
@@ -531,7 +531,7 @@ TEST(Http1ClientFailure, WithReconnectionAQueuedRequestIsServedByTheNextConnecti
 
 // ----------------------------------------------------------------------------------------------- each value, each place
 // A FIN inside a declared-length body: the connection ended before the response completed with no error of its own --
-// `client_errc::connection_closed`, 502, on every path (Huly QB-1284, review XH-B's F3).
+// `client_errc::connection_closed`, 502, on every path (Huly QB-1284).
 TEST_P(Vias, AFinInsideADeclaredLengthBodyFailsConnectionClosed) {
     qb::io::async::init();
     ScriptPeer peer{false, 1, [](int, Conn &conn) {
@@ -548,7 +548,7 @@ TEST_P(Vias, AFinInsideADeclaredLengthBodyFailsConnectionClosed) {
 #if QB_HAS_SSL
 // The opt-out gives up the truncation check for a body its connection's close delimits, and for nothing else: a
 // DECLARED-length body a TLS end without close_notify cut still fails, `stream_truncated`, the missing close_notify
-// named -- with the check and without it, on every path (Huly QB-1284, review XH-B's MB1).
+// named -- with the check and without it, on every path (Huly QB-1284).
 TEST_P(Vias, TheOptOutDoesNotDeliverADeclaredLengthBodyATruncationCut) {
     qb::io::async::init();
     ASSERT_TRUE(qb::http::test::certs_available());
@@ -570,8 +570,8 @@ TEST_P(Vias, TheOptOutDoesNotDeliverADeclaredLengthBodyATruncationCut) {
 
 #ifdef QB_HAS_COMPRESSION
 // A response whose `Content-Encoding` the client cannot decode is a response the client cannot take: 502 and
-// `client_errc::protocol` on every path -- it was 400, the status of a request the client refused (Huly QB-1284,
-// review XH-B's F7).
+// `client_errc::protocol` on every path -- it was 400, the status of a request the client refused (Huly
+// QB-1284).
 TEST_P(Vias, AResponseTheClientCannotDecodeFails502Protocol) {
     qb::io::async::init();
     ScriptPeer peer{false, 1, [](int, Conn &conn) {
@@ -603,7 +603,7 @@ TEST_P(Vias, ARequestWhoseBodyTheClientCannotCodeIsRefused) {
 #endif
 
 // A request whose field the serializer cannot write -- a value with a line break -- is refused before it is written:
-// 400, `client_errc::refused`, on every path (Huly QB-1284, review XH-B's F3: the one-shot site no case read).
+// 400, `client_errc::refused`, on every path (Huly QB-1284: the one-shot verb's site, read by no case before).
 TEST_P(Vias, ARequestTheSerializerRefusesIsRefused) {
     qb::io::async::init();
     ScriptPeer peer{false, 1, [](int, Conn &conn) {
@@ -617,7 +617,7 @@ TEST_P(Vias, ARequestTheSerializerRefusesIsRefused) {
 }
 
 // A connection that cannot be made: the request was never written -- 503, `client_errc::unavailable`, on every path
-// (Huly QB-1284, review XH-B's MB8) --, the system's refusal named in the text (qb-io's connector hands it as the
+// (Huly QB-1284) --, the system's refusal named in the text (qb-io's connector hands it as the
 // thread's last error).
 TEST_P(Vias, AConnectionThatCannotBeMadeFailsUnavailable) {
     qb::io::async::init();
@@ -649,8 +649,8 @@ INSTANTIATE_TEST_SUITE_P(Http1ClientFailure, Vias, ::testing::Values(Via::persis
                          http1_client_failure_test::via_name);
 
 // The application's own disconnect() under a request in flight: the active request fails 503,
-// `client_errc::connection_closed`, the one queued behind it -- never written -- `unavailable` (Huly QB-1284, review
-// XH-B's MB6).
+// `client_errc::connection_closed`, the one queued behind it -- never written -- `unavailable` (Huly
+// QB-1284).
 TEST(Http1ClientFailure, TheApplicationsDisconnectFailsTheActiveRequestConnectionClosed) {
     qb::io::async::init();
     std::atomic<bool>                  read{false};
@@ -683,7 +683,7 @@ TEST(Http1ClientFailure, TheApplicationsDisconnectFailsTheActiveRequestConnectio
 }
 
 // A push awaited on a client that is gone by the time it is awaited: never written -- 503, `client_errc::unavailable`
-// (Huly QB-1284, review XH-B's MB9).
+// (Huly QB-1284).
 TEST(Http1ClientFailure, AnAwaitedPushOnAClientThatIsGoneFailsUnavailable) {
     qb::io::async::init();
     auto client  = qb::http1::make_client("http://127.0.0.1:9/");
@@ -705,7 +705,7 @@ TEST(Http1ClientFailure, AnAwaitedPushOnAClientThatIsGoneFailsUnavailable) {
 
 // A response the parser refuses while the client is still writing its request -- an upload qb-io delivers before it
 // ends the connection, with no reason of its own -- is a response the client refused: 502, `client_errc::protocol`,
-// not `connection_closed` (Huly QB-1284, review XH-B's F7).
+// not `connection_closed` (Huly QB-1284).
 TEST(Http1ClientFailure, AResponseTheParserRefusesWhileAnUploadIsQueuedFailsProtocol) {
     qb::io::async::init();
     for (const auto via : {Via::persistent, Via::one_shot}) {
@@ -725,7 +725,7 @@ TEST(Http1ClientFailure, AResponseTheParserRefusesWhileAnUploadIsQueuedFailsProt
 }
 
 // A request whose deadline passes while it waits in the persistent client's queue, behind one in flight: `timeout`,
-// 408 -- never written, but its deadline is its own (Huly QB-1284; review XH-B's mutants left this value unread).
+// 408 -- never written, but its deadline is its own (Huly QB-1284: a value no case read before).
 TEST(Http1ClientFailure, AQueuedRequestWhoseDeadlinePassesFailsTimeout) {
     qb::io::async::init();
     ScriptPeer                         peer{false, 1, [](int, Conn &conn) {
@@ -765,8 +765,8 @@ TEST(Http1ClientFailure, ARequestTargetTheClientCannotSendIsRefused) {
     }
 }
 
-// A push past the persistent client's pending limit is refused unwritten: `unavailable`, 503 (Huly QB-1284; review
-// XH-B's mutants left this value unread).
+// A push past the persistent client's pending limit is refused unwritten: `unavailable`, 503 (Huly QB-1284: a
+// value no case read before).
 TEST(Http1ClientFailure, APushPastThePendingLimitFailsUnavailable) {
     qb::io::async::init();
     ScriptPeer                         peer{false, 1, [](int, Conn &conn) {
@@ -789,7 +789,7 @@ TEST(Http1ClientFailure, APushPastThePendingLimitFailsUnavailable) {
 }
 
 #if QB_HAS_SSL
-// The opt-out follows every hop, another origin included, as verify_peer does (Huly QB-1284, review XH-B's F15): a
+// The opt-out follows every hop, another origin included, as verify_peer does (Huly QB-1284): a
 // redirect to another origin whose close-delimited body ends without close_notify is delivered with the opt-out, and
 // fails `stream_truncated`, 502, without it.
 TEST(Http1ClientFailure, TheOptOutFollowsARedirectToAnotherOrigin) {
@@ -879,7 +879,7 @@ line_of(std::string const &log, std::string const &head) {
 
 } // namespace http1_client_failure_test
 
-// The one-shot verb's line for a connection that ended before a complete response names its error (review XH-B's F10):
+// The one-shot verb's line for a connection that ended before a complete response names its error (Huly QB-1284):
 // it said the reason alone.
 TEST(Http1ClientFailure, TheOneShotVerbsLineForAConnectionLostNamesItsError) {
     qb::io::async::init();
@@ -919,7 +919,7 @@ public:
 };
 } // namespace http1_client_failure_test
 
-// The HTTP/1.1 server's line for its listening socket killed by its loop names the error (review XH-B's F10): the
+// The HTTP/1.1 server's line for its listening socket killed by its loop names the error (Huly QB-1284): the
 // descriptor closed behind it, on a loop built on the poll backend, which tells it (a Release build on POSIX: libev
 // asserts on a killed descriptor otherwise), as http1-unclean-end.cpp's kill case does.
 TEST(Http1ClientFailure, TheServersLineForItsListenerKilledNamesTheError) {

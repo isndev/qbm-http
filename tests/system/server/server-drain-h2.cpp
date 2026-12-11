@@ -964,7 +964,7 @@ constexpr std::string_view kByPeer          = "Disconnected by peer";
 } // namespace server_drain_h2_log_test
 
 // The drain's two own closes of a connection, each told as the session's own at INFO, never "Disconnected by peer." at
-// WARN (Huly QB-1284, review XH-B's F10): the idle HTTP/1.1 fallback connection the drain closes at once
+// WARN (Huly QB-1284): the idle HTTP/1.1 fallback connection the drain closes at once
 // (http2_begin_drain(): close_after_delivering() with nothing to deliver), and the HTTP/2 connection whose client
 // answered the notice's PING, closed by its protocol once the final GOAWAY went with no stream left (not_ok(NO_ERROR)) --
 // the latter was told "Disconnected by peer.". The drain reports `drained` once both sessions ended: their lines are
@@ -1008,7 +1008,7 @@ TEST(Http2ServerDrain, TheDrainsOwnClosesAreToldAsTheSessions) {
 
 // The drain's deadline aborts a session whose client never answered the PING; with a linger, its final GOAWAY is
 // delivered and the connection closes after it (http2_abort_drain(): close_after_delivering()), the session lingering
-// until its client closes: the session's own close, told at INFO (review XH-B's F10).
+// until its client closes: the session's own close, told at INFO (Huly QB-1284).
 TEST_F(Http2ServerDrainDelivery, TheDeadlinesCloseAfterDeliveringIsToldAsTheSessions) {
     using namespace server_drain_h2_delivery_test;
     constexpr auto kLinger  = 400ms;
