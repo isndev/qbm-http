@@ -46,6 +46,10 @@
 
 namespace qb::http3 {
 
+/// The tests' door to the HTTP/3 server's per-connection state (Huly QB-1284): declared and befriended here, defined by no
+/// shipped file.
+struct ServerTestPeer;
+
 namespace internal {
 
 /**
@@ -137,6 +141,10 @@ private:
     /// before `ResponseStream::end()` completes the context (and drop the session's reference to it, which may be the
     /// last); the hook is deferred to the tail of the turn instead (finish_streamed_response_sent).
     bool _stream_ending = false;
+    /// Cancelled while its request was routed -- no context attached yet: the generation's end under the handler, by a
+    /// set_backend() or a restart it calls (the server's end_generation(), Huly QB-1284) --: the context is cancelled
+    /// when it is attached.
+    bool _cancelled_while_routed = false;
     /// `_stream_ending` raised for an ending's sends and lowered on every way out of them, an exception's included:
     /// what a handler under those sends throws is held by the endpoint's call around them, and goes on after it (Huly
     /// QB-1283, review 6, m1).
@@ -229,6 +237,11 @@ public:
     void
     attach_context(std::shared_ptr<ContextType> context) noexcept {
         _context = std::move(context);
+        if (_cancelled_while_routed && _context) {
+            _context->cancel("HTTP/3 connection closed"); // its connection's generation ended under its handler
+            _context.reset();
+            return;
+        }
         if (_response_sent && _context) {
             _context->execute_hook(qb::http::HookPoint::POST_RESPONSE_SEND);
             _context.reset();
@@ -246,6 +259,8 @@ public:
         if (_context) {
             _context->cancel(reason);
             _context.reset();
+        } else {
+            _cancelled_while_routed = true; // no context yet: its request is being routed (attach_context())
         }
     }
 
@@ -521,6 +536,8 @@ public:
  */
 template <typename Derived, typename SessionType>
 class server : public qb::io::async::quic::endpoint {
+    friend struct qb::http3::ServerTestPeer;
+
 public:
     using session_type  = SessionType;
     using ContextType   = qb::http::Context<SessionType>;
@@ -761,6 +778,14 @@ private:
     }
 
 protected:
+    /// The QUIC endpoint replaced its backend, or starts it again after its close: the connections it named are over
+    /// (end_generation()). `noexcept`, as the endpoint's `set_backend()`: what fails here -- an allocation -- is logged,
+    /// the rest goes on (Huly QB-1284).
+    void
+    backend_replaced() noexcept override {
+        contained_step("generation's end", [this] { end_generation(); });
+    }
+
     // QUIC event dispatch overrides: translate endpoint events into HTTP/3
     // connection/session lifecycle operations. User-provided `Derived::on(ev)`
     // hooks are invoked when present (detected via `requires`).
@@ -787,6 +812,9 @@ protected:
 
     void
     dispatch(qb::io::async::quic::event::connection_closed const &ev) override {
+        if (ev.connection_id == 0) {
+            end_generation(); // the listener's own close: its generation ends with it (end_generation())
+        }
         for (auto it = _sessions.begin(); it != _sessions.end();) {
             if (it->first.connection_id == ev.connection_id) {
                 it->second->cancel_context("HTTP/3 connection closed");
@@ -795,7 +823,7 @@ protected:
                 ++it;
             }
         }
-        if (connection(ev.connection_id)) {
+        if (connection(ev.connection_id) && !closing(ev.connection_id)) {
             _closed_connections.push_back(ev.connection_id);
         }
         _shutdown_connections.erase(ev.connection_id);
@@ -883,6 +911,38 @@ protected:
             return;
         }
         reap_closed_connections();
+    }
+
+    /**
+     * @brief The end of a generation of connections: what each of them left goes, as its own close would take it (Huly
+     *        QB-1284).
+     * @details The QUIC endpoint ends a generation two ways besides each connection's close. Its listener's own close,
+     *          connection 0, ends every connection of it: told after each peer's close when the endpoint could queue them,
+     *          ALONE when it could not -- an allocation that fails while a failed transport queues them --, and the
+     *          endpoint's contract then says every session is cleared by it. A replaced backend ends them too, with no
+     *          close told (`backend_replaced()`: `set_backend()` on a live endpoint, or a start after a close). Either way
+     *          a `listen()` again counts connection ids from 1, and the server kept the old ones' state: a new connection
+     *          met the former peer's engine -- its first request failed, H3_STREAM_CREATION_ERROR --, and its close
+     *          cancelled the former peer's request. Now every session is cancelled as its own close cancels it, every
+     *          engine goes to the reap -- never freed under a read --, and the graceful shutdown forgets them, its notice
+     *          timer stopped. A peer's close told after it finds nothing of its own, and is told to the application once,
+     *          as before; `close()`, which tells the listener's close first, cancels the sessions there.
+     */
+    void
+    end_generation() {
+        for (auto it = _sessions.begin(); it != _sessions.end();) {
+            it->second->cancel_context("HTTP/3 connection closed");
+            it = _sessions.erase(it);
+        }
+        _shutdown_connections.clear();
+        _noticed_connections.clear();
+        if (_notice_timer)
+            _notice_timer->stop();
+        _closed_connections.reserve(_closed_connections.size() + _connections.size()); // the one allocation, first
+        for (auto const &[connection_id, _] : _connections) {
+            if (!closing(connection_id))
+                _closed_connections.push_back(connection_id);
+        }
     }
 
     void
