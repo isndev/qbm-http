@@ -966,6 +966,15 @@ server_with_credit(std::uint16_t const port, std::uint64_t const credit, std::ve
     });
 }
 
+/// Releases the contexts a server holds before the server goes, on any return of the case -- an ASSERT that fails
+/// included: a context that outlived its server was destroyed into it.
+struct Released {
+    std::vector<std::shared_ptr<H3Ctx>> &held;
+    ~Released() {
+        held.clear();
+    }
+};
+
 inline void
 answer(std::shared_ptr<H3Ctx> const &ctx) {
     ctx->response().status() = qb::http::status::OK;
@@ -985,9 +994,10 @@ TEST_F(Http3ClientFailure, ThreeRequestsAgainstACreditOfTwoAreAllAnswered) {
     std::vector<std::shared_ptr<http3_client_failure_test::H3Ctx>> waiting;
     auto                                                           server = http3_client_failure_test::server_with_credit(port, 2, waiting);
     ASSERT_TRUE(server);
-    auto                 client = http3_client_failure_test::client_of(port);
-    std::vector<Outcome> outcomes(3);
-    int                  connected = 0;
+    http3_client_failure_test::Released released{waiting};
+    std::vector<Outcome>                outcomes(3); // what the client's callbacks write: before the client, which answers at its end
+    int                                 connected = 0;
+    auto                                client    = http3_client_failure_test::client_of(port);
     ASSERT_TRUE(client->connect([&connected](bool ok, std::string const &) { connected += ok ? 1 : 0; }));
     for (std::size_t i = 0; i != 3; ++i) {
         ASSERT_NO_THROW(
@@ -1012,8 +1022,9 @@ TEST_F(Http3ClientFailure, ARequestPastTheCreditWaitsUntilTheServerRaisesIt) {
     std::vector<std::shared_ptr<http3_client_failure_test::H3Ctx>> waiting;
     auto                                                           server = http3_client_failure_test::server_with_credit(port, 2, waiting);
     ASSERT_TRUE(server);
-    auto                 client = http3_client_failure_test::client_of(port);
-    std::vector<Outcome> outcomes(3);
+    http3_client_failure_test::Released released{waiting};
+    std::vector<Outcome>                outcomes(3);
+    auto                                client = http3_client_failure_test::client_of(port);
     for (std::size_t i = 0; i != 2; ++i) {
         ASSERT_TRUE(client->push_request(http3_client_failure_test::get(port, "/held"),
                                          [&outcomes, i](qb::http::Response response) { outcomes[i].take(std::move(response)); }));
@@ -1046,8 +1057,9 @@ TEST_F(Http3ClientFailure, ARequestWaitingForTheCreditKeepsItsDeadline) {
     std::vector<std::shared_ptr<http3_client_failure_test::H3Ctx>> waiting;
     auto                                                           server = http3_client_failure_test::server_with_credit(port, 2, waiting);
     ASSERT_TRUE(server);
-    auto                 client = http3_client_failure_test::client_of(port);
-    std::vector<Outcome> outcomes(3);
+    http3_client_failure_test::Released released{waiting};
+    std::vector<Outcome>                outcomes(3);
+    auto                                client = http3_client_failure_test::client_of(port);
     for (std::size_t i = 0; i != 2; ++i) {
         ASSERT_TRUE(client->push_request(http3_client_failure_test::get(port, "/held"),
                                          [&outcomes, i](qb::http::Response response) { outcomes[i].take(std::move(response)); }));
@@ -1073,8 +1085,9 @@ TEST_F(Http3ClientFailure, ARequestWaitingForTheCreditFailsUnavailableAtAGoaway)
     std::vector<std::shared_ptr<http3_client_failure_test::H3Ctx>> waiting;
     auto                                                           server = http3_client_failure_test::server_with_credit(port, 2, waiting);
     ASSERT_TRUE(server);
-    auto                 client = http3_client_failure_test::client_of(port);
-    std::vector<Outcome> outcomes(3);
+    http3_client_failure_test::Released released{waiting};
+    std::vector<Outcome>                outcomes(3);
+    auto                                client = http3_client_failure_test::client_of(port);
     for (std::size_t i = 0; i != 2; ++i) {
         ASSERT_TRUE(client->push_request(http3_client_failure_test::get(port, "/held"),
                                          [&outcomes, i](qb::http::Response response) { outcomes[i].take(std::move(response)); }));
@@ -1106,9 +1119,10 @@ TEST_F(Http3ClientFailure, TheHundredAndFirstRequestWaitsForAServerThatHoldsItsC
         srv.router().get("/held", [&waiting](std::shared_ptr<http3_client_failure_test::H3Ctx> ctx) { waiting.push_back(std::move(ctx)); });
     });
     ASSERT_TRUE(server);
-    auto client = http3_client_failure_test::client_of(port);
+    http3_client_failure_test::Released released{waiting};
+    std::vector<Outcome>                outcomes(101); // before the client, which answers at its end
+    auto                                client = http3_client_failure_test::client_of(port);
     client->set_max_concurrent_streams(200); // the client's own bound is not the one met
-    std::vector<Outcome> outcomes(101);
     for (std::size_t i = 0; i != 100; ++i) {
         ASSERT_TRUE(client->push_request(http3_client_failure_test::get(port, "/held"),
                                          [&outcomes, i](qb::http::Response response) { outcomes[i].take(std::move(response)); }));
@@ -1147,13 +1161,14 @@ TEST_F(Http3ClientFailure, ARequestPushedFromTheConnectCallbackNeverThrowsAndWai
         std::vector<std::shared_ptr<http3_client_failure_test::H3Ctx>> waiting;
         auto server = http3_client_failure_test::server_with_credit(port, credit, waiting);
         ASSERT_TRUE(server);
-        auto client = http3_client_failure_test::client_of(port);
+        http3_client_failure_test::Released released{waiting};
+        Outcome                             outcome; // what the callbacks write: before the client, which answers at its end
+        bool                                pushed            = false;
+        std::size_t                         queued_after_push = 99;
+        std::uint64_t                       credit_read       = 99;
+        std::string                         thrown;
+        auto                                client = http3_client_failure_test::client_of(port);
         client->set_request_timeout(300ms);
-        Outcome       outcome;
-        bool          pushed            = false;
-        std::size_t   queued_after_push = 99;
-        std::uint64_t credit_read       = 99;
-        std::string   thrown;
         ASSERT_TRUE(client->connect([&](bool ok, std::string const &) {
             if (!ok)
                 return;
