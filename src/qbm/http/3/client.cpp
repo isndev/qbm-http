@@ -1294,16 +1294,31 @@ Client::submit_pending(from who, std::uint64_t own_request, std::uint64_t own_ba
             return;
         }
         if (!submitted) {
-            // The engine refused the request, or an exception cut its submission short under a read, whose end closes the
-            // connection. Settled first, then -- on a connection that stays -- its stream abandoned the way the client
-            // cancels any request (RFC 9114 section 4.1), in a try of its own: sharing one with the refusal, a reset that
-            // threw left the request unanswered (Huly QB-1246). A request refused for a field had no stream opened.
-            // A submission cut short under a read -- its close deferred to the read's end -- had its stream opened:
+            // The engine refused the request -- before nghttp3 took it, or after: its trailer section refused, nghttp3 holding
+            // the header section and the body --, or an exception cut its submission short under a read, whose end closes the
+            // connection. On a connection that stays, its stream is abandoned FIRST, the way the client cancels any request
+            // (RFC 9114 section 4.1): nghttp3's write of it shut, then the QUIC stream reset, in a try of its own -- a reset
+            // that threw left the request unanswered (Huly QB-1246) --; only then is the request settled. Settled first, a
+            // callback of that answer that pushed ran a pass whose drain wrote what nghttp3 held of it -- the header section,
+            // the body and a FIN: the request whole but its trailers -- before the reset, and its `unavailable` was untrue.
+            // That way in -- nghttp3_conn_submit_trailers() refusing a request nghttp3 took -- is reached by no case: its
+            // documented failures are an allocation and a section past what it can allocate (nghttp3 1.19.0), and the engine
+            // is made with nghttp3's default allocator, which no seam replaces. A request refused for a field had no stream
+            // opened. A submission cut short under a read -- its close deferred to the read's end -- had its stream opened:
             // `connection_closed`, as the arm above answers it (unsent_value()); the engine's refusal and the transport's
             // refusal of the stream wrote nothing: `unavailable` (Huly QB-1284). The cut under a read is held by no case:
             // the endpoint's hooks that throw into a send (its reap, a close it delivers) run at its outermost drain --
             // under a read, the read's own, once the read has returned --, so only an allocation inside the submission
             // reaches it.
+            if (opened && _h3 && is_connected() && !_deferred_close) {
+                _h3->shutdown_stream_write(stream_id); // nothing more of it handed out
+                try {
+                    reset_stream(0, stream_id, NGHTTP3_H3_REQUEST_CANCELLED);
+                } catch (...) {
+                    // the reset could not be written: the stream ends with its connection -- logged (Huly QB-1283)
+                    qb::http::detail::contained("HTTP/3", [] { throw; }, "request stream's reset");
+                }
+            }
             std::exception_ptr heard_error; // what the callback of the refusal throws reaches the caller of the push, as before
             try {
                 settle(not_opened.empty()
@@ -1312,14 +1327,6 @@ Client::submit_pending(from who, std::uint64_t own_request, std::uint64_t own_ba
                        unsent_value(false, opened, static_cast<bool>(cut_short)));
             } catch (...) {
                 heard_error = std::current_exception();
-            }
-            if (opened && _h3 && is_connected() && !_deferred_close) {
-                try {
-                    reset_stream(0, stream_id, NGHTTP3_H3_REQUEST_CANCELLED);
-                } catch (...) {
-                    // the reset could not be written: the stream ends with its connection -- logged (Huly QB-1283)
-                    qb::http::detail::contained("HTTP/3", [] { throw; }, "request stream's reset");
-                }
             }
             if (cut_short) {
                 std::rethrow_exception(cut_short);

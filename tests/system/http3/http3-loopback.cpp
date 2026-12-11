@@ -8342,7 +8342,7 @@ TEST_F(Http3LoopbackTest, WhatAPushTakesBackWhileInFlightHearsNothingOfTheCloseT
         raw->set_max_concurrent_streams(2); // the pass of push(R) goes on to D once this callback has returned
         raw->throws = CutShort::at::the_end_of_a_send;
         raw->times  = 1;
-        raw->skip   = 1; // the reset of B's stream goes through: the next send is D's submission
+        raw->skip   = 0; // B's stream was reset before its callback was told: the next send is D's submission
     });
     ASSERT_EQ(b, 0) << "the request that waits was answered already: the case proves nothing";
     client->set_max_concurrent_streams(1);
