@@ -548,7 +548,6 @@ public:
         }
 
         const auto &data_payload = data_event.payload.data_payload;
-        stream.response_begun    = true; // DATA of a response (Huly QB-1284)
         // RFC 9113 §6.1: the ENTIRE DATA frame payload (Pad Length octet + Padding included)
         // counts against flow control, not just the de-padded application bytes. Debit and
         // replenish the full frame size; data_payload (de-padded) is used for the body below.

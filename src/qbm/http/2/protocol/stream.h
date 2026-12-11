@@ -286,7 +286,7 @@ struct Http2ClientStream : public Http2StreamBase {
     uint32_t           associated_stream_id   = 0;        ///< For pushed streams (unused by client sending requests)
     std::string        method;                            ///< HTTP method for this request (from original request)
     bool               response_dispatched       = false; ///< Response has been dispatched
-    bool               response_begun            = false; ///< A response HEADERS frame or DATA arrived on the stream (QB-1284)
+    bool               response_begun            = false; ///< A response HEADERS frame arrived on the stream: DATA follows one (QB-1284)
     bool               client_will_send_trailers = false; ///< Client intends to send trailers for the current request
 
     // For sending request body

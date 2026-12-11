@@ -789,7 +789,7 @@ private:
         std::optional<std::uint64_t> expected_content_length;
         bool                         main_headers_seen     = false;
         bool                         response_headers_seen = false;
-        bool                         response_begun        = false; ///< client: a response HEADERS frame or DATA arrived (QB-1284)
+        bool                         response_begun        = false; ///< client: a response header section arrived; DATA follows one (QB-1284)
         bool                         output_drained        = false;
         /// Set once a body buffer has been handed to nghttp3; @c tx_body must
         /// never be reassigned afterwards (see @c read_data_cb).
@@ -1180,9 +1180,8 @@ private:
     static int
     recv_data_cb(nghttp3_conn *, int64_t stream_id, const uint8_t *data, size_t datalen, void *conn_user_data, void *) {
         return guard_callback([&]() -> int {
-            auto *me          = self(conn_user_data);
-            auto &st          = me->state_for(static_cast<std::uint64_t>(stream_id));
-            st.response_begun = true; // DATA on the stream (QB-1284)
+            auto *me = self(conn_user_data);
+            auto &st = me->state_for(static_cast<std::uint64_t>(stream_id));
             if (st.refused) {
                 // nghttp3 consumed these DATA bytes even though this stream is being
                 // discarded. They are absent from read_stream2's returned byte count.
@@ -1923,9 +1922,9 @@ public:
         return it->second->refused_body_limit;
     }
 
-    /// @brief Whether a response had begun on the client's stream @p stream_id -- a header section, interim or final, or
-    ///        DATA arrived on it: a GOAWAY that places it above its identifier then comes from a server that contradicts
-    ///        itself (Huly QB-1284).
+    /// @brief Whether a response had begun on the client's stream @p stream_id -- a header section, interim or final,
+    ///        arrived on it (DATA cannot come before one: nghttp3 refuses it): a GOAWAY that places it above its
+    ///        identifier then comes from a server that contradicts itself (Huly QB-1284).
     [[nodiscard]] bool
     response_begun(std::uint64_t stream_id) const noexcept {
         const auto it = _streams.find(stream_id);
