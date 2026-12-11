@@ -603,11 +603,16 @@ param_name(::testing::TestParamInfo<Client> const &info) {
 [[nodiscard]] inline std::vector<::socket_type>
 client_sockets(std::uint16_t const client_port, std::uint16_t const peer_port) {
     std::vector<::socket_type> found;
+    // One loop for both: each arm of the #ifdef opening its own brace was two for a brace-counting reader, which
+    // check-namespace-scoped-includes.py is.
 #ifdef _WIN32
-    for (std::uintptr_t handle = 4; handle < 0x40000; handle += 4) {
+    using handle_type           = std::uintptr_t;
+    constexpr handle_type first = 4, limit = 0x40000, step = 4;
 #else
-    for (int handle = 3; handle < 4096; ++handle) {
+    using handle_type           = int;
+    constexpr handle_type first = 3, limit = 4096, step = 1;
 #endif
+    for (handle_type handle = first; handle < limit; handle += step) {
         const auto socket = static_cast<::socket_type>(handle);
         if (qb::io::socket::local_endpoint(socket).port() == client_port && qb::io::socket::peer_endpoint(socket).port() == peer_port)
             found.push_back(socket);
