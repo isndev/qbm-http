@@ -1210,7 +1210,7 @@ TEST_F(Http3ClientFailure, ARequestPushedFromTheConnectCallbackNeverThrowsAndWai
         Outcome                             outcome; // what the callbacks write: before the client, which answers at its end
         bool                                pushed            = false;
         std::size_t                         queued_after_push = 99;
-        std::uint64_t                       credit_read       = 99;
+        std::optional<std::uint64_t>        credit_read       = 99;
         std::string                         thrown;
         auto                                client = http3_client_failure_test::client_of(port);
         client->set_request_timeout(300ms);
@@ -1388,7 +1388,7 @@ public:
     set_accepting_connections(bool accepting) noexcept override {
         return _native->set_accepting_connections(accepting);
     }
-    std::uint64_t
+    std::optional<std::uint64_t>
     local_streams_left(std::uint64_t id, qb::io::quic::stream_direction direction) const noexcept override {
         return _native->local_streams_left(id, direction);
     }
