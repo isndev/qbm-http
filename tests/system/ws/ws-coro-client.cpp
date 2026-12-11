@@ -1046,20 +1046,32 @@ TEST(WsCoroClientClose, AReconnectedClientJudgesItsNextCloseOnItsOwnEnd) {
     EXPECT_FALSE(result->clean) << "the second peer reset before its Close frame: the first connection's Close was kept";
 }
 
-// The peer's Close received, and this side's echo NEVER written: queued behind a message the peer never read, larger than
-// both sockets hold, when the peer resets. RFC 6455 §7.1.4: the connection is closed cleanly once BOTH endpoints sent and
-// received a Close frame -- this side's half did not leave, so the close is not clean (Huly QB-1284, review XH-B).
+// The peer's Close received, and this side's echo NEVER written: queued behind bytes the peer never read and the sockets
+// refused, when the peer resets. RFC 6455 §7.1.4: the connection is closed cleanly once BOTH endpoints sent and received a
+// Close frame -- this side's half did not leave, so the close is not clean (Huly QB-1284, review XH-B).
 TEST(WsCoroClientClose, APeersCloseWhoseEchoIsNeverWrittenIsNoCleanClose) {
     ws_coro_close_clean_test::ClosingPeer peer{ws_coro_close_clean_test::Answer::close_first_then_reset_unread};
     qb::http::ws::coro_client<>           ws;
     const std::string                     url  = "ws://127.0.0.1:" + std::to_string(peer.port) + "/";
-    bool                                  gone = false, closed_frame = false;
+    bool                                  gone = false, closed_frame = false, refused = false;
     auto                                  read = [&]() -> qb::io::async::task<bool> {
         if (!(co_await ws.connect(std::string_view{url})).ok)
             co_return false;
-        qb::http::ws::MessageBinary big; // 32 MiB: past what a loopback socket pair holds on any of the three systems
+        qb::http::ws::MessageBinary big; // 32 MiB: past what a loopback socket pair holds on Linux and macOS
         big << std::string(32u << 20u, 'x');
         ws << big;
+        // Windows takes a whole send() into the kernel whatever its size, and one more send after it: the 32 MiB can all
+        // leave, and the echo after them. Write until this side's own buffer keeps bytes the sockets refused -- the echo
+        // is then queued behind them on every system.
+        for (int more = 0;; ++more) {
+            co_await qb::io::async::sleep(20ms); // a write pass
+            refused = ws.has_pending_write();
+            if (refused || more == 8)
+                break;
+            qb::http::ws::MessageBinary filler;
+            filler << std::string(1u << 20u, 'y');
+            ws << filler;
+        }
         peer.go = true;
         for (;;) {
             auto frame = co_await ws.receive();
@@ -1074,6 +1086,7 @@ TEST(WsCoroClientClose, APeersCloseWhoseEchoIsNeverWrittenIsNoCleanClose) {
         co_return true;
     };
     ASSERT_TRUE(qb::http::ws::run_sync(read()) && gone) << "the connection never ended";
+    ASSERT_TRUE(refused) << "the case proves nothing: the sockets took every byte written, the echo could leave after them";
     ASSERT_TRUE(closed_frame) << "the case proves nothing: the peer's Close frame never arrived";
     const auto result = ws_coro_close_clean_test::close_now(ws);
     ASSERT_TRUE(result.has_value()) << "close_async() after the end never answered";
