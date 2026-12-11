@@ -369,3 +369,31 @@ TEST(Http1CleanEnd, AFailureIsAValueOfItsOwnCategoryThatAResetClears) {
     response.reset();
     EXPECT_FALSE(response.failure) << "reset() keeps the failure";
 }
+
+// The one rule of the values, read by one function (Huly QB-1284): every value with its answer -- true for
+// `unavailable` and `not_processed` alone --; a code of another category carrying the same numbers, false (a
+// connection error qb-io told is not the client's answer); no failure, false; a number the category does not carry,
+// false. The table names every value: one appended without an answer here fails the static_assert below, and fails the
+// predicate's own -Wswitch.
+TEST(Http1CleanEnd, SafeToSendAgainIsTheRuleOfTheValues) {
+    using qb::http::client_errc;
+    static constexpr std::pair<client_errc, bool> answers[] = {
+        {client_errc::refused, false},    {client_errc::unavailable, true},   {client_errc::timeout, false},
+        {client_errc::body_limit, false}, {client_errc::read_cap, false},     {client_errc::connection_closed, false},
+        {client_errc::protocol, false},   {client_errc::not_processed, true}, {client_errc::stream_reset, false},
+        {client_errc::cancelled, false},
+    };
+    static_assert(std::size(answers) == static_cast<std::size_t>(client_errc::cancelled), "a value with no answer");
+    for (auto const &[value, safe] : answers) {
+        EXPECT_EQ(qb::http::safe_to_send_again(make_error_code(value)), safe) << make_error_code(value).message();
+        // the same number in another category: not the client's answer
+        EXPECT_FALSE(qb::http::safe_to_send_again(std::error_code(static_cast<int>(value), std::generic_category())))
+            << static_cast<int>(value);
+        EXPECT_FALSE(qb::http::safe_to_send_again(std::error_code(static_cast<int>(value), std::system_category()))) << static_cast<int>(value);
+    }
+    EXPECT_FALSE(qb::http::safe_to_send_again(std::error_code{})) << "no failure";
+    EXPECT_FALSE(qb::http::safe_to_send_again(std::error_code(0, qb::http::client_category())));
+    EXPECT_FALSE(qb::http::safe_to_send_again(std::error_code(static_cast<int>(std::size(answers)) + 1, qb::http::client_category())));
+    qb::http::Response response;
+    EXPECT_FALSE(qb::http::safe_to_send_again(response.failure)) << "a response a server sent";
+}

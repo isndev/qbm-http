@@ -131,8 +131,8 @@ class redirect_state : public std::enable_shared_from_this<redirect_state<Comple
         // POST answered 303 whose next hop could not connect read 503 `unavailable`, and an application that sends
         // again what was not processed sent the POST again. `connection_closed`, the text naming the hop that failed,
         // why, and how many were answered; the status stays (Huly QB-1284).
-        if (!result.hops.empty()
-            && (result.response.failure == client_errc::unavailable || result.response.failure == client_errc::not_processed)) {
+        // safe_to_send_again() reads that rule, the one reader of the pair (`unavailable`, `not_processed`).
+        if (!result.hops.empty() && safe_to_send_again(result.response.failure)) {
             const auto why          = result.response.body().template as<std::string>();
             result.response.failure = make_error_code(client_errc::connection_closed);
             result.response.body()  = "Redirect hop " + std::to_string(result.hops.size() + 1) + " failed after "

@@ -35,9 +35,10 @@ namespace qb::http {
  *        system's (`std::errc::connection_reset`, ...), over TLS `qb::io::ssl::error::stream_truncated` or OpenSSL's --,
  *        and the request may have been processed. Each value says what the application may do; the status is the
  *        protocol's, named per client where they differ. Values are appended, never renumbered.
- * @details The one rule an application can rely on: `unavailable` and `not_processed` are the only values of an
- *          application's request no server processed -- safe to send again --; every other failure of a request that
- *          was written may have been processed. On the redirect follower's reply, a chain with an answered hop
+ * @details The one rule an application can rely on -- `safe_to_send_again()` reads it --: `unavailable` and
+ *          `not_processed` are the only values of an application's request no server processed -- safe to send again
+ *          --; every other failure of a request that was written may have been processed. On the redirect follower's reply, a chain with an
+ * answered hop
  *          (`RedirectReply::hops` not empty: a server processed the request) ends with neither: `connection_closed`.
  *          Three values can be of a request that was not written, each told by its status: `refused` -- the client
  *          never sent it: 400 --, `cancelled` -- the application gave it up --, and `timeout` of a request still queued
@@ -105,6 +106,34 @@ enum class client_errc {
 [[nodiscard]] inline std::error_code
 make_error_code(client_errc value) noexcept {
     return {static_cast<int>(value), client_category()};
+}
+
+/// The one rule of `client_errc`'s values (its @details), as the one function that reads it: true for `unavailable`
+/// and `not_processed` -- no server processed the application's request: safe to send again --, false for every other
+/// value, for a code of another category (a connection error qb-io told: the request may have been processed) and for
+/// no failure. A queued HTTP/1.1 timeout stays false: the value alone does not tell it from one written. Every value is
+/// answered by name, with no default: a value appended to `client_errc` fails a build with -Wswitch -Werror until its
+/// answer is decided (Huly QB-1284).
+[[nodiscard]] inline bool
+safe_to_send_again(std::error_code const &failure) noexcept {
+    if (!failure || failure.category() != client_category()) {
+        return false;
+    }
+    switch (static_cast<client_errc>(failure.value())) {
+        case client_errc::unavailable:
+        case client_errc::not_processed:
+            return true;
+        case client_errc::refused:
+        case client_errc::timeout:
+        case client_errc::body_limit:
+        case client_errc::read_cap:
+        case client_errc::connection_closed:
+        case client_errc::protocol:
+        case client_errc::stream_reset:
+        case client_errc::cancelled:
+            return false;
+    }
+    return false; // a number no value of the category carries
 }
 
 namespace detail {
