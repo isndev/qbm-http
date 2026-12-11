@@ -421,7 +421,7 @@ struct Http2ServerStream : public Http2StreamBase {
  * @details `sent` says who ended it, as Http2GoAwayEvent's does: true for a RST_STREAM this endpoint sent, false for the
  *          peer's RST_STREAM and for a stream the peer's GOAWAY ended. `body_limit` marks this endpoint's reset of a
  *          response body past its limit. The client fails its request with what they say: its own reset is `body_limit`
- *          or `protocol`, the peer's `not_processed` for REFUSED_STREAM and `stream_reset` otherwise (Huly QB-1284).
+ *          or `protocol`, the peer's `not_processed` for REFUSED_STREAM before a response began, `stream_reset` otherwise (Huly QB-1284).
  */
 struct Http2StreamErrorEvent {
     uint32_t    stream_id;          ///< Stream identifier
