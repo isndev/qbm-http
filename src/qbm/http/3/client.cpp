@@ -1678,7 +1678,9 @@ Client::on_http3_stream_closed(std::uint64_t stream_id, std::uint64_t app_error_
     }
     // Who ended the stream says what the request fails with (Huly QB-1284): this client's refusal of the response -- a
     // body past its limit, anything else it refused --, or the server's reset: H3_REQUEST_REJECTED says it processed
-    // none of the request (RFC 9114 §4.1.1, §8.1), any other code that it may have, the code named.
+    // none of the request (RFC 9114 §4.1.1, §8.1) -- believed only where nothing of a response arrived on the stream:
+    // after a response's header section the server contradicts itself, and the request fails `stream_reset` as for any
+    // other code --, any other code that it may have, the code named.
     std::string text = "HTTP/3 stream closed before response completion";
     if (const auto own = _h3 ? _h3->refused_by_this_side(stream_id) : std::nullopt) {
         fail_request(stream_id, text, qb::http::status::BAD_GATEWAY,
@@ -1686,9 +1688,10 @@ Client::on_http3_stream_closed(std::uint64_t stream_id, std::uint64_t app_error_
         return;
     }
     text += " (" + h3_error_code_text(app_error_code) + ")";
+    const bool begun = _h3 && _h3->response_begun(stream_id);
     fail_request(stream_id, text, qb::http::status::BAD_GATEWAY,
-                 app_error_code == NGHTTP3_H3_REQUEST_REJECTED ? make_error_code(qb::http::client_errc::not_processed)
-                                                               : make_error_code(qb::http::client_errc::stream_reset));
+                 app_error_code == NGHTTP3_H3_REQUEST_REJECTED && !begun ? make_error_code(qb::http::client_errc::not_processed)
+                                                                         : make_error_code(qb::http::client_errc::stream_reset));
 }
 
 void

@@ -432,6 +432,9 @@ struct Http2StreamErrorEvent {
     /// This endpoint's reset of its own REQUEST: a trailer section past the server's SETTINGS_MAX_HEADER_LIST_SIZE in
     /// force when it leaves, or one that fails to encode -- the server sent nothing wrong (Huly QB-1284)
     bool own_request = false;
+    /// The peer's reset of a stream on which a response had begun -- a response HEADERS frame, interim or final, had
+    /// arrived --: a REFUSED_STREAM there says nothing about processing (Huly QB-1284)
+    bool response_begun = false;
 
     /**
      * @brief Construct a stream error event

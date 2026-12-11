@@ -87,10 +87,10 @@ enum class client_errc {
     /// The server says it did not process the request, and nothing of a response was received on its stream: safe to
     /// send again. HTTP/2: 502 for RST_STREAM(REFUSED_STREAM) (RFC 9113 §8.7), 503 for a stream above a GOAWAY's last
     /// stream identifier (§6.8); HTTP/3: 502 for H3_REQUEST_REJECTED (RFC 9114 §4.1.1), 503 for a request at or above a
-    /// GOAWAY's identifier (§5.2). A stream on which a response had begun is `connection_closed` there
+    /// GOAWAY's identifier (§5.2). A stream on which a response had begun is never this: `connection_closed` or `stream_reset`
     not_processed,
-    /// The server reset the request's stream with another code, named in the text: the request may have been
-    /// processed. HTTP/2 and HTTP/3: 502
+    /// The server reset the request's stream with another code, or refused it once a response had begun on it, the code
+    /// named in the text: the request may have been processed. HTTP/2 and HTTP/3: 502
     stream_reset,
     /// The application gave the request up. HTTP/2: 502, a request a push that threw takes back (its answer unheard);
     /// HTTP/3: 499, `cancel_request()`

@@ -56,8 +56,10 @@ All notable changes to the qbm-http module are documented here. The format is ba
   GOAWAY) are safe to send again; `not_processed` also says that nothing of a response was received on the request's
   stream -- a stream on which a response had begun (a response HEADERS frame, any DATA) and which a GOAWAY then places
   above its identifier comes from a server that contradicts itself, and fails `connection_closed`, 503, the text saying
-  a response had begun, on HTTP/2 and HTTP/3; `stream_reset` (the server reset the stream with another code, named in
-  the text), `connection_closed`, a connection's error and `timeout` may have been processed; on HTTP/3, whose QUIC
+  a response had begun, on HTTP/2 and HTTP/3, and which the server refuses -- REFUSED_STREAM, H3_REQUEST_REJECTED --
+  fails `stream_reset`, 502, the code named; `stream_reset` (the server reset the stream with another code, named in
+  the text, or refused it once a response had begun), `connection_closed`, a connection's error and `timeout` may have
+  been processed; on HTTP/3, whose QUIC
   events carry no error, a written request whose connection ended is `connection_closed`; `cancelled` is a request the
   application gave up. An application tells a failure the client made from a server's own 502 by that value: the body's
   text, a system message, varies with the platform and, on Windows, the locale. A request the client never wrote --

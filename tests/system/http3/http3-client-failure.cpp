@@ -1256,7 +1256,13 @@ TEST_F(Http3ClientFailure, ARequestPushedFromTheConnectCallbackNeverThrowsAndWai
 // know is stopped through its stop_sending callback, H3_STREAM_CREATION_ERROR (0x103), seen at the server, and the
 // request goes on. The callbacks are reached live there, on a stream no request lives on (Huly QB-1284).
 namespace http3_client_failure_test {
-enum class Altered { body_past_its_length, upper_case_field_name, unknown_unidirectional_stream };
+enum class Altered {
+    body_past_its_length,
+    upper_case_field_name,
+    unknown_unidirectional_stream,
+    cancelled_as_rejected,
+    rejected_before_its_head
+};
 
 /// The native QUIC backend of a server, its sends on the client's first request stream altered by @p how.
 class AlteredSends final : public qb::io::quic::backend {
@@ -1342,6 +1348,12 @@ public:
                     _native->send_stream_data(id, stream, section, false);
                 }
                 return; // the server's own response is not sent
+            case Altered::cancelled_as_rejected:
+                break; // its reset is altered (reset_stream()), not its bytes
+            case Altered::rejected_before_its_head:
+                if (altered++ == 0) // the response's first bytes: the stream is reset instead, nothing of a response sent
+                    _native->reset_stream(id, stream, NGHTTP3_H3_REQUEST_REJECTED);
+                return;
             case Altered::unknown_unidirectional_stream:
                 if (altered++ == 0) {
                     unknown                            = _native->open_stream(id, qb::io::quic::stream_direction::unidirectional);
@@ -1358,6 +1370,10 @@ public:
     }
     void
     reset_stream(std::uint64_t id, std::uint64_t stream, std::uint64_t code) override {
+        if (_how == Altered::cancelled_as_rejected && stream == 0 && code == NGHTTP3_H3_REQUEST_CANCELLED) {
+            ++altered;
+            code = NGHTTP3_H3_REQUEST_REJECTED; // what a server says of a stream it processed nothing of
+        }
         _native->reset_stream(id, stream, code);
     }
     void
@@ -1550,6 +1566,41 @@ TEST_F(Http3ClientFailure, WhatNghttp3RefusesOfARealServerIsThisSidesRefusal) {
             })) << "the client's nghttp3 never stopped the stream of an unknown type (H3_STREAM_CREATION_ERROR)";
             EXPECT_TRUE(client->is_connected());
         }
+        client->disconnect();
+        server->close();
+        static_cast<void>(pump([] { return false; }, 20ms));
+    }
+}
+
+// A real server's H3_REQUEST_REJECTED, live -- its QUIC backend turns the reset of a cancelled response into one, or
+// resets the stream in place of the response's first bytes: on a stream on which a response had begun (a head and part
+// of a body arrived), the server contradicts itself and the client claims nothing -- `stream_reset`, 502, the code
+// named, not safe to send again; on a stream on which nothing arrived, `not_processed` as before -- safe to send again
+// (Huly QB-1284).
+TEST_F(Http3ClientFailure, ARealServersRejectionAfterAResponseBeganFailsStreamResetAndBeforeItNotProcessed) {
+    using http3_client_failure_test::Altered;
+    for (const bool begun : {true, false}) {
+        SCOPED_TRACE(begun ? "a head and part of a body, then H3_REQUEST_REJECTED" : "nothing, then H3_REQUEST_REJECTED");
+        port                                             = qb::http::test::ephemeral_udp_port();
+        http3_client_failure_test::AlteredSends *backend = nullptr;
+        auto server = http3_client_failure_test::server_on(port, [&backend, begun](qb::http3::Server<> &srv) {
+            auto altered = std::make_unique<http3_client_failure_test::AlteredSends>(begun ? Altered::cancelled_as_rejected
+                                                                                           : Altered::rejected_before_its_head);
+            backend      = altered.get();
+            srv.set_backend(std::move(altered));
+        });
+        ASSERT_TRUE(server);
+        Outcome outcome; // before the client, which answers at its end
+        auto    client = http3_client_failure_test::client_of(port);
+        client->set_auto_reconnect(false);
+        ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri(http3_client_failure_test::origin(port) + (begun ? "/cancel" : "/ok"))},
+                                         [&](qb::http::Response response) { outcome.take(std::move(response)); }));
+        ASSERT_TRUE(pump([&] { return outcome.count > 0; })) << "the client never answered";
+        ASSERT_GT(backend->altered, 0) << "the case proves nothing: the server's reset was not altered -- " << outcome.text();
+        EXPECT_EQ(outcome.status, 502) << outcome.text();
+        EXPECT_EQ(outcome.failure, begun ? client_errc::stream_reset : client_errc::not_processed) << outcome.text();
+        EXPECT_EQ(qb::http::safe_to_send_again(outcome.failure), !begun) << outcome.text();
+        EXPECT_NE(outcome.body.find("H3_REQUEST_REJECTED"), std::string::npos) << "the code is not named: " << outcome.text();
         client->disconnect();
         server->close();
         static_cast<void>(pump([] { return false; }, 20ms));

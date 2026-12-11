@@ -969,6 +969,7 @@ public:
 
             if (!stream.response_dispatched) { // Only dispatch error if no response was/will be sent
                 Http2StreamErrorEvent stream_error_event{stream_id, error_code, "RST_STREAM received from peer"};
+                stream_error_event.response_begun = stream.response_begun; // REFUSED_STREAM after a head: no claim (QB-1284)
                 this->_io.on(stream_error_event);
             }
             // Use the local `stream_id`, NOT `stream.id`: the user error handler above can

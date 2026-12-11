@@ -1632,8 +1632,11 @@ Client::on(const qb::protocol::http2::Http2StreamErrorEvent &event) {
     // once every request in flight ended so, it heard its own 408 at its deadline without having been sent (Huly QB-1246).
     // Who ended the stream says what the request fails with (Huly QB-1284): the client's own reset -- a body past its
     // limit, a response it refused, a request it gave up --, or the server's: REFUSED_STREAM says it processed none of
-    // the request (RFC 9113 §8.7), any other code that it may have. The client's own CANCEL is told here by none of its
-    // resets today (withdraw() and the timer's pass reset without telling the handler): that arm reads nothing yet.
+    // the request (RFC 9113 §8.7) -- believed only where nothing of a response arrived on the stream: after a response
+    // head, interim or final, the server contradicts itself, and the request fails `stream_reset` as for any other
+    // code, which says it may have been processed --, any other code that it may have. The client's own CANCEL is told
+    // here by none of its resets today (withdraw() and the timer's pass reset without telling the handler): that arm
+    // reads nothing yet.
     namespace h2 = qb::protocol::http2;
     // The client's reset of its own REQUEST -- a trailer section it could not send: past the server's limit in force when
     // it left, or unencodable -- is `refused`, the text naming the trailers: the server sent nothing wrong. It read
@@ -1642,8 +1645,9 @@ Client::on(const qb::protocol::http2::Http2StreamErrorEvent &event) {
                                       : event.own_request                         ? make_error_code(qb::http::client_errc::refused)
                                       : event.error_code == h2::ErrorCode::CANCEL ? make_error_code(qb::http::client_errc::cancelled)
                                                                                   : make_error_code(qb::http::client_errc::protocol)
-                         : event.error_code == h2::ErrorCode::REFUSED_STREAM ? make_error_code(qb::http::client_errc::not_processed)
-                                                                             : make_error_code(qb::http::client_errc::stream_reset);
+                         : event.error_code == h2::ErrorCode::REFUSED_STREAM && !event.response_begun
+                             ? make_error_code(qb::http::client_errc::not_processed)
+                             : make_error_code(qb::http::client_errc::stream_reset);
     if (fail_request(event.stream_id, "Stream error: " + event.message + " (" + error_code_text(event.error_code) + ")",
                      qb::http::status::BAD_GATEWAY, failure)
         && !_received_graceful_goaway) {

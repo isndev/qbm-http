@@ -501,6 +501,39 @@ TEST_F(Http2ClientFailure, AStreamTheServerRefusedFailsNotProcessed) {
     EXPECT_NE(outcome.body.find("REFUSED_STREAM"), std::string::npos) << "the code is not named: " << outcome.text();
 }
 
+// RST_STREAM(REFUSED_STREAM) on a stream on which a response had begun -- a final head, alone or with part of a body,
+// or an interim one --: the server contradicts itself, and the client claims nothing about processing --
+// `stream_reset`, 502, the code named, not safe to send again. `not_processed` is for a stream on which nothing of a
+// response arrived (above).
+TEST_F(Http2ClientFailure, AStreamRefusedAfterItsResponseBeganFailsStreamResetNamingTheCode) {
+    for (const int shape : {0, 1, 2}) {
+        SCOPED_TRACE(shape == 0   ? "HEADERS(200) and DATA, then REFUSED_STREAM"
+                     : shape == 1 ? "HEADERS(200) alone, then REFUSED_STREAM"
+                                  : "HEADERS(100), an interim head, then REFUSED_STREAM");
+        Peer       peer{[shape](Conn &conn) {
+            if (conn.until_headers()) {
+                if (shape == 2) // :status 100 -- a literal without indexing, name index 8 (:status), value "100"
+                    conn.frame(http2_client_failure_test::HEADERS, http2_client_failure_test::END_HEADERS, conn.stream(),
+                               std::string_view("\x08\x03"
+                                                "100",
+                                                5));
+                else
+                    conn.ok_head(conn.stream()); // HEADERS(:status 200), no END_STREAM
+                if (shape == 0)
+                    conn.frame(http2_client_failure_test::DATA, 0, conn.stream(), "half"); // part of a body, no END_STREAM
+                conn.rst_stream(conn.stream(), 0x7);                                       // REFUSED_STREAM
+            }
+            conn.hold();
+        }};
+        const auto outcome = http2_client_failure_test::fetch(peer, [](qb::http2::Client &client) { client.set_auto_reconnect(false); });
+        EXPECT_EQ(outcome.count, 1) << outcome.text();
+        EXPECT_EQ(outcome.status, 502) << outcome.text();
+        EXPECT_EQ(outcome.failure, client_errc::stream_reset) << outcome.text();
+        EXPECT_FALSE(qb::http::safe_to_send_again(outcome.failure)) << outcome.text();
+        EXPECT_NE(outcome.body.find("REFUSED_STREAM"), std::string::npos) << "the code is not named: " << outcome.text();
+    }
+}
+
 // The server's RST_STREAM with any other code: the request may have been processed -- `stream_reset`, 502, the code named.
 TEST_F(Http2ClientFailure, AStreamTheServerResetFailsStreamResetNamingTheCode) {
     Peer       peer{[](Conn &conn) {
