@@ -1294,6 +1294,31 @@ TEST(Http1ClientFailure, ARedirectToAnotherSchemeEndsTheChainAtTheRedirect) {
 }
 
 #if !QB_HAS_SSL
+// Without TLS in the build, a chain whose FIRST hop is https: refused where it is asked, no hop answered, nothing
+// written -- 503 `unavailable`, `hops` empty, safe to send again (the follower's own refusal, redirect.h's `#if
+// !QB_HAS_SSL` branch; Huly QB-1284).
+TEST(Http1ClientFailure, ARedirectChainWhoseFirstHopIsHttpsInABuildWithoutTlsFailsUnavailable) {
+    qb::io::async::init();
+    auto                      outcome = std::make_shared<http1_client_failure_test::Outcome>();
+    auto                      hops    = std::make_shared<std::size_t>(99);
+    auto                      safe    = std::make_shared<bool>(false);
+    qb::http::RedirectOptions options;
+    options.allow_cross_origin = true;
+    qb::http::REQUEST(
+        qb::http::Request{qb::http::method::POST, qb::io::uri{"https://127.0.0.1:9/a"}},
+        [outcome, hops, safe](qb::http::async::RedirectReply &&reply) {
+            *hops = reply.hops.size();
+            *safe = qb::http::safe_to_send_again(reply.response.failure);
+            outcome->take(std::move(reply.response));
+        },
+        5s, true, options);
+    EXPECT_TRUE(http1_client_failure_test::pump_until([&] { return outcome->count > 0; }));
+    EXPECT_EQ(*hops, 0u);
+    EXPECT_EQ(outcome->status, 503) << outcome->text();
+    EXPECT_EQ(outcome->failure, qb::http::client_errc::unavailable) << outcome->text();
+    EXPECT_TRUE(*safe) << outcome->text();
+}
+
 // Without TLS in the build, a 303 to https: the hop cannot be made, after a hop answered -- `connection_closed`, 503.
 TEST(Http1ClientFailure, ARedirectChainToHttpsInABuildWithoutTlsNeverEndsUnavailable) {
     qb::io::async::init();
