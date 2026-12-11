@@ -966,24 +966,39 @@ connect_until_gone(qb::http::ws::coro_client<> &ws, ClosingPeer const &peer) {
     return qb::http::ws::run_sync(read()) && gone;
 }
 
-/// Writes 1 MiB messages until this side's output KEEPS @p kept octets the socket refused, @p at_most messages at most:
+/// Writes 1 MiB messages until this side's output KEEPS @p need octets the socket refused, @p at_most messages at most:
 /// what a loopback pair takes varies by platform -- Windows took a non-blocking send of 32 MiB whole, so a size proves
 /// nothing -- and so does what it takes LATER: with a few octets kept, the system's buffers grew and took this side's
 /// Close before the peer's reset (macOS, 2 runs in 20). The octets kept are observed, never assumed (Huly QB-1284).
-/// Returns the octets of the messages written, 0 when fewer were kept: the caller's premise did not hold.
-inline qb::io::async::task<std::size_t>
-fill_until_kept(qb::http::ws::coro_client<> &ws, std::size_t const kept = 8u << 20u, int const at_most = 48) {
-    std::size_t written = 0;
-    for (int i = 0; i != at_most; ++i) {
+/// Returns the octets of the messages written and of this side's output kept, and whether @p need were: when they were
+/// not, the caller's premise does not hold on this system, and the caller skips by name with these numbers.
+struct Filled {
+    std::size_t written = 0;     ///< the octets of the messages written
+    std::size_t kept    = 0;     ///< this side's output when the writing stopped
+    std::size_t need    = 0;     ///< what the caller's premise needs kept
+    bool        enough  = false; ///< `kept` reached `need`
+
+    /// The skip's words: what the case could not establish, and the numbers.
+    [[nodiscard]] std::string
+    why_not(std::string_view const premise) const {
+        return std::string(premise) + ": this system kept " + std::to_string(kept) + " octets of the " + std::to_string(written)
+               + " written, under the " + std::to_string(need) + " the case needs";
+    }
+};
+inline qb::io::async::task<Filled>
+fill_until_kept(qb::http::ws::coro_client<> &ws, std::size_t const need = 8u << 20u, int const at_most = 48) {
+    Filled filled;
+    filled.need = need;
+    for (int i = 0; i != at_most && !filled.enough; ++i) {
         qb::http::ws::MessageBinary chunk;
         chunk << std::string(1u << 20u, 'x');
         ws << chunk;
-        written += 1u << 20u;
+        filled.written += 1u << 20u;
         co_await qb::io::async::sleep(std::chrono::milliseconds(5)); // the loop hands the socket what it takes
-        if (ws.has_pending_write() && ws.out().size() >= kept)
-            co_return written;
+        filled.kept   = ws.out().size();
+        filled.enough = ws.has_pending_write() && filled.kept >= need;
     }
-    co_return 0;
+    co_return filled;
 }
 
 /// close_async() asked once the connection is gone: it answers at once.
@@ -1054,14 +1069,15 @@ TEST(WsCoroClientClose, APeersCloseWhoseEchoIsNeverWrittenIsNoCleanClose) {
     qb::http::ws::coro_client<>           ws;
     const std::string                     url  = "ws://127.0.0.1:" + std::to_string(peer.port) + "/";
     bool                                  gone = false, closed_frame = false;
-    std::size_t                           filled = 0, unwritten_at_the_end = 0;
+    std::size_t                           unwritten_at_the_end = 0;
+    ws_coro_close_clean_test::Filled      filled;
     auto                                  read = [&]() -> qb::io::async::task<bool> {
         if (!(co_await ws.connect(std::string_view{url})).ok)
             co_return false;
         // Octets the sockets refused, kept -- observed, never assumed from a size (fill_until_kept()): the echo is queued
         // behind them on every system.
         filled = co_await ws_coro_close_clean_test::fill_until_kept(ws);
-        if (filled == 0)
+        if (!filled.enough)
             co_return false;
         peer.go = true;
         for (;;) {
@@ -1078,7 +1094,12 @@ TEST(WsCoroClientClose, APeersCloseWhoseEchoIsNeverWrittenIsNoCleanClose) {
         gone = true;
         co_return true;
     };
-    ASSERT_TRUE(qb::http::ws::run_sync(read()) && gone) << "the connection never ended";
+    const bool ran = qb::http::ws::run_sync(read());
+    if (filled.written != 0 && !filled.enough) {
+        peer.release = true; // its thread ends now: the destructor joins it at once
+        GTEST_SKIP() << filled.why_not("an echo queued behind octets the sockets refused cannot be made");
+    }
+    ASSERT_TRUE(ran && gone) << "the connection never ended";
     ASSERT_TRUE(closed_frame) << "the case proves nothing: the peer's Close frame never arrived";
     ASSERT_GT(unwritten_at_the_end, 0u)
         << "the case proves nothing: this side's output had drained, its echo with it, when the transport ended";
@@ -1098,7 +1119,7 @@ TEST(WsCoroClientClose, ACloseAskedBeforeThePeersOwnCloseAndNeverWrittenIsNoClea
     std::optional<qb::http::ws::CloseResult> result; // what the client's completions write: before the client
     bool                                     gone                         = false;
     std::size_t                              unwritten_at_the_peers_close = 0;
-    std::size_t                              filled                       = 0;
+    ws_coro_close_clean_test::Filled         filled;
     qb::http::ws::coro_client<>              ws;
     const std::string                        url     = "ws://127.0.0.1:" + std::to_string(peer.port) + "/";
     auto                                     closing = [&]() -> qb::io::async::task<void> {
@@ -1109,7 +1130,7 @@ TEST(WsCoroClientClose, ACloseAskedBeforeThePeersOwnCloseAndNeverWrittenIsNoClea
         if (!(co_await ws.connect(std::string_view{url})).ok)
             co_return false;
         filled = co_await ws_coro_close_clean_test::fill_until_kept(ws); // octets the socket refused, kept
-        if (filled == 0)
+        if (!filled.enough)
             co_return false;
         peer.go    = true;      // the peer sends its own Close frame now
         close_task = closing(); // started: this side's Close queued, its completion waits
@@ -1126,7 +1147,12 @@ TEST(WsCoroClientClose, ACloseAskedBeforeThePeersOwnCloseAndNeverWrittenIsNoClea
         gone = true;
         co_return true;
     };
-    ASSERT_TRUE(qb::http::ws::run_sync(run()) && gone) << "the connection never ended";
+    const bool ran = qb::http::ws::run_sync(run());
+    if (filled.written != 0 && !filled.enough) {
+        peer.release = true; // its thread ends now: the destructor joins it at once
+        GTEST_SKIP() << filled.why_not("this side's Close cannot be queued behind octets the sockets refused");
+    }
+    ASSERT_TRUE(ran && gone) << "the connection never ended";
     for (int turn = 0; turn != 64 && !result.has_value(); ++turn) {
         qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT);
         qb::io::async::coro_scheduler().run_ready();
@@ -1147,9 +1173,10 @@ TEST(WsCoroClientClose, ACloseAskedBeforeThePeersOwnCloseAndNeverWrittenIsNoClea
 TEST(WsCoroClientClose, ACloseAskedBeforeThePeersOwnCloseThenTheClientsDisconnectIsNoCleanClose) {
     ws_coro_close_clean_test::ClosingPeer    peer{ws_coro_close_clean_test::Answer::close_first_then_reset_unread};
     std::optional<qb::http::ws::CloseResult> result; // what the client's completions write: before the client
-    bool                                     gone                        = false;
-    bool                                     told_before_the_disconnect  = false;
-    std::size_t                              unwritten_at_the_disconnect = 0;
+    bool                                     gone                       = false;
+    bool                                     told_before_the_disconnect = false;
+    std::size_t                              unwritten_at_the_end       = 0;
+    ws_coro_close_clean_test::Filled         filled;
     qb::http::ws::coro_client<>              ws;
     const std::string                        url     = "ws://127.0.0.1:" + std::to_string(peer.port) + "/";
     auto                                     closing = [&]() -> qb::io::async::task<void> {
@@ -1159,7 +1186,8 @@ TEST(WsCoroClientClose, ACloseAskedBeforeThePeersOwnCloseThenTheClientsDisconnec
     auto                      run = [&]() -> qb::io::async::task<bool> {
         if (!(co_await ws.connect(std::string_view{url})).ok)
             co_return false;
-        if (co_await ws_coro_close_clean_test::fill_until_kept(ws) == 0) // octets the socket refused, kept
+        filled = co_await ws_coro_close_clean_test::fill_until_kept(ws); // octets the socket refused, kept
+        if (!filled.enough)
             co_return false;
         peer.go    = true;      // the peer sends its own Close frame now
         close_task = closing(); // this side's Close queued behind what the socket refused
@@ -1167,23 +1195,29 @@ TEST(WsCoroClientClose, ACloseAskedBeforeThePeersOwnCloseThenTheClientsDisconnec
         for (;;) {
             auto frame = co_await ws.receive();
             if (frame.kind == qb::http::ws::IncomingFrame::Kind::Close) {
-                told_before_the_disconnect  = result.has_value();
-                unwritten_at_the_disconnect = ws.out().size();
+                told_before_the_disconnect = result.has_value();
                 ws.disconnect(); // the application's own end of the transport, this side's Close still queued
             }
-            if (frame.kind == qb::http::ws::IncomingFrame::Kind::Disconnected)
+            if (frame.kind == qb::http::ws::IncomingFrame::Kind::Disconnected) {
+                unwritten_at_the_end = ws.out().size(); // read where the close is judged: at the transport's end
                 break;
+            }
         }
         gone = true;
         co_return true;
     };
-    ASSERT_TRUE(qb::http::ws::run_sync(run()) && gone) << "the connection never ended";
+    const bool ran = qb::http::ws::run_sync(run());
+    if (filled.written != 0 && !filled.enough) {
+        peer.release = true; // its thread ends now: the destructor joins it at once
+        GTEST_SKIP() << filled.why_not("this side's Close cannot be queued behind octets the sockets refused");
+    }
+    ASSERT_TRUE(ran && gone) << "the connection never ended";
     for (int turn = 0; turn != 64 && !result.has_value(); ++turn) {
         qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT);
         qb::io::async::coro_scheduler().run_ready();
     }
     ASSERT_TRUE(result.has_value()) << "the close never completed";
-    ASSERT_GT(unwritten_at_the_disconnect, 0u) << "the case proves nothing: this side's Close had been written";
+    ASSERT_GT(unwritten_at_the_end, 0u) << "the case proves nothing: this side's Close had been written when the transport ended";
     EXPECT_FALSE(told_before_the_disconnect) << "told at the peer's Close with this side's own still queued";
     EXPECT_TRUE(result->ok);
     EXPECT_FALSE(result->clean) << "this side's Close never left -- the client's own disconnect() ended the transport first";
@@ -1198,30 +1232,37 @@ TEST(WsCoroClientClose, ACloseAskedBeforeThePeersOwnCloseThenTheClientsDisconnec
 // `clean`, the echo never left (Huly QB-1284).
 TEST(WsCoroClientClose, APeersCloseWhoseEchoTheClientsOwnDisconnectDropsIsNoCleanClose) {
     ws_coro_close_clean_test::ClosingPeer peer{ws_coro_close_clean_test::Answer::close_first_then_reset_unread};
-    bool                                  gone                        = false;
-    std::size_t                           unwritten_at_the_disconnect = 0;
+    bool                                  gone                 = false;
+    std::size_t                           unwritten_at_the_end = 0;
+    ws_coro_close_clean_test::Filled      filled;
     qb::http::ws::coro_client<>           ws;
     const std::string                     url = "ws://127.0.0.1:" + std::to_string(peer.port) + "/";
     auto                                  run = [&]() -> qb::io::async::task<bool> {
         if (!(co_await ws.connect(std::string_view{url})).ok)
             co_return false;
-        if (co_await ws_coro_close_clean_test::fill_until_kept(ws) == 0)
+        filled = co_await ws_coro_close_clean_test::fill_until_kept(ws);
+        if (!filled.enough)
             co_return false;
         peer.go = true;
         for (;;) {
             auto frame = co_await ws.receive();
-            if (frame.kind == qb::http::ws::IncomingFrame::Kind::Close) {
-                unwritten_at_the_disconnect = ws.out().size(); // the echo is queued behind them
-                ws.disconnect();
-            }
-            if (frame.kind == qb::http::ws::IncomingFrame::Kind::Disconnected)
+            if (frame.kind == qb::http::ws::IncomingFrame::Kind::Close)
+                ws.disconnect(); // the echo is queued behind what the socket refused
+            if (frame.kind == qb::http::ws::IncomingFrame::Kind::Disconnected) {
+                unwritten_at_the_end = ws.out().size(); // read where the close is judged: at the transport's end
                 break;
+            }
         }
         gone = true;
         co_return true;
     };
-    ASSERT_TRUE(qb::http::ws::run_sync(run()) && gone) << "the connection never ended";
-    ASSERT_GT(unwritten_at_the_disconnect, 0u) << "the case proves nothing: nothing was queued";
+    const bool ran = qb::http::ws::run_sync(run());
+    if (filled.written != 0 && !filled.enough) {
+        peer.release = true; // its thread ends now: the destructor joins it at once
+        GTEST_SKIP() << filled.why_not("an echo queued behind octets the sockets refused cannot be made");
+    }
+    ASSERT_TRUE(ran && gone) << "the connection never ended";
+    ASSERT_GT(unwritten_at_the_end, 0u) << "the case proves nothing: nothing was queued when the transport ended";
     const auto result = ws_coro_close_clean_test::close_now(ws);
     ASSERT_TRUE(result.has_value()) << "close_async() after the end never answered";
     EXPECT_TRUE(result->ok);
@@ -1234,7 +1275,7 @@ TEST(WsCoroClientClose, APeersCloseWhoseEchoTheClientsOwnDisconnectDropsIsNoClea
 // frames, `clean`.
 TEST(WsCoroClientClose, ACloseAskedBeforeThePeersOwnCloseIsCleanOnceItHasLeft) {
     ws_coro_close_clean_test::ClosingPeer    peer{ws_coro_close_clean_test::Answer::close_first_then_read_all_held};
-    std::size_t                              message_size = 0;
+    ws_coro_close_clean_test::Filled         filled;
     std::optional<qb::http::ws::CloseResult> result; // what the client's completions write: before the client
     bool                                     closed_frame = false;
     qb::http::ws::coro_client<>              ws;
@@ -1246,8 +1287,8 @@ TEST(WsCoroClientClose, ACloseAskedBeforeThePeersOwnCloseIsCleanOnceItHasLeft) {
     auto                      run = [&]() -> qb::io::async::task<bool> {
         if (!(co_await ws.connect(std::string_view{url})).ok)
             co_return false;
-        message_size = co_await ws_coro_close_clean_test::fill_until_kept(ws); // octets the socket refused, kept
-        if (message_size == 0)
+        filled = co_await ws_coro_close_clean_test::fill_until_kept(ws); // octets the socket refused, kept
+        if (!filled.enough)
             co_return false;
         peer.go    = true;
         close_task = closing(); // started: this side's Close queued behind the message
@@ -1264,7 +1305,12 @@ TEST(WsCoroClientClose, ACloseAskedBeforeThePeersOwnCloseIsCleanOnceItHasLeft) {
         }
         co_return closed_frame;
     };
-    ASSERT_TRUE(qb::http::ws::run_sync(run())) << "the peer's Close never arrived";
+    const bool ran = qb::http::ws::run_sync(run());
+    if (filled.written != 0 && !filled.enough) {
+        peer.release = true; // its thread ends now: the destructor joins it at once
+        GTEST_SKIP() << filled.why_not("this side's Close cannot be queued behind octets the sockets refused");
+    }
+    ASSERT_TRUE(ran) << "the peer's Close never arrived";
     EXPECT_FALSE(result.has_value()) << "told at the peer's Close with this side's own still queued";
     for (const auto until = ws_coro_close_clean_test::steady::now() + 8s;
          !result.has_value() && ws_coro_close_clean_test::steady::now() < until;) {
@@ -1276,7 +1322,7 @@ TEST(WsCoroClientClose, ACloseAskedBeforeThePeersOwnCloseIsCleanOnceItHasLeft) {
     EXPECT_TRUE(result->ok);
     EXPECT_TRUE(result->clean) << "this side's Close left: both Close frames";
     for (const auto until = ws_coro_close_clean_test::steady::now() + 5s;
-         peer.received.load() <= message_size && ws_coro_close_clean_test::steady::now() < until;)
+         peer.received.load() <= filled.written && ws_coro_close_clean_test::steady::now() < until;)
         std::this_thread::sleep_for(1ms); // what the kernel holds reaches the peer
     peer.release = true;
     ws.disconnect();
@@ -1284,7 +1330,7 @@ TEST(WsCoroClientClose, ACloseAskedBeforeThePeersOwnCloseIsCleanOnceItHasLeft) {
         qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT);
         qb::io::async::coro_scheduler().run_ready();
     }
-    EXPECT_GT(peer.received.load(), message_size) << "the case proves nothing: the peer did not read this side's Close";
+    EXPECT_GT(peer.received.load(), filled.written) << "the case proves nothing: the peer did not read this side's Close";
 }
 
 // The common path is not slowed: this side's Close written, the peer's answer finds nothing queued and completes the
