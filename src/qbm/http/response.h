@@ -112,8 +112,8 @@ make_error_code(client_errc value) noexcept {
 /// and `not_processed` -- no server processed the application's request: safe to send again --, false for every other
 /// value, for a code of another category (a connection error qb-io told: the request may have been processed) and for
 /// no failure. A queued HTTP/1.1 timeout stays false: the value alone does not tell it from one written. Every value is
-/// answered by name, with no default: a value appended to `client_errc` fails a build with -Wswitch -Werror until its
-/// answer is decided (Huly QB-1284).
+/// answered by name, with no default, here and in the module's own unit test: an appended value refuses to build there
+/// until its answer is written (Huly QB-1284).
 [[nodiscard]] inline bool
 safe_to_send_again(std::error_code const &failure) noexcept {
     if (!failure || failure.category() != client_category()) {

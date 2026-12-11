@@ -40,8 +40,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
   measured with a socket whose `is_open()` sets it -- no longer moves the text. The value, `unavailable`, is unchanged.
   The one rule the values give: `unavailable` and `not_processed` are the only values of an application's request no
   server processed -- safe to send again --, which one function reads, `qb::http::safe_to_send_again(std::error_code
-  const &)` (false for another category and for no failure; each value answered by name, so that a value appended to
-  `client_errc` fails a -Werror build until its answer is decided; the redirect follower asks it too), which the
+  const &)` (false for another category and for no failure; each value answered by name, here and in the module's own
+  unit test, which refuses to build until an appended value has its answer; the redirect follower asks it), which the
   redirect follower's reply keeps: a chain with an answered hop (`RedirectReply::hops` not empty) never ends with
   either -- a POST answered 303 whose next hop could not connect read 503 `unavailable` -- but `connection_closed`, the
   status kept, the text naming the hop that failed, why, and the hops answered; every other failure of a request that

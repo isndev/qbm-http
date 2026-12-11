@@ -370,11 +370,50 @@ TEST(Http1CleanEnd, AFailureIsAValueOfItsOwnCategoryThatAResetClears) {
     EXPECT_FALSE(response.failure) << "reset() keeps the failure";
 }
 
+namespace http1_clean_end_test {
+// This test's OWN answer for every value of `client_errc`, by name and with no default (Huly QB-1284): a value appended
+// to the enumeration refuses to build HERE until its answer is written -- the switch's missing value is an error in
+// this file whatever the target's flags: GCC and Clang by the diagnostic pragma (-Wswitch), MSVC by C4062, both made
+// errors around this one function. The module's headers are a system include for the tests, where a warning of the
+// predicate's own switch is never shown, and -Werror is on only where QB_TESTS_WERROR is (CI's default): neither
+// held an appended value. The MSVC arm is compiled by the Windows gate alone.
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma warning(push)
+#pragma warning(error : 4062)
+#else
+#pragma GCC diagnostic push
+#pragma GCC diagnostic error "-Wswitch"
+#endif
+[[nodiscard]] constexpr bool
+safe_to_send_again_by_name(qb::http::client_errc const value) noexcept {
+    switch (value) {
+        case qb::http::client_errc::unavailable:
+        case qb::http::client_errc::not_processed:
+            return true;
+        case qb::http::client_errc::refused:
+        case qb::http::client_errc::timeout:
+        case qb::http::client_errc::body_limit:
+        case qb::http::client_errc::read_cap:
+        case qb::http::client_errc::connection_closed:
+        case qb::http::client_errc::protocol:
+        case qb::http::client_errc::stream_reset:
+        case qb::http::client_errc::cancelled:
+            return false;
+    }
+    return false;
+}
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma warning(pop)
+#else
+#pragma GCC diagnostic pop
+#endif
+} // namespace http1_clean_end_test
+
 // The one rule of the values, read by one function (Huly QB-1284): every value with its answer -- true for
 // `unavailable` and `not_processed` alone --; a code of another category carrying the same numbers, false (a
 // connection error qb-io told is not the client's answer); no failure, false; a number the category does not carry,
-// false. The table names every value: one appended without an answer here fails the static_assert below, and fails the
-// predicate's own -Wswitch.
+// false. Each answer is this test's own, by name (safe_to_send_again_by_name(): an appended value refuses to build
+// until its answer is written there), and the table below repeats them as data.
 TEST(Http1CleanEnd, SafeToSendAgainIsTheRuleOfTheValues) {
     using qb::http::client_errc;
     static constexpr std::pair<client_errc, bool> answers[] = {
@@ -385,6 +424,7 @@ TEST(Http1CleanEnd, SafeToSendAgainIsTheRuleOfTheValues) {
     };
     static_assert(std::size(answers) == static_cast<std::size_t>(client_errc::cancelled), "a value with no answer");
     for (auto const &[value, safe] : answers) {
+        EXPECT_EQ(http1_clean_end_test::safe_to_send_again_by_name(value), safe) << make_error_code(value).message();
         EXPECT_EQ(qb::http::safe_to_send_again(make_error_code(value)), safe) << make_error_code(value).message();
         // the same number in another category: not the client's answer
         EXPECT_FALSE(qb::http::safe_to_send_again(std::error_code(static_cast<int>(value), std::generic_category())))
