@@ -1056,9 +1056,9 @@ All notable changes to the qbm-http module are documented here. The format is ba
   GOAWAY's last identifier is never completed as a success now: the request fails `connection_closed`, 503, the text
   naming the GOAWAY and that a response had begun -- and `not_processed`, as before, where nothing of a response had
   arrived. The HTTP/3 client fails such a stream `connection_closed` too -- 3.3.0 failed only the requests still queued
-  at a GOAWAY, and one in flight waited for the connection's end. The system tests `http2-client-failure` (NO_ERROR and
-  an error, with and without a content-length) and `http3-client-failure` (a streamed response begun, a request on
-  which nothing arrived) hold it.
+  at a GOAWAY, and one in flight waited for its answer, a reset of its stream or the connection's end. The system tests
+  `http2-client-failure` (NO_ERROR and an error, with and without a content-length) and `http3-client-failure` (a
+  streamed response begun, a request on which nothing arrived) hold it.
 
 - **The HTTP/3 client keeps a request past the server's QUIC stream credit queued until the server raises it (Huly
   QB-1284).** A QUIC server gives a credit of bidirectional streams -- cumulative, raised by MAX_STREAMS as streams end
