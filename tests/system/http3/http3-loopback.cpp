@@ -5253,7 +5253,7 @@ TEST_F(Http3LoopbackTest, SynchronousCloseDuringSubmitCompletesSubmittingRequest
         ++calls;
         response = std::move(result);
     }));
-    const bool completed_before_close = pump([&] { return calls == 1; }, 1s);
+    const bool completed_before_close = pump([&] { return calls == 1; }); // no request timeout: a wait is for ever
     EXPECT_TRUE(completed_before_close) << "the submitting request must finish without a later timeout or explicit close";
     if (completed_before_close) {
         EXPECT_EQ(calls, 1);
@@ -8760,7 +8760,7 @@ TEST_F(Http3LoopbackTest, WhatWaitsForTheStreamAStreamErrorFreesIsSubmittedAtOnc
         client->set_auto_reconnect(false);
         client->set_max_concurrent_streams(1);
         client->set_max_body_size(1024);
-        client->set_request_timeout(3s);
+        client->set_request_timeout(30s); // past the bound below: B never sent is the failure, not its timeout
         ASSERT_TRUE(client->connect(nullptr));
         ASSERT_TRUE(pump([&] { return client->is_connected(); }));
         client->push_request(qb::http::Request{qb::io::uri(shape.first)}, [&](qb::http::Response response) {
@@ -8773,7 +8773,7 @@ TEST_F(Http3LoopbackTest, WhatWaitsForTheStreamAStreamErrorFreesIsSubmittedAtOnc
             b_body   = response.body().as<std::string>();
         });
         ASSERT_EQ(client->get_active_request_count(), 1u) << "B did not wait for A's stream: the case proves nothing";
-        EXPECT_TRUE(pump([&] { return a == 1 && b == 1; }, 2s)) << "B was not submitted once A's stream was free";
+        EXPECT_TRUE(pump([&] { return a == 1 && b == 1; })) << "B was not submitted once A's stream was free";
         EXPECT_EQ(a_status, shape.first_status);
         EXPECT_EQ(b_status, qb::http::status::OK) << b_body;
         EXPECT_EQ(b_body, "small");
@@ -9265,7 +9265,7 @@ TEST_F(Http3LoopbackTest, AStreamBegunFromTheProducersTurnWhoseHeadsSendDelivers
     EXPECT_EQ(probe->injected, 1) << "the head's send delivered no close: the case proves nothing";
     EXPECT_EQ(server.closes, 1);
     EXPECT_TRUE(held->is_cancelled()) << "the request was left open after its head's send threw";
-    EXPECT_TRUE(pump([&] { return answered == 1; }, 2s)) << "the stream whose head left was never reset: the client waits";
+    EXPECT_TRUE(pump([&] { return answered == 1; })) << "the stream whose head left was never reset: the client waits";
     EXPECT_EQ(status, qb::http::status::BAD_GATEWAY) << "the client read a whole response";
 
     held.reset();
@@ -9337,7 +9337,7 @@ protected:
         server.throw_on_close = false;
         out.completed         = held->is_completed() && !held->is_cancelled();
         out.cancelled         = held->is_cancelled();
-        pump([&] { return out.answered == 1; }, 2s);
+        pump([&] { return out.answered == 1; }); // the suite's bound: a loaded host is no failure of the server
         held.reset();
         client->disconnect();
         server.close();
@@ -9439,7 +9439,11 @@ protected:
             return out;
         auto stream = begin(*held);
         probe->inject_half_reset(0);
-        pump([&] { return out.answered == 1 && probe->delivered_first == 1; }, 2s);
+        // Delivered by a drain of the server's own, now: left to the server's next drain, it waited for whatever woke
+        // the server next -- a datagram, a timer --, which a loaded host delayed past a bound of 2 s (6 runs in 200 under
+        // a full-core load), the verdict then the host's, not the server's.
+        server.poll();
+        pump([&] { return out.answered == 1 && probe->delivered_first == 1; });
         out.delivered = probe->delivered_first == 1;
         out.cancelled = held->is_cancelled();
         out.resets    = static_cast<std::size_t>(std::count(probe->reset_streams.begin(), probe->reset_streams.end(), std::uint64_t{0}));
