@@ -1823,6 +1823,19 @@ public:
      *
      * Forwards WebSocket close events to the parent class if it has a handler.
      */
+    /**
+     * @brief Handles the end of what was queued: everything this side wrote has left (qb-io's eos)
+     *
+     * Forwarded to the derived class if it has a handler: the coroutine client completes there a `close_async()` that
+     * waited for its own Close frame to leave (Huly QB-1284).
+     */
+    void
+    on(::qb::io::async::event::eos &&event) {
+        if constexpr (qb::has_on<T, ::qb::io::async::event::eos>) {
+            derived().on(std::forward<::qb::io::async::event::eos>(event));
+        }
+    }
+
     void
     on(closed &&event) {
         if (!_close_sent) {

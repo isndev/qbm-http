@@ -623,12 +623,15 @@ TEST_F(WsCoroServer, RejectedCloseAllowsAValidCloseOnTheSameSession) {
     ASSERT_GT(queued_bytes, 0u);
     qb::http::ws::MessageClose peer(Status::Normal, "valid");
     session.on(EchoCoroSession::WS_Protocol::close{peer.size(), peer.data().cbegin(), peer});
+    EXPECT_EQ(session.out().size(), queued_bytes) << "the peer's Close must not enqueue a second Close";
+    // The session's Close leaves (the transport wrote it): a close is clean once it has, not before (Huly QB-1284).
+    session.out().reset();
+    session.on(qb::io::async::event::eos{});
     for (int turn = 0; turn != 16 && !task.handle().done(); ++turn)
         qb::io::async::run(EVRUN_NOWAIT);
     ASSERT_TRUE(task.handle().done());
     EXPECT_NO_THROW(task.await_resume());
     EXPECT_TRUE(completed);
-    EXPECT_EQ(session.out().size(), queued_bytes);
 }
 
 TEST_F(WsCoroServer, ARealConcurrentNextFrameIsStillRejected) {
@@ -674,11 +677,14 @@ TEST_F(WsCoroServer, AbandonedCloseAllowsAReplacementButRejectsAConcurrentClose)
     const auto                 queued_bytes = session.out().size();
     qb::http::ws::MessageClose peer(qb::http::ws::CloseStatus::Normal, "valid");
     session.on(EchoCoroSession::WS_Protocol::close{peer.size(), peer.data().cbegin(), peer});
+    EXPECT_EQ(session.out().size(), queued_bytes) << "the peer's Close must not enqueue a second Close";
+    // The session's Close leaves (the transport wrote it): a close is clean once it has, not before (Huly QB-1284).
+    session.out().reset();
+    session.on(qb::io::async::event::eos{});
     for (int turn = 0; turn != 16 && !replacement.handle().done(); ++turn)
         qb::io::async::run(EVRUN_NOWAIT);
     ASSERT_TRUE(replacement.handle().done());
     EXPECT_TRUE(replacement.await_resume().ok);
-    EXPECT_EQ(session.out().size(), queued_bytes);
 }
 
 // Install the real protocol without accept_upgrade() spawning EchoCoroSession::run():
@@ -783,6 +789,7 @@ TEST_F(WsCoroServer, ACloseThePeersCloseFrameAnswersIsCleanAndOneTheTransportEnd
         task.handle().resume();
         ASSERT_FALSE(result.has_value()) << "the close completed before any answer";
         if (peer_answers) {
+            session.out().reset(); // the session's Close left: the peer's answers it (Huly QB-1284)
             qb::http::ws::MessageClose peer(qb::http::ws::CloseStatus::Normal, "bye too");
             session.on(EchoCoroSession::WS_Protocol::close{peer.size(), peer.data().cbegin(), peer});
         } else {
@@ -831,6 +838,56 @@ TEST_F(WsCoroServer, APeersCloseWhoseEchoTheTransportFailsUnderIsNoCleanClose) {
     }
 }
 
+// A close_async() the peer's own Close finds with the session's Close still queued (the peer has read nothing of it)
+// waits: `clean` once the output drains (the transport wrote it), not `clean` when the transport fails first -- and a
+// close_async() asked after the end answers the same (Huly QB-1284). It answered `clean` at the peer's Close.
+TEST_F(WsCoroServer, ACloseThePeersOwnCloseFindsUnwrittenIsCleanOnlyOnceItLeaves) {
+    for (const bool drained : {true, false}) {
+        SCOPED_TRACE(drained ? "the output drains" : "the transport fails first");
+        EchoCoroServer  server;
+        EchoCoroSession session(server);
+        auto           *protocol = install_close_probe_protocol(session);
+        ASSERT_NE(protocol, nullptr);
+        std::optional<qb::http::ws::CloseResult> result;
+        auto                                     close = [&]() -> qb::io::async::task<void> {
+            result = co_await session.close_async(qb::http::ws::CloseStatus::Normal, "bye");
+        };
+        auto task = close();
+        task.handle().resume();
+        ASSERT_NE(session.out().size(), 0u) << "the case proves nothing: the session's Close is not queued";
+        qb::http::ws::MessageClose peer(qb::http::ws::CloseStatus::Normal, "my own");
+        session.on(EchoCoroSession::WS_Protocol::close{peer.size(), peer.data().cbegin(), peer});
+        for (int turn = 0; turn != 16 && !result.has_value(); ++turn)
+            qb::io::async::coro_scheduler().run_ready();
+        EXPECT_FALSE(result.has_value()) << "told at the peer's Close with the session's own still queued";
+        if (drained) {
+            session.out().reset();
+            session.on(qb::io::async::event::eos{});
+        } else {
+            session.on(qb::io::async::event::disconnected{0, std::error_code(ECONNRESET, std::system_category())});
+        }
+        for (int turn = 0; turn != 16 && !result.has_value(); ++turn)
+            qb::io::async::coro_scheduler().run_ready();
+        ASSERT_TRUE(result.has_value()) << "the close never completed";
+        EXPECT_TRUE(result->ok);
+        EXPECT_EQ(result->clean, drained);
+        if (drained)
+            session.on(qb::io::async::event::disconnected{0});
+        for (int turn = 0; turn != 16 && !task.handle().done(); ++turn)
+            qb::io::async::coro_scheduler().run_ready();
+        std::optional<qb::http::ws::CloseResult> again;
+        auto                                     ask = [&]() -> qb::io::async::task<void> {
+            again = co_await session.close_async(qb::http::ws::CloseStatus::Normal, "after the end");
+        };
+        auto later = ask();
+        later.handle().resume();
+        for (int turn = 0; turn != 16 && !again.has_value(); ++turn)
+            qb::io::async::coro_scheduler().run_ready();
+        ASSERT_TRUE(again.has_value());
+        EXPECT_EQ(again->clean, result->clean) << "two answers for one closing differ";
+    }
+}
+
 TEST_F(WsCoroServer, CloseAwaiterDuringServerDrainWaitsForTheExistingHandshake) {
     EchoCoroServer  server;
     EchoCoroSession session(server);
@@ -856,13 +913,15 @@ TEST_F(WsCoroServer, CloseAwaiterDuringServerDrainWaitsForTheExistingHandshake) 
 
     qb::http::ws::MessageClose peer(qb::http::ws::CloseStatus::GoingAway, "drain acknowledged");
     session.on(EchoCoroSession::WS_Protocol::close{peer.size(), peer.data().cbegin(), peer});
+    EXPECT_EQ(std::string(session.out().cbegin(), session.out().size()), drain_wire);
+    session.out().reset(); // the drain's Close leaves: the close is clean once it has (Huly QB-1284)
+    session.on(qb::io::async::event::eos{});
     for (int turn = 0; turn != 16 && !task.handle().done(); ++turn)
         qb::io::async::coro_scheduler().run_ready();
     ASSERT_TRUE(task.handle().done());
     EXPECT_NO_THROW(task.await_resume());
     EXPECT_TRUE(close_ok);
     EXPECT_EQ(completions, 1);
-    EXPECT_EQ(std::string(session.out().cbegin(), session.out().size()), drain_wire);
 }
 
 } // namespace ws_coro_server_test

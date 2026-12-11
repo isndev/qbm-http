@@ -414,12 +414,14 @@ TEST(WsCloseFrameNegative, RejectedCloseAllowsAValidCloseOnTheSameClient) {
         const auto                 queued_bytes = ws.out().size();
         qb::http::ws::MessageClose echo(Status::Normal, "valid");
         ws.on(qb::http::ws::coro_client<>::closed{echo.size(), echo.data().cbegin(), echo});
+        EXPECT_EQ(ws.out().size(), queued_bytes) << "the peer echo must not enqueue a second Close";
+        ws.out().reset(); // this side's Close leaves: a close is clean once it has (Huly QB-1284)
+        ws.on(qb::io::async::event::eos{});
         for (int turn = 0; turn != 16 && !task.handle().done(); ++turn)
             qb::io::async::run(EVRUN_NOWAIT);
         ASSERT_TRUE(task.handle().done());
         EXPECT_NO_THROW(task.await_resume());
         EXPECT_TRUE(completed);
-        EXPECT_EQ(ws.out().size(), queued_bytes) << "the peer echo must not enqueue a second Close";
     }
 }
 
@@ -445,11 +447,13 @@ TEST(WsCloseFrameNegative, AbandonedCloseAllowsAReplacementButRejectsAConcurrent
     const auto                 queued_bytes = ws.out().size();
     qb::http::ws::MessageClose peer(qb::http::ws::CloseStatus::Normal, "valid");
     ws.on(qb::http::ws::coro_client<>::closed{peer.size(), peer.data().cbegin(), peer});
+    EXPECT_EQ(ws.out().size(), queued_bytes) << "the peer's Close must not enqueue a second Close";
+    ws.out().reset(); // this side's Close leaves: a close is clean once it has (Huly QB-1284)
+    ws.on(qb::io::async::event::eos{});
     for (int turn = 0; turn != 16 && !replacement.handle().done(); ++turn)
         qb::io::async::run(EVRUN_NOWAIT);
     ASSERT_TRUE(replacement.handle().done());
     EXPECT_TRUE(replacement.await_resume().ok);
-    EXPECT_EQ(ws.out().size(), queued_bytes);
 }
 
 } // namespace

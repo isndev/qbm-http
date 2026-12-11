@@ -49,10 +49,10 @@ sequenceDiagram
     Cl->>Sv: masked text / binary / ping frames
     Sv-->>Cl: on(MessageText) · auto-pong to ping
 ```
-- **Masking is directional and mandatory.** Every client-to-server frame (control frames included) must be masked; every server-to-client frame must not be. The framer enforces both directions: a server that receives an unmasked frame, or a client that receives a masked one, fails the connection with `ProtocolError`. On the send side `WebSocket::operator<<` forces `masked = true` on outbound frames regardless of what you set. <!-- src: src/qbm/http/ws/ws.h:724-736, src/qbm/http/ws/ws.h:1928-1931 -->
+- **Masking is directional and mandatory.** Every client-to-server frame (control frames included) must be masked; every server-to-client frame must not be. The framer enforces both directions: a server that receives an unmasked frame, or a client that receives a masked one, fails the connection with `ProtocolError`. On the send side `WebSocket::operator<<` forces `masked = true` on outbound frames regardless of what you set. <!-- src: src/qbm/http/ws/ws.h:724-736, src/qbm/http/ws/ws.h:1941-1944 -->
 - **A protocol failure is final before anyone hears of it.** When the framer refuses a frame, `fail_connection` marks the connection failed and clears its reassembly state first, queues one Close (`1002`, `1007` or `1009`), and only then `notify_protocol_error` reports `on(error)` to an I/O handler that declares an `error` event — so the observer finds the connection already closed to input, and the failure is reported once. The report comes from inside the parser, which is `noexcept`: an exception thrown by the observer is logged and contained, never propagated. The CRTP and callback clients run their `on(error)` / `on_error` later, after parser dispatch. <!-- src: qbm/http/src/qbm/http/ws/ws.h:446-507 -->
 - **Reassembly is bounded by default.** A message reassembled from continuation fragments is capped at `qb::http::protocol_limits::MAX_BODY_SIZE`; a peer streaming unbounded fragments is cut off with `CloseStatus::MessageTooBig`. Call `set_max_payload_size(0)` only deliberately to lift the cap. <!-- src: src/qbm/http/ws/ws.h:444, src/qbm/http/ws/ws.h:603-607, src/qbm/http/ws/ws.h:680-683 -->
-- **Ping keepalive is a `qb::duration`.** `set_ping_interval(qb::duration)` arms the ping timer after the upgrade succeeds; on each tick it sends a `MessagePing`, and the framer auto-replies to inbound pings with a same-payload `MessagePong`. A zero interval disables it. <!-- src: src/qbm/http/ws/ws.h:1496-1499, src/qbm/http/ws/ws.h:564-572, src/qbm/http/ws/ws.h:1906-1913 -->
+- **Ping keepalive is a `qb::duration`.** `set_ping_interval(qb::duration)` arms the ping timer after the upgrade succeeds; on each tick it sends a `MessagePing`, and the framer auto-replies to inbound pings with a same-payload `MessagePong`. A zero interval disables it. <!-- src: src/qbm/http/ws/ws.h:1496-1499, src/qbm/http/ws/ws.h:564-572, src/qbm/http/ws/ws.h:1919-1926 -->
 
 ## Server: upgrade an existing HTTP session
 
@@ -157,7 +157,7 @@ void on(TransferToWebSocketEvent &event) {
 `qb::http::Server::drain(deadline, on_drained)` includes a WebSocket upgraded in place while the session remains in that server's ownership (Huly QB-1097). It queues Close `1001 Going Away`, stops dispatching new Data/Ping/Pong to the application, and waits for the closing session or the shared drain deadline. The protocol still answers Ping with Pong until the peer Close arrives ([RFC 6455 §5.5.2](https://www.rfc-editor.org/rfc/rfc6455#section-5.5.2)); application Ping/Pong callbacks stay suppressed. A valid peer Close is still delivered to its Close observer; output already queued is finished before transport closure. A custom Close handler can inspect the active `ws_protocol`'s `server_draining()` and must not echo an acknowledgement of the Close the drain already sent.
 
 This does **not** extend the old HTTP server's ownership: after `extractSession`, the receiving actor/server must manage the transferred connection's shutdown. A raw `qb::io::tcp::server` is not automatically an HTTP server with this drain API. Coroutine sessions preserve `IncomingFrame::Close` and its code/reason; waiting with `close_async()` after a close has begun sends no duplicate frame.
-<!-- src: src/qbm/http/1.1/http.h:1111-1152,1191-1212,1243-1257; src/qbm/http/ws/ws.h:510-580,583-585,655-674; src/qbm/http/ws/coro.h:859-887,949-976 -->
+<!-- src: src/qbm/http/1.1/http.h:1111-1152,1191-1212,1243-1257; src/qbm/http/ws/ws.h:510-580,583-585,655-674; src/qbm/http/ws/coro.h:889-931,994-1021 -->
 
 ## Sending frames
 
@@ -189,7 +189,7 @@ RFC 6455 §5.5.1 is a two-way handshake: after sending Close, wait for the peer'
 
 ## Client: the CRTP form
 
-Subclass `WebSocket<Self>` (or `WebSocketSecure<Self>` for WSS) when the client holds state. You receive lifecycle and frame events as `on(...)` overloads; only the handlers you actually define are wired up. <!-- src: src/qbm/http/ws/ws.h:1153-1937,1946-1947 -->
+Subclass `WebSocket<Self>` (or `WebSocketSecure<Self>` for WSS) when the client holds state. You receive lifecycle and frame events as `on(...)` overloads; only the handlers you actually define are wired up. <!-- src: src/qbm/http/ws/ws.h:1153-1950,1959-1960 -->
 
 Early frames enter an owning queue through a cold helper, keeping queue construction outside established frame dispatch. The queued frame retains its payload and reconstructs the event when delivered. <!-- src: src/qbm/http/ws/ws.h:1386-1395 -->
 
@@ -224,7 +224,7 @@ ws.connect(qb::io::uri("ws://localhost:9000/chat"));  // takes a uri, not a stri
 
 The `connect(...)` signature is `connect(const qb::io::uri &remote, qb::duration timeout = qb::duration::zero(), bool verify_peer = true)`. It establishes the TCP (or TLS) connection, sends the upgrade `GET`, and verifies the `101` before firing `connected`. A positive `timeout` is one deadline across both phases; zero disables it. The ping timer starts only after a verified upgrade. `verify_peer` controls TLS certificate verification on the secure transport. A retry requested from a failure callback starts after the old transport's disconnect dispatch, with old input/output buffers cleared. After the peer has closed the connection, qb-io's `dispose()` has closed the transport already, so a `connect()` from the `disconnected` handler starts at once, in the same loop pass. A client may be stack-owned or held in a `unique_ptr`; its pending connector callback becomes inert when it is destroyed. <!-- src: src/qbm/http/ws/ws.h:1576-1673, src/qbm/http/ws/ws.h:1172-1207, src/qbm/http/ws/ws.h:1451-1455, src/qbm/http/ws/ws.h:1332-1357 -->
 
-The `connected`, parsed-handshake/protocol `error`, and `disconnected` handlers run after parser and I/O dispatch. They may release their client. Frames that arrive with the 101 reach user handlers after `connected`, in the order they arrived and ahead of anything that arrives later — a later frame, the end of the connection, a protocol error — even when the `connected` handler pumps the loop (`run_sync()`, `run_until()`): they are delivered from the loop's deferred queue, never from under the read that brought a later frame, so their handlers may release the client as well. The client's own `disconnect()` or `connect()` drops the ones still waiting. <!-- src: src/qbm/http/ws/ws.h:1684-1755, src/qbm/http/ws/ws.h:1847-1897, src/qbm/http/ws/ws.h:1258-1272 -->
+The `connected`, parsed-handshake/protocol `error`, and `disconnected` handlers run after parser and I/O dispatch. They may release their client. Frames that arrive with the 101 reach user handlers after `connected`, in the order they arrived and ahead of anything that arrives later — a later frame, the end of the connection, a protocol error — even when the `connected` handler pumps the loop (`run_sync()`, `run_until()`): they are delivered from the loop's deferred queue, never from under the read that brought a later frame, so their handlers may release the client as well. The client's own `disconnect()` or `connect()` drops the ones still waiting. <!-- src: src/qbm/http/ws/ws.h:1684-1755, src/qbm/http/ws/ws.h:1860-1910, src/qbm/http/ws/ws.h:1258-1272 -->
 
 A transport connect failure or explicit pending `disconnect()` may call `error` synchronously. If a peer closes before the 101, `error` reports the failed connect once. <!-- src: src/qbm/http/ws/ws.h:1360-1375, src/qbm/http/ws/ws.h:1461-1479 -->
 
@@ -232,7 +232,7 @@ A `sending_http_request` hook still runs synchronously, but a hook that cancels,
 
 ## Client: the callback form
 
-For compact, stateless clients, use `qb::http::ws::client` (or `client_secure` for WSS) and register lambdas. Each `on_*` returns `*this` so the calls chain. <!-- src: src/qbm/http/ws/ws.h:2146-2147 -->
+For compact, stateless clients, use `qb::http::ws::client` (or `client_secure` for WSS) and register lambdas. Each `on_*` returns `*this` so the calls chain. <!-- src: src/qbm/http/ws/ws.h:2159-2160 -->
 
 <!-- src: qbm/http/tests/system/ws/ws-client-echo.cpp:222-258 -->
 ```cpp
@@ -281,14 +281,14 @@ qb::http::ws::client_secure ws;            // = Client<qb::io::transport::stcp>
 ws.connect(qb::io::uri{"wss://localhost:9443/ws"}); // verify_peer defaults to true
 ```
 
-Server-side WSS follows the HTTPS server pattern: build the session on a secure transport (`qb::io::use<Self>::tcp::ssl::client<Server>` / `...ssl::server<Session>`), initialize it with a certificate/key pair as in [Enabling HTTPS (SSL/TLS)](./18-https-ssl-tls.md), then run the identical HTTP/1.1 upgrade flow — `switch_protocol<ws_protocol>` is transport-agnostic. <!-- src: qbm/http/tests/system/ws/ws-client-echo.cpp:275-378, src/qbm/http/ws/ws.h:1154,1946-1947 -->
+Server-side WSS follows the HTTPS server pattern: build the session on a secure transport (`qb::io::use<Self>::tcp::ssl::client<Server>` / `...ssl::server<Session>`), initialize it with a certificate/key pair as in [Enabling HTTPS (SSL/TLS)](./18-https-ssl-tls.md), then run the identical HTTP/1.1 upgrade flow — `switch_protocol<ws_protocol>` is transport-agnostic. <!-- src: qbm/http/tests/system/ws/ws-client-echo.cpp:275-378, src/qbm/http/ws/ws.h:1154,1959-1960 -->
 
 Over TLS, a server that skips `close_notify` after the closing handshake ends the transport with `qb::io::ssl::error::stream_truncated`, which an `on_disconnected` handler now reads in the event qb-io hands it whole -- harmless there: a WebSocket's end is judged by its Close frames, not by the TLS alert. The coroutine client and session say it in `CloseResult::clean`: both Close frames exchanged -- the peer's received, this side's written -- before the transport ended (RFC 6455 §7.1.4) (Huly QB-1284).
 
 ## Pitfalls
 
 - **The subsystem is SSL-gated, not just WSS.** Plaintext `ws://` still needs `QB_HAS_SSL`; `src/qbm/http/ws/ws.h` `#error`s without OpenSSL because the handshake hash and masking CSPRNG come from `qb::crypto`. Build with `QB_WITH_SSL=ON`. <!-- src: src/qbm/http/ws/ws.h:22-25 -->
-- **Do not pre-mask or pre-unmask by hand.** `WebSocket::operator<<` forces `masked = true` on every outbound frame; setting `masked` yourself has no effect on the client send path. The receive path validates masking per direction and fails the connection on a violation. <!-- src: src/qbm/http/ws/ws.h:1928-1931, src/qbm/http/ws/ws.h:724-736 -->
+- **Do not pre-mask or pre-unmask by hand.** `WebSocket::operator<<` forces `masked = true` on every outbound frame; setting `masked` yourself has no effect on the client send path. The receive path validates masking per direction and fails the connection on a violation. <!-- src: src/qbm/http/ws/ws.h:1941-1944, src/qbm/http/ws/ws.h:724-736 -->
 - **`MessageClose` throws on reserved/out-of-range codes.** `is_sendable_close_code` forbids the full reserved set — `1004` (reserved), `1005` ("no status received"), `1006` ("abnormal closure"), and `1015` ("TLS handshake failure") — none of which may appear on the wire, plus anything outside `[1000, 4999]`. Passing any of those to `MessageClose` throws `std::invalid_argument`. Receiving a 1-byte Close payload, or a reserved code on the wire, is itself a `ProtocolError`. <!-- src: src/qbm/http/ws/ws.h:257-270 (is_sendable_close_code), src/qbm/http/ws/ws.cpp:210-234, src/qbm/http/ws/ws.h:519-529 -->
 - **`set_max_payload_size(0)` removes the memory guard.** The default cap (`MAX_BODY_SIZE`) is what stops a peer from exhausting memory with unbounded continuation fragments. Lift it only when you have an independent bound. <!-- src: src/qbm/http/ws/ws.h:444, src/qbm/http/ws/ws.h:603-607 -->
 - **Transfer ownership cleanly.** When you move a session's transport to another actor for the upgrade, call `ctx->suppress_response()` so the routing context destructor does not send a moved-from HTTP response over the transferred socket. <!-- src: qbm/http/src/qbm/http/routing/context.h:1490-1494 -->

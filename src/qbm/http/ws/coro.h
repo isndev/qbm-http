@@ -130,7 +130,9 @@ struct IncomingFrame {
  *          sense (§7.1.4): the closing handshake completed -- both Close frames: the peer's received, this side's
  *          written -- before the transport ended. A transport that ended first -- a reset, a FIN with no Close frame, or
  *          one that failed with this side's Close (its echo) still unwritten -- is `ok` and not `clean` (Huly QB-1284).
- *          3.3.0 told those ends `ok` alone, like a clean one.
+ *          A close_async() the peer's own Close finds with this side's Close still queued is completed once that Close
+ *          has left (`clean`) or at the transport's end if that comes first (not `clean`): one judgment for every
+ *          waiter and for a later call. 3.3.0 told those ends `ok` alone, like a clean one.
  */
 struct CloseResult {
     bool ok{true};
@@ -184,6 +186,9 @@ private:
     /// The closing handshake completed when the transport ended (RFC 6455 §7.1.4): the peer's Close received, and this
     /// side's not left unwritten by a transport that failed under it (Huly QB-1284).
     bool _closed_cleanly{false};
+    /// A close_async() the peer's Close found with this side's Close still queued: completed `clean` once the output has
+    /// drained (on(eos)), or judged at the transport's end if that comes first (Huly QB-1284).
+    bool _close_awaits_drain{false};
 
     // Bound when the caller asks for a per-operation receive cap, so that
     // unread frames cannot grow without bound if the consumer is slow.
@@ -354,16 +359,38 @@ public:
         _close_sent     = true;
         _close_received = true;
         deliver_frame(make_close_frame(event.size, event.data));
-        if (_close_complete) {
+        complete_close_at_the_peers();
+    }
+
+    /// The peer's Close arrived while a close_async() waited: `clean` at once when this side's Close has left the output
+    /// (the common path: nothing queued), else once the output drains -- a peer that closes on its own while this side's
+    /// Close is still queued has read nothing of it, and was told `clean` with 30 MiB unwritten (Huly QB-1284).
+    void
+    complete_close_at_the_peers() {
+        if (!_close_complete) {
+            return;
+        }
+        if (this->out().size() != 0) {
+            _close_awaits_drain = true;
+            return;
+        }
+        auto cb = std::exchange(_close_complete, {});
+        cb(CloseResult{true, true});
+    }
+
+    void
+    on(qb::io::async::event::eos &&) {
+        if (std::exchange(_close_awaits_drain, false) && _close_complete) {
             auto cb = std::exchange(_close_complete, {});
-            cb(CloseResult{true, true});
+            cb(CloseResult{true, true}); // this side's Close left after the peer's arrived: both Close frames
         }
     }
 
     void
     on(disconnected &&event) {
-        _disconnected = true;
-        _close_sent   = false;
+        _disconnected       = true;
+        _close_sent         = false;
+        _close_awaits_drain = false;
         // Both Close frames make the closing handshake (RFC 6455 §7.1.4): the peer's received, this side's -- its echo, or
         // its own -- written. A transport that failed with output left unwritten took this side's Close with it: the
         // peer's alone is no clean close (Huly QB-1284, review XH-B).
@@ -628,6 +655,9 @@ private:
     /// The closing handshake completed when the transport ended: the peer's Close received, this side's not left
     /// unwritten by a transport that failed under it (Huly QB-1284).
     bool _closed_cleanly{false};
+    /// A close_async() the peer's Close found with this side's Close still queued: completed `clean` once the output has
+    /// drained (on(eos)), or judged at the transport's end if that comes first (Huly QB-1284).
+    bool _close_awaits_drain{false};
 
     Self &
     self() noexcept {
@@ -881,17 +911,32 @@ public:
 
         deliver_frame(std::move(frame));
 
+        // `clean` at once when this side's Close has left the output, else once it drains (on(eos)): a waiter the peer's
+        // own Close finds with this side's still queued was told `clean` with its Close unwritten (Huly QB-1284).
         if (_close_complete) {
+            if (this->out().size() != 0) {
+                _close_awaits_drain = true;
+            } else {
+                auto cb = std::exchange(_close_complete, {});
+                cb(CloseResult{true, true});
+            }
+        }
+    }
+
+    void
+    on(qb::io::async::event::eos &&) {
+        if (std::exchange(_close_awaits_drain, false) && _close_complete) {
             auto cb = std::exchange(_close_complete, {});
-            cb(CloseResult{true, true});
+            cb(CloseResult{true, true}); // this side's Close left after the peer's arrived: both Close frames
         }
     }
 
     void
     on(qb::io::async::event::disconnected &&event) {
-        _disconnected   = true;
-        _close_sent     = false;
-        _closed_cleanly = _close_received && !(event.error_code && this->out().size() != 0); // both Close frames (QB-1284)
+        _disconnected       = true;
+        _close_awaits_drain = false;
+        _close_sent         = false;
+        _closed_cleanly     = _close_received && !(event.error_code && this->out().size() != 0); // both Close frames (QB-1284)
 
         IncomingFrame frame;
         frame.kind = IncomingFrame::Kind::Disconnected;

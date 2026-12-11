@@ -652,7 +652,17 @@ using steady = std::chrono::steady_clock;
 
 /// The peer's answer to the client's Close -- or, for the last two, its own end right after the handshake, unprompted:
 /// its Close frame then a FIN, or a FIN alone.
-enum class Answer { echo_then_fin, reset, fin_without_close, hold, close_first_then_fin, fin_first, close_first_then_reset_unread };
+enum class Answer {
+    echo_then_fin,
+    reset,
+    fin_without_close,
+    hold,
+    close_first_then_fin,
+    fin_first,
+    close_first_then_reset_unread,
+    echo_then_hold,               ///< the client's Close read and answered, the connection then held open
+    close_first_then_fin_read_all ///< its own Close, then a FIN, then everything the client wrote read (Huly QB-1284)
+};
 
 /// The peer: one connection, its handshake answered (101), then the client's Close frame read and @p answer given.
 class ClosingPeer {
@@ -674,11 +684,13 @@ public:
     ClosingPeer(ClosingPeer const &)            = delete;
     ClosingPeer &operator=(ClosingPeer const &) = delete;
 
-    std::uint16_t     port = 0;
-    std::atomic<bool> close_read{false}; ///< the client's Close frame arrived before the peer answered it
-    std::atomic<bool> release{false};
-    std::atomic<bool> go{false};          ///< close_first_then_reset_unread: the client's output is past what the sockets hold
-    std::atomic<bool> close_heard{false}; ///< close_first_then_reset_unread: the client read the peer's Close frame
+    std::uint16_t            port = 0;
+    std::atomic<bool>        close_read{false}; ///< the client's Close frame arrived before the peer answered it
+    std::atomic<bool>        release{false};
+    std::atomic<bool>        go{false};          ///< close_first_then_reset_unread: the client's output is past what the sockets hold
+    std::atomic<bool>        close_heard{false}; ///< close_first_then_reset_unread: the client read the peer's Close frame
+    std::atomic<std::size_t> received{0};        ///< close_first_then_fin_read_all: what the peer read after the upgrade
+    std::atomic<bool>        read_all{false};    ///< close_first_then_fin_read_all: the peer read to the end of the stream
 
 private:
     void
@@ -722,6 +734,31 @@ private:
                 socket.close(QB_SD_NONE);
                 return;
             }
+            if (_answer == Answer::close_first_then_fin_read_all) {
+                // Reads nothing until the test says the client's output is past what the sockets hold; then its own Close
+                // frame; once the client read it, a FIN (no reset), and then everything the client wrote, read to its end.
+                while (!go && !release && steady::now() < deadline)
+                    std::this_thread::sleep_for(1ms);
+                static constexpr char close_frame[] = {static_cast<char>(0x88), 0x02, 0x03, static_cast<char>(0xE8)}; // 1000
+                write_all(socket, std::string_view(close_frame, sizeof(close_frame)), deadline);
+                while (!close_heard && !release && steady::now() < deadline)
+                    std::this_thread::sleep_for(1ms);
+                static_cast<void>(::shutdown(socket.native_handle(), QB_SD_SEND)); // a FIN: no reset
+                std::size_t total = in.size() - (in.find("\r\n\r\n") + 4);
+                while (!release && steady::now() < deadline) {
+                    char       buffer[65536];
+                    const auto n = ::recv(socket.native_handle(), buffer, sizeof(buffer), 0);
+                    if (n > 0)
+                        total += static_cast<std::size_t>(n);
+                    else if (n == 0 || !qb::io::socket::not_recv_error(qb::io::socket::get_last_errno()))
+                        break;
+                    else
+                        std::this_thread::sleep_for(1ms);
+                }
+                received = total;
+                read_all = true;
+                return;
+            }
             if (_answer == Answer::close_first_then_fin || _answer == Answer::fin_first) {
                 if (_answer == Answer::close_first_then_fin) {
                     static constexpr char close_frame[] = {static_cast<char>(0x88), 0x02, 0x03, static_cast<char>(0xE8)}; // 1000
@@ -756,8 +793,17 @@ private:
                         std::this_thread::sleep_for(1ms);
                     static_cast<void>(socket.disconnect());
                     break;
+                case Answer::echo_then_hold: {
+                    static constexpr char close_frame[] = {static_cast<char>(0x88), 0x02, 0x03, static_cast<char>(0xE8)}; // 1000
+                    write_all(socket, std::string_view(close_frame, sizeof(close_frame)), deadline);
+                    while (!release && steady::now() < deadline)
+                        std::this_thread::sleep_for(1ms);
+                    static_cast<void>(socket.disconnect());
+                    break;
+                }
                 case Answer::close_first_then_fin:
                 case Answer::fin_first:
+                case Answer::close_first_then_fin_read_all:
                 case Answer::close_first_then_reset_unread:
                     break; // answered above
             }
@@ -830,7 +876,7 @@ close_against(Answer const answer) {
             std::this_thread::sleep_for(1ms);
         }
     };
-    pump(answer == Answer::hold ? 300ms : 5s);
+    pump(answer == Answer::hold || answer == Answer::echo_then_hold ? 300ms : 5s);
     closed.before_hold = closed.answered;
     if (!closed.answered) {
         ws.disconnect();
@@ -1008,4 +1054,111 @@ TEST(WsCoroClientClose, APeersCloseWhoseEchoIsNeverWrittenIsNoCleanClose) {
     ASSERT_TRUE(result.has_value()) << "close_async() after the end never answered";
     EXPECT_TRUE(result->ok) << "ok keeps its meaning: the connection is closed";
     EXPECT_FALSE(result->clean) << "the echo of the peer's Close never left: no closing handshake, no clean close";
+}
+
+// close_async() asked FIRST -- this side's Close queued behind a 32 MiB message the peer never reads --, then the peer's
+// own Close arrives, then the peer resets: this side's Close never left. It was answered `clean` at the peer's Close with
+// 30 MiB unwritten, and `not clean` when asked again after the end: one closing, two answers. The waiter now stays until
+// this side's Close has left; the transport ends first: not clean, and the later call agrees (Huly QB-1284).
+TEST(WsCoroClientClose, ACloseAskedBeforeThePeersOwnCloseAndNeverWrittenIsNoCleanClose) {
+    ws_coro_close_clean_test::ClosingPeer    peer{ws_coro_close_clean_test::Answer::close_first_then_reset_unread};
+    qb::http::ws::coro_client<>              ws;
+    const std::string                        url = "ws://127.0.0.1:" + std::to_string(peer.port) + "/";
+    std::optional<qb::http::ws::CloseResult> result;
+    bool                                     gone                         = false;
+    std::size_t                              unwritten_at_the_peers_close = 0;
+    auto                                     closing                      = [&]() -> qb::io::async::task<void> {
+        result = co_await ws.close_async();
+    };
+    qb::io::async::task<void> close_task;
+    auto                      run = [&]() -> qb::io::async::task<bool> {
+        if (!(co_await ws.connect(std::string_view{url})).ok)
+            co_return false;
+        qb::http::ws::MessageBinary big; // 32 MiB: past what a loopback socket pair holds
+        big << std::string(32u << 20u, 'x');
+        ws << big;
+        peer.go    = true;      // the peer sends its own Close frame now
+        close_task = closing(); // started: this side's Close queued, its completion waits
+        close_task.handle().resume();
+        for (;;) {
+            auto frame = co_await ws.receive();
+            if (frame.kind == qb::http::ws::IncomingFrame::Kind::Close) {
+                unwritten_at_the_peers_close = ws.out().size();
+                peer.close_heard             = true; // the client read the peer's Close: now the reset
+            }
+            if (frame.kind == qb::http::ws::IncomingFrame::Kind::Disconnected)
+                break;
+        }
+        gone = true;
+        co_return true;
+    };
+    ASSERT_TRUE(qb::http::ws::run_sync(run()) && gone) << "the connection never ended";
+    for (int turn = 0; turn != 64 && !result.has_value(); ++turn) {
+        qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT);
+        qb::io::async::coro_scheduler().run_ready();
+    }
+    ASSERT_TRUE(result.has_value());
+    ASSERT_GT(unwritten_at_the_peers_close, 0u) << "the case proves nothing: this side's Close had been written";
+    const auto after = ws_coro_close_clean_test::close_now(ws);
+    EXPECT_TRUE(result->ok);
+    EXPECT_FALSE(result->clean) << "this side's Close never left: no closing handshake, no clean close";
+    ASSERT_TRUE(after.has_value());
+    EXPECT_EQ(after->clean, result->clean) << "two answers for one closing differ";
+}
+
+// The same order -- this side's Close queued behind 32 MiB, the peer's own Close --, the peer then ending with a FIN
+// and reading everything: this side's Close left before the transport ended -- both Close frames, `clean`.
+TEST(WsCoroClientClose, ACloseAskedBeforeThePeersOwnCloseIsCleanOnceItHasLeft) {
+    ws_coro_close_clean_test::ClosingPeer    peer{ws_coro_close_clean_test::Answer::close_first_then_fin_read_all};
+    qb::http::ws::coro_client<>              ws;
+    const std::string                        url          = "ws://127.0.0.1:" + std::to_string(peer.port) + "/";
+    const std::size_t                        message_size = 32u << 20u;
+    std::optional<qb::http::ws::CloseResult> result;
+    bool                                     gone    = false;
+    auto                                     closing = [&]() -> qb::io::async::task<void> {
+        result = co_await ws.close_async();
+    };
+    qb::io::async::task<void> close_task;
+    auto                      run = [&]() -> qb::io::async::task<bool> {
+        if (!(co_await ws.connect(std::string_view{url})).ok)
+            co_return false;
+        qb::http::ws::MessageBinary big;
+        big << std::string(message_size, 'x');
+        ws << big;
+        peer.go    = true;
+        close_task = closing(); // started: this side's Close queued, its completion waits
+        close_task.handle().resume();
+        for (;;) {
+            auto frame = co_await ws.receive();
+            if (frame.kind == qb::http::ws::IncomingFrame::Kind::Close)
+                peer.close_heard = true;
+            if (frame.kind == qb::http::ws::IncomingFrame::Kind::Disconnected)
+                break;
+        }
+        gone = true;
+        co_return true;
+    };
+    ASSERT_TRUE(qb::http::ws::run_sync(run()) && gone) << "the connection never ended";
+    for (int turn = 0; turn != 64 && !result.has_value(); ++turn) {
+        qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT);
+        qb::io::async::coro_scheduler().run_ready();
+    }
+    for (const auto until = ws_coro_close_clean_test::steady::now() + 5s; !peer.read_all && ws_coro_close_clean_test::steady::now() < until;)
+        std::this_thread::sleep_for(1ms); // the peer counts what it read, to the end of the stream
+    peer.release = true;
+    ASSERT_TRUE(result.has_value());
+    EXPECT_GT(peer.received.load(), message_size) << "the case proves nothing: the peer did not read this side's Close";
+    EXPECT_TRUE(result->ok);
+    EXPECT_TRUE(result->clean) << "this side's Close left before the end: both Close frames";
+}
+
+// The common path is not slowed: this side's Close written, the peer's answer finds nothing queued and completes the
+// close at once -- `clean` while the peer still holds the connection open.
+TEST(WsCoroClientClose, ACloseThePeersAnswerFindsWrittenCompletesAtOnce) {
+    const auto closed = ws_coro_close_clean_test::close_against(ws_coro_close_clean_test::Answer::echo_then_hold);
+    ASSERT_TRUE(closed.connected);
+    ASSERT_TRUE(closed.close_read) << "the case proves nothing: the client's Close never reached the peer";
+    ASSERT_TRUE(closed.before_hold) << "the close waited past the peer's answer, the connection still open";
+    EXPECT_TRUE(closed.result.ok);
+    EXPECT_TRUE(closed.result.clean);
 }
