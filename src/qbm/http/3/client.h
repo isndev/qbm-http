@@ -207,6 +207,12 @@ private:
     bool _closed_for_protocol_error = false;
     // Empty value means explicit disconnect; a nonempty value is a transport failure.
     std::optional<std::string> _deferred_close;
+    /// The QUIC backend was replaced under the connection this client held, or under its attempt (backend_replaced()):
+    /// that connection has ended, and its end is told on the client's turn (end_replaced_connection()). Until then a
+    /// connect() is held as during a teardown, and the engine of the ended connection is kept aside, reached by no path
+    /// (Huly QB-1284).
+    bool                           _ended_by_replacement = false;
+    std::unique_ptr<h3_connection> _replaced_h3;
 
     std::unique_ptr<h3_connection>                                         _h3;
     std::deque<std::unique_ptr<RequestContext>>                            _pending_requests;
@@ -461,6 +467,9 @@ public:
     void on_http3_response(std::uint64_t stream_id, qb::http::Response response);
 
 protected:
+    /// QUIC: the backend was replaced, or is started again after its close: the connection the old one carried has ended
+    /// unless the start is this client's own. `noexcept`, as the endpoint's `set_backend()`: nothing is told here.
+    void backend_replaced() noexcept override;
     /// QUIC: connection established; validate ALPN and flush pending requests.
     void dispatch(qb::io::async::quic::event::connected const &ev) override;
     /// QUIC: connection closed; fail outstanding work and maybe reconnect.
@@ -561,6 +570,8 @@ private:
     void next_attempt(std::string_view why);
     /// Starts the connect() asked while a close was deferred, its teardown now complete: each callback joins the one attempt.
     void start_deferred_connect();
+    /// The end of the connection a replaced backend ended (backend_replaced()), on the client's turn: as the close's own.
+    void end_replaced_connection(std::uint64_t epoch);
     /// Gives up that connect(): a disconnect() came after it, or the destructor. Its callbacks hear `false` with the close.
     void give_up_deferred_connects();
     /// connect(), its timeout counted from @p asked when that is a time: the moment a connect() held back was asked.

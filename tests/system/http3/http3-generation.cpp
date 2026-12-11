@@ -557,3 +557,272 @@ TEST_F(Http3Generation, AGenerationEndedFromInsideAHandlerReapsAfterTheRead) {
     peer->disconnect();
     server->close();
 }
+
+// ------------------------------------------------------------------------------------------------------------ the client
+namespace qb::http3 {
+/// The client's own record: its connect attempts, whether it holds an HTTP/3 connection, its queue.
+struct ClientTestPeer {
+    static std::uint64_t
+    attempts(Client const &client) {
+        return client._connect_attempt;
+    }
+    static bool
+    holds_a_connection(Client const &client) {
+        return client._h3 != nullptr;
+    }
+    static std::size_t
+    queued(Client const &client) {
+        return client._pending_requests.size();
+    }
+};
+} // namespace qb::http3
+
+using qb::http3::ClientTestPeer;
+
+namespace http3_generation_test {
+/// A connected client of @p port with one request in flight (`/hold`, its server holding it) and, with @p queued, one
+/// more waiting behind it (the client's own limit of one stream).
+struct Carried {
+    std::shared_ptr<qb::http3::Client> client;
+    Outcome                            in_flight, waiting;
+};
+inline void
+carry(Carried &carried, GenServer &server, std::uint16_t const port, bool const queued, std::chrono::milliseconds const timeout) {
+    carried.client = client_of(port);
+    carried.client->set_request_timeout(timeout);
+    carried.client->set_max_concurrent_streams(1);
+    push(*carried.client, port, "/hold", carried.in_flight);
+    ASSERT_TRUE(pump([&] { return server.held.size() == 1; })) << "the request never reached its handler";
+    if (queued) {
+        push(*carried.client, port, "/ok", carried.waiting);
+        ASSERT_EQ(ClientTestPeer::queued(*carried.client), 1u) << "the case proves nothing: nothing queued";
+    }
+}
+} // namespace http3_generation_test
+
+// A backend replaced under a connected client, a request in flight and one queued, with a request timeout and with
+// none, automatic reconnection off and on: nothing is told inside set_backend(); from there the client is not connected
+// and holds no engine; on the client's turn the request in flight fails `connection_closed` (written: it may have been
+// processed), the one queued `unavailable` (safe to send again), each once, long before any timeout. Before, both waited
+// for their timeout -- 408 "while pending" -- or for ever.
+TEST_F(Http3Generation, ABackendReplacedUnderAClientEndsItsConnectionOnItsTurn) {
+    for (const bool reconnects : {false, true}) {
+        for (const auto timeout : {std::chrono::milliseconds(2000), std::chrono::milliseconds(0)}) {
+            SCOPED_TRACE(std::string(reconnects ? "automatic reconnection on" : "off") + ", timeout " + std::to_string(timeout.count())
+                         + " ms");
+            const auto port   = qb::http::test::ephemeral_udp_port();
+            auto       server = http3_generation_test::server_on(port);
+            ASSERT_TRUE(server);
+            http3_generation_test::Carried carried;
+            http3_generation_test::carry(carried, *server, port, true, timeout);
+            auto &client = *carried.client;
+            client.set_auto_reconnect(reconnects);
+            const auto attempts = ClientTestPeer::attempts(client);
+            const auto replaced = http3_generation_test::steady::now();
+            client.set_backend(qb::io::quic::make_native_backend());
+            EXPECT_EQ(carried.in_flight.count + carried.waiting.count, 0) << "told from inside set_backend()";
+            EXPECT_FALSE(client.is_connected());
+            EXPECT_FALSE(ClientTestPeer::holds_a_connection(client));
+            ASSERT_TRUE(pump([&] { return carried.in_flight.count > 0 && carried.waiting.count > 0; }, 4s))
+                << carried.in_flight.text() << " / " << carried.waiting.text();
+            const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(http3_generation_test::steady::now() - replaced);
+            static_cast<void>(pump([] { return false; }, 200ms));
+            std::cout << "[generation] client, reconnects " << reconnects << ", timeout " << timeout.count() << ": in flight "
+                      << carried.in_flight.text() << "; queued " << carried.waiting.text() << " after " << took.count() << " ms; attempts "
+                      << ClientTestPeer::attempts(client) << std::endl;
+            EXPECT_EQ(carried.in_flight.count, 1);
+            EXPECT_EQ(carried.in_flight.failure, qb::http::client_errc::connection_closed) << carried.in_flight.text();
+            EXPECT_EQ(carried.waiting.count, 1);
+            EXPECT_EQ(carried.waiting.failure, qb::http::client_errc::unavailable) << carried.waiting.text();
+            EXPECT_TRUE(qb::http::safe_to_send_again(carried.waiting.failure));
+            EXPECT_LT(took, 1s) << "told by a timeout, not by the end of the connection";
+            EXPECT_EQ(ClientTestPeer::attempts(client), attempts) << "a reconnection ran with nothing to send";
+            EXPECT_FALSE(client.is_connected());
+            server->held.clear();
+            client.disconnect();
+            server->close();
+            static_cast<void>(pump([] { return false; }, 50ms));
+        }
+    }
+}
+
+// A request pushed between the replacement and the client's turn is queued, never submitted into the former engine, and
+// fails `unavailable` with the queue at the end -- one rule for the queue --; its callback pushes again, and that request
+// is served by the next connection.
+TEST_F(Http3Generation, ARequestPushedBeforeTheEndIsFailedWithTheQueueAndOnePushedFromItIsServed) {
+    const auto port   = qb::http::test::ephemeral_udp_port();
+    auto       server = http3_generation_test::server_on(port);
+    ASSERT_TRUE(server);
+    http3_generation_test::Carried carried;
+    http3_generation_test::carry(carried, *server, port, false, 5000ms);
+    auto   &client = *carried.client;
+    auto    raw    = carried.client.get();
+    Outcome pushed, again;
+    client.set_backend(qb::io::quic::make_native_backend());
+    ASSERT_TRUE(client.push_request(
+        qb::http::Request{qb::io::uri(http3_generation_test::origin(port) + "/ok")}, [&, raw, port](qb::http::Response response) {
+            pushed.take(std::move(response));
+            static_cast<void>(raw->push_request(qb::http::Request{qb::io::uri(http3_generation_test::origin(port) + "/ok")},
+                                                [&again](qb::http::Response r) { again.take(std::move(r)); }));
+        }));
+    EXPECT_EQ(ClientTestPeer::queued(client), 1u) << "the request pushed in the window is not queued";
+    EXPECT_FALSE(ClientTestPeer::holds_a_connection(client)) << "the former engine is reachable";
+    ASSERT_TRUE(pump([&] { return again.count > 0; })) << pushed.text() << " / " << again.text();
+    std::cout << "[generation] pushed in the window: " << pushed.text() << "; pushed again from its failure: " << again.text() << std::endl;
+    EXPECT_EQ(pushed.count, 1);
+    EXPECT_EQ(pushed.failure, qb::http::client_errc::unavailable) << pushed.text();
+    EXPECT_TRUE(qb::http::safe_to_send_again(pushed.failure));
+    EXPECT_EQ(again.status, 200) << again.text();
+    EXPECT_EQ(carried.in_flight.failure, qb::http::client_errc::connection_closed) << carried.in_flight.text();
+    server->held.clear();
+    client.disconnect();
+    server->close();
+}
+
+// set_backend() from inside one of the client's own callbacks -- the answer of a request, under the read of its stream
+// --: nothing is told under it, the other request in flight is told once on the client's turn.
+TEST_F(Http3Generation, ABackendReplacedFromInsideAClientCallbackEndsTheConnectionOnce) {
+    const auto port   = qb::http::test::ephemeral_udp_port();
+    auto       server = http3_generation_test::server_on(port);
+    ASSERT_TRUE(server);
+    auto    client = http3_generation_test::client_of(port);
+    auto   *raw    = client.get();
+    Outcome held, answered;
+    int     told_inside = -1;
+    http3_generation_test::push(*client, port, "/hold", held);
+    ASSERT_TRUE(pump([&] { return server->held.size() == 1; }));
+    ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri(http3_generation_test::origin(port) + "/ok")},
+                                     [&, raw](qb::http::Response response) {
+                                         answered.take(std::move(response));
+                                         raw->set_backend(qb::io::quic::make_native_backend());
+                                         told_inside = held.count;
+                                     }));
+    ASSERT_TRUE(pump([&] { return answered.count > 0 && held.count > 0; })) << answered.text() << " / " << held.text();
+    static_cast<void>(pump([] { return false; }, 200ms));
+    std::cout << "[generation] replaced from a callback: answered " << answered.text() << "; held " << held.text() << "; told inside "
+              << told_inside << std::endl;
+    EXPECT_EQ(answered.status, 200) << answered.text();
+    EXPECT_EQ(told_inside, 0) << "the request in flight was told inside set_backend()";
+    EXPECT_EQ(held.count, 1);
+    EXPECT_EQ(held.failure, qb::http::client_errc::connection_closed) << held.text();
+    server->held.clear();
+    client->disconnect();
+    server->close();
+}
+
+// set_backend() followed at once by connect(): the connect is held until the end has run, then dials; the request in
+// flight fails `connection_closed`, once, and the connect is told `true` by the next connection. Followed at once by
+// disconnect(): the disconnect tells what the connection carried, once, and the end owed tells nothing more; a request
+// pushed after the disconnect is served by a new connection, which the end owed never touches.
+TEST_F(Http3Generation, ABackendReplacedThenConnectOrDisconnectAtOnce) {
+    for (const bool disconnects : {false, true}) {
+        SCOPED_TRACE(disconnects ? "disconnect() at once" : "connect() at once");
+        const auto port   = qb::http::test::ephemeral_udp_port();
+        auto       server = http3_generation_test::server_on(port);
+        ASSERT_TRUE(server);
+        http3_generation_test::Carried carried;
+        http3_generation_test::carry(carried, *server, port, false, 5000ms);
+        auto   &client = *carried.client;
+        int     told   = 0;
+        bool    ok     = false;
+        Outcome after;
+        client.set_backend(qb::io::quic::make_native_backend());
+        if (disconnects) {
+            client.disconnect();
+            http3_generation_test::push(client, port, "/ok", after);
+        } else {
+            ASSERT_TRUE(client.connect([&told, &ok](bool connected, std::string const &) {
+                ++told;
+                ok = connected;
+            }));
+        }
+        ASSERT_TRUE(pump([&] { return carried.in_flight.count > 0 && (disconnects ? after.count > 0 : told > 0); }))
+            << carried.in_flight.text() << "; told " << told << "; after " << after.text();
+        static_cast<void>(pump([] { return false; }, 300ms));
+        std::cout << "[generation] replaced, then " << (disconnects ? "disconnect()" : "connect()") << ": in flight "
+                  << carried.in_flight.text() << "; connect told " << told << " ok=" << ok << "; after " << after.text() << std::endl;
+        EXPECT_EQ(carried.in_flight.count, 1) << "told twice";
+        if (disconnects) {
+            EXPECT_EQ(after.status, 200) << after.text();
+            EXPECT_EQ(after.count, 1);
+        } else {
+            EXPECT_EQ(carried.in_flight.failure, qb::http::client_errc::connection_closed) << carried.in_flight.text();
+            EXPECT_EQ(told, 1);
+            EXPECT_TRUE(ok);
+            EXPECT_TRUE(client.is_connected());
+        }
+        server->held.clear();
+        client.disconnect();
+        server->close();
+        static_cast<void>(pump([] { return false; }, 50ms));
+    }
+}
+
+// Two replacements before the client's turn: one end -- the request in flight told once, the connect asked during the
+// window told once.
+TEST_F(Http3Generation, TwoReplacementsBeforeTheTurnAreOneEnd) {
+    const auto port   = qb::http::test::ephemeral_udp_port();
+    auto       server = http3_generation_test::server_on(port);
+    ASSERT_TRUE(server);
+    http3_generation_test::Carried carried;
+    http3_generation_test::carry(carried, *server, port, false, 5000ms);
+    auto &client = *carried.client;
+    int   told   = 0;
+    client.set_backend(qb::io::quic::make_native_backend());
+    ASSERT_TRUE(client.connect([&told](bool, std::string const &) { ++told; }));
+    client.set_backend(qb::io::quic::make_native_backend());
+    ASSERT_TRUE(pump([&] { return carried.in_flight.count > 0 && told > 0; }));
+    static_cast<void>(pump([] { return false; }, 300ms));
+    EXPECT_EQ(carried.in_flight.count, 1);
+    EXPECT_EQ(carried.in_flight.failure, qb::http::client_errc::connection_closed) << carried.in_flight.text();
+    EXPECT_EQ(told, 1);
+    server->held.clear();
+    client.disconnect();
+    server->close();
+}
+
+// The client destroyed before its turn: its destructor tells what it carried, once, inside its destruction; the end
+// owed finds no client.
+TEST_F(Http3Generation, AClientDestroyedBeforeItsTurnTellsItsRequestsOnceInItsDestruction) {
+    const auto port   = qb::http::test::ephemeral_udp_port();
+    auto       server = http3_generation_test::server_on(port);
+    ASSERT_TRUE(server);
+    http3_generation_test::Carried carried;
+    http3_generation_test::carry(carried, *server, port, true, 5000ms);
+    carried.client->set_backend(qb::io::quic::make_native_backend());
+    carried.client.reset();
+    const int told_in_destruction = carried.in_flight.count + carried.waiting.count;
+    static_cast<void>(pump([] { return false; }, 300ms));
+    std::cout << "[generation] destroyed before its turn: told in its destruction " << told_in_destruction << "; in flight "
+              << carried.in_flight.text() << "; queued " << carried.waiting.text() << std::endl;
+    EXPECT_EQ(told_in_destruction, 2);
+    EXPECT_EQ(carried.in_flight.count, 1);
+    EXPECT_EQ(carried.waiting.count, 1);
+    server->held.clear();
+    server->close();
+}
+
+// The client's own restart -- connect() on its closed endpoint, after the server closed its connection -- starts a
+// backend again: that ends nothing and tells nothing; the request that asked for the connect is served, once.
+TEST_F(Http3Generation, TheClientsOwnRestartEndsNothing) {
+    const auto port   = qb::http::test::ephemeral_udp_port();
+    auto       server = http3_generation_test::server_on(port);
+    ASSERT_TRUE(server);
+    auto    client = http3_generation_test::client_of(port);
+    Outcome first, second;
+    http3_generation_test::push(*client, port, "/ok", first);
+    ASSERT_TRUE(pump([&] { return first.count > 0; })) << first.text();
+    server->close(); // the server closes the client's connection
+    ASSERT_TRUE(pump([&] { return !client->is_connected(); })) << "the client never read the close";
+    ASSERT_TRUE(http3_generation_test::listen(*server, port));
+    http3_generation_test::push(*client, port, "/ok", second); // connect() on the closed endpoint: its own restart
+    ASSERT_TRUE(pump([&] { return second.count > 0; })) << second.text();
+    static_cast<void>(pump([] { return false; }, 300ms));
+    EXPECT_EQ(first.status, 200) << first.text();
+    EXPECT_EQ(second.status, 200) << second.text();
+    EXPECT_EQ(second.count, 1);
+    EXPECT_TRUE(client->is_connected());
+    EXPECT_EQ(ClientTestPeer::attempts(*client), 2u);
+    client->disconnect();
+    server->close();
+}

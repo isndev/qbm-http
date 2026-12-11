@@ -358,7 +358,7 @@ Client::connect_from(ConnectionCallback callback, std::chrono::steady_clock::tim
         return false; // refused, by the return value alone: the callback of a connect() that starts nothing is never called (QB-1246)
     }
     auto owner = weak_from_this().lock();
-    if (_deferred_close && (_read_depth > 0 || _deferred_close->empty())) {
+    if ((_deferred_close && (_read_depth > 0 || _deferred_close->empty())) || _ended_by_replacement) {
         // The old connection is still on nghttp3's stack, or its explicit close is notifying: a new handshake waits for that
         // teardown. The connect is queued and started once it has completed (start_deferred_connect()), so its callback hears the
         // attempt's own outcome -- it used to hear `false` here, inside the call, and a callback that dialled again on `false`
@@ -684,6 +684,70 @@ Client::give_up_deferred_connects() {
     }
     _deferred_connects.clear();
     _connect_after_close = false;
+}
+
+void
+Client::backend_replaced() noexcept {
+    // The client's own start -- connect() on a closed endpoint starts a backend again -- and the close of an attempt it
+    // gave up replace nothing it holds; nor does a replacement with nothing held, or one already ending.
+    if (_starting_attempt || _closing_failed_attempt || _ended_by_replacement || (!_h3 && !_is_connected && !_is_connecting)) {
+        return;
+    }
+    // A backend replaced under the connection -- `set_backend()` on a live endpoint: the old one's connection ends with no
+    // close told -- or under the attempt: what it carried is told once, on the client's turn, never from inside
+    // `set_backend()`, by the close's own path (end_replaced_connection()). The deferred call is scheduled FIRST, the
+    // client marked only once it is: an allocation that fails there -- no case reaches it, it takes an allocation failure
+    // -- leaves the client as it was, never marked with no end to come, every later connect() held for ever. A client
+    // no shared owner holds has no weak reference to give that call: nothing is marked either.
+    try {
+        auto weak = weak_from_this();
+        if (weak.expired()) {
+            return;
+        }
+        qb::io::async::defer([weak = std::move(weak), epoch = _connect_epoch] {
+            if (auto self = weak.lock()) {
+                qb::http::detail::contained(
+                    "HTTP/3", [&] { self->end_replaced_connection(epoch); }, "end of a connection whose backend was replaced");
+            }
+        });
+    } catch (...) {
+        LOG_HTTP_WARN_PA(_client_id, "HTTP/3 backend replaced: its connection's end could not be scheduled; requests end by their timeout");
+        return;
+    }
+    // From here, and until that turn: not connected -- a request pushed is queued, a connect() held as during a teardown
+    // (connect_from()) --, and the old engine reached by no path: each tests `_h3` first.
+    _ended_by_replacement = true;
+    _replaced_h3          = std::move(_h3);
+    _is_connected         = false;
+    _h3_ready             = false;
+}
+
+void
+Client::end_replaced_connection(std::uint64_t const epoch) {
+    const auto ended = std::move(_replaced_h3); // the old engine goes on this turn, whatever follows
+    if (!std::exchange(_ended_by_replacement, false)) {
+        return;
+    }
+    if (_connect_epoch != epoch) {
+        // Told already, by a path of the window: disconnect() -- which gave up the connects it held --, the connect timeout,
+        // the destructor's. A connect held since then starts now.
+        if (!_deferred_close) {
+            start_deferred_connect();
+        }
+        return;
+    }
+    static constexpr std::string_view reason = "HTTP/3 connection ended: its QUIC backend was replaced";
+    close_failed_transport(reason);
+    try {
+        handle_connection_failure(std::string(reason), ended_in_flight());
+    } catch (...) {
+        start_deferred_connect();
+        throw;
+    }
+    if (_auto_reconnect && has_pending_or_active_work()) {
+        connect(nullptr);
+    }
+    start_deferred_connect(); // a connect() asked while the end was owed
 }
 
 void

@@ -1049,6 +1049,21 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Fixed
 
+- **An HTTP/3 client whose QUIC backend is replaced under its connection ends that connection (Huly QB-1284).**
+  `set_backend()` on a live endpoint ends the connection the old backend carried with no close told, and the client
+  went on as if connected: `is_connected()` true, a request in flight or queued waited for its timeout -- 408 after
+  2 s measured, "while pending" for one queued --, or for ever with none. 3.3.0 has the same `set_backend()` and the
+  same client (read, not run). The client now reads the replacement (`backend_replaced()`, `noexcept`) and tells
+  nothing from inside `set_backend()`: from there it is not connected, holds no engine -- the former one is kept aside,
+  reached by no path --, a request pushed is queued, and a `connect()` is held as during any teardown; on its next
+  turn the connection's end runs the close's own path -- the requests in flight fail `connection_closed`, those queued
+  `unavailable` (one pushed in that window among them), each told once --, then automatic reconnection by its policy,
+  and the held `connect()` dials. Its own start of a backend -- `connect()` on its closed endpoint -- ends nothing. The
+  system test `http3-generation` holds it: a request in flight and one queued, with a timeout and with none, automatic
+  reconnection off and on; a request pushed in the window, and one pushed again from its failure, served; the
+  replacement from inside a callback; `connect()` and `disconnect()` at once after it; two replacements, one end; the
+  client destroyed before its turn; its own restart.
+
 - **An HTTP/3 server ends a generation of connections with the endpoint that ends it (Huly QB-1284).** A QUIC
   endpoint ends its connections three ways: each connection's own close; its listener's own close, connection 0,
   which ends every connection of the generation -- told after each peer's close when the endpoint could queue them,
