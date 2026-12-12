@@ -2277,17 +2277,17 @@ All notable changes to the qbm-http module are documented here. The format is ba
   the same address is not taken for the one that is gone -- by a reset, nor by the server's drain, which counted such
   a session as one that still spoke HTTP and waited for it until its deadline. Nor is the protocol live to a session
   its connection left: an extraction leaves it installed and the session "connected", and a reset, a response or a
-  sweep acted on streams whose connection another owner had. Witnesses:
-  `qbm-http-test-system-http2-client-server` (a reset, an abort and an end with a refused trailer section, each made outside
-  the read dispatch with a hook that clears the protocols -- heap-use-after-free on the code as it was --; the hook
-  under the sweep's reset ending its own connection alone, the server serving the next; a protocol as large as the
-  session's own installed after the clear, where the HTTP/2 one was and where the fallback's was, out of a reset and
-  out of the drain -- skipped where the allocator does not hand the block back, a sanitizer's; neither the sweep nor a
-  reset acting on a session the server extracted) and `qbm-http-test-unit-http2-server-protocol` (the sweep and the
-  turns stopping at the reset whose observer retired the protocol: no frame written after it, no waiting pushed
-  response let out, no SETTINGS ACK, nothing written for the entries that follow in the same SETTINGS frame; no `GOAWAY`
-  from a provoked reset past the ceiling nor from a window overflow, no `WINDOW_UPDATE` from the frame handler of a
-  provoked reset).
+  sweep acted on streams whose connection another owner had. Witnesses: `qbm-http-test-system-http2-client-server` (a
+  reset, an abort and an end with a refused trailer section, each made outside the read dispatch with a hook that
+  clears the protocols -- heap-use-after-free on the code as it was --; the hook under the sweep's reset ending its
+  own connection alone, the server serving the next; neither the sweep nor a reset acting on a session the server
+  extracted), `qbm-http-test-system-http2-protocol-identity` (a protocol as large as the session's own installed after
+  the clear in the storage of the one cleared -- the HTTP/2 one and the fallback's --, out of a reset and out of the
+  drain: the binary's allocator keeps the cleared block for it, every run) and
+  `qbm-http-test-unit-http2-server-protocol` (the sweep and the turns stopping at the reset whose observer retired the
+  protocol: no frame written after it, no waiting pushed response let out, no SETTINGS ACK, nothing written for the
+  entries that follow in the same SETTINGS frame; no `GOAWAY` from a provoked reset past the ceiling nor from a window
+  overflow, no `WINDOW_UPDATE` from the frame handler of a provoked reset).
 
 - **The last delivery of an HTTP/2 server's drain has its bound whatever the client takes (Huly QB-91, found by the
   reviews of QB-1248).** At the drain's deadline a connection that never answered the `PING` is sent its final
