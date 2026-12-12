@@ -522,7 +522,7 @@ private:
             return std::nullopt;
         }
 
-#ifndef NDEBUG // abi-lint: allow e529c03d3b07 two assertions in match_recursive()'s body: nothing is declared
+#ifndef NDEBUG // abi-lint: allow 8f1016ff9d70 two assertions in match_recursive()'s body: nothing is declared
         // Debug assertions: Verify tree structure integrity (detect corruption during development).
         if (current_node_ptr->param_child) {
             assert(current_node_ptr->param_child->type == NodeType::PARAMETER && "param_child must be of type PARAMETER");
