@@ -18,8 +18,9 @@
  * by the allocations of those pushes --, so that the next push needs a new block whatever the standard library keeps in
  * place, and a push that failed leaves the queue as it was. One reading per payer: a push, connect(), disconnect(), a
  * batch, a request's timeout, an event the loop delivers, the destruction; and the scheduling failing a second time in
- * a row at a push -- answered `unavailable` at once, never queued behind an owed end -- and at a connect() -- false, its
- * callback never called --, then a third call, once memory is back: the end scheduled, run once.
+ * a row at a push and at a batch -- answered `unavailable` at once, never queued behind an owed end -- and at a
+ * connect() -- false, its callback never called --, then a third call, once memory is back: the end scheduled, run
+ * once.
  *
  * Platforms: compiled wherever the module builds HTTP/3 (`QBM_HTTP_HAS_HTTP3`: Linux, macOS, Windows), registered
  * `REQUIRES quic ssl live`, and, as the module's other allocation-failure binaries, off clang's sanitizer runtimes that
@@ -566,6 +567,39 @@ TEST_F(Http3ClientAllocFailure, ASecondFailureAtAPushAnswersItAtOnceAndAThirdCal
     EXPECT_EQ(planted.in_flight.count, 1) << "the end ran twice, or never";
     EXPECT_EQ(planted.in_flight.failure, client_errc::connection_closed) << planted.in_flight.text();
     EXPECT_EQ(third.failure, client_errc::unavailable) << third.text();
+}
+
+// The same for a batch: every member answered `unavailable` at once, never queued behind the owed end; a third call ends
+// it once.
+TEST_F(Http3ClientAllocFailure, ASecondFailureAtABatchAnswersItAtOnceAndAThirdCallEndsOnce) {
+    Planted planted;
+    ASSERT_TRUE(planted.plant()) << planted.why;
+    std::vector<qb::http::Request> members;
+    members.emplace_back(qb::io::uri(http3_client_alloc_failure_test::origin(planted.port) + "/ok"));
+    members.emplace_back(qb::io::uri(http3_client_alloc_failure_test::origin(planted.port) + "/ok"));
+    std::vector<qb::http::Response>                      answers;
+    bool                                                 heard    = false;
+    std::function<void(std::vector<qb::http::Response>)> callback = [&](std::vector<qb::http::Response> batch) {
+        answers = std::move(batch);
+        heard   = true;
+    };
+    http3_client_alloc_failure_test::arm(1); // the members and the callback made first: the batch's own scheduling fails
+    const bool pushed = planted.client->push_requests(std::move(members), std::move(callback));
+    ASSERT_TRUE(http3_client_alloc_failure_test::disarm()) << "the case proves nothing: the batch's scheduling made no allocation";
+    EXPECT_TRUE(pushed);
+    ASSERT_TRUE(heard) << "not answered inside the call";
+    ASSERT_EQ(answers.size(), 2u);
+    for (auto const &answer : answers)
+        EXPECT_EQ(answer.failure, client_errc::unavailable);
+    EXPECT_TRUE(ClientTestPeer::owes_an_end(*planted.client));
+    EXPECT_EQ(planted.in_flight.count, 0);
+    Answer third;
+    ASSERT_TRUE(planted.client->push_request(qb::http::Request{qb::io::uri(http3_client_alloc_failure_test::origin(planted.port) + "/ok")},
+                                             [&third](qb::http::Response response) { third.take(std::move(response)); }));
+    ASSERT_TRUE(pump([&] { return planted.in_flight.count > 0 && third.count > 0; }, 3000ms)) << planted.in_flight.text();
+    static_cast<void>(pump([] { return false; }, 100ms));
+    EXPECT_EQ(planted.in_flight.count, 1) << "the end ran twice, or never";
+    EXPECT_EQ(planted.in_flight.failure, client_errc::connection_closed) << planted.in_flight.text();
 }
 
 // The same at connect(): false, by the return value alone, its callback never called; a third call ends it once.

@@ -1067,7 +1067,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   timeout and with none, automatic reconnection off and on; a request pushed in the window, and one pushed again from
   its failure, served; the replacement from inside a callback; `connect()` and `disconnect()` at once after it; two
   replacements, one end; the client destroyed before its turn; its own restart; and `http3-client-alloc-failure`, the
-  end owed: each payer, and the second failure at a push and at a `connect()`.
+  end owed: each payer, and the second failure at a push, at a batch and at a `connect()`.
 
 - **An HTTP/3 server ends a generation of connections with the endpoint that ends it (Huly QB-1284).** A QUIC
   endpoint ends its connections three ways: each connection's own close; its listener's own close, connection 0,
