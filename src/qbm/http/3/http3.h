@@ -553,6 +553,9 @@ private:
     /// The engines of a generation that ended (end_generation()): out of `_connections` at once -- no lookup finds them
     /// --, destroyed by the reap, never under a read.
     std::vector<std::unique_ptr<h3_connection>> _ended_engines;
+    /// A generation's end whose allocations failed: nothing of it was done, and the next entry ends it
+    /// (pay_owed_generation_end()).
+    bool _generation_end_owed = false;
     /// Connections sent the shutdown notice that wait for their final GOAWAY (Huly QB-91), and its timer.
     qb::unordered_map<std::uint64_t, qb::mono_time> _noticed_connections;
     std::unique_ptr<qb::http::detail::loop_timer>   _notice_timer;
@@ -579,8 +582,16 @@ private:
         return it == _connections.end() ? nullptr : it->second.get();
     }
 
+    /// An owed generation's end (end_generation()), ended now.
+    void
+    pay_owed_generation_end() noexcept {
+        if (_generation_end_owed)
+            end_generation();
+    }
+
     [[nodiscard]] h3_connection &
     ensure_connection(std::uint64_t connection_id) {
+        pay_owed_generation_end(); // first: a connection reusing an id of an ended generation gets a fresh engine
         auto it = _connections.find(connection_id);
         if (it != _connections.end()) {
             return *it->second;
@@ -782,11 +793,11 @@ private:
 
 protected:
     /// The QUIC endpoint replaced its backend, or starts it again after its close: the connections it named are over
-    /// (end_generation()). `noexcept`, as the endpoint's `set_backend()`: what fails here -- an allocation -- is logged,
-    /// the rest goes on (Huly QB-1284).
+    /// (end_generation()). `noexcept`, as the endpoint's `set_backend()`: an allocation that fails there leaves the
+    /// generation whole and its end owed to the next entry (Huly QB-1284).
     void
     backend_replaced() noexcept override {
-        contained_step("generation's end", [this] { end_generation(); });
+        end_generation();
     }
 
     // QUIC event dispatch overrides: translate endpoint events into HTTP/3
@@ -930,19 +941,32 @@ protected:
      *          engine leaves the map at once -- no lookup finds it, a new connection reusing its id gets a fresh one --
      *          and is destroyed by the reap, never under a read; the graceful shutdown forgets them, its notice timer
      *          stopped. A peer's close told after it finds nothing of its own, and is told to the application once, as
-     *          before; `close()`, which tells the listener's close first, cancels the sessions there.
+     *          before; `close()`, which tells the listener's close first, cancels the sessions there. Its allocations
+     *          come before its first effect: when one fails, nothing of the end is done -- the generation is whole --
+     *          and the end is owed, paid by the next end -- the start of the next generation, a listen() after a close,
+     *          ends it before any connection of it is met -- or by a connection's lookup (ensure_connection()), should
+     *          one come without a start.
      */
     void
-    end_generation() {
+    end_generation() noexcept {
+        std::string reason;
+        try {
+            reason = "HTTP/3 connection closed";
+            _ended_engines.reserve(_ended_engines.size() + _connections.size());
+        } catch (...) {
+            _generation_end_owed = true;
+            LOG_HTTP_WARN("HTTP/3 server: a generation's end could not be allocated; owed to the next entry");
+            return;
+        }
+        _generation_end_owed = false;
         for (auto it = _sessions.begin(); it != _sessions.end();) {
-            it->second->cancel_context("HTTP/3 connection closed");
+            it->second->cancel_context(reason);
             it = _sessions.erase(it);
         }
         _shutdown_connections.clear();
         _noticed_connections.clear();
         if (_notice_timer)
             _notice_timer->stop();
-        _ended_engines.reserve(_ended_engines.size() + _connections.size()); // the one allocation, first
         for (auto &[connection_id, engine] : _connections) {
             _ended_engines.push_back(std::move(engine));
         }

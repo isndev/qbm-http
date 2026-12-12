@@ -173,16 +173,17 @@ jobs:
       # later.
       #
       # A FLOOR IS PER PLATFORM, AND HTTP/3 IS A CAPABILITY RATHER THAN A CONSTANT.
-      # tests/CMakeLists.txt wraps exactly eight tests -- http3-validation,
+      # tests/CMakeLists.txt wraps exactly nine tests -- http3-validation,
       # http3-connection-direct, http3-loopback, http3-response-stream (Huly QB-86),
-      # http3-client-failure, http3-generation, http3-client-alloc-failure (Huly QB-1284),
-      # http3-interop, all carrying the `http3` label -- in if(QBM_HTTP_HAS_HTTP3), and
+      # http3-client-failure, http3-generation, http3-client-alloc-failure,
+      # http3-generation-alloc-failure (Huly QB-1284), http3-interop, all carrying the `http3`
+      # label -- in if(QBM_HTTP_HAS_HTTP3), and
       # CMakeLists.txt sets that only when QB_HAS_SSL AND QB_HAS_QUIC AND Nghttp3_FOUND.
       # ubuntu-24.04 ships OpenSSL 3.0.13; qb's QUIC transport needs the ngtcp2 OpenSSL crypto
       # helper, which needs OpenSSL >= 3.5: ci-install-linux-dependencies.sh reports
-      # `libngtcp2-crypto-ossl-dev not available`, QUIC is auto-disabled. A macOS box registers the eight.
-      # http3-client-alloc-failure also sits behind the allocation-failure gate, which keeps the
-      # binaries that replace the global operator new out of clang's static sanitizer runtimes off
+      # `libngtcp2-crypto-ossl-dev not available`, QUIC is auto-disabled. A macOS box registers the nine.
+      # The two http3 *-alloc-failure binaries also sit behind the allocation-failure gate, which keeps
+      # the binaries that replace the global operator new out of clang's static sanitizer runtimes off
       # Apple; the configure step then prints `qbm-http tests not built under`, and seven are expected.
       #
       # So the floor is BUILT rather than written down, and is stronger than the constant it
@@ -199,9 +200,9 @@ jobs:
           # Read the decision from the single line of CMake that makes it, not from a guess
           # about the host.
           if grep -q 'HTTP/3 support enabled' "${RUNNER_TEMP}/configure.log"; then
-            http3=8
+            http3=9
             if grep -q 'qbm-http tests not built under' "${RUNNER_TEMP}/configure.log"; then
-              http3=7 # http3-client-alloc-failure is behind the allocation-failure gate, said by name there
+              http3=7 # the two http3 *-alloc-failure binaries are behind the allocation-failure gate, said by name there
             fi
             echo "HTTP/3: available on this runner -> the ${http3} http3 tests must be registered"
           elif grep -q 'HTTP/3 support disabled' "${RUNNER_TEMP}/configure.log"; then

@@ -1069,28 +1069,33 @@ All notable changes to the qbm-http module are documented here. The format is ba
   replacements, one end; the client destroyed before its turn; its own restart; and `http3-client-alloc-failure`, the
   end owed: each payer, and the second failure at a push, at a batch and at a `connect()`.
 
-- **An HTTP/3 server ends a generation of connections with the endpoint that ends it (Huly QB-1284).** A QUIC
-  endpoint ends its connections three ways: each connection's own close; its listener's own close, connection 0,
-  which ends every connection of the generation -- told after each peer's close when the endpoint could queue them,
-  alone when it could not, an allocation failing as a failed transport queued them, and the endpoint's contract then
-  says every session is cleared by it --; and a replaced backend, which ends them with no close told (`set_backend()`
-  on a live endpoint, or a start after a close: `backend_replaced()`). The server cleared a connection's state at its
-  own close only. After the listener's close told alone, or a backend replaced on a live server, it kept the former
-  connections' engines, sessions and graceful-shutdown entries, and a `listen()` again counts connection ids from 1: a
-  new connection that reused an id was served by the former peer's engine -- its first request failed, 503, the
-  former engine refusing its control stream (H3_STREAM_CREATION_ERROR) --, and the close of that new connection
-  cancelled the former peer's request; a former notice or final GOAWAY could reach the new connection. 3.3.0 has the
-  `set_backend()` way and the same server (read, not run). Now the listener's close and a replaced backend end the
-  generation: every session is cancelled as its own close cancels it -- one routed when the generation ends is
-  cancelled once its context is attached --, every engine leaves the server's map at once -- no lookup finds it --
-  and is destroyed by the reap, never under a read, and the graceful shutdown forgets the connections, its notice
-  timer stopped. The moment moved for `close()`, which tells the listener's close first: the sessions are cancelled
-  there, before the application's `on(connection_closed)` for connection 0, no longer at each peer's close later in
-  the same batch -- an application that counted its sessions inside that hook reads none --; the hooks keep their
-  count and their order. The system test `http3-generation` holds it: the listener's close told alone, with a graceful
-  shutdown before it, under way and past its final GOAWAY; a backend replaced on a live server and from inside a
-  handler; `close()`, the loop's kill and a restart from a handler, the hooks written out; each followed by a new
-  client reusing the id, served by a fresh engine.
+- **An HTTP/3 server ends a generation of connections with the endpoint that ends it (Huly QB-1284).** A QUIC endpoint
+  ends its connections three ways: each connection's own close; its listener's own close, connection 0, which ends
+  every connection of the generation -- told after each peer's close when the endpoint could queue them, alone when it
+  could not, an allocation failing as a failed transport queued them, and the endpoint's contract then says every
+  session is cleared by it --; and a replaced backend, which ends them with no close told (`set_backend()` on a live
+  endpoint, or a start after a close: `backend_replaced()`). The server cleared a connection's state at its own close
+  only. After the listener's close told alone, or a backend replaced on a live server, it kept the former connections'
+  engines, sessions and graceful-shutdown entries, and a `listen()` again counts connection ids from 1: a new
+  connection that reused an id was served by the former peer's engine -- its first request failed, 503, the former
+  engine refusing its control stream (H3_STREAM_CREATION_ERROR) --, and the close of that new connection cancelled the
+  former peer's request; a former notice or final GOAWAY could reach the new connection. 3.3.0 has the `set_backend()`
+  way and the same server (read, not run). Now the listener's close and a replaced backend end the generation: every
+  session is cancelled as its own close cancels it -- one routed when the generation ends is cancelled once its
+  context is attached --, every engine leaves the server's map at once -- no lookup finds it -- and is destroyed by
+  the reap, never under a read, and the graceful shutdown forgets the connections, its notice timer stopped. The
+  moment moved for `close()`, which tells the listener's close first: the sessions are cancelled there, before the
+  application's `on(connection_closed)` for connection 0, no longer at each peer's close later in the same batch -- an
+  application that counted its sessions inside that hook reads none --; the hooks keep their count and their order.
+  The system test `http3-generation` holds it: the listener's close told alone, with a graceful shutdown before it,
+  under way and past its final GOAWAY; a backend replaced on a live server and from inside a handler; `close()`, the
+  loop's kill and a restart from a handler, the hooks written out; each followed by a new client reusing the id,
+  served by a fresh engine. The end's allocations come before its first effect: one that fails leaves the generation
+  whole -- its engines found, its sessions and their requests untouched -- and the end owed, paid by the next end --
+  the start a `listen()` makes after a close ends it before any connection of the next generation is met -- or by a
+  connection's lookup should one come without a start. `http3-generation-alloc-failure` holds it: the end's first and
+  second allocation failing under a replaced backend and under the listener's close told alone, then `listen()` again
+  and a new client reusing the id served by a fresh engine.
 
 - **An HTTP/2 response a GOAWAY cut is never delivered as complete (Huly QB-1284).** A response begun on a stream --
   HEADERS, part of a body, no END_STREAM -- that a GOAWAY then placed above its last stream identifier was handed to

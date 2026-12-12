@@ -372,10 +372,13 @@ if (NOT (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT APPLE
     # other test.
     if(QBM_HTTP_HAS_HTTP3)
         qhttp_test(system http3-client-alloc-failure system/http3/http3-client-alloc-failure.cpp REQUIRES quic ssl live EXTRA_LABELS http3 quic ssl)
+        # An HTTP/3 server whose generation's end cannot allocate (Huly QB-1284): the binary fails the n-th allocation of
+        # that end, so it shares its binary with no other test.
+        qhttp_test(system http3-generation-alloc-failure system/http3/http3-generation-alloc-failure.cpp REQUIRES quic ssl live EXTRA_LABELS http3 quic ssl)
     endif()
 else ()
     # Not silent: what this runtime's strong new/delete keeps out, by name.
-    qb_status_message("qbm-http tests not built under QB_SANITIZE=${QB_SANITIZE} (clang off Apple): http1-parse-alloc-failure, http2-head-alloc-failure, http2-protocol-identity, http3-client-alloc-failure")
+    qb_status_message("qbm-http tests not built under QB_SANITIZE=${QB_SANITIZE} (clang off Apple): http1-parse-alloc-failure, http2-head-alloc-failure, http2-protocol-identity, http3-client-alloc-failure, http3-generation-alloc-failure")
 endif ()
 
 # SSL resources are copied by qb_setup_test_resources() (qb/CMakeLists.txt); tests find them in CWD.
