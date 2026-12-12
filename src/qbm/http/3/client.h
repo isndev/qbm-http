@@ -136,7 +136,8 @@ struct ClientTestPeer;
  * and coroutine-awaiter APIs are provided. The client must be owned via
  * @c std::shared_ptr (it derives from @c std::enable_shared_from_this) so that
  * deferred timeout/connect callbacks can safely re-acquire it; use
- * make_client() to construct one.
+ * make_client() to construct one. Its last reference may be dropped from its own callbacks (the constructors'
+ * ownership note).
  *
  * @note Non-copyable. Only same-origin requests are accepted.
  */
@@ -276,12 +277,22 @@ public:
      * @brief Construct a client bound to a base origin given as a string.
      * @param base_uri Base URI; must use the @c https scheme.
      * @throws std::invalid_argument if the scheme is not @c https.
+     * @note Ownership: a client a @c std::shared_ptr owns may drop its last reference from its own callbacks -- a
+     *       response's, a failure's, a connect callback --: the dispatch that runs the callback holds it to its end, and it
+     *       is released on the next loop turn (kept, when that deferral cannot be allocated, until the next entry releases
+     *       it). A client owned otherwise and destroyed from its own callback is undefined behaviour, as in 3.3.0
+     *       (Huly QB-1284).
      */
     explicit Client(std::string const &base_uri);
     /**
      * @brief Construct a client bound to a base origin given as a parsed URI.
      * @param uri Base URI; must use the @c https scheme.
      * @throws std::invalid_argument if the scheme is not @c https.
+     * @note Ownership: a client a @c std::shared_ptr owns may drop its last reference from its own callbacks -- a
+     *       response's, a failure's, a connect callback --: the dispatch that runs the callback holds it to its end, and it
+     *       is released on the next loop turn (kept, when that deferral cannot be allocated, until the next entry releases
+     *       it). A client owned otherwise and destroyed from its own callback is undefined behaviour, as in 3.3.0
+     *       (Huly QB-1284).
      */
     explicit Client(qb::io::uri const &uri);
     /**

@@ -387,6 +387,17 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Changed
 
+- **The HTTP/3 client's ownership against its own callbacks is written at its constructors (Huly QB-1284).** A client
+  a `std::shared_ptr` owns may drop its last reference from its own callbacks -- a response's, a failure's, a connect
+  callback --: the dispatch that runs the callback holds it to its end, and it is released on the next loop turn
+  (kept, when that deferral cannot be allocated, until the next entry releases it). A client owned otherwise and
+  destroyed from its own callback is undefined behaviour, as in 3.3.0. `http3-client-failure` holds it for each
+  dispatch that runs a callback: `connected` (the connect callback), `connection_closed` (a request in flight failed
+  by the server's close), `stream_closed` (a request failed by its stream's reset) and `stream_limit_raised` (a
+  request the engine refuses where the raised credit submits it) -- the client read alive inside the callback after
+  the release, gone after the dispatch; `stream_data`'s is
+  `Http3LoopbackTest.ResponseCallbackMayReleaseLastClientOwnerDuringNativeRead`. `stream_data_acked` runs no callback.
+
 - **A server's lifetime against its own callbacks is written down, the same for HTTP/1.1, HTTP/2 and HTTP/3 (Huly
   QB-1284).** A server is not destroyed from inside its own handlers, hooks, middleware, cancel or completion
   callbacks, nor from a session type's constructor or destructor: stop it and let the call return, or hand its

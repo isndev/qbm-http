@@ -9,6 +9,9 @@
  * code named; the client's own refusal of a response is `body_limit` or `protocol`; a request the application cancels
  * `cancelled`. Statuses are the client's as they were.
  *
+ * And a client a `std::shared_ptr` owns, released by its own callback under each dispatch that runs one: it lives to
+ * the end of that dispatch (Huly QB-1284).
+ *
  * The repository's HTTP/3 server and the client share the test thread's loop: the test drives both.
  *
  * @author qb - C++ Actor Framework
@@ -1678,5 +1681,115 @@ TEST_F(Http3ClientFailure, ABackendThatDoesNotTellTheCreditGatesNothing) {
     ASSERT_TRUE(pump([&] { return next.count > 0; })) << "never answered";
     EXPECT_EQ(next.status, 200) << next.text();
     client->disconnect();
+    server->close();
+}
+
+// ------------------------------------------------------------------------------- a client its own callback releases
+// A client a std::shared_ptr owns may drop its last reference from its own callback: each dispatch override that runs
+// the program's code holds the client to its end (qb::http3::Client's ownership sentence), and the client goes on the
+// next turn. One case per override that runs a callback: `connected` (the connect callback), `connection_closed` (a
+// request in flight failed by the server's close), `stream_closed` (a request failed by its stream's reset) and
+// `stream_limit_raised` (a request the engine refuses where the raised credit submits it); `stream_data` is
+// Http3LoopbackTest.ResponseCallbackMayReleaseLastClientOwnerDuringNativeRead. `stream_data_acked` runs none: the
+// client's acknowledgement hook is empty. Each reads, inside the callback, that the client outlived the release.
+namespace http3_client_failure_test {
+/// Drops the program's last reference to @p client from its own callback, once: whether the client outlived it.
+inline bool
+release_from_its_callback(std::shared_ptr<qb::http3::Client> &client, std::weak_ptr<qb::http3::Client> const &watched) {
+    if (watched.expired()) // under the client's destructor (a case that failed): nothing left to drop
+        return false;
+    client.reset();
+    return !watched.expired();
+}
+} // namespace http3_client_failure_test
+
+TEST_F(Http3ClientFailure, AClientItsConnectCallbackReleasesLivesToTheEndOfTheDispatch) {
+    auto server = http3_client_failure_test::server_on(port);
+    ASSERT_TRUE(server);
+    std::weak_ptr<qb::http3::Client> watched; // before the client: its destructor answers what it holds
+    int                              told   = 0;
+    bool                             alive  = false;
+    auto                             client = http3_client_failure_test::client_of(port);
+    watched                                 = client;
+    ASSERT_TRUE(client->connect([&](bool ok, std::string const &) {
+        ++told;
+        EXPECT_TRUE(ok);
+        alive = http3_client_failure_test::release_from_its_callback(client, watched);
+    }));
+    ASSERT_TRUE(pump([&] { return told > 0; })) << "the connect was never told";
+    EXPECT_TRUE(alive) << "the client was destroyed under its connect callback";
+    EXPECT_TRUE(pump([&] { return watched.expired(); })) << "the client outlived the dispatch's hold";
+    server->close();
+}
+
+TEST_F(Http3ClientFailure, AClientTheFailureCallbackOfAClosedConnectionReleasesLivesToTheEndOfTheDispatch) {
+    auto server = http3_client_failure_test::server_on(port);
+    ASSERT_TRUE(server);
+    std::weak_ptr<qb::http3::Client> watched;
+    Outcome                          outcome;
+    bool                             alive  = false;
+    auto                             client = http3_client_failure_test::client_of(port);
+    watched                                 = client;
+    client->set_auto_reconnect(false);
+    ASSERT_TRUE(client->push_request(http3_client_failure_test::get(port, "/hold"), [&](qb::http::Response response) {
+        outcome.take(std::move(response));
+        alive = http3_client_failure_test::release_from_its_callback(client, watched);
+    }));
+    ASSERT_TRUE(pump([&] { return client && client->get_active_request_count() == 1; })) << "the request is not in flight";
+    server->close();
+    ASSERT_TRUE(pump([&] { return outcome.count > 0; })) << "the request was never failed";
+    EXPECT_EQ(outcome.failure, client_errc::connection_closed) << outcome.text();
+    EXPECT_TRUE(alive) << "the client was destroyed under the failure callback";
+    EXPECT_TRUE(pump([&] { return watched.expired(); })) << "the client outlived the dispatch's hold";
+}
+
+TEST_F(Http3ClientFailure, AClientTheFailureCallbackOfAResetStreamReleasesLivesToTheEndOfTheDispatch) {
+    auto server = http3_client_failure_test::server_on(port);
+    ASSERT_TRUE(server);
+    std::weak_ptr<qb::http3::Client> watched;
+    Outcome                          outcome;
+    bool                             alive  = false;
+    auto                             client = http3_client_failure_test::client_of(port);
+    watched                                 = client;
+    ASSERT_TRUE(client->push_request(http3_client_failure_test::get(port, "/cancel"), [&](qb::http::Response response) {
+        outcome.take(std::move(response));
+        alive = http3_client_failure_test::release_from_its_callback(client, watched);
+    }));
+    ASSERT_TRUE(pump([&] { return outcome.count > 0; })) << "the request was never failed";
+    EXPECT_EQ(outcome.failure, client_errc::stream_reset) << outcome.text();
+    EXPECT_TRUE(alive) << "the client was destroyed under the failure callback";
+    EXPECT_TRUE(pump([&] { return watched.expired(); })) << "the client outlived the dispatch's hold";
+    server->close();
+}
+
+TEST_F(Http3ClientFailure, AClientTheRefusalOfARequestTheRaisedCreditSubmitsReleasesLivesToTheEndOfTheDispatch) {
+    std::vector<std::shared_ptr<http3_client_failure_test::H3Ctx>> waiting;
+    auto                                                           server = http3_client_failure_test::server_with_credit(port, 2, waiting);
+    ASSERT_TRUE(server);
+    http3_client_failure_test::Released released{waiting};
+    std::weak_ptr<qb::http3::Client>    watched;
+    std::vector<Outcome>                held(2);
+    Outcome                             refused;
+    bool                                alive  = false;
+    auto                                client = http3_client_failure_test::client_of(port);
+    watched                                    = client;
+    for (std::size_t i = 0; i != 2; ++i)
+        ASSERT_TRUE(client->push_request(http3_client_failure_test::get(port, "/held"),
+                                         [&held, i](qb::http::Response response) { held[i].take(std::move(response)); }));
+    ASSERT_TRUE(pump([&] { return waiting.size() == 2; })) << "the server never held the two requests";
+    qb::http::Request crowded = http3_client_failure_test::get(port, "/ok"); // more fields than the engine takes
+    for (std::size_t i = 0; i <= qb::http::protocol_limits::MAX_HEADERS_COUNT; ++i)
+        crowded.set_header("x-n" + std::to_string(i), "1");
+    ASSERT_TRUE(client->push_request(std::move(crowded), [&](qb::http::Response response) {
+        refused.take(std::move(response));
+        alive = http3_client_failure_test::release_from_its_callback(client, watched);
+    }));
+    ASSERT_EQ(qb::http3::ClientTestPeer::queued(*client), 1u) << "the case proves nothing: the third is not queued";
+    http3_client_failure_test::answer(waiting[0]);
+    ASSERT_TRUE(pump([&] { return refused.count > 0; })) << "the raised credit never submitted the third";
+    EXPECT_EQ(refused.failure, client_errc::unavailable) << refused.text();
+    EXPECT_EQ(refused.body, "Failed to submit HTTP/3 request") << refused.text();
+    EXPECT_TRUE(alive) << "the client was destroyed under the refusal's callback";
+    EXPECT_TRUE(pump([&] { return watched.expired(); })) << "the client outlived the dispatch's hold";
     server->close();
 }
