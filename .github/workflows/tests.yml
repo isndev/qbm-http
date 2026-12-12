@@ -173,20 +173,23 @@ jobs:
       # later.
       #
       # A FLOOR IS PER PLATFORM, AND HTTP/3 IS A CAPABILITY RATHER THAN A CONSTANT.
-      # tests/CMakeLists.txt wraps exactly six tests -- http3-validation,
+      # tests/CMakeLists.txt wraps exactly eight tests -- http3-validation,
       # http3-connection-direct, http3-loopback, http3-response-stream (Huly QB-86),
-      # http3-client-failure (Huly QB-1284), http3-interop, all carrying the `http3` label --
-      # in if(QBM_HTTP_HAS_HTTP3), and
+      # http3-client-failure, http3-generation, http3-client-alloc-failure (Huly QB-1284),
+      # http3-interop, all carrying the `http3` label -- in if(QBM_HTTP_HAS_HTTP3), and
       # CMakeLists.txt sets that only when QB_HAS_SSL AND QB_HAS_QUIC AND Nghttp3_FOUND.
       # ubuntu-24.04 ships OpenSSL 3.0.13; qb's QUIC transport needs the ngtcp2 OpenSSL crypto
       # helper, which needs OpenSSL >= 3.5: ci-install-linux-dependencies.sh reports
-      # `libngtcp2-crypto-ossl-dev not available`, QUIC is auto-disabled. A macOS box registers the six.
+      # `libngtcp2-crypto-ossl-dev not available`, QUIC is auto-disabled. A macOS box registers the eight.
+      # http3-client-alloc-failure also sits behind the allocation-failure gate, which keeps the
+      # binaries that replace the global operator new out of clang's static sanitizer runtimes off
+      # Apple; the configure step then prints `qbm-http tests not built under`, and seven are expected.
       #
       # So the floor is BUILT rather than written down, and is stronger than the constant it
-      # replaces: 102 non-http3 tests is host-independent -- it is what macOS registers too,
-      # minus the same six -- so it cannot be satisfied by the wrong host; and the http3
-      # group is checked against the capability the configure step actually reported, so `all
-      # six` and `none` are the only accepted shapes. Editing a floor DOWN to make this lane
+      # replaces: 102 non-http3 tests is host-independent -- macOS registers at least that many
+      # beside the http3 group -- so it cannot be satisfied by the wrong host; and the http3
+      # group is checked against the capability the configure step actually reported, so `all`
+      # and `none` are the only accepted shapes. Editing a floor DOWN to make this lane
       # green is the one thing that must not happen here.
       - name: Registration floor (before building)
         run: |
@@ -196,8 +199,11 @@ jobs:
           # Read the decision from the single line of CMake that makes it, not from a guess
           # about the host.
           if grep -q 'HTTP/3 support enabled' "${RUNNER_TEMP}/configure.log"; then
-            http3=6
-            echo "HTTP/3: available on this runner -> the 6 http3 tests must be registered"
+            http3=8
+            if grep -q 'qbm-http tests not built under' "${RUNNER_TEMP}/configure.log"; then
+              http3=7 # http3-client-alloc-failure is behind the allocation-failure gate, said by name there
+            fi
+            echo "HTTP/3: available on this runner -> the ${http3} http3 tests must be registered"
           elif grep -q 'HTTP/3 support disabled' "${RUNNER_TEMP}/configure.log"; then
             http3=0
             echo "HTTP/3: not available on this runner (no ngtcp2/nghttp3) -> 0 http3 tests"
