@@ -17,6 +17,8 @@
  * watcher as qb-io's own tests plant it). For the first allocation and for the second, under each caller: the
  * generation stays whole -- its engine, its session, the request it holds not cancelled --, then listen() again, whose
  * start ends it -- the request cancelled, no engine left --, and a new client reusing the id is served by a fresh
+ * engine. And a backend handed over that tells a connection with no start in between, reusing the former peer's id,
+ * the end having failed under its hand-over: the connection's lookup pays the end, and the connection meets a fresh
  * engine.
  *
  * Platforms: compiled wherever the module builds HTTP/3 (`QBM_HTTP_HAS_HTTP3`: Linux, macOS, Windows), registered
@@ -103,6 +105,13 @@ struct endpoint_test_access {
 namespace qb::http3 {
 /// The HTTP/3 server's per-connection state, read by the cases below.
 struct ServerTestPeer {
+    /// The engine the server holds for @p id, or nullptr.
+    template <typename Derived, typename Session>
+    static void const *
+    engine_of(internal::server<Derived, Session> const &server, std::uint64_t const id) {
+        auto it = server._connections.find(id);
+        return it == server._connections.end() ? nullptr : it->second.get();
+    }
     template <typename Derived, typename Session>
     static std::size_t
     engines(internal::server<Derived, Session> const &server) {
@@ -182,7 +191,7 @@ struct Outcome {
 
 /// The native QUIC backend, a fresh one at each start (a native backend starts once), its smoothed round trip told as
 /// `rtt` when set: the shutdown notice waits two of them.
-class Fresh final : public qb::io::quic::backend {
+class Fresh : public qb::io::quic::backend {
     std::unique_ptr<qb::io::quic::backend> _native  = qb::io::quic::make_native_backend();
     bool                                   _started = false;
 
@@ -281,6 +290,26 @@ public:
     std::optional<std::uint64_t>
     local_streams_left(std::uint64_t id, qb::io::quic::stream_direction direction) const noexcept override {
         return _native->local_streams_left(id, direction);
+    }
+};
+
+/// A backend that, once `armed`, tells the server one `connected` of its own at its next drain -- a connection told
+/// with no start in between, as a backend handed over already started tells one.
+class Teller final : public Fresh {
+public:
+    bool          armed = false;
+    std::uint64_t id    = 0;
+    std::vector<qb::io::quic::backend_event>
+    drain_events() override {
+        auto events = Fresh::drain_events();
+        if (std::exchange(armed, false)) {
+            qb::io::quic::backend_event told;
+            told.type          = qb::io::quic::backend_event::kind::connected;
+            told.connection_id = id;
+            told.text          = "h3";
+            events.push_back(std::move(told));
+        }
+        return events;
     }
 };
 
@@ -579,4 +608,42 @@ TEST_F(Http3GenerationAllocFailure, TheListenersCloseToldAloneThatCannotAllocate
         server->close();
         static_cast<void>(pump([] { return false; }, 50ms));
     }
+}
+
+// A backend replaced on a live server while the end cannot allocate, and that backend then tells a connection with no
+// start in between -- what one handed over already started does --, reusing the former peer's id: the owed end is paid
+// at the connection's lookup, and the connection meets a fresh engine, the former request cancelled. Not paid, it met
+// the former peer's engine.
+TEST_F(Http3GenerationAllocFailure, AConnectionToldWithoutAStartAfterAFailedEndMeetsAFreshEngine) {
+    const auto port   = qb::http::test::ephemeral_udp_port();
+    auto       server = http3_generation_alloc_failure_test::server_on(port, std::make_unique<http3_generation_alloc_failure_test::Fresh>());
+    ASSERT_TRUE(server);
+    Outcome held, nudge;
+    auto    peer = http3_generation_alloc_failure_test::client_of(port);
+    http3_generation_alloc_failure_test::push(*peer, port, "/hold", held);
+    ASSERT_TRUE(pump([&] { return server->held.size() == 1; })) << "the request never reached its handler";
+    const auto  former = server->connected_ids.at(0);
+    void const *engine = ServerTestPeer::engine_of(*server, former);
+    ASSERT_NE(engine, nullptr);
+    auto  teller = std::make_unique<http3_generation_alloc_failure_test::Teller>();
+    auto *raw    = teller.get();
+    raw->id      = former;
+    server->fail_next_end_at(1);
+    server->set_backend(std::move(teller));
+    ASSERT_TRUE(server->reached) << "the case proves nothing: the end made no such allocation";
+    ASSERT_FALSE(server->held.front()->is_cancelled()) << "the end was done: nothing owed";
+    raw->armed = true;
+    http3_generation_alloc_failure_test::push(*peer, port, "/ok", nudge); // a datagram for the server's socket: a drain
+    const bool told = pump([&] { return !raw->armed; }, 3s);
+    static_cast<void>(pump([] { return false; }, 100ms));
+    std::cout << "[generation alloc] a connection told without a start: told " << told << "; former request cancelled "
+              << server->held.front()->is_cancelled() << "; engine for id " << former << " fresh "
+              << (ServerTestPeer::engine_of(*server, former) != engine) << std::endl;
+    ASSERT_TRUE(told) << "the case proves nothing: the backend told no connection";
+    EXPECT_TRUE(server->held.front()->is_cancelled()) << "the connection's lookup did not pay the owed end";
+    EXPECT_NE(ServerTestPeer::engine_of(*server, former), engine) << "the connection met the former peer's engine";
+    server->held.clear();
+    peer->disconnect();
+    server->close();
+    static_cast<void>(pump([] { return false; }, 50ms));
 }

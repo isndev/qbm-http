@@ -1095,7 +1095,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
   the start a `listen()` makes after a close ends it before any connection of the next generation is met -- or by a
   connection's lookup should one come without a start. `http3-generation-alloc-failure` holds it: the end's first and
   second allocation failing under a replaced backend and under the listener's close told alone, then `listen()` again
-  and a new client reusing the id served by a fresh engine.
+  and a new client reusing the id served by a fresh engine; and a backend handed over that tells a connection with no
+  start, the end failed before it: the connection, reusing the id, meets a fresh engine.
 
 - **An HTTP/2 response a GOAWAY cut is never delivered as complete (Huly QB-1284).** A response begun on a stream --
   HEADERS, part of a body, no END_STREAM -- that a GOAWAY then placed above its last stream identifier was handed to
