@@ -387,6 +387,19 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Changed
 
+- **A server's lifetime against its own callbacks is written down, the same for HTTP/1.1, HTTP/2 and HTTP/3 (Huly
+  QB-1284).** A server is not destroyed from inside its own handlers, hooks, middleware, cancel or completion
+  callbacks, nor from a session type's constructor or destructor: stop it and let the call return, or hand its
+  destruction to `qb::io::async::defer()`. What happens otherwise is undefined, as it was in 3.3.0 -- an HTTP/3
+  server's QUIC endpoint refuses with a line on stderr if control reaches it, and nothing promises it does: the
+  router, the `Context` and a session read themselves after the program's code, and so do the HTTP/3 session's HEAD
+  response and the engine's drain after a POST_RESPONSE_SEND hook. `std::exit()` from any of them is legal and exits,
+  as in 3.3.0. Said in the three servers' class documentation, `readme/01-core-concepts.md` (Server lifetime) and the
+  llm pair; a `drain()` report is one of those callbacks. The system test `server-static-exit` holds the legal half, a
+  child process each: `std::exit()` from a route handler, a middleware, a cancel callback (a client gone mid-request)
+  and a POST_RESPONSE_SEND hook of an HTTP/3 server -- static, and owned by a static `std::unique_ptr` --, and from a
+  route handler of an HTTP/1.1 and an HTTP/2 server: code 0, the `atexit` handler reached.
+
 - **The name `inactivity_timer_t` is reserved in an HTTP/1.1 or HTTP/2 server session type (Huly QB-1248).** Each
   server session names its inactivity timer so, for qb-io's `extractSession()`, which stops that timer (Fixed: "An
   HTTP/1.1 or HTTP/2 server session keeps the first reason it ended with"). A session type that declares an

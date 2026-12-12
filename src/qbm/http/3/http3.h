@@ -387,7 +387,9 @@ public:
         response.stream_id = _stream_id;
         if (_request_method == qb::http::method::HEAD) {
             // One call of the server's endpoint (Huly QB-1283, review 6, m1): what a handler under the head's sends
-            // throws goes on once the head is counted sent -- not from the middle of it, the ending flag left raised.
+            // throws goes on once the head is counted sent -- not from the middle of it, the ending flag left raised. The
+            // program's POST_RESPONSE_SEND hook runs under it, and the session is read after: a server destroyed from
+            // that hook is undefined, as in 3.3.0 (the contract of `Server`); `std::exit()` from it is legal.
             qb::io::async::quic::endpoint::call_scope call{*_server};
             try {
                 const ending_flag ending{_stream_ending};
@@ -1139,7 +1141,7 @@ public:
      *   open the report comes before drain() returns; a deadline of zero or less ends the drain at once -- the
      *   deadline's own steps, run now, what a handler under them throws logged there as from the deadline's timer
      *   (Huly QB-1283); with a later deadline, what a handler under a notice's send throws goes on from drain(). Do
-     *   not destroy the server from @p on_drained.
+     *   not destroy the server from @p on_drained: one instance of the class's contract (`Server`).
      *
      * Same contract as the HTTP/1.1 and HTTP/2 servers' drain().
      * @param deadline   How long the connections have, from now.
@@ -1491,6 +1493,13 @@ public:
 
 /**
  * @brief Ready-to-use HTTP/3 server.
+ *
+ * A server is not destroyed from inside its own handlers, hooks, middleware, cancel or completion callbacks, nor from
+ * a session type's constructor or destructor: stop it and let the call return, or hand its destruction to
+ * `qb::io::async::defer()`. What happens otherwise is undefined, as it was in 3.3.0 -- an HTTP/3 server's QUIC endpoint
+ * refuses with a line on stderr if control reaches it, and nothing promises it does. `std::exit()` from any of them is
+ * legal: the process exits (Huly QB-1284).
+ *
  * @tparam SessionType Per-stream session type (defaults to @ref DefaultSession).
  */
 template <typename SessionType = DefaultSession>

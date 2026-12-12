@@ -309,6 +309,9 @@ qhttp_test(system listen-start-parity system/server/listen-start-parity.cpp REQU
 qhttp_test(system acceptor-disconnect system/server/acceptor-disconnect.cpp REQUIRES live EXTRA_LABELS http1 http2)
 qhttp_test(system server-drain system/server/server-drain.cpp REQUIRES live EXTRA_LABELS http1)
 qhttp_test(system server-drain-h2 system/server/server-drain-h2.cpp REQUIRES ssl live EXTRA_LABELS http2 ssl)
+# std::exit() from a server's own callbacks exits, the server static or owned by a static unique_ptr (Huly QB-1284):
+# death tests, one child each; the HTTP/3 cases where the module builds HTTP/3 (not labelled http3: the binary is not one).
+qhttp_test(system server-static-exit system/server/server-static-exit.cpp REQUIRES ssl live EXTRA_LABELS http1 http2 ssl)
 qhttp_test(system middleware-pipeline-system system/middleware/middleware-pipeline-system.cpp REQUIRES live EXTRA_LABELS middleware)
 qhttp_test(system static-files-stream system/middleware/static-files-stream.cpp REQUIRES live EXTRA_LABELS http1 middleware) # Huly QB-101
 qhttp_test(system middleware-auth-jwt-system system/middleware/middleware-auth-jwt-system.cpp REQUIRES ssl live EXTRA_LABELS middleware ssl)

@@ -300,6 +300,15 @@ HTTP/2 and HTTP/3 reuse the message model wholesale: HPACK/QPACK decode into the
 - **`as<T>()` is closed.** Only `std::string`, `std::string_view`, `qb::json`, `Multipart`, and `Form` convert out of a `Body`; anything else fails to compile.
 - **Header values are `std::string`, not views.** Do not assume zero-copy header storage; the view mode was removed for lifetime safety.
 
+## Server lifetime
+
+A server is not destroyed from inside its own handlers, hooks, middleware, cancel or completion callbacks, nor from a
+session type's constructor or destructor: stop it and let the call return, or hand its destruction to
+`qb::io::async::defer()`. What happens otherwise is undefined, as it was in 3.3.0 -- an HTTP/3 server's QUIC endpoint
+refuses with a line on stderr if control reaches it, and nothing promises it does. `std::exit()` from any of them is
+legal: the process exits. The same holds for the HTTP/1.1, HTTP/2 and HTTP/3 servers; a `drain()` report is one of
+those callbacks.
+
 ## See also
 
 - [HTTP message body deep dive](./02-body-deep-dive.md) — the full `Body` conversion matrix, chunked transfer, and compression.

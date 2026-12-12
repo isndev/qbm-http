@@ -116,7 +116,7 @@ The server is the same shape as the HTTP/1.1 server (acceptor + sessions + route
 `qb::http2::make_server()` returns a `std::unique_ptr<qb::http2::Server<>>` using the built-in `DefaultSession`. Define routes on its `router()`, call `compile()`, then `listen` with your certificate and key, `start()`, and drive the qb-io reactor.
 
 ```cpp
-// src: qbm/http/src/qbm/http/2/http2.h:1626-1635 (Server), :1665-1669 (make_server), :1495-1501 (listen)
+// src: qbm/http/src/qbm/http/2/http2.h:1632-1641 (Server), :1671-1675 (make_server), :1495-1501 (listen)
 #include <qbm/http/http.h>          // umbrella; pulls <qbm/http/2/http2.h> under QB_HAS_SSL
 #include <qb/io/async.h>
 #include <filesystem>
@@ -188,7 +188,7 @@ public:
 ```
 
 `qb::http2::use<Derived>` exposes three CRTP aliases — `session<ServerHandler>`, `io_handler<SessionType>`, and `server<SessionType>` — and `make_server<MySession>()` constructs the matching server. The `DefaultSession` / `Server<>` pair used by `make_server()` is exactly this template instantiated for you.
-<!-- src: qbm/http/src/qbm/http/2/http2.h:1576-1586,1600-1603,1626-1635,1665-1669 -->
+<!-- src: qbm/http/src/qbm/http/2/http2.h:1576-1586,1600-1603,1632-1641,1671-1675 -->
 
 ### Sending responses and resetting streams
 

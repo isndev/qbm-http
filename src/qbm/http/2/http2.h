@@ -1620,6 +1620,12 @@ static_assert(qb::has_on<DefaultSession, qb::io::async::event::extracted>, "the 
  * parameterized with a specific session type. By default, it uses `qb::http2::DefaultSession`.
  * It inherits from the internal server machinery and exposes a router for defining endpoints.
  *
+ * A server is not destroyed from inside its own handlers, hooks, middleware, cancel or completion callbacks, nor from
+ * a session type's constructor or destructor: stop it and let the call return, or hand its destruction to
+ * `qb::io::async::defer()`. What happens otherwise is undefined, as it was in 3.3.0 -- an HTTP/3 server's QUIC endpoint
+ * refuses with a line on stderr if control reaches it, and nothing promises it does. `std::exit()` from any of them is
+ * legal: the process exits (Huly QB-1284).
+ *
  * @tparam SessionType The type of session to be used by this server. Must be constructible
  *                     with a reference to `Server<SessionType>`.
  */

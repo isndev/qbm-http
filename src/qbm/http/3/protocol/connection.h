@@ -2346,7 +2346,10 @@ public:
      * held until the loop below has told nghttp3 how many bytes went (@c nghttp3_conn_add_write_offset), and goes on
      * from here, when this is the outermost call. Thrown from the send, it left between the two, and nghttp3 wrote the
      * same bytes again -- on the QPACK encoder stream, an instruction the peer reads twice. A send the transport
-     * refuses throws, nothing of it taken: what went before it in the batch is counted first (review 10).
+     * refuses throws, nothing of it taken: what went before it in the batch is counted first (review 10). The program's
+     * POST_RESPONSE_SEND hook runs under it (a response's FIN left: the owner's on_http3_stream_output_drained()), and
+     * the engine is read after: a server destroyed from that hook is undefined, as in 3.3.0 (the contract of the HTTP/3
+     * `Server`); `std::exit()` from it is legal.
      */
     void
     drain() {
