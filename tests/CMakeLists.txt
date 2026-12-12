@@ -366,9 +366,16 @@ if (NOT (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT APPLE
     # allocation functions to construct the replacement in the cleared protocol's storage, so it shares its binary with
     # no other test.
     qhttp_test(system http2-protocol-identity system/http2/http2-protocol-identity.cpp REQUIRES ssl live EXTRA_LABELS http2 ssl)
+
+    # An HTTP/3 client whose backend is replaced while the end of its connection cannot be scheduled (Huly QB-1284): the
+    # binary replaces the global operator new to fail the client's scheduling of that end, so it shares its binary with no
+    # other test.
+    if(QBM_HTTP_HAS_HTTP3)
+        qhttp_test(system http3-client-alloc-failure system/http3/http3-client-alloc-failure.cpp REQUIRES quic ssl live EXTRA_LABELS http3 quic ssl)
+    endif()
 else ()
     # Not silent: what this runtime's strong new/delete keeps out, by name.
-    qb_status_message("qbm-http tests not built under QB_SANITIZE=${QB_SANITIZE} (clang off Apple): http1-parse-alloc-failure, http2-head-alloc-failure, http2-protocol-identity")
+    qb_status_message("qbm-http tests not built under QB_SANITIZE=${QB_SANITIZE} (clang off Apple): http1-parse-alloc-failure, http2-head-alloc-failure, http2-protocol-identity, http3-client-alloc-failure")
 endif ()
 
 # SSL resources are copied by qb_setup_test_resources() (qb/CMakeLists.txt); tests find them in CWD.

@@ -149,6 +149,7 @@ public:
     friend class request_timer;
 
 private:
+    struct EventLifetime; ///< held by each dispatch override: the client lives to its end, an owed end is paid first
     qb::io::uri   _base_uri;
     qb::uuid      _client_id;
     std::string   _host;
@@ -210,9 +211,15 @@ private:
     /// The QUIC backend was replaced under the connection this client held, or under its attempt (backend_replaced()):
     /// that connection has ended, and its end is told on the client's turn (end_replaced_connection()). Until then a
     /// connect() is held as during a teardown, and the engine of the ended connection is kept aside, reached by no path
-    /// (Huly QB-1284).
+    /// (Huly QB-1284). A turn that cannot be scheduled leaves the end owed, paid by the first of: a call of the
+    /// program's on the client (a push, connect(), disconnect()), a request's timeout, an event the loop delivers to
+    /// it, its destruction; with none of them a request in flight waits.
     bool                           _ended_by_replacement = false;
     std::unique_ptr<h3_connection> _replaced_h3;
+    /// That end could not be scheduled -- an allocation failed --: owed, paid by the next entry (pay_owed_end()), with the
+    /// epoch of the replacement.
+    bool          _end_owed   = false;
+    std::uint64_t _owed_epoch = 0;
 
     std::unique_ptr<h3_connection>                                         _h3;
     std::deque<std::unique_ptr<RequestContext>>                            _pending_requests;
@@ -325,7 +332,8 @@ public:
      *         set_max_pending_requests() -- @p callback then hears a 503, inside the call or on that turn, as
      *         with the HTTP/1.1 and HTTP/2 clients; or if the push is made from inside the answer of a push the
      *         destructor refused, where @p callback is never called. @c true otherwise, an invalid request (400)
-     *         or one refused after the server's GOAWAY (503) included: those are answered through @p callback.
+     *         or one refused after the server's GOAWAY (503) included: those are answered through @p callback --
+     *         or, when the end of a replaced connection could not be scheduled twice, answered `unavailable` at once.
      */
     bool push_request(qb::http::Request request, ResponseCallback callback);
     /**
@@ -470,6 +478,11 @@ protected:
     /// QUIC: the backend was replaced, or is started again after its close: the connection the old one carried has ended
     /// unless the start is this client's own. `noexcept`, as the endpoint's `set_backend()`: nothing is told here.
     void backend_replaced() noexcept override;
+    /// Schedules the end of the replaced connection for the client's next turn; false when it could not be.
+    bool schedule_replaced_end() noexcept;
+    /// An owed end scheduled again, by an entry into the client: a push, connect(), disconnect(), a request's timeout, an
+    /// event the loop delivers.
+    void pay_owed_end() noexcept;
     /// QUIC: connection established; validate ALPN and flush pending requests.
     void dispatch(qb::io::async::quic::event::connected const &ev) override;
     /// QUIC: connection closed; fail outstanding work and maybe reconnect.

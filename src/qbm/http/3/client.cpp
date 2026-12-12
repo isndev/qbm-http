@@ -32,15 +32,16 @@ using qb::http::detail::notify; // a user callback's call: contained while the c
 static_assert(std::is_same_v<qb::protocol::http3::detail::owner_call_scope<Client>::type, qb::io::async::quic::endpoint::call_scope>,
               "the HTTP/3 client's connection drains under its endpoint's call_scope");
 
-namespace {
 // Endpoint dispatch continues after a derived callback returns. If user code
 // releases the last external owner, defer the last reference until the next
 // listener turn, after the endpoint's outer event handler has unwound.
-struct EventLifetime {
+struct Client::EventLifetime {
     std::shared_ptr<Client> owner;
 
     explicit EventLifetime(Client &client)
-        : owner(client.weak_from_this().lock()) {}
+        : owner(client.weak_from_this().lock()) {
+        client.pay_owed_end(); // an event the loop delivers pays an owed end of a replaced connection
+    }
 
     ~EventLifetime() {
         if (owner && owner.use_count() == 1) {
@@ -48,6 +49,8 @@ struct EventLifetime {
         }
     }
 };
+
+namespace {
 
 /// Counts a failure while it runs the callbacks of what it ends, however it is left: what such a callback awaits of
 /// connect() is answered at once (Huly QB-1246).
@@ -357,6 +360,10 @@ Client::connect_from(ConnectionCallback callback, std::chrono::steady_clock::tim
     if (_destroying) {
         return false; // refused, by the return value alone: the callback of a connect() that starts nothing is never called (QB-1246)
     }
+    pay_owed_end();
+    if (_end_owed) {
+        return false; // the end of a replaced connection could not be scheduled twice: as a connect that starts nothing
+    }
     auto owner = weak_from_this().lock();
     if ((_deferred_close && (_read_depth > 0 || _deferred_close->empty())) || _ended_by_replacement) {
         // The old connection is still on nghttp3's stack, or its explicit close is notifying: a new handshake waits for that
@@ -588,6 +595,7 @@ Client::next_attempt(std::string_view why) {
 
 void
 Client::disconnect() {
+    pay_owed_end();
     if (_deferred_close && _deferred_close->empty()) {
         give_up_deferred_connects(); // a connect() asked since then is given up: the last word is this disconnect()
         return;                      // an explicit close is already notifying its old requests
@@ -695,31 +703,49 @@ Client::backend_replaced() noexcept {
     }
     // A backend replaced under the connection -- `set_backend()` on a live endpoint: the old one's connection ends with no
     // close told -- or under the attempt: what it carried is told once, on the client's turn, never from inside
-    // `set_backend()`, by the close's own path (end_replaced_connection()). The deferred call is scheduled FIRST, the
-    // client marked only once it is: an allocation that fails there -- no case reaches it, it takes an allocation failure
-    // -- leaves the client as it was, never marked with no end to come, every later connect() held for ever. A client
-    // no shared owner holds has no weak reference to give that call: nothing is marked either.
-    try {
-        auto weak = weak_from_this();
-        if (weak.expired()) {
-            return;
-        }
-        qb::io::async::defer([weak = std::move(weak), epoch = _connect_epoch] {
-            if (auto self = weak.lock()) {
-                qb::http::detail::contained(
-                    "HTTP/3", [&] { self->end_replaced_connection(epoch); }, "end of a connection whose backend was replaced");
-            }
-        });
-    } catch (...) {
-        LOG_HTTP_WARN_PA(_client_id, "HTTP/3 backend replaced: its connection's end could not be scheduled; requests end by their timeout");
+    // `set_backend()`, by the close's own path (end_replaced_connection()). A client no shared owner holds has no weak
+    // reference to give that turn: nothing is marked. An allocation that fails while the turn is scheduled leaves the end
+    // OWED (`_end_owed`; recording it allocates nothing), paid by the first of: a call of the program's on the client (a
+    // push, connect(), disconnect()), a request's timeout, an event the loop delivers to it, its destruction -- each
+    // schedules it again (pay_owed_end()) --; with none of them, a request in flight waits.
+    if (weak_from_this().expired()) {
         return;
     }
+    _owed_epoch = _connect_epoch;
+    _end_owed   = !schedule_replaced_end();
     // From here, and until that turn: not connected -- a request pushed is queued, a connect() held as during a teardown
     // (connect_from()) --, and the old engine reached by no path: each tests `_h3` first.
     _ended_by_replacement = true;
     _replaced_h3          = std::move(_h3);
     _is_connected         = false;
     _h3_ready             = false;
+}
+
+bool
+Client::schedule_replaced_end() noexcept {
+    try {
+        auto weak = weak_from_this();
+        if (weak.expired()) {
+            return false;
+        }
+        qb::io::async::defer([weak = std::move(weak), epoch = _owed_epoch] {
+            if (auto self = weak.lock()) {
+                qb::http::detail::contained(
+                    "HTTP/3", [&] { self->end_replaced_connection(epoch); }, "end of a connection whose backend was replaced");
+            }
+        });
+        return true;
+    } catch (...) {
+        LOG_HTTP_WARN_PA(_client_id, "HTTP/3 backend replaced: its connection's end could not be scheduled; owed to the next entry");
+        return false;
+    }
+}
+
+void
+Client::pay_owed_end() noexcept {
+    if (_end_owed && schedule_replaced_end()) {
+        _end_owed = false;
+    }
 }
 
 void
@@ -842,14 +868,17 @@ Client::admit_request(qb::http::Request request, ResponseCallback callback, bool
         });
         return 0;
     }
+    pay_owed_end(); // first, before anything of the request: an owed end of a replaced connection
     if (auto error = prepare_request(request)) {
         ++_failed_requests;
         answer_by_itself([callback = std::move(callback), response = std::move(*error)]() mutable { callback(std::move(response)); });
         return 0;
     }
-    if (_remote_shutdown) {
+    if (_remote_shutdown || _end_owed) { // owed: never queued behind an end that could not be scheduled twice
         ++_failed_requests;
-        const auto *reason = _deferred_close && _deferred_close->empty() ? "HTTP/3 client disconnect" : "HTTP/3 server is shutting down";
+        const auto *reason = _end_owed                                     ? "HTTP/3 connection ended: its QUIC backend was replaced"
+                             : _deferred_close && _deferred_close->empty() ? "HTTP/3 client disconnect"
+                                                                           : "HTTP/3 server is shutting down";
         answer_by_itself([callback = std::move(callback), response = create_error_response(qb::http::status::SERVICE_UNAVAILABLE, reason,
                                                                                            qb::http::client_errc::unavailable)]() mutable {
             callback(std::move(response));
@@ -969,9 +998,13 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
     if (!callback) {
         return false;
     }
-    if (_destroying || _remote_shutdown) { // while destroying: as push_request(), every member answered here (Huly QB-1246)
-        const auto *reason =
-            _destroying || (_deferred_close && _deferred_close->empty()) ? "HTTP/3 client disconnect" : "HTTP/3 server is shutting down";
+    if (!_destroying) {
+        pay_owed_end();
+    }
+    if (_destroying || _remote_shutdown || _end_owed) { // while destroying: as push_request(), every member answered here (Huly QB-1246)
+        const auto *reason = _destroying || (_deferred_close && _deferred_close->empty()) ? "HTTP/3 client disconnect"
+                             : _end_owed ? "HTTP/3 connection ended: its QUIC backend was replaced"
+                                         : "HTTP/3 server is shutting down";
         _total_requests += requests.size();
         _failed_requests += requests.size();
         if (_destroying && _destroy_answers != 0) {
@@ -1650,6 +1683,7 @@ Client::request_timed_out(std::uint64_t request_id) noexcept {
     if (!owner) {
         return;
     }
+    pay_owed_end();
     qb::http::detail::contained(
         "HTTP/3",
         [&] {
