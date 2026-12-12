@@ -1062,12 +1062,15 @@ All notable changes to the qbm-http module are documented here. The format is ba
   owed, paid by the first of: a call of the program's on the client (a push, `connect()`, `disconnect()`), a request's
   timeout, an event the loop delivers to it, its destruction; with none of them a request in flight waits. Failing a
   second time in a row there, a push is answered `unavailable` at once, never queued behind the owed end, and a
-  `connect()` returns `false`, its callback never called. Its own start of a backend -- `connect()` on its closed
-  endpoint -- ends nothing. The system test `http3-generation` holds it: a request in flight and one queued, with a
-  timeout and with none, automatic reconnection off and on; a request pushed in the window, and one pushed again from
-  its failure, served; the replacement from inside a callback; `connect()` and `disconnect()` at once after it; two
-  replacements, one end; the client destroyed before its turn; its own restart; and `http3-client-alloc-failure`, the
-  end owed: each payer, and the second failure at a push, at a batch and at a `connect()`.
+  `connect()` returns `false`, its callback never called. The last release of a client its own callback let go is
+  deferred by the dispatch to the next turn; when that deferral cannot be queued -- an allocation fails --, the
+  release is owed the same way, the client keeping itself, never released under the dispatch, until an entry defers it
+  -- with none it is kept. Its own start of a backend -- `connect()` on its closed endpoint -- ends nothing. The
+  system test `http3-generation` holds it: a request in flight and one queued, with a timeout and with none, automatic
+  reconnection off and on; a request pushed in the window, and one pushed again from its failure, served; the
+  replacement from inside a callback; `connect()` and `disconnect()` at once after it; two replacements, one end; the
+  client destroyed before its turn; its own restart; and `http3-client-alloc-failure`, the end owed: each payer, the
+  second failure at a push, at a batch and at a `connect()`, and the owed last release.
 
 - **An HTTP/3 server ends a generation of connections with the endpoint that ends it (Huly QB-1284).** A QUIC endpoint
   ends its connections three ways: each connection's own close; its listener's own close, connection 0, which ends

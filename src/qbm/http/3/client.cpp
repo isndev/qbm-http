@@ -32,24 +32,6 @@ using qb::http::detail::notify; // a user callback's call: contained while the c
 static_assert(std::is_same_v<qb::protocol::http3::detail::owner_call_scope<Client>::type, qb::io::async::quic::endpoint::call_scope>,
               "the HTTP/3 client's connection drains under its endpoint's call_scope");
 
-// Endpoint dispatch continues after a derived callback returns. If user code
-// releases the last external owner, defer the last reference until the next
-// listener turn, after the endpoint's outer event handler has unwound.
-struct Client::EventLifetime {
-    std::shared_ptr<Client> owner;
-
-    explicit EventLifetime(Client &client)
-        : owner(client.weak_from_this().lock()) {
-        client.pay_owed_end(); // an event the loop delivers pays an owed end of a replaced connection
-    }
-
-    ~EventLifetime() {
-        if (owner && owner.use_count() == 1) {
-            qb::io::async::listener::current.defer([hold = std::move(owner)] {});
-        }
-    }
-};
-
 namespace {
 
 /// Counts a failure while it runs the callbacks of what it ends, however it is left: what such a callback awaits of
@@ -743,6 +725,14 @@ Client::schedule_replaced_end() noexcept {
 
 void
 Client::pay_owed_end() noexcept {
+    if (_release_owed) { // the last release a dispatch could not defer: deferred now, the client's own hold dropped
+        try {
+            qb::io::async::defer([hold = _release_owed] {});
+            _release_owed.reset();
+        } catch (...) {
+            // still owed: the next entry tries again
+        }
+    }
     if (_end_owed && schedule_replaced_end()) {
         _end_owed = false;
     }

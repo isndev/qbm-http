@@ -14,13 +14,13 @@
  * This binary replaces the global operator new with one that can be told to fail the next allocations of the thread
  * that arms it; a client derived for the cases arms it around that hook alone, and a case arms it again around the
  * call it reads. The hook's allocation is the deferred call's, or the slot it takes in the loop's queue: the queue is
- * first filled, with calls that do nothing, to the last slot of its block -- the number of slots a block holds measured
- * by the allocations of those pushes --, so that the next push needs a new block whatever the standard library keeps in
- * place, and a push that failed leaves the queue as it was. One reading per payer: a push, connect(), disconnect(), a
- * batch, a request's timeout, an event the loop delivers, the destruction; and the scheduling failing a second time in
- * a row at a push and at a batch -- answered `unavailable` at once, never queued behind an owed end -- and at a
- * connect() -- false, its callback never called --, then a third call, once memory is back: the end scheduled, run
- * once.
+ * first filled with calls that do nothing, each pushed with the next allocation armed to fail, until one fails -- a
+ * block, or the map of blocks, whatever the standard library keeps in place --: a push that failed leaves the queue as
+ * it was, so the next push needs that allocation. One reading per payer: a push, connect(), disconnect(), a batch, a
+ * request's timeout, an event the loop delivers, the destruction; the scheduling failing a second time in a row at a
+ * push and at a batch -- answered `unavailable` at once, never queued behind an owed end -- and at a connect() -- false,
+ * its callback never called --, then a third call, once memory is back: the end scheduled, run once. And the last
+ * release of the client a dispatch's guard cannot defer: owed, the client kept, paid by the next entry.
  *
  * Platforms: compiled wherever the module builds HTTP/3 (`QBM_HTTP_HAS_HTTP3`: Linux, macOS, Windows), registered
  * `REQUIRES quic ssl live`, and, as the module's other allocation-failure binaries, off clang's sanitizer runtimes that
@@ -69,6 +69,14 @@ struct ClientTestPeer {
     ending(Client const &client) {
         return client._ended_by_replacement;
     }
+    /// A dispatch's lifetime guard, as each dispatch override takes it, for the scope of @p body: the guard's release of the
+    /// client is the last one when @p body drops the program's last reference.
+    template <typename Body>
+    static void
+    under_a_dispatch_guard(Client &client, Body &&body) {
+        Client::EventLifetime guard{client};
+        body();
+    }
 };
 } // namespace qb::http3
 
@@ -80,9 +88,6 @@ namespace http3_client_alloc_failure_test {
 thread_local std::size_t t_fail_in = 0;
 /// The armed allocation was reached, and failed.
 thread_local bool t_fired = false;
-/// While counting: the allocations of this thread.
-thread_local bool        t_counting = false;
-thread_local std::size_t t_counted  = 0;
 
 void
 arm(std::size_t const count) noexcept {
@@ -99,8 +104,6 @@ disarm() noexcept {
 
 void *
 allocate(std::size_t const size) {
-    if (t_counting)
-        ++t_counted;
     if (t_fail_in != 0) {
         --t_fail_in;
         t_fired = true;
@@ -111,34 +114,21 @@ allocate(std::size_t const size) {
     throw std::bad_alloc{};
 }
 
-/// The allocations of one defer() of a call that does nothing.
-std::size_t
-allocations_of_a_defer() {
-    t_counted  = 0;
-    t_counting = true;
-    qb::io::async::defer([] {});
-    t_counting = false;
-    return t_counted;
-}
-
-/// Fills this thread's loop queue, with calls that do nothing, up to the last slot of its block: the next defer() takes
-/// a new one. The slots a block holds are the pushes between two that allocated. False when the bound came first.
+/// Fills this thread's loop queue, with calls that do nothing, up to the point where its next push needs an allocation:
+/// each push is made with the next allocation armed to fail, and the first that fails -- a block, or the map of blocks --
+/// leaves the queue as it was (std::deque's push_back gives the strong guarantee), so the next defer() allocates. False
+/// when the bound came first.
 bool
-fill_the_queue_to_its_block_end(std::size_t const bound = 8192) {
-    std::size_t first = 0, pushes = 0;
-    bool        seen = false;
-    for (; pushes < bound; ++pushes) {
-        if (allocations_of_a_defer() == 0)
-            continue;
-        if (!seen) {
-            seen  = true;
-            first = pushes;
-            continue;
-        }
-        const std::size_t block = pushes - first; // this push took a new block, its first slot
-        for (std::size_t left = block - 1; left > 0; --left)
+fill_the_queue_to_its_block_end(std::size_t const bound = 65536) {
+    for (std::size_t pushes = 0; pushes < bound; ++pushes) {
+        arm(1);
+        try {
             qb::io::async::defer([] {});
-        return true;
+        } catch (std::bad_alloc const &) {
+            disarm();
+            return true;
+        }
+        disarm();
     }
     return false;
 }
@@ -622,4 +612,43 @@ TEST_F(Http3ClientAllocFailure, ASecondFailureAtAConnectIsFalseAndAThirdCallEnds
     static_cast<void>(pump([] { return false; }, 100ms));
     EXPECT_EQ(planted.in_flight.count, 1);
     EXPECT_EQ(planted.in_flight.failure, client_errc::connection_closed) << planted.in_flight.text();
+}
+
+// The last release of a client, made by a dispatch's lifetime guard -- each dispatch override takes one: the program's
+// code under it may drop its last reference --: a deferral that cannot be queued -- the loop's queue needs a block and
+// the allocation fails -- leaves that release OWED: the client keeps itself, never released under the dispatch, and the
+// next entry -- an event the loop delivers: what its live connection receives, its close at the latest -- defers it; the
+// client then goes on the next turn. A release that threw from the guard's noexcept destructor ended the process.
+TEST_F(Http3ClientAllocFailure, TheLastReleaseADispatchCannotDeferIsOwedAndPaidByTheNextEntry) {
+    using namespace http3_client_alloc_failure_test;
+    const auto          port = qb::http::test::ephemeral_udp_port();
+    qb::http3::Server<> server;
+    server.router().get("/ok", [](auto ctx) {
+        ctx->response().status() = qb::http::status::OK;
+        ctx->response().body()   = "ok";
+        ctx->complete();
+    });
+    server.router().compile();
+    ASSERT_TRUE(server.listen(qb::io::uri(origin(port)), qb::http::test::ssl_cert_path(), qb::http::test::ssl_key_path()));
+    auto client = std::make_shared<qb::http3::Client>(origin(port));
+    client->set_verify_peer(false);
+    client->set_auto_reconnect(false);
+    bool up = false;
+    ASSERT_TRUE(client->connect([&up](bool ok, std::string const &) { up = ok; }));
+    ASSERT_TRUE(pump([&] { return up; })) << "the client never connected";
+    std::weak_ptr<qb::http3::Client> watched = client;
+    bool                             armed   = false;
+    ClientTestPeer::under_a_dispatch_guard(*client, [&] {
+        client.reset(); // the program's last reference: the guard holds the client to its end
+        armed = fill_the_queue_to_its_block_end();
+        if (armed)
+            arm(1); // the guard's deferral of the last release: its queue's block, the next allocation
+    });
+    const bool fired = disarm();
+    std::cout << "[owed release] the guard's deferral failed " << fired << "; the client kept " << !watched.expired() << std::endl;
+    ASSERT_TRUE(armed) << "no defer() allocated: the queue's blocks cannot be found";
+    ASSERT_TRUE(fired) << "the case proves nothing: the guard's deferral allocated nothing";
+    EXPECT_FALSE(watched.expired()) << "the client was released under the dispatch";
+    server.close(); // its connection's close at least: an event the loop delivers to the client
+    ASSERT_TRUE(pump([&] { return watched.expired(); }, 3000ms)) << "no entry paid the owed release";
 }

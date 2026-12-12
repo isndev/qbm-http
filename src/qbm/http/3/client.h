@@ -149,7 +149,33 @@ public:
     friend class request_timer;
 
 private:
-    struct EventLifetime; ///< held by each dispatch override: the client lives to its end, an owed end is paid first
+    /// Held by each dispatch override: endpoint dispatch continues after a derived callback returns, and user code may
+    /// release the last external owner -- the last reference is deferred to the next listener turn, after the endpoint's
+    /// outer event handler has unwound. An owed end and an owed last release are paid first.
+    struct EventLifetime {
+        std::shared_ptr<Client> owner;
+
+        explicit EventLifetime(Client &client)
+            : owner(client.weak_from_this().lock()) {
+            client.pay_owed_end(); // an event the loop delivers pays what is owed
+        }
+        EventLifetime(EventLifetime const &)            = delete;
+        EventLifetime &operator=(EventLifetime const &) = delete;
+
+        ~EventLifetime() {
+            if (owner && owner.use_count() == 1) {
+                Client &client = *owner;
+                try {
+                    qb::io::async::listener::current.defer([hold = owner] {}); // a copy: a call not queued releases nothing
+                } catch (...) {
+                    // The last release OWED: the client keeps itself until an entry defers it again (pay_owed_end()) --
+                    // never released under the dispatch. With no entry it is kept: one object kept on an allocation
+                    // failure is the safe side.
+                    client._release_owed = std::move(owner);
+                }
+            }
+        }
+    };
     qb::io::uri   _base_uri;
     qb::uuid      _client_id;
     std::string   _host;
@@ -220,6 +246,9 @@ private:
     /// epoch of the replacement.
     bool          _end_owed   = false;
     std::uint64_t _owed_epoch = 0;
+    /// The last release of the client a dispatch could not defer (EventLifetime): the client holds itself until an entry
+    /// defers it (pay_owed_end()); with none it is kept.
+    std::shared_ptr<Client> _release_owed;
 
     std::unique_ptr<h3_connection>                                         _h3;
     std::deque<std::unique_ptr<RequestContext>>                            _pending_requests;
@@ -480,8 +509,8 @@ protected:
     void backend_replaced() noexcept override;
     /// Schedules the end of the replaced connection for the client's next turn; false when it could not be.
     bool schedule_replaced_end() noexcept;
-    /// An owed end scheduled again, by an entry into the client: a push, connect(), disconnect(), a request's timeout, an
-    /// event the loop delivers.
+    /// An owed end scheduled again, and an owed last release deferred, by an entry into the client: a push, connect(),
+    /// disconnect(), a request's timeout, an event the loop delivers.
     void pay_owed_end() noexcept;
     /// QUIC: connection established; validate ALPN and flush pending requests.
     void dispatch(qb::io::async::quic::event::connected const &ev) override;
