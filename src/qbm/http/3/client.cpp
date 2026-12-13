@@ -1186,6 +1186,27 @@ Client::process_pending_requests(from who, std::uint64_t own_request, std::uint6
 }
 
 namespace {
+/// What a connection close's code is a code of, in the words a failure's text gives it; none for a close that tells no
+/// space (`close_code_space::none`: the number alone).
+[[nodiscard]] std::string_view
+close_code_space_words(qb::io::quic::close_code_space const space) noexcept {
+    switch (space) {
+        case qb::io::quic::close_code_space::peer_transport:
+            return "the server's QUIC transport code";
+        case qb::io::quic::close_code_space::peer_application:
+            return "the server's HTTP/3 code";
+        case qb::io::quic::close_code_space::local_transport:
+            return "this client's QUIC transport code";
+        case qb::io::quic::close_code_space::local_application:
+            return "this client's HTTP/3 code";
+        case qb::io::quic::close_code_space::system:
+            return "a system error";
+        case qb::io::quic::close_code_space::none:
+            break;
+    }
+    return {};
+}
+
 /// The value of a request whose submission did not leave it in flight, for every arm of the pass (Huly QB-1284): one of
 /// its stream may have reached the server -- submitted, or its stream opened and its submission cut short by an
 /// exception, bytes of it handed to the transport before the cut -- is `connection_closed`; one of which nothing was
@@ -1893,7 +1914,10 @@ Client::dispatch(qb::io::async::quic::event::connection_closed const &ev) {
     }
     std::string reason = ev.reason_phrase.empty() ? "HTTP/3 connection closed" : ev.reason_phrase;
     if (ev.error_code != 0) {
-        reason += " (" + std::to_string(ev.error_code) + ")";
+        // The number, and what it is a number of: QUIC's transport codes and HTTP/3's share 0x0100 and up -- "(266)" is
+        // H3_MISSING_SETTINGS or a TLS alert 10, unexpected_message (CRYPTO_ERROR) (Huly QB-1284). No space told: the number alone.
+        const std::string_view space = close_code_space_words(ev.code_space);
+        reason += " (" + std::to_string(ev.error_code) + (space.empty() ? std::string{} : ", " + std::string{space}) + ")";
     }
     // If a read is on the stack, this close was delivered reentrantly from a send inside
     // nghttp3_conn_read_stream2. Tearing _h3 down now would call nghttp3_conn_del mid-read

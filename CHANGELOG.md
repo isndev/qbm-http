@@ -387,6 +387,14 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Changed
 
+- **The HTTP/3 client's failure text for a connection's close says what its code is a code of (Huly QB-1284).** A
+  request failed by its connection's close carried the close's reason and its bare number -- "(266)". QUIC's transport
+  codes and HTTP/3's share 0x0100 and up: 266 is H3_MISSING_SETTINGS as the server's HTTP/3 code, a TLS alert 10
+  (unexpected_message) as its QUIC transport code (CRYPTO_ERROR). The text now names the space qb-io tells with the
+  close -- "(266, the server's HTTP/3 code)", "(266, the server's QUIC transport code)", "this client's" for a close
+  of its own, "a system error" for its socket's --, and the number alone where none is told. Only the failure's text
+  changes; its `client_errc` value does not.
+
 - **The HTTP/3 client's ownership against its own callbacks is written at its constructors (Huly QB-1284).** A client
   a `std::shared_ptr` owns may drop its last reference from its own callbacks -- a response's, a failure's, a connect
   callback --: the dispatch that runs the callback holds it to its end, and it is released on the next loop turn

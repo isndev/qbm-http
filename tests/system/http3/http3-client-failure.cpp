@@ -1556,7 +1556,7 @@ TEST_F(Http3ClientFailure, WhatNghttp3RefusesOfARealServerIsThisSidesRefusal) {
         if (how != Altered::unknown_unidirectional_stream) {
             EXPECT_EQ(outcome.status, 503) << outcome.text();
             EXPECT_EQ(outcome.failure, client_errc::protocol) << outcome.text();
-            EXPECT_EQ(outcome.body, "HTTP/3 protocol read error (270)") << outcome.text(); // H3_MESSAGE_ERROR, 0x10e
+            EXPECT_EQ(outcome.body, "HTTP/3 protocol read error (270, this client's HTTP/3 code)") << outcome.text(); // H3_MESSAGE_ERROR
             EXPECT_FALSE(client->is_connected());
         } else {
             EXPECT_EQ(outcome.status, 200) << outcome.text();
@@ -1792,4 +1792,60 @@ TEST_F(Http3ClientFailure, AClientTheRefusalOfARequestTheRaisedCreditSubmitsRele
     EXPECT_TRUE(alive) << "the client was destroyed under the refusal's callback";
     EXPECT_TRUE(pump([&] { return watched.expired(); })) << "the client outlived the dispatch's hold";
     server->close();
+}
+
+// --------------------------------------------------------------------------------------------- what a close's code is
+// The number a connection's close carries is read with what it is a number of: QUIC's transport codes and HTTP/3's share
+// 0x0100 and up -- 266 is H3_MISSING_SETTINGS as the server's HTTP/3 code, a TLS alert 10 (CRYPTO_ERROR) as its QUIC
+// transport code. A close of each space with that number fails the request in flight with two different texts; a close
+// that tells no space, with the number alone (Huly QB-1284).
+namespace http3_client_failure_test {
+/// A client told a connection's close, as the endpoint tells one, with the code and the space the case gives it.
+struct ToldClient : qb::http3::Client {
+    using qb::http3::Client::Client;
+
+    void
+    told_closed(std::uint64_t const code, qb::io::quic::close_code_space const space, qb::io::quic::disconnect_reason const reason) {
+        qb::io::async::quic::event::connection_closed closed;
+        closed.reason        = reason;
+        closed.error_code    = code;
+        closed.reason_phrase = "the server's close";
+        closed.code_space    = space;
+        dispatch(closed);
+    }
+};
+} // namespace http3_client_failure_test
+
+TEST_F(Http3ClientFailure, AClosesCodeIsReadWithWhatItIsACodeOf) {
+    using qb::io::quic::close_code_space;
+    using qb::io::quic::disconnect_reason;
+    struct Told {
+        close_code_space  space;
+        disconnect_reason reason;
+        std::string       text;
+    };
+    const std::vector<Told> told{
+        {close_code_space::peer_application, disconnect_reason::application_close, "the server's close (266, the server's HTTP/3 code)"},
+        {close_code_space::peer_transport, disconnect_reason::handshake_failed, "the server's close (266, the server's QUIC transport code)"},
+        {close_code_space::none, disconnect_reason::application_close, "the server's close (266)"},
+    };
+    for (auto const &each : told) {
+        SCOPED_TRACE(each.text);
+        port        = qb::http::test::ephemeral_udp_port();
+        auto server = http3_client_failure_test::server_on(port);
+        ASSERT_TRUE(server);
+        Outcome outcome; // before the client, which answers at its end
+        auto    client = std::make_shared<http3_client_failure_test::ToldClient>(http3_client_failure_test::origin(port));
+        client->set_verify_peer(false);
+        client->set_auto_reconnect(false);
+        ASSERT_TRUE(client->push_request(http3_client_failure_test::get(port, "/hold"),
+                                         [&](qb::http::Response response) { outcome.take(std::move(response)); }));
+        ASSERT_TRUE(pump([&] { return client->get_active_request_count() == 1; })) << "the case proves nothing: the request is not in flight";
+        client->told_closed(266, each.space, each.reason);
+        ASSERT_TRUE(pump([&] { return outcome.count > 0; })) << "the request was never failed";
+        EXPECT_EQ(outcome.body, each.text) << outcome.text();
+        client->disconnect();
+        server->close();
+        static_cast<void>(pump([] { return false; }, 30ms));
+    }
 }
