@@ -917,6 +917,32 @@ protected:
         maybe_finish_graceful_shutdown(ev.connection_id);
     }
 
+    /**
+     * @brief The client's STOP_SENDING on a request stream, at its receipt (`event::peer_stop_sending`, Huly QB-1284):
+     *        the client will not read the response, and the request is cancelled now (RFC 9114 §4.1.1) -- its context
+     *        reads cancelled, the work producing the response stops, nothing more is written on the stream, and what the
+     *        client still sends there is dropped as it arrives, its receive credit given back (stop_answering()).
+     *        Nothing is told closed: the stream's close comes from the transport, as ever. Any other stream of this
+     *        side: as before. A backend that does not hear the receipt (`backend::tells_received_stop_sending()`: the
+     *        native one before ngtcp2 1.24.0) tells nothing of the stop, and the request is cancelled at the stream's
+     *        close, as in 3.3.0.
+     */
+    void
+    dispatch(qb::io::async::quic::event::peer_stop_sending const &ev) override {
+        if ((ev.id & 0x3u) == 0) { // a client-initiated bidirectional stream: a request
+            stream_key key{ev.connection_id, ev.id};
+            if (auto it = _sessions.find(key); it != _sessions.end()) {
+                it->second->cancel_context("HTTP/3 request stopped by the client");
+                _sessions.erase(key);
+            }
+            if (auto *conn = connection(ev.connection_id))
+                static_cast<void>(conn->stop_answering(ev.id));
+        }
+        if constexpr (requires(Derived &derived, qb::io::async::quic::event::peer_stop_sending const &e) { derived.on(e); }) {
+            static_cast<Derived &>(*this).on(ev);
+        }
+    }
+
     void
     after_dispatch_events() override {
         // Defer the reap while an HTTP/3 read is on the stack: this hook runs at the end of

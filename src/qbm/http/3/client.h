@@ -535,6 +535,7 @@ protected:
     void dispatch(qb::io::async::quic::event::stream_closed const &ev) override;
     /// QUIC: the server raised the stream credit (MAX_STREAMS, or its initial one); submit what waited for it.
     void dispatch(qb::io::async::quic::event::stream_limit_raised const &ev) override;
+    void dispatch(qb::io::async::quic::event::peer_stop_sending const &ev) override;
 
 private:
     /// Validate scheme and capture base URI/host from @p uri.

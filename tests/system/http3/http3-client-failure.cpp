@@ -20,6 +20,7 @@
  * @ingroup Http
  */
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -27,6 +28,7 @@
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -485,6 +487,19 @@ struct ClientTestPeer {
     static std::size_t
     in_flight(Client const &client) {
         return client._active_requests.size();
+    }
+    /// The stream of the client's latest request in flight; 0 when none.
+    static std::uint64_t
+    last_stream_in_flight(Client const &client) {
+        std::uint64_t last = 0;
+        for (auto const &[stream_id, ctx] : client._active_requests)
+            last = std::max(last, stream_id);
+        return last;
+    }
+    /// The client's connect attempts.
+    static std::uint64_t
+    connect_attempts(Client const &client) {
+        return client._connect_attempt;
     }
 };
 } // namespace qb::http3
@@ -1813,6 +1828,11 @@ struct ToldClient : qb::http3::Client {
         closed.code_space    = space;
         dispatch(closed);
     }
+    /// The server's STOP_SENDING for @p stream, told as the endpoint tells it at its receipt.
+    void
+    told_stop(std::uint64_t const stream, std::uint64_t const code) {
+        dispatch(qb::io::async::quic::event::peer_stop_sending{0, stream, code});
+    }
 };
 } // namespace http3_client_failure_test
 
@@ -1848,4 +1868,363 @@ TEST_F(Http3ClientFailure, AClosesCodeIsReadWithWhatItIsACodeOf) {
         server->close();
         static_cast<void>(pump([] { return false; }, 30ms));
     }
+}
+
+// --------------------------------------------------------------------------- a STOP_SENDING, at its receipt (QB-1284)
+// A peer's STOP_SENDING is told when it arrives, where the QUIC backend hears it (`tells_received_stop_sending()`: the
+// native one with ngtcp2 1.24.0 and later); elsewhere, only at the stream's close. Server: a request the client stopped
+// is cancelled at the receipt, and what the client still sends on that stream is dropped as it comes -- nothing of it
+// kept, its receive credit given back. Client: a request the server stopped is no failure -- its upload given up, the
+// answer read whole. Any other stream: as before.
+namespace http3_client_failure_test {
+/// The native QUIC backend, the datagrams that arrive kept unread while `hold` is set (read in order at release()), and
+/// the bytes this side hands for `counted_stream` counted.
+class Held final : public qb::io::quic::backend {
+    std::unique_ptr<qb::io::quic::backend> _native  = qb::io::quic::make_native_backend();
+    bool                                   _started = false; ///< a native backend starts once: a fresh one for each start
+
+public:
+    bool                              hold = false;
+    std::vector<qb::io::quic::packet> held;
+    std::optional<std::uint64_t>      counted_stream;
+    std::uint64_t                     counted_bytes = 0;
+
+    void
+    release() {
+        hold      = false;
+        auto kept = std::move(held);
+        held.clear();
+        for (auto const &packet : kept)
+            _native->on_udp_datagram(qb::io::quic::packet_view{packet.remote, packet.local, packet.payload});
+    }
+    void
+    configure(qb::io::quic::settings const &config) override {
+        if (std::exchange(_started, false))
+            _native = qb::io::quic::make_native_backend();
+        _native->configure(config);
+    }
+    void
+    start_server(qb::io::endpoint const &local, std::vector<std::string> const &alpn, qb::io::quic::tls_config const &tls) override {
+        _started = true;
+        _native->start_server(local, alpn, tls);
+    }
+    void
+    start_client(qb::io::endpoint const &local, qb::io::endpoint const &remote, std::vector<std::string> const &alpn,
+                 qb::io::quic::tls_config const &tls) override {
+        _started = true;
+        _native->start_client(local, remote, alpn, tls);
+    }
+    void
+    on_udp_datagram(qb::io::quic::packet_view packet) override {
+        if (hold) {
+            held.push_back(qb::io::quic::packet{packet.remote, packet.local, {packet.payload.begin(), packet.payload.end()}});
+            return;
+        }
+        _native->on_udp_datagram(packet);
+    }
+    void
+    on_timeout(std::chrono::steady_clock::time_point now) override {
+        _native->on_timeout(now);
+    }
+    [[nodiscard]] std::chrono::steady_clock::time_point
+    next_timeout() const override {
+        return _native->next_timeout();
+    }
+    [[nodiscard]] bool
+    wants_write() const noexcept override {
+        return _native->wants_write();
+    }
+    std::vector<qb::io::quic::packet>
+    drain_packets() override {
+        return _native->drain_packets();
+    }
+    std::vector<qb::io::quic::backend_event>
+    drain_events() override {
+        return _native->drain_events();
+    }
+    [[nodiscard]] std::uint64_t
+    open_stream(qb::io::quic::stream_direction direction) override {
+        return _native->open_stream(direction);
+    }
+    [[nodiscard]] std::uint64_t
+    open_stream(std::uint64_t connection_id, qb::io::quic::stream_direction direction) override {
+        return _native->open_stream(connection_id, direction);
+    }
+    void
+    send_stream_data(std::uint64_t connection_id, std::uint64_t stream_id, std::span<const std::byte> data, bool fin) override {
+        if (counted_stream && *counted_stream == stream_id)
+            counted_bytes += data.size();
+        _native->send_stream_data(connection_id, stream_id, data, fin);
+    }
+    void
+    extend_stream_credit(std::uint64_t connection_id, std::uint64_t stream_id, std::uint64_t bytes) override {
+        _native->extend_stream_credit(connection_id, stream_id, bytes);
+    }
+    void
+    reset_stream(std::uint64_t connection_id, std::uint64_t stream_id, std::uint64_t code) override {
+        _native->reset_stream(connection_id, stream_id, code);
+    }
+    void
+    stop_stream(std::uint64_t connection_id, std::uint64_t stream_id, std::uint64_t code) override {
+        _native->stop_stream(connection_id, stream_id, code);
+    }
+    void
+    send_datagram(std::uint64_t connection_id, std::span<const std::byte> data) override {
+        _native->send_datagram(connection_id, data);
+    }
+    void
+    close_connection(std::uint64_t connection_id, std::uint64_t code, std::string_view reason) override {
+        _native->close_connection(connection_id, code, reason);
+    }
+    void
+    close(std::uint64_t code, std::string_view reason) override {
+        _native->close(code, reason);
+    }
+    [[nodiscard]] qb::io::quic::stats
+    current_stats() const noexcept override {
+        return _native->current_stats();
+    }
+    [[nodiscard]] std::optional<qb::duration>
+    smoothed_rtt(std::uint64_t connection_id) const noexcept override {
+        return _native->smoothed_rtt(connection_id);
+    }
+    [[nodiscard]] bool
+    set_accepting_connections(bool accepting) noexcept override {
+        return _native->set_accepting_connections(accepting);
+    }
+    [[nodiscard]] std::optional<std::uint64_t>
+    local_streams_left(std::uint64_t connection_id, qb::io::quic::stream_direction direction) const noexcept override {
+        return _native->local_streams_left(connection_id, direction);
+    }
+    [[nodiscard]] bool
+    tells_received_stop_sending() const noexcept override {
+        return _native->tells_received_stop_sending();
+    }
+};
+
+/// Whether this build's native QUIC backend tells a received STOP_SENDING at its receipt.
+[[nodiscard]] inline bool
+hears_a_stop_at_its_receipt() {
+    return qb::io::quic::make_native_backend()->tells_received_stop_sending();
+}
+
+constexpr std::uint64_t request_cancelled = 0x010c; // H3_REQUEST_CANCELLED
+} // namespace http3_client_failure_test
+
+namespace qb::http3 {
+struct ServerTestPeer {
+    /// The id of the first connection the server holds; 0 when none.
+    template <typename Derived, typename Session>
+    static std::uint64_t
+    first_connection(internal::server<Derived, Session> const &server) {
+        return server._connections.empty() ? 0 : server._connections.begin()->first;
+    }
+    /// The request body bytes the server's HTTP/3 engines hold, every connection's streams together.
+    template <typename Derived, typename Session>
+    static std::size_t
+    request_bytes_held(internal::server<Derived, Session> const &server) {
+        std::size_t bytes = 0;
+        for (auto const &[connection_id, engine] : server._connections)
+            if (engine)
+                bytes +=
+                    qb::protocol::http3::ConnectionTestPeer<typename internal::server<Derived, Session>::h3_connection>::request_bytes_held(
+                        *engine);
+        return bytes;
+    }
+};
+} // namespace qb::http3
+
+template <typename Owner>
+struct qb::protocol::http3::ConnectionTestPeer<qb::protocol::http3::connection<Owner>> {
+    static std::size_t
+    request_bytes_held(qb::protocol::http3::connection<Owner> const &connection) {
+        std::size_t bytes = 0;
+        for (auto const &[stream_id, state] : connection._streams)
+            if (state)
+                bytes += state->request.body().size();
+        return bytes;
+    }
+};
+
+// The client stops reading the response of a request in flight, and reads nothing more: no acknowledgement of the
+// reset the server answers with, so the stream does not close. A build that hears the stop at its receipt cancels the
+// request then -- its context reads cancelled; one that cannot, at the stream's close, which does not come here.
+TEST_F(Http3ClientFailure, AClientsStopOfARequestStreamCancelsTheRequestAtItsReceipt) {
+    std::vector<std::shared_ptr<http3_client_failure_test::H3Ctx>> waiting;
+    auto                                                           server = http3_client_failure_test::server_with_credit(port, 100, waiting);
+    ASSERT_TRUE(server);
+    http3_client_failure_test::Released released{waiting};
+    Outcome                             outcome; // before the client, which answers at its end
+    auto                                client = http3_client_failure_test::client_of(port);
+    auto                                held   = std::make_unique<http3_client_failure_test::Held>();
+    auto                               *probe  = held.get();
+    client->set_backend(std::move(held));
+    client->set_auto_reconnect(false);
+    ASSERT_TRUE(client->push_request(http3_client_failure_test::get(port, "/held"),
+                                     [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+    ASSERT_TRUE(pump([&] { return waiting.size() == 1; })) << "the server never held the request";
+    const auto stream = qb::http3::ClientTestPeer::last_stream_in_flight(*client);
+    const bool hears  = http3_client_failure_test::hears_a_stop_at_its_receipt();
+    probe->hold       = true; // nothing of the server read from here: the stream does not close
+    client->stop_stream(0, stream, http3_client_failure_test::request_cancelled);
+    const bool cancelled = pump([&] { return waiting.front()->is_cancelled(); }, 1500ms);
+    std::cout << "[stop sending] the server hears a stop at its receipt " << hears << "; the request cancelled " << cancelled
+              << " while the stream stays open" << std::endl;
+    if (hears) {
+        EXPECT_TRUE(cancelled) << "the request was not cancelled at the stop's receipt";
+    } else {
+        EXPECT_FALSE(cancelled) << "a build that cannot hear the receipt cancels at the stream's close, which did not come";
+    }
+    probe->release();
+    client->disconnect();
+    server->close();
+    static_cast<void>(pump([] { return false; }, 30ms));
+}
+
+// Uploads larger than the stream's receive window, each stopped by its client as soon as it is pushed, on one
+// connection: what the client still sends on them is dropped as it arrives -- the server holds none of it, no handler
+// runs, and the connection serves the next request. Kept, each stopped upload held what it had received for the life
+// of its stream, which the client never ends.
+TEST_F(Http3ClientFailure, UploadsTheClientStoppedCostTheConnectionNothing) {
+    int  uploads_handled = 0;
+    auto server          = http3_client_failure_test::server_on(port, [&uploads_handled](qb::http3::Server<> &srv) {
+        auto settings                        = srv.settings();
+        settings.max_stream_data_bidi_remote = 256 * 1024;
+        settings.stream_recv_window          = 256 * 1024;
+        settings.connection_recv_window      = 1024 * 1024;
+        srv.set_settings(settings);
+        srv.router().post("/count", [&uploads_handled](std::shared_ptr<http3_client_failure_test::H3Ctx> ctx) {
+            ++uploads_handled;
+            ctx->response().status() = qb::http::status::OK;
+            ctx->complete();
+        });
+    });
+    ASSERT_TRUE(server);
+    const bool           hears   = http3_client_failure_test::hears_a_stop_at_its_receipt();
+    constexpr int        uploads = 6;
+    std::vector<Outcome> stopped(uploads);
+    Outcome              next; // before the client
+    auto                 client = http3_client_failure_test::client_of(port);
+    client->set_auto_reconnect(false);
+    bool up = false;
+    ASSERT_TRUE(client->connect([&up](bool ok, std::string const &) { up = ok; }));
+    ASSERT_TRUE(pump([&] { return up; })) << "the client never connected";
+    for (int i = 0; i != uploads; ++i) {
+        qb::http::Request upload{qb::http::method::POST, qb::io::uri(http3_client_failure_test::origin(port) + "/count")};
+        upload.body() = std::string(1024 * 1024, 'u');
+        ASSERT_TRUE(
+            client->push_request(std::move(upload), [&stopped, i](qb::http::Response response) { stopped[i].take(std::move(response)); }));
+        client->stop_stream(0, qb::http3::ClientTestPeer::last_stream_in_flight(*client), http3_client_failure_test::request_cancelled);
+        ASSERT_TRUE(pump([&] { return stopped[i].count > 0; })) << "upload " << i << " was never answered";
+    }
+    static_cast<void>(pump([] { return false; }, 200ms)); // what the client still had in flight has arrived by now
+    const auto held = qb::http3::ServerTestPeer::request_bytes_held(*server);
+    ASSERT_TRUE(client->push_request(http3_client_failure_test::get(port, "/ok"),
+                                     [&next](qb::http::Response response) { next.take(std::move(response)); }));
+    ASSERT_TRUE(pump([&] { return next.count > 0; })) << "the next request was never answered";
+    std::cout << "[stop sending] " << uploads << " uploads stopped: the server holds " << held << " byte(s) of them, ran " << uploads_handled
+              << " handler(s); the next request " << next.text() << ", connect attempts "
+              << qb::http3::ClientTestPeer::connect_attempts(*client) << std::endl;
+    EXPECT_EQ(uploads_handled, 0);
+    if (hears) {
+        EXPECT_EQ(held, 0u) << "the server kept what the client sent after its stop";
+    }
+    EXPECT_EQ(next.status, 200) << next.text();
+    EXPECT_EQ(qb::http3::ClientTestPeer::connect_attempts(*client), 1u) << "the next request was not served on the same connection";
+    client->disconnect();
+    server->close();
+    static_cast<void>(pump([] { return false; }, 30ms));
+}
+
+// The server answers an upload past its body limit at once -- 413, then STOP_SENDING, H3_NO_ERROR: "stop sending what is
+// left of the request" (RFC 9114 §4.1.1) -- while the client still uploads. The client hears the stop where its build
+// tells it; it is no failure: the rest of the body is given up, the answer read whole and delivered, the connection
+// serving on.
+TEST_F(Http3ClientFailure, AServersStopOfAnUploadIsNoFailureAndItsEarlyAnswerIsReadWhole) {
+    auto server = http3_client_failure_test::server_on(port, [](qb::http3::Server<> &srv) { srv.set_max_body_size(64 * 1024); });
+    ASSERT_TRUE(server);
+    Outcome answered, next; // before the client
+    auto    client = http3_client_failure_test::client_of(port);
+    client->set_auto_reconnect(false);
+    qb::http::Request upload{qb::http::method::POST, qb::io::uri(http3_client_failure_test::origin(port) + "/upload")};
+    upload.body() = std::string(2 * 1024 * 1024, 'u');
+    ASSERT_TRUE(client->push_request(std::move(upload), [&answered](qb::http::Response response) { answered.take(std::move(response)); }));
+    ASSERT_TRUE(pump([&] { return answered.count > 0; })) << "the upload was never answered";
+    ASSERT_TRUE(client->push_request(http3_client_failure_test::get(port, "/ok"),
+                                     [&next](qb::http::Response response) { next.take(std::move(response)); }));
+    ASSERT_TRUE(pump([&] { return next.count > 0; })) << "the next request was never answered";
+    std::cout << "[stop sending] an upload past the server's limit: " << answered.text() << "; the next request " << next.text()
+              << "; connect attempts " << qb::http3::ClientTestPeer::connect_attempts(*client) << std::endl;
+    EXPECT_EQ(answered.status, 413) << answered.text();
+    EXPECT_FALSE(answered.failure) << "the server's stop failed the request: " << answered.text();
+    EXPECT_EQ(next.status, 200) << next.text();
+    EXPECT_EQ(qb::http3::ClientTestPeer::connect_attempts(*client), 1u) << "the next request was not served on the same connection";
+    client->disconnect();
+    server->close();
+}
+
+// A stop for a stream that is not a request stream of this server -- a server-initiated bidirectional stream, which
+// HTTP/3 never opens -- or that names no stream it knows, told as the endpoint tells one: nothing new. The request in
+// flight on the connection is not cancelled, and is answered.
+namespace http3_client_failure_test {
+struct ToldServer : qb::http3::Server<> {
+    void
+    told_stop(std::uint64_t const connection_id, std::uint64_t const stream_id) {
+        dispatch(qb::io::async::quic::event::peer_stop_sending{connection_id, stream_id, request_cancelled});
+    }
+};
+} // namespace http3_client_failure_test
+
+TEST_F(Http3ClientFailure, AStopForNoRequestStreamOfTheServerChangesNothing) {
+    std::vector<std::shared_ptr<http3_client_failure_test::H3Ctx>> waiting;
+    http3_client_failure_test::Released                            released{waiting};
+    std::vector<std::uint64_t>                                     peers;
+    auto                                                           server = std::make_unique<http3_client_failure_test::ToldServer>();
+    server->router().get("/held", [&waiting](std::shared_ptr<http3_client_failure_test::H3Ctx> ctx) { waiting.push_back(std::move(ctx)); });
+    server->router().compile();
+    ASSERT_TRUE(
+        server->listen(qb::io::uri(http3_client_failure_test::origin(port)), qb::http::test::ssl_cert_path(), qb::http::test::ssl_key_path()));
+    Outcome outcome; // before the client
+    auto    client = http3_client_failure_test::client_of(port);
+    ASSERT_TRUE(client->push_request(http3_client_failure_test::get(port, "/held"),
+                                     [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+    ASSERT_TRUE(pump([&] { return waiting.size() == 1; })) << "the server never held the request";
+    const auto connection = qb::http3::ServerTestPeer::first_connection(*server);
+    ASSERT_NE(connection, 0u);
+    server->told_stop(connection, 1);       // a server-initiated bidirectional stream: never a request
+    server->told_stop(connection, 400);     // a request stream the client never opened
+    server->told_stop(connection + 100, 0); // a connection the server does not hold
+    static_cast<void>(pump([] { return false; }, 100ms));
+    EXPECT_FALSE(waiting.front()->is_cancelled()) << "a stop for no request stream of the server cancelled the request in flight";
+    http3_client_failure_test::answer(waiting.front());
+    ASSERT_TRUE(pump([&] { return outcome.count > 0; })) << "the request was never answered";
+    EXPECT_EQ(outcome.status, 200) << outcome.text();
+    waiting.clear();
+    client->disconnect();
+    server->close();
+}
+
+// The server's stop of a request stream told while the request is in flight, before any of its answer: the client fails
+// nothing -- the answer that follows is read and delivered.
+TEST_F(Http3ClientFailure, AServersStopBeforeItsAnswerFailsNothing) {
+    std::vector<std::shared_ptr<http3_client_failure_test::H3Ctx>> waiting;
+    auto                                                           server = http3_client_failure_test::server_with_credit(port, 100, waiting);
+    ASSERT_TRUE(server);
+    http3_client_failure_test::Released released{waiting};
+    Outcome                             outcome; // before the client
+    auto client = std::make_shared<http3_client_failure_test::ToldClient>(http3_client_failure_test::origin(port));
+    client->set_verify_peer(false);
+    client->set_auto_reconnect(false);
+    ASSERT_TRUE(client->push_request(http3_client_failure_test::get(port, "/held"),
+                                     [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+    ASSERT_TRUE(pump([&] { return waiting.size() == 1; })) << "the server never held the request";
+    client->told_stop(qb::http3::ClientTestPeer::last_stream_in_flight(*client), 0x0100 /* H3_NO_ERROR */);
+    static_cast<void>(pump([] { return false; }, 50ms));
+    EXPECT_EQ(outcome.count, 0) << "the server's stop failed the request: " << outcome.text();
+    http3_client_failure_test::answer(waiting.front());
+    ASSERT_TRUE(pump([&] { return outcome.count > 0; })) << "the answer was never delivered";
+    EXPECT_EQ(outcome.status, 200) << outcome.text();
+    EXPECT_FALSE(outcome.failure) << outcome.text();
+    client->disconnect();
+    server->close();
 }

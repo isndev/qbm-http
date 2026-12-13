@@ -2024,6 +2024,19 @@ Client::dispatch(qb::io::async::quic::event::stream_limit_raised const &ev) {
 }
 
 void
+Client::dispatch(qb::io::async::quic::event::peer_stop_sending const &ev) {
+    // The server's STOP_SENDING on a request stream, at its receipt (Huly QB-1284): it reads no more of the request --
+    // its early answer to an upload, H3_NO_ERROR (RFC 9114 §4.1.1) --, which is no failure. The rest of the body is given
+    // up -- nghttp3 hands nothing more of it --, the request stays in flight, and its answer is read to its end and
+    // delivered ("Clients MUST NOT discard complete responses"). The body's copy goes with the stream's state, at its
+    // close, as ever. Any other stream: as before.
+    EventLifetime lifetime{*this};
+    if ((ev.id & 0x3u) == 0 && _h3 && _active_requests.find(ev.id) != _active_requests.end()) {
+        _h3->shutdown_stream_write(ev.id);
+    }
+}
+
+void
 Client::dispatch(qb::io::async::quic::event::stream_closed const &ev) {
     EventLifetime lifetime{*this};
     const bool    held = _active_requests.find(ev.id) != _active_requests.end();

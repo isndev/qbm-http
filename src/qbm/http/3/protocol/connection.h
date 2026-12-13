@@ -2215,6 +2215,28 @@ public:
         return true;
     }
 
+    /**
+     * @brief A request stream the client stopped reading -- its STOP_SENDING, at its receipt (server role, Huly
+     *        QB-1284): the request is never handed to the owner and its body so far is released, nghttp3 writes nothing
+     *        more on the stream, and what still arrives on it is dropped as it comes, its receive credit given back
+     *        (`refused`, shut_refused_read()). Nothing is told closed: the stream's close comes from the transport, as
+     *        ever, and frees its state then. A stream this side kept no state for yet gets one, refused: a request that
+     *        arrives after the stop is dropped all the same. False for a stream already refused: as before.
+     * @param stream_id The client-initiated bidirectional stream the client stopped.
+     */
+    bool
+    stop_answering(std::uint64_t stream_id) {
+        auto &st = state_for(stream_id);
+        if (st.refused)
+            return false;
+        st.refused = true;
+        st.incoming_headers.release();
+        st.request.body().clear();
+        shutdown_stream_write(stream_id);
+        shut_refused_read(stream_id);
+        return true;
+    }
+
     /// Our half of `stream_id` given up whatever it reached -- a response whose head was refused, the half of a stream
     /// the peer cancelled (Huly QB-1283, review 10): nghttp3's write of the stream is shut, nothing more of it handed
     /// out, and a streamed response is ended, as abandon_streamed_response() ends one. The caller resets the QUIC

@@ -387,6 +387,17 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Changed
 
+- **An HTTP/3 request the client stops is cancelled when the stop arrives; a server's early answer to an upload is
+  read whole (Huly QB-1284).** A client that stops reading a response sends STOP_SENDING on its request stream. In
+  3.3.0 the server heard nothing of it until the stream closed -- once the reset QUIC answers with was acknowledged
+  --: the handler worked on, and what the client still sent on the stream was read and kept for the stream's life.
+  qb-io now tells the stop at its receipt where its QUIC backend hears it (the native one built on ngtcp2 1.24.0 or
+  later): the server cancels the request then -- its context reads cancelled, nothing more is written on the stream
+  --, and drops what still arrives on it, its receive credit given back, nothing of it kept, no handler run. On the
+  client, the server's stop of a request stream -- its early answer to an upload, RFC 9114 §4.1.1 -- is no failure:
+  the rest of the body is given up and the answer is read whole. Any other stream: as before. Built on an older
+  ngtcp2, a stop is known at the stream's close, as in 3.3.0.
+
 - **The HTTP/3 client's failure text for a connection's close says what its code is a code of (Huly QB-1284).** A
   request failed by its connection's close carried the close's reason and its bare number -- "(266)". QUIC's transport
   codes and HTTP/3's share 0x0100 and up: 266 is H3_MISSING_SETTINGS as the server's HTTP/3 code, a TLS alert 10
