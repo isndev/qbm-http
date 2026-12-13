@@ -171,26 +171,26 @@ llm/qbm-http.llm.api.md	http2.h:85-89	41df86e2f7ad	template <typename IO_Handler
 llm/qbm-http.llm.api.md	http2.h:894-894	597429b098c1	http2_abort_drain() noexcept {
 llm/qbm-http.llm.api.md	http2.h:923-923	fead11dac70f	http1_refuse_request(qb::http::Status status) noexcept {
 llm/qbm-http.llm.api.md	http2.h:943-971	a6b4647dd9c4	on([[maybe_unused]] qb::io::async::event::handshake &&event) {
-llm/qbm-http.llm.api.md	http3.h:1141-1141	6f0b77b9efd5	graceful_shutdown() {
-llm/qbm-http.llm.api.md	http3.h:1175-1175	83353ce82899	drain(qb::duration deadline, std::function<void(qb::http::drain_outco...
-llm/qbm-http.llm.api.md	http3.h:1203-1203	9f39ed46a1de	draining() const noexcept {
-llm/qbm-http.llm.api.md	http3.h:1493-1493	35afa5a9f39f	struct use {
-llm/qbm-http.llm.api.md	http3.h:1509-1509	0dbbd222011a	class DefaultSession : public qb::http3::use<DefaultSession>::session...
-llm/qbm-http.llm.api.md	http3.h:1529-1529	76ad77a3599b	class Server : public qb::http3::internal::server<Server<SessionType>...
-llm/qbm-http.llm.api.md	http3.h:1542-1542	9c663ba400dd	make_server() {
+llm/qbm-http.llm.api.md	http3.h:1142-1142	6f0b77b9efd5	graceful_shutdown() {
+llm/qbm-http.llm.api.md	http3.h:1176-1176	83353ce82899	drain(qb::duration deadline, std::function<void(qb::http::drain_outco...
+llm/qbm-http.llm.api.md	http3.h:1204-1204	9f39ed46a1de	draining() const noexcept {
+llm/qbm-http.llm.api.md	http3.h:1494-1494	35afa5a9f39f	struct use {
+llm/qbm-http.llm.api.md	http3.h:1510-1510	0dbbd222011a	class DefaultSession : public qb::http3::use<DefaultSession>::session...
+llm/qbm-http.llm.api.md	http3.h:1530-1530	76ad77a3599b	class Server : public qb::http3::internal::server<Server<SessionType>...
+llm/qbm-http.llm.api.md	http3.h:1543-1543	9c663ba400dd	make_server() {
 llm/qbm-http.llm.api.md	http3.h:318-318	7a0febb9c291	operator<<(qb::http::Response &response) {
 llm/qbm-http.llm.api.md	http3.h:655-655	f2320d5d09ca	shutdown_notice_wait(std::uint64_t connection_id) const noexcept {
 llm/qbm-http.llm.api.md	http3.h:670-670	4db1dfb12295	arm_notice_timer(qb::mono_time now) {
 llm/qbm-http.llm.api.md	http3.h:68-88	dd33e8bc9023	/**
 llm/qbm-http.llm.api.md	http3.h:718-718	55893c296b48	send_final_goaways() noexcept {
 llm/qbm-http.llm.api.md	http3.h:807-807	0f1547d39b1c	dispatch(qb::io::async::quic::event::connected const &ev) override {
-llm/qbm-http.llm.api.md	http3.h:1018-1018	7bebae693231	router() noexcept {
-llm/qbm-http.llm.api.md	http3.h:1043-1043	f86426e30f72	set_request_limits(qb::http::request_limits const &limits) noexcept {
-llm/qbm-http.llm.api.md	http3.h:1051-1051	b4e777a3315d	request_limits() const noexcept {
-llm/qbm-http.llm.api.md	http3.h:1060-1060	e431f45a4021	set_max_body_size(std::size_t value) noexcept {
-llm/qbm-http.llm.api.md	http3.h:1076-1076	7f2ba8a25455	http3_request_limits() const noexcept {
-llm/qbm-http.llm.api.md	http3.h:1087-1087	9e15ad9e56f3	http3_stream_state_count() const noexcept {
-llm/qbm-http.llm.api.md	http3.h:1105-1105	585f2c11e6ed	listen(qb::io::uri const &uri, std::filesystem::path const &cert_file...
+llm/qbm-http.llm.api.md	http3.h:1019-1019	7bebae693231	router() noexcept {
+llm/qbm-http.llm.api.md	http3.h:1044-1044	f86426e30f72	set_request_limits(qb::http::request_limits const &limits) noexcept {
+llm/qbm-http.llm.api.md	http3.h:1052-1052	b4e777a3315d	request_limits() const noexcept {
+llm/qbm-http.llm.api.md	http3.h:1061-1061	e431f45a4021	set_max_body_size(std::size_t value) noexcept {
+llm/qbm-http.llm.api.md	http3.h:1077-1077	7f2ba8a25455	http3_request_limits() const noexcept {
+llm/qbm-http.llm.api.md	http3.h:1088-1088	9e15ad9e56f3	http3_stream_state_count() const noexcept {
+llm/qbm-http.llm.api.md	http3.h:1106-1106	585f2c11e6ed	listen(qb::io::uri const &uri, std::filesystem::path const &cert_file...
 llm/qbm-http.llm.api.md	jwt.h:39-39	7da601718f3d	enum class JwtTokenLocation {
 llm/qbm-http.llm.api.md	jwt.h:48-48	d7bf051de364	struct JwtOptions {
 llm/qbm-http.llm.api.md	jwt.h:542-542	a7b61a7b58c5	jwt_middleware(const std::string &secret, const std::string &algorith...
@@ -388,7 +388,7 @@ llm/qbm-http.llm.api.md	src/qbm/http/3/protocol/connection.h:102-102	848630313cb
 llm/qbm-http.llm.api.md	src/qbm/http/3/protocol/connection.h:1494-1494	be09185b37b3	recv_settings_cb(nghttp3_conn *, const auto *settings, void *conn_use...
 llm/qbm-http.llm.api.md	src/qbm/http/3/protocol/connection.h:1767-1777	47adfee58de7	connection(connection &&rhs) noexcept
 llm/qbm-http.llm.api.md	src/qbm/http/3/protocol/connection.h:2042-2042	127b700ae58f	submit_response(std::uint64_t stream_id, qb::http::Response const &re...
-llm/qbm-http.llm.api.md	src/qbm/http/3/protocol/connection.h:2353-2353	9fb86e3cbf55	submit_request(std::uint64_t stream_id, qb::http::Request const &requ...
+llm/qbm-http.llm.api.md	src/qbm/http/3/protocol/connection.h:2331-2331	9fb86e3cbf55	submit_request(std::uint64_t stream_id, qb::http::Request const &requ...
 llm/qbm-http.llm.api.md	src/qbm/http/3/protocol/connection.h:573-574	b040c2f6ebfc	make_trailer_block(qb::http::detail::outgoing_trailers const &trailer...
 llm/qbm-http.llm.api.md	src/qbm/http/3/protocol/connection.h:603-603	f42d5b262100	plan_trailers(Message const &msg) {
 llm/qbm-http.llm.api.md	src/qbm/http/3/protocol/connection.h:635-641	846f0927b7da	std::size_t  fields = 0; // the regular fields alone, as a server rea...
@@ -509,9 +509,9 @@ llm/qbm-http.llm.md	1.1/http.h:1001-1003	144eaff4112b	set_request_limits(qb::htt
 llm/qbm-http.llm.md	2/http2.h:1262-1264	144eaff4112b	set_request_limits(qb::http::request_limits const &limits) noexcept {
 llm/qbm-http.llm.md	2/http2.h:1404-1404	83353ce82899	drain(qb::duration deadline, std::function<void(qb::http::drain_outco...
 llm/qbm-http.llm.md	3/dual_stack.h:322-322	83353ce82899	drain(qb::duration deadline, std::function<void(qb::http::drain_outco...
-llm/qbm-http.llm.md	3/http3.h:1141-1196	fcd4f006b2ab	graceful_shutdown() {
+llm/qbm-http.llm.md	3/http3.h:1142-1197	fcd4f006b2ab	graceful_shutdown() {
 llm/qbm-http.llm.md	3/http3.h:655-744	f5d22db3336f	shutdown_notice_wait(std::uint64_t connection_id) const noexcept {
-llm/qbm-http.llm.md	3/http3.h:1043-1045	144eaff4112b	set_request_limits(qb::http::request_limits const &limits) noexcept {
+llm/qbm-http.llm.md	3/http3.h:1044-1046	144eaff4112b	set_request_limits(qb::http::request_limits const &limits) noexcept {
 llm/qbm-http.llm.md	qbm/http/tests/system/http3/http3-loopback.cpp:1378-1440	5c788c83bf47	TEST_F(Http3LoopbackTest, SequentialRequestsReuseOneConnection) {
 llm/qbm-http.llm.md	src/qbm/http/1.1/client.cpp:306-325	d7b73835a1df	Client::~Client() {
 llm/qbm-http.llm.md	src/qbm/http/1.1/client.cpp:361-393	863e87e38aa8	Client::connect(ConnectionCallback callback) {
@@ -624,7 +624,7 @@ llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:867-877	10dce89acd26	if (_remote_s
 llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:933-968	d002cf42b33a	auto active = std::find_if(_active_requests.begin(), _active_requests...
 llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:994-1018	5acb10be3a07	if (_destroying || _remote_shutdown || _end_owed) { // while destroyi...
 llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:1100-1453	11f0cd378764	Client::withdraw(std::uint64_t request_id, std::uint64_t batch_id) no...
-llm/qbm-http.llm.md	src/qbm/http/3/protocol/connection.h:2357-2380	9e469a3395ca	/**
+llm/qbm-http.llm.md	src/qbm/http/3/protocol/connection.h:2335-2358	9e469a3395ca	/**
 llm/qbm-http.llm.md	src/qbm/http/coro.h:182-218	eaafced3fe87	~http_awaiter() {
 llm/qbm-http.llm.md	src/qbm/http/coro.h:232-259	898def4c2bda	using awaiter = http_awaiter<T, std::function<void(std::function<void...
 llm/qbm-http.llm.md	src/qbm/http/coro.h:93-112	38047bddd528	explicit
@@ -676,7 +676,7 @@ llm/qbm-http.llm.md	src/qbm/http/3/http3.h:801-801	14f812b3b0a2	backend_replaced
 llm/qbm-http.llm.md	src/qbm/http/3/http3.h:832-832	2d2547ae39c8	end_generation(); // the listener's own close: its generation ends wi...
 llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:680-680	eb1ea7b972c0	Client::backend_replaced() noexcept {
 llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:686-686	5d95f190c190	// A backend replaced under the connection -- `set_backend()` on a li...
-llm/qbm-http.llm.md	src/qbm/http/3/http3.h:979-979	f9e7e7dd3f41	end_generation() noexcept {
+llm/qbm-http.llm.md	src/qbm/http/3/http3.h:980-980	f9e7e7dd3f41	end_generation() noexcept {
 llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:35-87	98d50d30d765	namespace {
 llm/qbm-http.llm.api.md	src/qbm/http/3/client.h:153-179	a1457f99508e	/// Held by each dispatch override: endpoint dispatch continues after...
 llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:35-87	98d50d30d765	namespace {

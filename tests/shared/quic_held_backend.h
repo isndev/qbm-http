@@ -1,0 +1,166 @@
+/**
+ * @file qbm/http/tests/shared/quic_held_backend.h
+ * @brief The native QUIC backend, with what arrives held unread on demand and the bytes handed for one stream counted.
+ *
+ * A side that reads nothing more acknowledges nothing more: a case holds a peer's datagrams to keep a stream from
+ * closing -- the reset its peer answers with is never acknowledged -- and reads them, in order, once it releases them.
+ *
+ * Platforms: every platform the HTTP/3 suites build on; nothing in it is platform-specific.
+ *
+ * @author qb - C++ Actor Framework
+ * @copyright Copyright (c) 2011-2026 qb - isndev (cpp.actor)
+ * Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+ * @ingroup Http
+ */
+#ifndef QBM_HTTP_TESTS_SHARED_QUIC_HELD_BACKEND_H
+#define QBM_HTTP_TESTS_SHARED_QUIC_HELD_BACKEND_H
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include <qb/io/quic/backend.h>
+
+namespace qb::http::test {
+
+/// The native QUIC backend, the datagrams that arrive kept unread while `hold` is set (read in order at release()), and
+/// the bytes this side hands for `counted_stream` counted.
+class HeldQuicBackend final : public qb::io::quic::backend {
+    std::unique_ptr<qb::io::quic::backend> _native  = qb::io::quic::make_native_backend();
+    bool                                   _started = false; ///< a native backend starts once: a fresh one for each start
+
+public:
+    bool                              hold = false;
+    std::vector<qb::io::quic::packet> held;
+    std::optional<std::uint64_t>      counted_stream;
+    std::uint64_t                     counted_bytes = 0;
+
+    void
+    release() {
+        hold      = false;
+        auto kept = std::move(held);
+        held.clear();
+        for (auto const &packet : kept)
+            _native->on_udp_datagram(qb::io::quic::packet_view{packet.remote, packet.local, packet.payload});
+    }
+    void
+    configure(qb::io::quic::settings const &config) override {
+        if (std::exchange(_started, false))
+            _native = qb::io::quic::make_native_backend();
+        _native->configure(config);
+    }
+    void
+    start_server(qb::io::endpoint const &local, std::vector<std::string> const &alpn, qb::io::quic::tls_config const &tls) override {
+        _started = true;
+        _native->start_server(local, alpn, tls);
+    }
+    void
+    start_client(qb::io::endpoint const &local, qb::io::endpoint const &remote, std::vector<std::string> const &alpn,
+                 qb::io::quic::tls_config const &tls) override {
+        _started = true;
+        _native->start_client(local, remote, alpn, tls);
+    }
+    void
+    on_udp_datagram(qb::io::quic::packet_view packet) override {
+        if (hold) {
+            held.push_back(qb::io::quic::packet{packet.remote, packet.local, {packet.payload.begin(), packet.payload.end()}});
+            return;
+        }
+        _native->on_udp_datagram(packet);
+    }
+    void
+    on_timeout(std::chrono::steady_clock::time_point now) override {
+        _native->on_timeout(now);
+    }
+    [[nodiscard]] std::chrono::steady_clock::time_point
+    next_timeout() const override {
+        return _native->next_timeout();
+    }
+    [[nodiscard]] bool
+    wants_write() const noexcept override {
+        return _native->wants_write();
+    }
+    std::vector<qb::io::quic::packet>
+    drain_packets() override {
+        return _native->drain_packets();
+    }
+    std::vector<qb::io::quic::backend_event>
+    drain_events() override {
+        return _native->drain_events();
+    }
+    [[nodiscard]] std::uint64_t
+    open_stream(qb::io::quic::stream_direction direction) override {
+        return _native->open_stream(direction);
+    }
+    [[nodiscard]] std::uint64_t
+    open_stream(std::uint64_t connection_id, qb::io::quic::stream_direction direction) override {
+        return _native->open_stream(connection_id, direction);
+    }
+    void
+    send_stream_data(std::uint64_t connection_id, std::uint64_t stream_id, std::span<const std::byte> data, bool fin) override {
+        if (counted_stream && *counted_stream == stream_id)
+            counted_bytes += data.size();
+        _native->send_stream_data(connection_id, stream_id, data, fin);
+    }
+    void
+    extend_stream_credit(std::uint64_t connection_id, std::uint64_t stream_id, std::uint64_t bytes) override {
+        _native->extend_stream_credit(connection_id, stream_id, bytes);
+    }
+    void
+    reset_stream(std::uint64_t connection_id, std::uint64_t stream_id, std::uint64_t code) override {
+        _native->reset_stream(connection_id, stream_id, code);
+    }
+    void
+    stop_stream(std::uint64_t connection_id, std::uint64_t stream_id, std::uint64_t code) override {
+        _native->stop_stream(connection_id, stream_id, code);
+    }
+    void
+    send_datagram(std::uint64_t connection_id, std::span<const std::byte> data) override {
+        _native->send_datagram(connection_id, data);
+    }
+    void
+    close_connection(std::uint64_t connection_id, std::uint64_t code, std::string_view reason) override {
+        _native->close_connection(connection_id, code, reason);
+    }
+    void
+    close(std::uint64_t code, std::string_view reason) override {
+        _native->close(code, reason);
+    }
+    [[nodiscard]] qb::io::quic::stats
+    current_stats() const noexcept override {
+        return _native->current_stats();
+    }
+    [[nodiscard]] std::optional<qb::duration>
+    smoothed_rtt(std::uint64_t connection_id) const noexcept override {
+        return _native->smoothed_rtt(connection_id);
+    }
+    [[nodiscard]] bool
+    set_accepting_connections(bool accepting) noexcept override {
+        return _native->set_accepting_connections(accepting);
+    }
+    [[nodiscard]] std::optional<std::uint64_t>
+    local_streams_left(std::uint64_t connection_id, qb::io::quic::stream_direction direction) const noexcept override {
+        return _native->local_streams_left(connection_id, direction);
+    }
+    [[nodiscard]] bool
+    tells_received_stop_sending() const noexcept override {
+        return _native->tells_received_stop_sending();
+    }
+};
+
+/// Whether this build's native QUIC backend tells a received STOP_SENDING at its receipt (ngtcp2 1.24.0 and later).
+[[nodiscard]] inline bool
+hears_a_stop_at_its_receipt() {
+    return qb::io::quic::make_native_backend()->tells_received_stop_sending();
+}
+
+} // namespace qb::http::test
+
+#endif // QBM_HTTP_TESTS_SHARED_QUIC_HELD_BACKEND_H

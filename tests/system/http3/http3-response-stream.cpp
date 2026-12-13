@@ -58,6 +58,7 @@
 #include <iostream>
 
 #include "../../shared/loopback_server.h"
+#include "../../shared/quic_held_backend.h"
 #include "../../shared/ssl_test_resource.h"
 
 using namespace std::chrono_literals;
@@ -933,6 +934,77 @@ TEST_F(Http3ResponseStreamTest, TheClientLeavingCancelsTheStream) {
     EXPECT_TRUE(g.stream->cancelled());
     EXPECT_EQ(g.stream->write("after"), H3Stream::write_result::closed);
     g.stream.reset();
+    server->close();
+}
+
+} // namespace http3_response_stream_test
+
+namespace qb::http3 {
+struct ServerTestPeer {
+    /// The bytes of streamed responses the server's HTTP/3 engines still keep, every connection's streams together.
+    template <typename Derived, typename Session>
+    static std::size_t
+    streamed_bytes_kept(internal::server<Derived, Session> const &server) {
+        std::size_t bytes = 0;
+        for (auto const &[connection_id, engine] : server._connections)
+            if (engine)
+                bytes +=
+                    qb::protocol::http3::ConnectionTestPeer<typename internal::server<Derived, Session>::h3_connection>::streamed_bytes_kept(
+                        *engine);
+        return bytes;
+    }
+};
+} // namespace qb::http3
+
+template <typename Owner>
+struct qb::protocol::http3::ConnectionTestPeer<qb::protocol::http3::connection<Owner>> {
+    static std::size_t
+    streamed_bytes_kept(qb::protocol::http3::connection<Owner> const &connection) {
+        std::size_t bytes = 0;
+        for (auto const &[stream_id, state] : connection._streams)
+            if (state)
+                for (auto const &piece : state->tx_pieces)
+                    bytes += piece.size();
+        return bytes;
+    }
+};
+
+namespace http3_response_stream_test {
+
+// The client stops reading a streamed response and reads nothing more -- the reset the server answers with is never
+// acknowledged, so the stream does not close. A build that hears the stop at its receipt ends the response then, as a
+// client's reset of its half ends it: the producer told -- its write refused, its drain false --, and the stream's
+// state, its queued pieces with it, gone. One that cannot hear it ends it at the stream's close, which does not come here.
+TEST_F(Http3ResponseStreamTest, TheClientsStopOfAStreamedResponseEndsItAtItsReceipt) {
+    const auto                        port   = qb::http::test::ephemeral_udp_port();
+    auto                              server = make_server(port);
+    std::optional<qb::http::Response> response;
+    auto                              client = make_client(port);
+    auto                              held   = std::make_unique<qb::http::test::HeldQuicBackend>();
+    auto                             *probe  = held.get();
+    client->set_backend(std::move(held));
+    EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri(origin(port) + "/forever")},
+                                     [&](qb::http::Response r) { response = std::move(r); }));
+    ASSERT_TRUE(pump([&] { return g.stream && g.stream->written() >= 100; }));
+    const auto kept_before = qb::http3::ServerTestPeer::streamed_bytes_kept(*server);
+    const bool hears       = qb::http::test::hears_a_stop_at_its_receipt();
+    probe->hold            = true;     // nothing of the server read from here: the stream does not close
+    client->stop_stream(0, 0, 0x010c); // the client's first request stream; H3_REQUEST_CANCELLED
+    pump_for(hears ? 300ms : 500ms);
+    const bool told       = g.closed_seen || g.drain_verdict_false;
+    const auto kept_after = qb::http3::ServerTestPeer::streamed_bytes_kept(*server);
+    std::cout << "[response stream] the server hears a stop at its receipt " << hears << "; the producer told " << told
+              << "; streamed bytes kept " << kept_before << " before the stop, " << kept_after << " after" << std::endl;
+    if (hears) {
+        EXPECT_TRUE(told) << "the producer was not told at the stop's receipt";
+        EXPECT_EQ(kept_after, 0u) << "the stream's queued pieces outlived the stop";
+        EXPECT_EQ(g.stream->write("after"), H3Stream::write_result::closed);
+    } else {
+        EXPECT_FALSE(told) << "a build that cannot hear the receipt ends the response at the stream's close, which did not come";
+    }
+    probe->release();
+    g.stream.reset();
+    client->disconnect();
     server->close();
 }
 
