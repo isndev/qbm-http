@@ -346,7 +346,21 @@ public:
         // ---- Middleware-induced error -> global error chain -> 503 ----
         {
             auto err_group = router().group("/mw-error");
+            // g++ 16 (16.2.0 measured; the lanes' g++ 14 is clean) at -O2 and -O3 devirtualises use()'s call of name() speculatively
+            // as FunctionalMiddleware::name() -- the other override it sees --, and on that guarded branch, which this
+            // object never takes, warns that libstdc++'s basic_string copy constructor reads FunctionalMiddleware's
+            // _name past the end of make_shared's block (-Warray-bounds; -fno-devirtualize-speculatively removes it).
+            // `final` on the class and the name passed to use() do not. A program that adds a middleware of its own --
+            // to the router or a group, beside a functional one or not -- compiles clean: this construction trips it, not
+            // the headers. Scoped to this one statement, GCC only.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Warray-bounds"
+#endif
             err_group->use(std::make_shared<ErrorInducingMiddleware>());
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
             err_group->get("/route", [](std::shared_ptr<Context> ctx) {
                 ctx->response().status() = qb::http::status::OK;
                 ctx->response().body()   = "should-not-be-reached";
