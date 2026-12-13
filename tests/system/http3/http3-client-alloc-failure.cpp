@@ -51,6 +51,7 @@
 #include <gtest/gtest.h>
 
 #include "../../shared/loopback_server.h"
+#include "../../shared/no_case_ran.h"
 #include "../../shared/ssl_test_resource.h"
 
 #include <qbm/http/3/client.h>
@@ -651,4 +652,11 @@ TEST_F(Http3ClientAllocFailure, TheLastReleaseADispatchCannotDeferIsOwedAndPaidB
     EXPECT_FALSE(watched.expired()) << "the client was released under the dispatch";
     server.close(); // its connection's close at least: an event the loop delivers to the client
     ASSERT_TRUE(pump([&] { return watched.expired(); }, 3000ms)) << "no entry paid the owed release";
+}
+
+// Its own main: a run of which no case ran exits with the code ctest reads as Skipped (tests/shared/no_case_ran.h).
+int
+main(int argc, char **argv) {
+    ::testing::InitGoogleTest(&argc, argv);
+    return qb::http::test::no_case_ran_or(RUN_ALL_TESTS());
 }

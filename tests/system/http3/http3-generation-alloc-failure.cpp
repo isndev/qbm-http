@@ -54,6 +54,7 @@
 #include <qbm/http/http.h>
 
 #include "../../shared/loopback_server.h"
+#include "../../shared/no_case_ran.h"
 #include "../../shared/ssl_test_resource.h"
 
 using namespace std::chrono_literals;
@@ -646,4 +647,11 @@ TEST_F(Http3GenerationAllocFailure, AConnectionToldWithoutAStartAfterAFailedEndM
     peer->disconnect();
     server->close();
     static_cast<void>(pump([] { return false; }, 50ms));
+}
+
+// Its own main: a run of which no case ran exits with the code ctest reads as Skipped (tests/shared/no_case_ran.h).
+int
+main(int argc, char **argv) {
+    ::testing::InitGoogleTest(&argc, argv);
+    return qb::http::test::no_case_ran_or(RUN_ALL_TESTS());
 }
