@@ -1423,17 +1423,25 @@ public:
             return false;
         }
         if (conn->begin_streamed_response(stream_id, response)) {
+            maybe_finish_graceful_shutdown(connection_id); // as send_response(): a close parked under the head's drain
             return true;
         }
         reset_http3_stream(connection_id, stream_id, NGHTTP3_H3_REQUEST_CANCELLED);
         return false;
     }
 
-    /// Append a piece to a streamed response (Huly QB-86): handed to nghttp3, sent as the stream's credit allows.
+    /// Append a piece to a streamed response (Huly QB-86): handed to nghttp3, sent as the stream's credit allows. A
+    /// stream's close told while the write's drain was under way -- the engine parks it, and replays it as the drain
+    /// unwinds -- may be the last a graceful shutdown waited for: asked again here, as after every engine call that drains.
     bool
     write_streamed_body(std::uint64_t connection_id, std::uint64_t stream_id, std::string_view bytes) {
         auto *conn = connection(connection_id);
-        return conn && conn->write_streamed_body(stream_id, bytes);
+        if (!conn) {
+            return false;
+        }
+        const bool written = conn->write_streamed_body(stream_id, bytes);
+        maybe_finish_graceful_shutdown(connection_id);
+        return written;
     }
 
     /**

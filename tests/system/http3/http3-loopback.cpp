@@ -39,6 +39,8 @@
 #include <qbm/http/http.h>
 #include <qbm/http/middleware/compression.h>
 
+#include "qb_test_private_member.h"
+
 #if defined(QBM_HTTP_HAS_HTTP3)
 
 #include <algorithm>
@@ -6554,6 +6556,127 @@ TEST_F(Http3LoopbackTest, DrainAnswersTheRequestInFlightThenReportsDrained) {
     server->close();
 }
 
+namespace http3_loopback_parked_close_test {
+using ServerBase = qb::http3::internal::server<qb::http3::Server<qb::http3::DefaultSession>, qb::http3::DefaultSession>;
+using Engine     = qb::protocol::http3::connection<ServerBase>;
+/// The tags of qb's doors to two private members (qb_test_private_member.h): the server's engines, and an engine's
+/// parked stream closes -- to see the close the case makes parked. The doors are instantiated once, below, at global
+/// scope.
+struct server_engines {
+    using type = qb::unordered_map<std::uint64_t, std::unique_ptr<Engine>> ServerBase::*;
+};
+struct engine_parked_closes {
+    using type = std::vector<std::pair<std::uint64_t, std::uint64_t>> Engine::*;
+};
+/// A client that keeps the words of the close it is told.
+class PhraseClient : public qb::http3::Client {
+public:
+    using qb::http3::Client::Client;
+    std::string   told_words;
+    std::uint64_t told_code = 0;
+    int           closes    = 0;
+
+protected:
+    void
+    dispatch(qb::io::async::quic::event::connection_closed const &ev) override {
+        if (ev.connection_id == 0 || closes == 0) {
+            told_words = ev.reason_phrase;
+            told_code  = ev.error_code;
+        }
+        ++closes;
+        qb::http3::Client::dispatch(ev);
+    }
+};
+/// How many stream closes the server's engine of @p connection_id holds parked now.
+inline std::size_t
+parked_closes(qb::http3::Server<qb::http3::DefaultSession> &server, std::uint64_t connection_id) {
+    auto      &engines = static_cast<ServerBase &>(server).*qb::io::test::private_member<server_engines>::pointer;
+    const auto it      = engines.find(connection_id);
+    return it == engines.end() || !it->second ? 0 : ((*it->second).*qb::io::test::private_member<engine_parked_closes>::pointer).size();
+}
+} // namespace http3_loopback_parked_close_test
+template struct qb::io::test::private_member_door<http3_loopback_parked_close_test::server_engines,
+                                                  &http3_loopback_parked_close_test::ServerBase::_connections>;
+template struct qb::io::test::private_member_door<http3_loopback_parked_close_test::engine_parked_closes,
+                                                  &http3_loopback_parked_close_test::Engine::_parked_closes>;
+
+// A drain ends at the close of the last request stream it waited for, whichever way that close reaches the HTTP/3
+// engine -- at once, or parked: a response submitted from a callback of the loop's own drains under the engine, the
+// application's POST_RESPONSE_SEND hook runs there, and a stop or a reset of its stream the hook asks is told by the
+// transport at once, with the engine's call on the stack: the engine parks that close and replays it as the call
+// unwinds (asserted from inside the hook). The shutdown waits for the stream's state, which the replay removes after
+// telling the server; the server asks again once the engine's call has returned (send_response()), and the drain
+// reports `drained` at once, the close carrying the graceful shutdown's words -- not at its deadline.
+TEST_F(Http3LoopbackTest, ADrainEndsAtTheCloseOfItsLastStreamWhenThatCloseIsParkedUnderTheEngine) {
+    for (bool const resets : {false, true}) {
+        SCOPED_TRACE(resets ? "the hook resets the stream" : "the hook stops the stream's reading");
+        const auto                                                    port   = next_port();
+        auto                                                          server = qb::http3::make_server();
+        std::shared_ptr<qb::http::Context<qb::http3::DefaultSession>> held_context;
+        server->router().get("/hold", [&](auto ctx) { held_context = ctx; });
+        server->router().compile();
+        ASSERT_TRUE(server->listen(qb::io::uri(https_origin(port)), cert_path(), key_path()));
+
+        auto client = std::make_shared<http3_loopback_parked_close_test::PhraseClient>(https_origin(port));
+        client->set_verify_peer(false);
+        client->set_auto_reconnect(false);
+        bool done = false;
+        ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri("/hold")}, [&](qb::http::Response) { done = true; }));
+        ASSERT_TRUE(pump([&] { return held_context != nullptr; }));
+
+        constexpr auto deadline = 10s;
+        auto           outcome  = qb::http::drain_outcome::deadline;
+        int            reports  = 0;
+        const auto     began    = std::chrono::steady_clock::now();
+        auto           ended    = began;
+        ASSERT_TRUE(server->drain(deadline, [&](qb::http::drain_outcome o) {
+            outcome = o;
+            ended   = std::chrono::steady_clock::now();
+            ++reports;
+        }));
+        // The final GOAWAY has gone (two smoothed round trips after the notice): only the held request keeps the drain.
+        const auto settle = std::chrono::steady_clock::now() + 100ms;
+        while (std::chrono::steady_clock::now() < settle)
+            qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT);
+        ASSERT_EQ(reports, 0) << "the case proves nothing: the drain ended with its request in flight";
+
+        int         hooked = 0;
+        std::size_t parked = 0;
+        auto *const srv    = server.get();
+        held_context->add_lifecycle_hook(
+            [srv, resets, &hooked, &parked](qb::http::Context<qb::http3::DefaultSession> &ctx, qb::http::HookPoint point) {
+                if (point != qb::http::HookPoint::POST_RESPONSE_SEND)
+                    return;
+                ++hooked;
+                const auto connection = ctx.session()->connection_id();
+                const auto stream     = ctx.session()->id();
+                if (resets)
+                    srv->reset_stream(connection, stream, NGHTTP3_H3_NO_ERROR);
+                else
+                    srv->stop_stream(connection, stream, NGHTTP3_H3_NO_ERROR);
+                parked = http3_loopback_parked_close_test::parked_closes(*srv, connection);
+            });
+        auto answer = std::move(held_context);
+        qb::io::async::callback([answer] { answer->text("held-ok"); }); // the loop's own callback: no transport event under it
+        ASSERT_TRUE(pump([&] { return reports == 1; }, 8s)) << "the drain never reported";
+        const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(ended - began);
+        std::cout << "[drain] the last stream " << (resets ? "reset" : "stopped")
+                  << " from its POST_RESPONSE_SEND hook, its close parked under the engine " << parked << ": outcome "
+                  << (outcome == qb::http::drain_outcome::drained ? "drained" : "deadline") << " after " << took.count() << " ms (deadline "
+                  << std::chrono::duration_cast<std::chrono::milliseconds>(deadline).count() << " ms)" << std::endl;
+        ASSERT_EQ(hooked, 1) << "the case proves nothing: the hook did not run";
+        ASSERT_EQ(parked, 1u) << "the case proves nothing: the stream's close was not parked under the engine";
+        EXPECT_EQ(outcome, qb::http::drain_outcome::drained);
+        EXPECT_LT(took, 2s) << "the drain waited for its deadline";
+        ASSERT_TRUE(pump([&] { return client->closes > 0; }));
+        EXPECT_EQ(client->told_words, "HTTP/3 graceful shutdown");
+        EXPECT_EQ(client->told_code, std::uint64_t{NGHTTP3_H3_NO_ERROR});
+        EXPECT_TRUE(done);
+        client->disconnect();
+        server->close();
+    }
+}
+
 // A request still unanswered at the deadline is abandoned: the connection is closed and the drain reports
 // `deadline`, not before it.
 TEST_F(Http3LoopbackTest, DrainDeadlineClosesTheConnectionsStillOpen) {
@@ -9555,6 +9678,86 @@ TEST_F(Http3HalfResetTest, AResponseWhoseFinWentIsNotResetWhenThePeerResetsItsHa
     ASSERT_TRUE(out.delivered) << "the peer's half reset never reached the server: the case proves nothing";
     EXPECT_EQ(out.resets, 0u) << "a half whose FIN went was reset";
     EXPECT_EQ(out.answered, 1) << "the client never had its response";
+}
+
+/**
+ * @test A drain ends when the close of its last request stream comes in the drain of that stream's own head or write
+ * @brief A streamed response's head, or a piece of it, is handed from a callback of the loop; the peer's reset of the
+ *        stream's half arrives in that call's own drain -- any event a backend holds may come in any drain --, with the
+ *        HTTP/3 engine's call on the stack: the engine parks the stream's close and replays it as the call unwinds.
+ *        Nothing asked after it whether the shutdown could end (send_response() and end_streamed_response() did, the
+ *        head and the write did not): the drain, waiting for the stream it had last, reported its deadline. The drain
+ *        reports `drained` at once, and the close carries the graceful shutdown's words.
+ */
+TEST_F(Http3HalfResetTest, ADrainEndsWhenItsLastStreamClosesInTheDrainOfThatStreamsOwnHeadOrWrite) {
+    for (bool const heads : {true, false}) {
+        SCOPED_TRACE(heads ? "in the head's drain" : "in a piece's drain");
+        using http3_abort_close_hook_test::AbortHookServer;
+        std::shared_ptr<Context>                           held;
+        std::shared_ptr<qb::http::ResponseStream<Session>> stream;
+        AbortHookServer                                    server;
+        auto                                               backend = std::make_unique<http3_abort_close_hook_test::CloseInjectingBackend>();
+        auto                                              *probe   = backend.get();
+        server.set_backend(std::move(backend));
+        server.router().get("/streamed", [&held, &stream, heads](auto ctx) {
+            ctx->response().status() = qb::http::status::OK;
+            if (!heads)
+                stream = ctx->begin_stream();
+            held = ctx;
+        });
+        server.router().compile();
+        const auto port = next_port();
+        ASSERT_TRUE(server.listen(qb::io::uri(https_origin(port)), cert_path(), key_path()));
+        auto client = std::make_shared<http3_loopback_parked_close_test::PhraseClient>(https_origin(port));
+        client->set_verify_peer(false);
+        client->set_auto_reconnect(false);
+        client->set_request_timeout(30s);
+        ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri("/streamed")}, [](qb::http::Response) {}));
+        ASSERT_TRUE(pump([&] { return held != nullptr; }));
+
+        constexpr auto deadline = 10s;
+        auto           outcome  = qb::http::drain_outcome::deadline;
+        int            reports  = 0;
+        auto           ended    = std::chrono::steady_clock::now();
+        ASSERT_TRUE(server.drain(deadline, [&](qb::http::drain_outcome o) {
+            outcome = o;
+            ended   = std::chrono::steady_clock::now();
+            ++reports;
+        }));
+        // The final GOAWAY has gone (two smoothed round trips after the notice): only the streamed request keeps the drain.
+        const auto settle = std::chrono::steady_clock::now() + 100ms;
+        while (std::chrono::steady_clock::now() < settle)
+            qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT);
+        ASSERT_EQ(reports, 0) << "the case proves nothing: the drain ended with its request in flight";
+
+        int  in_the_call = -1;
+        auto handed_at   = std::chrono::steady_clock::now();
+        qb::io::async::callback([&] { // the loop's own callback: no transport event under it
+            probe->inject_half_reset(0);
+            handed_at = std::chrono::steady_clock::now();
+            if (heads)
+                stream = held->begin_stream();
+            else
+                (void) stream->write("piece");
+            in_the_call = probe->delivered_first; // the reset came in the call's own drain
+        });
+        ASSERT_TRUE(pump([&] { return reports == 1; }, 12s)) << "the drain never reported";
+        const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(ended - handed_at);
+        std::cout << "[drain] the last stream's close in the drain of its own " << (heads ? "head" : "piece")
+                  << " (delivered there: " << in_the_call << "): outcome "
+                  << (outcome == qb::http::drain_outcome::drained ? "drained" : "deadline") << " " << took.count() << " ms after it"
+                  << std::endl;
+        ASSERT_EQ(in_the_call, 1) << "the case proves nothing: the peer's reset did not come in the call's drain";
+        EXPECT_EQ(outcome, qb::http::drain_outcome::drained);
+        EXPECT_LT(took, 2s) << "the drain waited for its deadline";
+        ASSERT_TRUE(pump([&] { return client->closes > 0; }));
+        EXPECT_EQ(client->told_words, "HTTP/3 graceful shutdown");
+        EXPECT_EQ(client->told_code, std::uint64_t{NGHTTP3_H3_NO_ERROR});
+        stream.reset();
+        held.reset();
+        client->disconnect();
+        server.close();
+    }
 }
 
 /**
