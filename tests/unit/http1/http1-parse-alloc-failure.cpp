@@ -33,8 +33,6 @@
 #include <string_view>
 #include <vector>
 
-#include "../../shared/no_case_ran.h"
-
 #include <qb/system/allocator/pipe.h>
 
 #include <qbm/http/1.1/protocol/base.h>
@@ -294,10 +292,3 @@ TEST(Http1ParseAllocFailure, TheServerAnswersARequestItCannotStore503) {
 }
 
 } // namespace http1_parse_alloc_failure_test
-
-// Its own main: a run of which no case ran exits with the code ctest reads as Skipped (tests/shared/no_case_ran.h).
-int
-main(int argc, char **argv) {
-    ::testing::InitGoogleTest(&argc, argv);
-    return qb::http::test::no_case_ran_or(RUN_ALL_TESTS());
-}

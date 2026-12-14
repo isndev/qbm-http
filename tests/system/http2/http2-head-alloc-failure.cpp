@@ -36,7 +36,6 @@
 
 #include "../../shared/http2_raw_client.h"
 #include "../../shared/loopback_server.h"
-#include "../../shared/no_case_ran.h"
 #include "../../shared/ssl_test_resource.h"
 
 #include <qbm/http/http.h>
@@ -263,11 +262,4 @@ TEST_F(Http2HeadAllocFailureTest, EveryAllocationOfAStreamedHeadThatFailsLeavesT
         EXPECT_TRUE(past_the_head) << "the sweep never ran past the head's allocations";
         EXPECT_GT(thrown, 0u) << "no allocation of the head failed into an exception: the sweep proves nothing";
     }
-}
-
-// Its own main: a run of which no case ran exits with the code ctest reads as Skipped (tests/shared/no_case_ran.h).
-int
-main(int argc, char **argv) {
-    ::testing::InitGoogleTest(&argc, argv);
-    return qb::http::test::no_case_ran_or(RUN_ALL_TESTS());
 }

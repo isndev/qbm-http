@@ -379,21 +379,6 @@ if (NOT (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT APPLE
         # that end, so it shares its binary with no other test.
         qhttp_test(system http3-generation-alloc-failure system/http3/http3-generation-alloc-failure.cpp REQUIRES quic ssl live EXTRA_LABELS http3 quic ssl)
     endif()
-    # A binary of the four below whose every case skipped itself -- MSVC's debug STL gives none of them its condition --
-    # exits with this code: the entry is reported Skipped, by name, never Passed; a process that does not end cleanly
-    # after its cases exits otherwise and stays Failed (tests/shared/no_case_ran.h, Huly QB-1284). The code is written
-    # here alone: the entries' SKIP_RETURN_CODE and the binaries' compile definition, which the header requires. 75: no
-    # sanitizer's default exit code (compiler-rt: ASan, UBSan and MSan 1 -- MSan's deprecated exit_code flag once 77 --,
-    # LeakSanitizer 23, ThreadSanitizer 66, HWASan 99), not GoogleTest's failure (1), not a shell's or a signal's (126 and
-    # above), not Windows' abort (3).
-    set(QBM_HTTP_NO_CASE_RAN_EXIT_CODE 75)
-    foreach(_no_case_ran IN ITEMS qbm-http-test-unit-http1-parse-alloc-failure qbm-http-test-system-http2-head-alloc-failure
-                                  qbm-http-test-system-http3-client-alloc-failure qbm-http-test-system-http3-generation-alloc-failure)
-        if (TEST ${_no_case_ran})
-            set_tests_properties(${_no_case_ran} PROPERTIES SKIP_RETURN_CODE ${QBM_HTTP_NO_CASE_RAN_EXIT_CODE})
-            target_compile_definitions(${_no_case_ran} PRIVATE QBM_HTTP_NO_CASE_RAN_EXIT_CODE=${QBM_HTTP_NO_CASE_RAN_EXIT_CODE})
-        endif ()
-    endforeach()
 else ()
     # Not silent: what this runtime's strong new/delete keeps out, by name.
     qb_status_message("qbm-http tests not built under QB_SANITIZE=${QB_SANITIZE} (clang off Apple): http1-parse-alloc-failure, http2-head-alloc-failure, http2-protocol-identity, http3-client-alloc-failure, http3-generation-alloc-failure")
