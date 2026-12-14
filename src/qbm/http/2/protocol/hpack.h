@@ -291,7 +291,7 @@ struct DynamicTableEntry {
 
 /**
  * @brief Fixed-capacity ring-buffer implementation of the HPACK dynamic
- *        table (F34).
+ *        table.
  *
  * Replaces the previous per-impl `std::deque<DynamicTableEntry>` that paid
  * for chunk allocations on every push/pop. The ring buffer keeps all entries
@@ -657,7 +657,7 @@ is_valid_header_field(const HeaderField &field) {
  * class added a per-call virtual dispatch and a heap allocation for a
  * configuration we never varied. Both have been removed: the HTTP/2 client
  * and server now own a `Decoder` by value, calls are statically bound, and
- * the ring-buffer dynamic table (F34) is allocated inline.
+ * the ring-buffer dynamic table is allocated inline.
  *
  * Manages a dynamic table synchronized with the encoder's table and
  * decodes header blocks using indexed, literal, and Huffman representations.

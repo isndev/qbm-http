@@ -34,7 +34,7 @@ class SchemaValidator {
 public:
     /**
      * @brief Policy controlling how much of the offending value is copied
-     *        into each `Error` record (F48).
+     *        into each `Error` record.
      *
      * A single failed validation can produce a long chain of `Error`
      * records, each carrying a `std::optional<qb::json>` captured at the
@@ -70,7 +70,7 @@ public:
     bool validate(const qb::json &data_to_validate, Result &result) const;
 
     /**
-     * @brief Configure how offending values are stored in `Error` records (F48).
+     * @brief Configure how offending values are stored in `Error` records.
      *
      * @param policy       One of `Full`, `Preview`, `None`.
      * @param preview_bytes Cap (in bytes of the `dump()` output) used when
@@ -80,7 +80,7 @@ public:
     SchemaValidator &set_error_value_policy(ErrorValuePolicy policy, std::size_t preview_bytes = 256) noexcept;
 
     /**
-     * @brief Returns the currently active offending-value capture policy (F48).
+     * @brief Returns the currently active offending-value capture policy.
      * @return The configured ErrorValuePolicy (defaults to `Full`).
      */
     [[nodiscard]] ErrorValuePolicy
@@ -89,7 +89,7 @@ public:
     }
 
     /**
-     * @brief Returns the preview cap applied when the policy is `Preview` (F48).
+     * @brief Returns the preview cap applied when the policy is `Preview`.
      * @return Maximum number of bytes of the serialised value kept per error.
      */
     [[nodiscard]] std::size_t
@@ -142,7 +142,7 @@ private:
 
     // Helper to create a list of IRule objects based on keywords in a schema node.
     // The returned vector is cached per schema-node pointer so we only pay the
-    // compilation cost once per route (F46). Callers must not keep the reference
+    // compilation cost once per route. Callers must not keep the reference
     // past the validator's lifetime.
     const std::vector<std::shared_ptr<IRule>> &rules_for_schema_node(const qb::json &schema_node) const;
 

@@ -81,7 +81,7 @@ public:
 
     /**
      * @brief Configure how subsequent `add_error(...)` invocations capture
-     *        their offending value payload (F48).
+     *        their offending value payload.
      * @param policy        Capture policy to apply to future errors.
      * @param preview_bytes Maximum byte budget for `Preview` mode; clamped to
      *                      the inclusive range [16, 65536].

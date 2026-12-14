@@ -8,9 +8,9 @@
  * SSL gate by accident).
  *
  * Covers:
- * - Static table layout + the compile-time name/exact index (F33).
+ * - Static table layout + the compile-time name/exact index.
  * - DynamicTable ring buffer: insertion order, eviction, oversized-entry
- *   clear-and-drop, shrink-from-back, capacity growth (F34).
+ *   clear-and-drop, shrink-from-back, capacity growth.
  * - Huffman codec: gold-vector encode/decode (RFC 7541 Appendix B/C.4/C.6),
  *   padding rules, round-trips, the `should_use_huffman` heuristic with
  *   *concrete* expectations, and the analysis helpers.

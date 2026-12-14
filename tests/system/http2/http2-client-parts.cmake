@@ -15,7 +15,7 @@
 #         limitations under the License.
 #
 
-# http2-client-parts (Huly QB-1283, round 63): every case of http2-client.cpp is registered by exactly ONE of the four
+# http2-client-parts (Huly QB-1283): every case of http2-client.cpp is registered by exactly ONE of the four
 # binaries built from it (QB_HTTP2_CLIENT_CASES=1..4, tests/CMakeLists.txt). A case the file's preprocessor puts in no
 # part -- or in a region every part compiles -- ran nowhere, or ran twice, and nothing else would say so: each binary
 # passes on what it registered.
@@ -28,8 +28,8 @@
 # and one with a comment its line does not close, is refused by name; every other condition (the parts') may hold, and
 # the binaries say which part holds it. Each binary is asked `--gtest_list_tests`. Prints "http2-client-parts: <n>
 # cases, each registered by exactly one binary" when they agree (the test's PASS_REGULAR_EXPRESSION), and every case in
-# none or in two otherwise (Huly QB-1283, round 64: `#ifndef`, `defined(...)` and a wrapped TEST were misread before,
-# and a byte past ASCII ended a line; round 65: two comments on one directive read as one).
+# none or in two otherwise (Huly QB-1283: `#ifndef`, `defined(...)` and a wrapped TEST were misread before, and a
+# byte past ASCII ended a line; then two comments on one directive were read as one).
 cmake_minimum_required(VERSION 3.24)
 
 foreach (_input SOURCE BINARIES LOGGING)
@@ -41,7 +41,7 @@ endforeach ()
 # What a condition is worth in a build with a logger (`log_var`) and in one without (`nolog_var`): T (true), F (false)
 # or U (another macro decides: either). `keyword` is the directive's, `expr` what follows it, `where` the line.
 # Its comments go first, each alone and in the order the preprocessor reads them -- a `/* */` becomes one space (never
-# the span from the first `/*` to the last `*/`, which swallowed `&& X` between two comments: round 65), a `//` inside
+# the span from the first `/*` to the last `*/`, which swallowed `&& X` between two comments), a `//` inside
 # one is the block's, a `//` outside one ends the condition; a `/*` its line does not close joins the lines after it to
 # the condition, which this check does not read: refused by name.
 function (_h2_condition keyword expr where log_var nolog_var)

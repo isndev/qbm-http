@@ -930,7 +930,7 @@ public:
         // A SETTINGS_MAX_CONCURRENT_STREAMS raised makes room for a promised response that waits (Huly QB-1202) -- for
         // several at once, which share the connection's window as every stream that waits does: their heads leave
         // here, their DATA in turns. Sent one after the other as far as the windows went, the first took the whole of
-        // the connection's window and the others none (the sixth independent review, Huly QB-1248).
+        // the connection's window and the others none (Huly QB-1248).
         if (!_waiting_push_responses.empty()) [[unlikely]] {
             const bool nested = std::exchange(_serving_turns, true);
             send_waiting_push_responses();
@@ -1944,7 +1944,7 @@ public:
         // A connection that has ended has nothing to reset: no frame leaves it (send_rst_stream()), so a stream past
         // its bound was erased without its RST_STREAM and without its observer, and counted -- under a session that
         // outlives its protocol for a delivery (the drain's last GOAWAY), a handler that answered later found no
-        // stream, and the response it never sent was reported as sent (the eighth independent review).
+        // stream, and the response it never sent was reported as sent.
         if (!this->ok()) {
             return 0;
         }
@@ -1971,7 +1971,7 @@ public:
         // What the resets let out -- pushed responses that waited for the room the reset streams held, a response or a
         // piece their observers write -- takes turns once the walk is over, as what a SETTINGS frame lets out together
         // does: two pushed streams reset by one sweep let two responses out, and the first, sent as far as the windows
-        // went, took the whole of the connection's window (the seventh independent review).
+        // went, took the whole of the connection's window.
         const bool nested = std::exchange(_serving_turns, true);
         for (const uint32_t stream_id : stream_ids) {
             const auto it = _server_streams.find(stream_id);
@@ -2280,7 +2280,7 @@ private:
         // Left open, it has no stream, and the sweep is what bounds it (cleanup_idle_streams()): the io is told, through
         // its `http2_refused_block_open()` when it has one, found as `http2_request_progress()` is. A session whose
         // last stream had ended sweeps no more -- its tick found nothing and armed no other --, and the block, on a
-        // session with no timeout, was held for ever (the seventh independent review, Huly QB-1248).
+        // session with no timeout, was held for ever (Huly QB-1248).
         if (_discarding_header_block) {
             if constexpr (requires(IO_Handler &io) { io.http2_refused_block_open(); })
                 this->_io.http2_refused_block_open();
@@ -2625,7 +2625,7 @@ private:
         // A response sent while the waiting streams take their turns -- a pushed one the turn that ended its
         // neighbour lets out, one an observer answers from inside a turn -- takes its own: its DATA waits for the next
         // round. Sent here as far as the windows went, it took the round's credit inside a turn that was not its own
-        // (the fourth independent review, Huly QB-1248).
+        // (Huly QB-1248).
         if (stream.send_buffer_offset < body_size && waits_for_a_turn(stream)) {
             return true;
         }
@@ -3952,7 +3952,7 @@ private:
     /// any more: whatever its caller still does -- a frame, a GOAWAY, an event for the io -- is refused where every
     /// write already asks (write_frame(), send_goaway_and_close()). A reset returned at once, and its callers wrote
     /// on: a GOAWAY past the Rapid Reset ceiling, a connection WINDOW_UPDATE, a GOAWAY for a window overflow (the
-    /// fourth independent review, Huly QB-1248). `false` on an io that names no protocol.
+    /// case of Huly QB-1248). `false` on an io that names no protocol.
     [[nodiscard]] bool
     retired() noexcept {
         if constexpr (requires(IO_Handler &io, ServerHttp2Protocol const *active) { io.protocol() == active; }) {
@@ -4012,15 +4012,15 @@ private:
     /// connection moves; its own window holds DATA alone -- a streamed response's end, an empty END_STREAM or a
     /// trailer section, needs none. And a pushed response that waits for the client's room waits on the pushed
     /// streams that hold it, which the peer takes with the connection's DATA: reset 30 s after it was answered, it
-    /// went while the push that held its room was still leaving (the fifth independent review). While the client's
+    /// went while the push that held its room was still leaving. While the client's
     /// limit gives a place to wait for: under a limit the client lowered to 0 after the promise nothing the
     /// connection sends lets the response out -- no pushed stream is open, or the one that is frees no place by
     /// ending -- and it waits on its peer. Credited with any stream's DATA, a download beside it, or a pushed stream
-    /// its peer took an octet at a time, kept it and the body it holds for the life of the connection (the sixth and
-    /// seventh independent reviews). Above 0 a response waits only while the pushed streams open fill the limit: each
+    /// its peer took an octet at a time, kept it and the body it holds for the life of the connection.
+    /// Above 0 a response waits only while the pushed streams open fill the limit: each
     /// place freed lets one out (send_waiting_push_responses()). The pushed streams open are not counted here: a
     /// sweep run by the observer of the reset that frees the place -- before the drain -- found none, and reset the
-    /// response that place was for (the eighth independent review).
+    /// response that place was for.
     [[nodiscard]] bool
     waits_on_the_connection(Http2ServerStream const &stream) const noexcept {
         if (!stream.has_pending_data_to_send)

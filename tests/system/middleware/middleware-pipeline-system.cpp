@@ -375,7 +375,7 @@ TEST_F(MiddlewarePipelineTest, HstsIsNotSentOverPlainTcpForAnHttpsAbsoluteTarget
 }
 
 // HTTP/1.1 on the wire: an origin-form `//evil.test/csrf` target is a path, and the CSRF middleware reads the
-// authority from Host, never from what a URI reference parser makes of `//evil.test` (Huly QB-95, third review).
+// authority from Host, never from what a URI reference parser makes of `//evil.test` (Huly QB-95).
 TEST_F(MiddlewarePipelineTest, CsrfMiddlewareReadsTheHostFieldOfAnHttp11Request) {
     auto server = start_pipeline_server(_port, [](PipelineServer &srv) {
         srv.router().use(qb::http::csrf_middleware<PipelineSession>());
@@ -461,7 +461,7 @@ TEST_F(MiddlewarePipelineTest, HstsIsSentOverTlsForAnOriginFormRequest) {
     EXPECT_EQ(response.header("Strict-Transport-Security"), "max-age=31536000");
 }
 
-// The CSRF middleware's https rule on a real TLS connection (the fourth review: only the mock session's fallback
+// The CSRF middleware's https rule on a real TLS connection (only the mock session's fallback
 // exercised it). Over TLS, an http:// Origin of the same host is another origin -- an active attacker's page on a
 // host without HSTS -- and is refused; the https one passes. The scheme comes from the connection, not the URI:
 // an HTTP/1.1 request is origin-form.

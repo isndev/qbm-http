@@ -106,7 +106,7 @@ install_routes(Router &r) {
     r.get("/events", events_route);
     r.head("/events", events_route); // a HEAD: the head alone, the producer handed an ended stream
     // A synchronous handler that streams and ends inside route(): the response-sent hook runs once, after the context
-    // completed -- HTTP/3 adopted the context early and ran it twice (review of Huly QB-86).
+    // completed -- HTTP/3 adopted the context early and ran it twice (Huly QB-86).
     const auto hooked = [](auto ctx) {
         ctx->add_lifecycle_hook([](auto &c, qb::http::HookPoint point) {
             if (point == qb::http::HookPoint::POST_RESPONSE_SEND) {

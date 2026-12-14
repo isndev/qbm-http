@@ -166,7 +166,7 @@ TEST_F(CsrfMiddlewareTest, OriginMatchingTheHostIsPassed) {
 
 TEST_F(CsrfMiddlewareTest, AnOriginFormNetworkPathNamesNoAuthority) {
     // On HTTP/1.1 `//evil.test/mw_test` is a path, which a URI reference parser reads as the authority evil.test:
-    // the Origin it names passed as the request's own (the third review). The Host field decides.
+    // the Origin it names passed as the request's own. The Host field decides.
     run(CsrfOptions{}, post({{"Origin", "https://evil.test"}}, "//evil.test/mw_test"));
     expect_refused(CsrfVerdict::origin_mismatch);
     run(CsrfOptions{}, post({{"Origin", "https://example.test"}}, "//other.test/mw_test"));
@@ -356,7 +356,7 @@ TEST_F(CsrfMiddlewareTest, AResponseWithoutAValidCookieCarriesAFreshTokenAndTheS
 
 TEST_F(CsrfMiddlewareTest, ARefusalOfWhereTheRequestComesFromIssuesNoCookie) {
     // A cross-site form posting without the SameSite=Lax cookie was answered a fresh one: another site's page could
-    // rotate the user's token (the third review).
+    // rotate the user's token.
     CsrfOptions options;
     options.tokens(secret);
     run(options, post({{"Sec-Fetch-Site", "cross-site"}}));
@@ -380,7 +380,7 @@ TEST_F(CsrfMiddlewareTest, TheTokenCookieNameIsMatchedExactly) {
 }
 
 TEST_F(CsrfMiddlewareTest, ALookAlikeCookieSentFirstNeitherHidesNorReplacesTheToken) {
-    // The fourth review: the parser dropped whitespace inside a name, so `__Host -csrf` -- which a sibling host can
+    // Before: the parser dropped whitespace inside a name, so `__Host -csrf` -- which a sibling host can
     // set, a browser protecting only the exact prefix -- was stored as `__Host-csrf` and its value taken; and a
     // planted `__host-csrf` sent first hid the real cookie (token_missing on every unsafe request). The token is
     // the first pair spelled exactly `__Host-csrf`, wherever it comes.
@@ -403,7 +403,7 @@ TEST_F(CsrfMiddlewareTest, ALookAlikeCookieSentFirstNeitherHidesNorReplacesTheTo
         run(options, post({{"Cookie", cookie}, {"X-CSRF-Token", planted}}));
         expect_refused(CsrfVerdict::token_invalid);
     }
-    // The fifth review: a cookie of ANOTHER name whose value carries a pair -- `"x",__Host-csrf=...` after a quoted
+    // Then: a cookie of ANOTHER name whose value carries a pair -- `"x",__Host-csrf=...` after a quoted
     // value, or a quote that runs across ';' to a later cookie's -- added a `__Host-csrf` ahead of the real one, or
     // swallowed it. A request Cookie header splits on ';' alone and a quote ends at its pair.
     std::string const injected = R"(a="x",__Host-csrf=)" + planted + "; __Host-csrf=" + real;

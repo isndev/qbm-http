@@ -81,9 +81,9 @@
 #include "../../shared/tls_closing_peer.h"
 #include "../../shared/watchdog.h"
 
-// ONE source, FOUR binaries (Huly QB-1283, round 63). The cases of this file wait on purpose -- a reconnection run's
+// ONE source, FOUR binaries (Huly QB-1283). The cases of this file wait on purpose -- a reconnection run's
 // backoff, a server's inactivity timeout, a stream sweep's period --, and one binary ran them all in 104 to 116 s on
-// Windows (rounds 61 and 62), past the system tier's 120 s in Debug. Each binary registers one part of the cases
+// Windows, past the system tier's 120 s in Debug. Each binary registers one part of the cases
 // (`QB_HTTP2_CLIENT_CASES`, set by tests/CMakeLists.txt), each part at most half the tier's timeout; what several parts
 // share is compiled in each -- the server and the fixture above the cases, the reconnection helpers (`[[maybe_unused]]`:
 // a part may call none of them), the callbacks' helpers in parts 3 and 4 --; http2-client-parts holds that every case
@@ -3285,7 +3285,7 @@ TEST(Http2ServerLifecycle, AResetMadeOutsideTheReadDispatchLetsItsObserverClearT
     ServerThread::pump_until([&] { return !client->is_connected(); });
 }
 
-// The public sweep does nothing on a session the server extracted (the third independent review's finding): the
+// The public sweep does nothing on a session the server extracted: the
 // extraction leaves the protocol in place and the session "connected", and a caller's sweep reset a stream there and
 // wrote its RST_STREAM into a session whose transport had left. Two sweeps: the first would only see the dispatch.
 TEST(Http2ServerLifecycle, NeitherTheSweepNorAResetActsOnASessionTheServerExtracted) {
@@ -3329,7 +3329,7 @@ TEST(Http2ServerLifecycle, NeitherTheSweepNorAResetActsOnASessionTheServerExtrac
     EXPECT_EQ(session->http2_sweep_streams(t0), 0u);
     EXPECT_EQ(session->http2_sweep_streams(t0 + 1h), 0u) << "the public sweep reset a stream of a session the server extracted";
     EXPECT_EQ(session->appended_total(), before) << "the public sweep wrote into an extracted session";
-    // Nor does a reset (the fourth independent review's witness): it returned true, and wrote its RST_STREAM.
+    // Nor does a reset: it returned true, and wrote its RST_STREAM.
     EXPECT_FALSE(session->reset_stream(stream_id)) << "reset_stream() acted on a session the server extracted";
     EXPECT_EQ(session->appended_total(), before) << "reset_stream() wrote into an extracted session";
 
@@ -5417,7 +5417,7 @@ TEST_F(Http2StreamSweep, AHookThatClearsTheProtocolsUnderTheSweepsResetEndsOnlyI
 // A hook of a context the sweep's reset cancels extracts its session (as an ownership transfer does): on(extracted)
 // stops the sweep, and it stays stopped. The tick under which the extraction happened armed the next one -- an
 // extraction leaves the protocol in place and the session "connected" -- and that tick reset a stream of the session
-// the extraction had left behind, writing into it. The first independent review's witness: observed on the server's
+// the extraction had left behind, writing into it. Its witness: observed on the server's
 // thread, the session's appended_total() 100 ms after the extraction and 1.5 s after (a period is 1 s here; the
 // session's own 2 s timeout cannot end it before).
 namespace http2_stream_sweep_extract_test {
@@ -5520,7 +5520,7 @@ TEST(Http2StreamSweepExtraction, NoTickRunsOnASessionExtractedUnderTheSweep) {
         << "a tick ran on the extracted session and wrote " << (seen.later.load() - seen.mark.load()) << " octets into it";
 }
 
-// A refused header block left open on a connection whose sweep had lapsed (the seventh independent review's finding):
+// A refused header block left open on a connection whose sweep had lapsed:
 // the session arms its sweep for the block. Its last stream had ended, a tick had found nothing and armed no other,
 // and on a session with no timeout the block was held for ever.
 //
@@ -5553,8 +5553,8 @@ public:
     /// The timeout set again, not only restarted (updateTimeout() records a time and leaves the timer armed as it was):
     /// its timer is armed afresh, past the next run of the watch -- which calls this as its last act, once that next
     /// run is armed, so that a hold-up anywhere in its own run comes before it. Coming out of a hold-up of the server's
-    /// thread the watch then runs first, and the timeout does not end the session (the ninth independent review
-    /// measured one hold-up past the timeout in twenty or so ending it; the tenth, one placed after this call).
+    /// thread the watch then runs first, and the timeout does not end the session (measured: one hold-up past the
+    /// timeout in twenty or so ended it; then one placed after this call).
     void
     hold_timeout() noexcept {
         this->setTimeout(kBlockTimeout);
@@ -5643,7 +5643,7 @@ TEST(Http2RefusedBlock, TheSessionArmsItsSweepForARefusedBlockLeftOpen) {
     EXPECT_TRUE(asked.swept.load());
     // At that GOAWAY the session is released as at every error GOAWAY: disconnected when the sweep returns, gone from
     // the server a dispatch later. A session that stayed to deliver the frame kept its contexts and its output for as
-    // long as its client took to read (the eighth independent review; delivering it was written, and withdrawn).
+    // long as its client took to read (delivering it was written, and withdrawn).
     EXPECT_FALSE(asked.up_after_the_sweep.load()) << "the session outlived the sweep's GOAWAY: it stayed to deliver it";
     const auto released = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     while (asked.sessions_left.load() < 0 && std::chrono::steady_clock::now() < released)
@@ -5651,7 +5651,7 @@ TEST(Http2RefusedBlock, TheSessionArmsItsSweepForARefusedBlockLeftOpen) {
     EXPECT_EQ(asked.sessions_left.load(), 0) << "the server still holds the session";
 }
 
-// An HTTP/2 session keeps the first reason it ended with (Huly QB-1248; the eleventh and twelfth independent reviews).
+// An HTTP/2 session keeps the first reason it ended with (Huly QB-1248).
 // qb-io's disconnect() updates the reason at each call: a session that something ended in a pass of the loop, and that
 // a later disconnection of the session's own ended again, reported the later reason -- its inactivity timeout's
 // ByTimeout, the drain deadline's ServerDraining. Each case holds a request, answers it from a callback outside the read
@@ -5842,8 +5842,8 @@ TEST(Http2SessionReason, ATimeoutInThePassOfTheDrainDeadlineKeepsItsReason) {
 }
 
 // A session held past its extraction has its INACTIVITY timer stopped -- the one the HTTP/2 session names
-// (`inactivity_timer_t`) -- and a timer the session type keeps of its own is left to tick (the fourteenth independent
-// review of Huly QB-1248, for HTTP/1.1; the same here): with a `use<S>::timeout` of its own, qb-io's rule by type
+// (`inactivity_timer_t`) -- and a timer the session type keeps of its own is left to tick (Huly QB-1248, for HTTP/1.1; the same here):
+// with a `use<S>::timeout` of its own, qb-io's rule by type
 // stopped that one and left the inactivity timer armed; with a timer of its own type as a base, neither was stopped.
 // Inactivity 100 ms, own timer 300 ms, read 450 ms after the extraction.
 namespace http2_own_timer_test {
@@ -5902,7 +5902,7 @@ public:
     }
 };
 
-/// The same, declared final (the seventeenth independent review's W171): qb-io's probe cannot derive from it, and
+/// The same, declared final: qb-io's probe cannot derive from it, and
 /// the name -- the session's public alias -- is looked up in it directly.
 class FinalUseTimeoutSession final
     : public qb::http2::use<FinalUseTimeoutSession>::session<Server<FinalUseTimeoutSession>>
@@ -9444,7 +9444,7 @@ TEST_F(Http2ClientTest, ANotModifiedThatDeclaresALengthPastTheBodyLimitIsAnswere
     settle();
 }
 
-// ---- What a push takes back is given up without a pass under it (Huly QB-1246, the final review) ----
+// ---- What a push takes back is given up without a pass under it (Huly QB-1246) ----
 
 // withdraw() resets the streams of what a push takes back without telling the protocol's handler. Told, the first reset
 // ran a pass inside withdraw() (on(Http2StreamErrorEvent)), and the callback of a request that pass refused may

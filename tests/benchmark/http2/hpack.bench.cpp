@@ -292,7 +292,7 @@ BM_Hpack_DecodeEncodedRequest(benchmark::State &state) {
 }
 
 // ===========================================================================
-// Static-table lookup — the O(1) compile-time index (F33)
+// Static-table lookup — the O(1) compile-time index
 // ===========================================================================
 
 void

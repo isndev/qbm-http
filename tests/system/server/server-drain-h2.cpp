@@ -532,8 +532,8 @@ TEST(Http2ServerDrain, TheModuleClientsRequestsAreAllAnswered) {
 // At the drain's deadline a connection that never answered the PING is sent its final GOAWAY and closes once that is
 // delivered, within qb-io's linger bound. That bound was the session's inactivity timeout, set to the linger: it
 // restarts at every write that leaves octets queued, so a client whose reading made the server write within each
-// linger kept the session -- its contexts, its output -- for as long as it wished (the ninth independent review of
-// QB-1248 measured one still up nine seconds after the deadline, under a linger of two). It is a timer of the
+// linger kept the session -- its contexts, its output -- for as long as it wished (Huly
+// QB-1248: one measured still up nine seconds after the deadline, under a linger of two). It is a timer of the
 // session's own, counted from the deadline.
 //
 // Each case starts the drain on the server's thread and watches the session from that thread, every 20 ms. What a
@@ -551,9 +551,9 @@ constexpr auto kSessionTimeout = 150ms;
 constexpr auto kDrainDeadline  = 40ms; ///< under that timeout: the deadline comes first, whatever holds the thread up
 /// The send buffer asked for the session's socket (Linux grants twice that): small, so that what the session has to
 /// write stays in its output, and the server writes again whenever its client's reading makes room -- some 32 KiB every
-/// 43 ms, the largest gap 50 ms, as the eleventh independent review measured, against a linger of 800 ms. With the
+/// 43 ms, the largest gap 50 ms, as measured, against a linger of 800 ms. With the
 /// system's own, megabytes wait in the kernel and the server writes once in a while, whatever the client reads (the
-/// tenth review measured its writes 600 ms apart under a client taking 240 KiB every 250 ms).
+/// writes were measured 600 ms apart under a client taking 240 KiB every 250 ms).
 constexpr int kSendBuffer = 16 * 1024;
 
 [[nodiscard]] Clock::rep
@@ -703,8 +703,8 @@ private:
         if (not_seen_lingering && session->closing_after_its_peer())
             asked->lingering_at = ticks(now);
         // Held off until the drain -- or, asked, until the session is first seen lingering, that run included: a slow
-        // pass between the drain and the linger must not time it out before it lingers (the fourteenth independent
-        // review of Huly QB-1248).
+        // pass between the drain and the linger must not time it out before it lingers (Huly QB-1248).
+        //
         const bool             hold_off = holding || (asked->arm_at_linger.load() && not_seen_lingering);
         DeliverySession *const held     = hold_off ? session.get() : nullptr; // the next run's callback keeps it alive
         qb::io::async::callback([session = std::move(session), server]() mutable { watch(std::move(session), server); }, 20ms);
@@ -862,8 +862,8 @@ TEST_F(Http2ServerDrainDelivery, NoBoundRunsOnASessionExtractedDuringItsLastDeli
 // out of the hold-up the loop polls -- the session's watcher is made pending there: its final frames are queued, and
 // its socket, with nothing else in it, takes them -- then runs the expired timers, the callback first (the earlier
 // expiry), then the bound's; the session's release comes last, from the watcher the poll made pending, which the
-// callback's disconnection joined. The bound found the session ended, and left it. The order needs that condition
-// (the eleventh independent review): with the watcher not pending, the disconnection is handled at once, before the
+// callback's disconnection joined. The bound found the session ended, and left it. The order needs that condition:
+// with the watcher not pending, the disconnection is handled at once, before the
 // bound, whose stop clears its tick, and the case proves nothing -- so with nothing queued, or with more queued than
 // the socket takes. What the report saw queued is asserted: the final frames, and nothing behind them.
 TEST_F(Http2ServerDrainDelivery, ASessionAlreadyEndedKeepsItsReasonAtTheBound) {
@@ -881,8 +881,8 @@ TEST_F(Http2ServerDrainDelivery, ASessionAlreadyEndedKeepsItsReasonAtTheBound) {
     EXPECT_EQ(asked.reason.load(), kReason) << "the bound of the last delivery ended again a session that had ended, under its own reason";
 }
 
-// A session in qb-io's lingering close is not cut by its inactivity timeout (the thirteenth independent review of Huly
-// QB-1248): the linger has its own bound. The drain ends gracefully -- the client answers the notice's PING, the final
+// A session in qb-io's lingering close is not cut by its inactivity timeout (Huly QB-1248):
+// the linger has its own bound. The drain ends gracefully -- the client answers the notice's PING, the final
 // GOAWAY ends a connection with no stream left, and the session, delivered, closes after its client --, and the client
 // keeps its end open a second, under the watch's timeout of 150 ms (held off until the session is first seen
 // lingering, then left to run: a slow pass before the linger does not time it out first) and a linger of 2 s: the

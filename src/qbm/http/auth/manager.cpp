@@ -209,7 +209,7 @@ Manager::generate_token(const User &user) const {
 // Implementation of extract_token_from_header
 // Operates on `std::string_view` to avoid the chain of intermediate
 // string allocations the previous implementation triggered for every
-// authenticated request (F42). Only the returned token string allocates.
+// authenticated request. Only the returned token string allocates.
 std::string
 Manager::extract_token_from_header(const std::string &auth_header) const {
     constexpr std::string_view whitespace{" \t\n\r\f\v"};

@@ -168,7 +168,7 @@ private:
     bool _stream_hooks_running = false;             ///< begin_stream() is running its PRE_RESPONSE_SEND hooks: `stream_beginning()`
 
     /**
-     * @brief Consolidated lifecycle state (F24).
+     * @brief Consolidated lifecycle state.
      *
      * Packs the five orthogonal state fields previously scattered across
      * the class into a single cache-friendly POD:
@@ -951,7 +951,7 @@ public:
         return _custom_data.erase(key) > 0;
     }
 
-    // --- Typed slot API (F23) -------------------------------------------------
+    // --- Typed slot API -------------------------------------------------
     //
     // Overloads of the string-keyed API that accept a strongly-typed `Slot<T>`
     // instead of a raw string. They share the same underlying `CustomDataMap`

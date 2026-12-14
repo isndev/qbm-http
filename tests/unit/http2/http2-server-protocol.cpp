@@ -6119,7 +6119,7 @@ handshake(ObservedProtocol &protocol, ObservingIO &io, uint32_t max_concurrent) 
 
 // ===========================================================================
 // RFC 9113 section 6.8: "Receivers of a GOAWAY frame MUST NOT open additional streams" -- from an observer of the
-// GOAWAY too (Huly QB-1202, review R2): the handler notified the application before it cancelled the promised streams,
+// GOAWAY too (Huly QB-1202): the handler notified the application before it cancelled the promised streams,
 // and a promised stream answered there opened, its HEADERS sent after the GOAWAY. It is refused, and closed as the GOAWAY
 // says: one RST_STREAM(CANCEL) at or below its last-stream-id, no frame above it or on an error GOAWAY -- whether the
 // application answers from Http2GoAwayEvent or from a stream's Http2StreamErrorEvent inside the handler's loop.
@@ -6193,7 +6193,7 @@ TEST(HTTP2ServerProtocol, APromisedStreamAnsweredFromAGoawayObserverNeverOpens) 
 }
 
 // ===========================================================================
-// Promised responses that wait leave in the order they were given (Huly QB-1202, review R2): one given from an observer
+// Promised responses that wait leave in the order they were given (Huly QB-1202): one given from an observer
 // of the stream whose close makes room -- before the drain runs -- went out ahead of the one waiting. It waits behind it.
 // ===========================================================================
 TEST(HTTP2ServerProtocol, AResponseGivenFromAnObserverWaitsBehindTheOneWaiting) {
@@ -6224,7 +6224,7 @@ TEST(HTTP2ServerProtocol, AResponseGivenFromAnObserverWaitsBehindTheOneWaiting) 
 }
 
 // ===========================================================================
-// A response that waits is judged again when it leaves, by the bounds then in force (Huly QB-1202, review R2): a client
+// A response that waits is judged again when it leaves, by the bounds then in force (Huly QB-1202): a client
 // that lowered its SETTINGS_MAX_HEADER_LIST_SIZE meanwhile has it refused, its stream reset, nothing encoded.
 // ===========================================================================
 TEST(HTTP2ServerProtocol, AResponseThatWaitedIsJudgedAgainWhenItLeaves) {
@@ -6250,7 +6250,7 @@ TEST(HTTP2ServerProtocol, AResponseThatWaitedIsJudgedAgainWhenItLeaves) {
 
 // ===========================================================================
 // A response that waited leaves whole -- its body, then its trailer section -- sent from the copy its stream keeps,
-// which the stream's close erases as its trailer section ends it (Huly QB-1202, review R2: the path ASan watches).
+// which the stream's close erases as its trailer section ends it (Huly QB-1202: the path ASan watches).
 // ===========================================================================
 TEST(HTTP2ServerProtocol, AResponseThatWaitedLeavesWithItsBodyAndTrailers) {
     Http2FakeIO    io;
@@ -6886,7 +6886,7 @@ using SteadyClockProtocol = qb::protocol::http2::ServerHttp2Protocol<SteadyClock
 
 } // namespace qb1282_test
 
-// The probe of the review of the HTTP clients' destruction contract (H2-47): a client that cancels the requests it gave
+// The probe of the HTTP clients' destruction contract: a client that cancels the requests it gave
 // up on -- Go's and Node's clients reset a stream at its deadline -- against a slow server, which answers none. Three
 // waves of 40 requests, each reset two seconds after it opened. Counted over the connection's life, the 101st reset --
 // more than MAX_RAPID_RESETS, more than half of the 120 streams opened -- closed the connection; none is premature now:
@@ -7992,7 +7992,7 @@ TEST(HTTP2ServerProtocol, ATrailerSectionIsJudgedByTheBoundInForceWhenItLeaves) 
 }
 
 // A response to HEAD sends no trailer section (RFC 9110 §9.3.2): its trailers() are not judged against the client's
-// bound, and the HEADERS end the stream (Huly QB-1240, review R2: no test held the HEAD exemption).
+// bound, and the HEADERS end the stream (Huly QB-1240: no test held the HEAD exemption).
 TEST(HTTP2ServerProtocol, AResponseToHeadIsNotJudgedByATrailerSectionItNeverSends) {
     Http2FakeIO    io;
     ServerProtocol protocol(io);
@@ -8035,7 +8035,7 @@ TEST(HTTP2ServerProtocol, AWaitingResponsesTrailerSectionIsJudgedFirst) {
 }
 
 // ===========================================================================
-// HTTP/2 server residuals of the QB-1244 reviews (Huly QB-1270).
+// HTTP/2 server residuals of QB-1244 (Huly QB-1270).
 // ===========================================================================
 namespace qb1270_test {
 
@@ -9024,7 +9024,7 @@ TEST(HTTP2ServerProtocol, AProtocolResetForgetsTheRepliesTheLastConnectionLeftQu
 // nothing, then one more reply of any kind: a thousand queued, within the bound; the next one, of that kind, closes the
 // connection and is not written. Each kind was counted apart and forgiven apart -- the PONGs and ACKs between two
 // units of progress, the resets between two streams opened -- so a thousand of them queued closed nothing (Huly
-// QB-1270, the review of the queued model).
+// QB-1270, the queued model).
 TEST(HTTP2ServerProtocol, PongsSettingsAcksAndSolicitedResetsShareTheQueuedCount) {
     struct kind {
         const char                                    *name;
@@ -10212,7 +10212,7 @@ TEST(HTTP2ServerProtocol, AResponseHeadTheSocketTookLeavesTheTurnToTheHandler) {
     EXPECT_EQ(c.sweep(61s), 1u);
 }
 
-// The hand-over (the first independent review's finding): a handler's turn ends, and its peer's clock starts, when
+// The hand-over: a handler's turn ends, and its peer's clock starts, when
 // the application hands the stream something at a moment the peer owed it nothing. A streamed response quiet for 40 s
 // -- within its handler's 60 s -- writes a piece that a neighbour's download keeps waiting for the connection's
 // window: judged on the handler's clock, the piece was reset a second later as one its peer had not taken for 30 s.
@@ -10330,8 +10330,8 @@ TEST(HTTP2ServerProtocol, WhatAHandlerWritesToAPeerThatAlreadyOwesMovesNothing) 
 }
 
 // A pushed response that waits for room under the client's SETTINGS_MAX_CONCURRENT_STREAMS waits on what the
-// connection shares -- the pushed responses in front of it, which its peer takes with the connection's DATA (the fifth
-// independent review's finding): reset 30 s after it was answered, it went while the push that held its room was
+// connection shares -- the pushed responses in front of it, which its peer takes with the connection's DATA:
+// reset 30 s after it was answered, it went while the push that held its room was
 // still leaving. Once nothing of the connection's DATA leaves it has the peer's bound, 30 s, as the push in front has.
 TEST(HTTP2ServerProtocol, APushedResponseThatWaitsForTheClientsRoomProgressesWithTheConnection) {
     Connection c(0); // no stream window
@@ -10362,7 +10362,7 @@ TEST(HTTP2ServerProtocol, APushedResponseThatWaitsForTheClientsRoomProgressesWit
     EXPECT_TRUE(c.protocol.is_stream_closed(4));
 }
 
-// While a pushed stream holds that room (the sixth independent review's witness): with none open -- the client lowered
+// While a pushed stream holds that room: with none open -- the client lowered
 // its limit to 0 after the promise, a legal value (RFC 9113 section 6.5.2) -- nothing the connection sends lets the
 // response out, and it waits on its peer. Credited with any stream's DATA, a download beside it kept it, and the body
 // it holds, for the life of the connection.
@@ -10392,7 +10392,7 @@ TEST(HTTP2ServerProtocol, APushedResponseNoPushedStreamHoldsTheRoomOfWaitsOnItsP
     EXPECT_FALSE(c.protocol.is_stream_closed(1));
 }
 
-// Nor while a pushed stream is open that frees no place by ending (the seventh independent review's witness): the
+// Nor while a pushed stream is open that frees no place by ending: the
 // client allowed one pushed stream, push 2 opened, then it lowered its limit to 0. Push 4, answered after that, waits
 // for a place the end of push 2 will not give it -- 0 streams are not under a limit of 0 --, that is on a SETTINGS of
 // its peer alone. Credited with the connection's DATA "while a pushed stream is open", it was kept for as long as the
@@ -10425,7 +10425,7 @@ TEST(HTTP2ServerProtocol, UnderALimitOfZeroAPushedResponseWaitsOnItsPeerWhatever
     EXPECT_FALSE(c.protocol.is_stream_closed(2));
 }
 
-// Above a limit of 0 the pushed streams open are not counted to say so (the eighth independent review's witness): the
+// Above a limit of 0 the pushed streams open are not counted to say so: the
 // client cancels the pushed stream that held its one place, and the observer of that reset runs a sweep -- an
 // application may ask for one before the next tick -- before the drain lets the waiting response out. Counting, the
 // sweep found a limit of 1 and no pushed stream open, took the response for one nothing could let out, and reset it:
@@ -10471,8 +10471,8 @@ TEST(HTTP2ServerProtocol, ASweepRunWhileAPlaceIsBeingFreedKeepsTheResponseThatWa
 
 // The response that waited is no hand-over when it leaves: it was handed over when it was answered. The sweep resets
 // the pushed stream that held the client's one slot, the room lets the waiting response out -- and that response,
-// whose peer has taken nothing for 31 s either, had 30 s more, or not, by the order in which the table was walked (the
-// second independent review's finding). Both orders: both streams go.
+// whose peer has taken nothing for 31 s either, had 30 s more, or not, by the order in which the table was walked.
+// Both orders: both streams go.
 TEST(HTTP2ServerProtocol, APushedResponseTheSweepsOwnResetLetsOutIsNotHandedOverAgain) {
     for (const bool open_is_2 : {true, false}) {
         SCOPED_TRACE(open_is_2 ? "the open pushed stream is 2, the waiting one 4" : "the open pushed stream is 4, the waiting one 2");
@@ -10498,7 +10498,7 @@ TEST(HTTP2ServerProtocol, APushedResponseTheSweepsOwnResetLetsOutIsNotHandedOver
     }
 }
 
-// Nor is it credited with a drain that came before its frame (the third independent review's finding): the same,
+// Nor is it credited with a drain that came before its frame: the same,
 // with the answer to a PING taken by the socket between the two sweeps -- octets of no pushed stream. The response the
 // reset lets out is written during the sweep, after that drain; read as "the socket took something since the last
 // sweep, and this stream has a frame past that point", it was stamped, in one order of the table.
@@ -10804,7 +10804,7 @@ frames_after_reset_of(const qb::allocator::pipe<char> &output, uint32_t id) {
 }
 
 // A protocol seen retired is neither active nor ok any more: whatever the caller of its reset does next is refused
-// (the fourth independent review's witnesses). send_rst_stream() returned at once, and its callers wrote on -- here a
+// (its witnesses). send_rst_stream() returned at once, and its callers wrote on -- here a
 // reset the CLIENT provokes past the Rapid Reset ceiling: GOAWAY(ENHANCE_YOUR_CALM) through the retired protocol, told
 // to the io, which the session answers by ending a connection that is no longer this protocol's.
 TEST(HTTP2ServerProtocol, AProvokedResetPastTheCeilingSendsNoGoawayThroughTheProtocolItsObserverRetired) {
@@ -10858,13 +10858,13 @@ TEST(HTTP2ServerProtocol, AWindowOverflowSendsNoGoawayThroughTheProtocolItsObser
     EXPECT_EQ(c.io.goaway_count, goaways) << "the retired protocol told the io it ended the connection";
 }
 
-// A response sent while the waiting streams take their turns takes its own (the fourth independent review's witness):
+// A response sent while the waiting streams take their turns takes its own:
 // a pushed response that waited for the client's room is let out in another stream's turn -- the pushed stream that
 // held the room sent its last DATA frame --, and send_response() sent it as far as the windows went: three frames in
 // a row, the round's credit taken inside a turn that was not its own. It takes its place where it begins to wait --
 // in stream 2's turn, before stream 3 is served --, so stream 3's next turn comes after its first: placed when the
-// next round found it, it went behind a stream served after it had begun to wait, "2 3 3 4 3 4" (the sixth
-// independent review's finding).
+// next round found it, it went behind a stream served after it had begun to wait, "2 3 3 4 3 4".
+//
 TEST(HTTP2ServerProtocol, APushedResponseATurnLetsOutTakesItsTurn) {
     Connection c; // stream windows 65535; the connection's send window is 65535
     push_frame(c.io, FrameType::SETTINGS, 0, 0,
@@ -10892,7 +10892,7 @@ TEST(HTTP2ServerProtocol, APushedResponseATurnLetsOutTakesItsTurn) {
 }
 
 // Pushed responses the client's limit releases together share the connection's window in turns, as every stream that
-// waits does (the sixth independent review's witness): sent one after the other as far as the windows went, the first
+// waits does: sent one after the other as far as the windows went, the first
 // took the whole of the connection's window and the others none.
 TEST(HTTP2ServerProtocol, PushedResponsesTheClientsLimitReleasesTogetherTakeTurns) {
     Connection c(8 * 1024 * 1024); // the streams' own windows are not what holds them; the connection's is 65535
@@ -10924,7 +10924,7 @@ TEST(HTTP2ServerProtocol, PushedResponsesTheClientsLimitReleasesTogetherTakeTurn
     EXPECT_EQ(sum_data_bytes(c.io.output, 6), 16384u);
 }
 
-// The same for the pushed responses one sweep lets out (the seventh independent review's witness): two pushed streams
+// The same for the pushed responses one sweep lets out: two pushed streams
 // their peer takes nothing of are reset by the same sweep, each reset frees a place, and the two responses that waited
 // for one leave during the walk. Sent there as far as the windows went, the first took what the connection's window
 // held -- two frames -- and the second none.
@@ -11071,8 +11071,8 @@ TEST(HTTP2ServerProtocol, DataHandedInDuringARoundThatSentNothingIsServedByTheNe
     EXPECT_EQ(sum_data_bytes(c.io.output, 3), 5u) << "the piece waits for a credit the connection already has";
 }
 
-// A stream that has a place keeps it when DATA is handed to it during a round (the seventh independent review's
-// witness): served in this round, then handed a piece later in it by an observer, it is the least recently served of
+// A stream that has a place keeps it when DATA is handed to it during a round:
+// served in this round, then handed a piece later in it by an observer, it is the least recently served of
 // the streams that wait and goes first in the next -- given a new place at the hand-in, it went behind the streams
 // served in between. Streams 1 (streamed, 200 KiB), 3 and 7 (a buffered megabyte each) and 5 (ten octets and a trailer
 // section the client's bound refuses in its turn); the observer of stream 5's reset writes a piece to stream 1.
@@ -11116,8 +11116,8 @@ TEST(HTTP2ServerProtocol, AStreamThatHasAPlaceKeepsItWhenHandedDataDuringARound)
     EXPECT_EQ(order, "1 3 5 7 1 ") << "one round, then what the connection's window has left: for the least recently served";
 }
 
-// The connection's DATA taken whole, then followed by more before the sweep, is the connection's flow (the fifth
-// independent review's witness: no case held this part of the rule). Between two sweeps a credit lets a DATA frame
+// The connection's DATA taken whole, then followed by more before the sweep, is the connection's flow (no
+// case held this part of the rule before). Between two sweeps a credit lets a DATA frame
 // out and the socket takes it; a second credit lets another out, which the socket has not taken by the sweep.
 TEST(HTTP2ServerProtocol, DataTakenWholeThenFollowedByMoreBeforeTheSweepIsTheConnectionsFlow) {
     Connection c(8 * 1024 * 1024);
@@ -11136,7 +11136,7 @@ TEST(HTTP2ServerProtocol, DataTakenWholeThenFollowedByMoreBeforeTheSweepIsTheCon
     }
 }
 
-// A turn is 16 KiB of DATA at most, whatever frame size the peer allows (the fifth independent review's witness): with
+// A turn is 16 KiB of DATA at most, whatever frame size the peer allows: with
 // frames of 1 MiB allowed, the first turn took the whole of an increment three streams waited for.
 TEST(HTTP2ServerProtocol, ATurnIsSixteenKibibytesWhateverFrameSizeThePeerAllows) {
     Connection c(8 * 1024 * 1024);
@@ -11174,7 +11174,7 @@ TEST(HTTP2ServerProtocol, AStreamedTurnIsSixteenKibibytesWhateverFrameSizeThePee
     }
 }
 
-// A download is not passed over by the streams that come after it (the fifth independent review's witness): a stream
+// A download is not passed over by the streams that come after it: a stream
 // the turns find waiting for the first time takes its place behind those already waiting. Served "from the one after
 // the last served" by id, the download got nothing for as long as a newer stream was pending at each credit -- and
 // the connection's DATA, its neighbours', kept it from the sweep.
@@ -11201,7 +11201,7 @@ TEST(HTTP2ServerProtocol, ADownloadIsNotPassedOverByTheStreamsThatComeAfterIt) {
     EXPECT_EQ(first_request, 16384u) << "the first request that came after the download never got its turn";
 }
 
-// An empty piece hands its peer nothing: it starts no clock (the second independent review's finding).
+// An empty piece hands its peer nothing: it starts no clock.
 TEST(HTTP2ServerProtocol, AnEmptyPieceHandsNothingOver) {
     Connection c;
     c.get(1, "/events");
@@ -11323,7 +11323,7 @@ TEST(HTTP2ServerProtocol, AStreamResetInTheMiddleOfItsHeaderBlockLeavesTheBlockT
     }
 }
 
-// The same in the middle of a TRAILER block (the first independent review's own case).
+// The same in the middle of a TRAILER block.
 TEST(HTTP2ServerProtocol, AStreamResetInTheMiddleOfItsTrailerBlockLeavesTheBlockToBeReadAndDropped) {
     Http2FakeIO         io;
     ServerProtocol      protocol(io);
@@ -11424,7 +11424,7 @@ TEST(HTTP2ServerProtocol, EachRefusedHeaderBlockHasItsOwnBound) {
     EXPECT_EQ(c.io.last_goaway_error, ErrorCode::ENHANCE_YOUR_CALM);
 }
 
-// A connection that has ended is not swept (the eighth independent review's witness): no frame leaves it, so a stream
+// A connection that has ended is not swept: no frame leaves it, so a stream
 // past its bound was erased from the table without its RST_STREAM and without its observer, and counted as reset --
 // under a session that outlives its protocol for a delivery, a handler that answered later found no stream. Nor has
 // such a connection anything for the sweep to go on for.
@@ -11458,7 +11458,7 @@ TEST(HTTP2ServerProtocol, AConnectionThatHasEndedIsNotSwept) {
 // The ended connection the sweep meets in a session: the drain's last delivery (the session's http2_abort_drain():
 // the final GOAWAY, then qb-io's close_after_deliver(), which is the protocol's not_ok() with no GOAWAY of its own).
 // The protocol is not ok while its connection is still "active" and a dispatched stream is open -- the state the
-// case above does not build: an error GOAWAY lowers both (the ninth independent review's witness). A sweep there
+// case above does not build: an error GOAWAY lowers both. A sweep there
 // resets nothing and keeps the stream; the handler that answers late is refused, and its stream does not read closed:
 // the session, which runs POST_RESPONSE_SEND for a completed context whose stream reads closed, leaves it.
 TEST(HTTP2ServerProtocol, TheDrainsLastDeliveryIsNotSwept) {
@@ -11481,7 +11481,7 @@ TEST(HTTP2ServerProtocol, TheDrainsLastDeliveryIsNotSwept) {
     EXPECT_FALSE(c.protocol.is_stream_closed(1)) << "its stream reads closed: POST_RESPONSE_SEND would run for a response that never left";
 }
 
-// A graceful shutdown still in progress is swept (the ninth independent review's witness): the client's NO_ERROR
+// A graceful shutdown still in progress is swept: the client's NO_ERROR
 // GOAWAY received while a request it sent is unanswered leaves the protocol ok and its streams to bound. The stream
 // past its handler's bound is reset, with its RST_STREAM and its observer; that reset is the shutdown's last stream,
 // and from there the connection has ended.
@@ -11504,7 +11504,7 @@ TEST(HTTP2ServerProtocol, AGracefulShutdownInProgressIsStillSwept) {
 }
 
 // The io is told of a refused block left open (`http2_refused_block_open()`), so that a session whose sweep lapsed --
-// its last stream ended, its tick armed no other -- sweeps for it (the seventh independent review's finding): on a
+// its last stream ended, its tick armed no other -- sweeps for it: on a
 // session with no timeout the block was held for ever. Not of a refused block its HEADERS end, which nothing has to
 // bound; nor of a block whose stream the sweep resets, whose tick is due while that stream is there.
 TEST(HTTP2ServerProtocol, TheIoIsToldOfARefusedHeaderBlockLeftOpen) {
@@ -11669,8 +11669,8 @@ TEST(HTTP2ServerProtocol, TheTurnsStopOnceAResetsObserverRetiredTheProtocol) {
     }
     EXPECT_EQ(resets, 1u);
     EXPECT_EQ(data_frames, 1u) << "the pieces of the stream whose turn came next";
-    // Nor does the SETTINGS that let the turns run get its ACK from a protocol the io no longer runs (the first
-    // independent review's finding).
+    // Nor does the SETTINGS that let the turns run get its ACK from a protocol the io no longer runs.
+    //
     bool        after_reset = false;
     std::size_t acks_after  = 0;
     for (const auto &frame : parse_emitted_frames(c.io.output)) {
@@ -11684,8 +11684,8 @@ TEST(HTTP2ServerProtocol, TheTurnsStopOnceAResetsObserverRetiredTheProtocol) {
 }
 
 // The sweep stops at the reset whose observer retired the protocol -- before that reset closes its stream's context,
-// which lets a pushed response that waits for the client's room out: its HEADERS left through the retired protocol
-// (the third independent review's finding). The waiting response is answered at 20 s, so the sweep at 31 s resets
+// which lets a pushed response that waits for the client's room out: its HEADERS left through the retired protocol.
+// The waiting response is answered at 20 s, so the sweep at 31 s resets
 // the open pushed stream alone, whatever the table's order.
 TEST(HTTP2ServerProtocol, AResetWhoseObserverRetiredTheProtocolLetsNoWaitingResponseOut) {
     Connection c(0);
@@ -11733,8 +11733,8 @@ frames_after_the_first_reset(const qb::allocator::pipe<char> &output) {
     return after;
 }
 
-// Nor do the entries that follow in the same SETTINGS frame act on a protocol the turns retired (the second
-// independent review's finding): a second window served another stream through it, an invalid entry made it end the
+// Nor do the entries that follow in the same SETTINGS frame act on a protocol the turns retired:
+// a second window served another stream through it, an invalid entry made it end the
 // connection -- a GOAWAY written, its io told.
 TEST(HTTP2ServerProtocol, AProtocolItsTurnsRetiredActsOnNoLaterEntryOfTheSettingsFrame) {
     qb::http::Response head;

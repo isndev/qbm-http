@@ -2347,15 +2347,15 @@ All notable changes to the qbm-http module are documented here. The format is ba
   entries that follow in the same SETTINGS frame; no `GOAWAY` from a provoked reset past the ceiling nor from a window
   overflow, no `WINDOW_UPDATE` from the frame handler of a provoked reset).
 
-- **The last delivery of an HTTP/2 server's drain has its bound whatever the client takes (Huly QB-91, found by the
-  reviews of QB-1248).** At the drain's deadline a connection that never answered the `PING` is sent its final
+- **The last delivery of an HTTP/2 server's drain has its bound whatever the client takes (Huly QB-91, found under
+  QB-1248).** At the drain's deadline a connection that never answered the `PING` is sent its final
   `GOAWAY` and closes once that is delivered, "within qb-io's linger bound". The bound was the session's inactivity
   timeout, set to the linger -- and that timeout restarts at every write that leaves octets queued: a client whose
   reading made the server write within each linger kept its session, with its contexts and its output, for as long
-  as it wished (measured by the ninth independent review: still up 9 s after the deadline under the default linger
+  as it wished (measured: still up 9 s after the deadline under the default linger
   of 2 s, the client reading 5 ms every 300 ms; it is the server's writes that restarted it, not the client's
   reads -- with megabytes waiting in the kernel the server writes once in a while, and the timeout could lapse,
-  the tenth review measured). The delivery has a one-shot timer of the session's own, counted from the deadline,
+  as measured). The delivery has a one-shot timer of the session's own, counted from the deadline,
   which nothing restarts. At the bound a session whose output is not delivered is aborted with what
   is left of it (`DisconnectedReason::ServerDraining`, what the enum says of a session aborted at the deadline; a
   client that read nothing was reported `ByTimeout`); one that is delivered is in qb-io's lingering close, which
@@ -2376,7 +2376,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   linger after the deadline on the code as it was --; a session extracted in the pass of the deadline, read past
   the bound as the extraction left it; a session disconnected in the pass of the bound, keeping its reason).
 
-- **An HTTP/1.1 or HTTP/2 server session keeps the first reason it ended with (Huly QB-1248, found by its reviews).**
+- **An HTTP/1.1 or HTTP/2 server session keeps the first reason it ended with (Huly QB-1248).**
   qb-io's `disconnect()` updates the reason at each call; a session something ends in a pass of the loop is released
   a dispatch later -- after the timers and the deferred completions of that pass when the poll had made its watcher
   pending (output queued, or input arrived), before them otherwise -- and, held by a capture after its release, still
@@ -3158,8 +3158,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
   `trailers()` named it; `ClientHttp2Protocol::send_request_trailers()` sent it too. Each section now leaves without
   it, an announcement does not name it, and whether a request sets its trailer fields is read from the section it
   plans, never from what is left: a section whose every field is nominated still ends the stream, with an empty
-  HTTP/2 block or no HTTP/3 trailer section -- a first attempt waited for `send_request_trailers()` for ever (review
-  R3 of QB-1191). The same rule now holds behind a body that waited for flow-control credit: a request announcing
+  HTTP/2 block or no HTTP/3 trailer section -- a first attempt waited for `send_request_trailers()` for ever (Huly
+  QB-1191). The same rule now holds behind a body that waited for flow-control credit: a request announcing
   fields it does not set ended its stream there with an empty block as soon as the credit came, under explicit request
   trailers (the protocol's default), and the trailers handed over next were refused; it waits for them, as a request
   whose body fit the windows does.
@@ -3387,7 +3387,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 - **A request's `Cookie` header is read as a browser sends it: pairs split on `;` alone, a malformed pair dropped
   instead of the header, so a cookie another host plants can no longer replace, hide or wipe a prefixed one (Huly
-  QB-95, its fourth to seventh reviews).** One case is left, the CsrfMiddleware entry's: a nameless `=__Host-csrf=X`
+  QB-95).** One case is left, the CsrfMiddleware entry's: a nameless `=__Host-csrf=X`
   on a browser older than RFC 6265bis, which no server can tell from the real one. The parser read a request header
   with Set-Cookie's grammar, and three cookie-tossing paths followed. Whitespace inside a name was dropped, so
   `__Host -csrf` -- which another host can
@@ -3400,7 +3400,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   read without the two quotes and nothing inside unescaped -- RFC 6265 has no quoted-pair, and `parse_set_cookie()`
   never unescaped (a quoted value used to lose its `\`, and a `'` was taken for a quote) -- and every other byte kept,
   a `"`, a `[`, a space or a UTF-8 byte in a name or a value included (`prefs={"theme":"dark"}`, PHP's `cart[1]`,
-  which the fifth review's token-only names and quote rules dropped; the sixth restored them). A pair is dropped, the
+  which an earlier form's token-only names and quote rules dropped; a later one restored them). A pair is dropped, the
   others kept, when it has no `=` -- a nameless cookie, which a browser sends as its value alone (RFC 6265bis), where
   `flag` used to read as a cookie named `flag` and a bare `__Host-csrf` sent first hid the real one from the exact
   read -- when its name is empty or `$`-prefixed, or its name or its value holds a control character other than HTAB
@@ -3416,7 +3416,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   whitespace of a name dropped, the exact read folding case, an unquoted `"` dropping the pair, quoted-pairs
   unescaped, names restricted to tokens, HTAB counted as a control character, only a space trimmed, `$` names kept, a
   `'` taken for a quote, an opening quote stripped alone, a control character kept in a name, DEL taken for no control
-  character; and, of the seventh review, a nameless cookie read as a name, a tab inside a name or a UTF-8 value
+  character; and, found later, a nameless cookie read as a name, a tab inside a name or a UTF-8 value
   dropped, any `$` taken for a legacy prefix, a quoted value trimmed inside its quotes or measured with them.
 
 - **An HTTP/2 request may carry a `host` field that names `:authority`, as RFC 9113 §8.3.1 lets an intermediary
@@ -3730,8 +3730,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
   HTTP/3 server parses before routing under the same `try`. The docs said the servers did not parse request cookies at
   all; they do, on all three protocols. Proven by a loopback case per protocol (`qbm-http-test-system-http2-client`,
   `-http3-loopback`; HTTP/1.1 already had its own) and two unit cases (`qbm-http-test-unit-cookie`), and by five
-  mutants of the fix, all caught -- the unguarded HTTP/2 call reproduces the termination. An independent review then
-  found two gaps, closed before the fix landed: a `Cookie` line of a request's trailer section was read as a cookie --
+  mutants of the fix, all caught -- the unguarded HTTP/2 call reproduces the termination. Two gaps were then
+  found, and closed before the fix landed: a `Cookie` line of a request's trailer section was read as a cookie --
   received trailer fields are also added to the header fields, and RFC 9110 §6.5.1 forbids trusting one as a header
   field, so an intermediary that filters the header section's cookies was bypassed -- and the 16 KiB cap applied per
   line, so a request split into 99 lines carried some 800 KB of cookies. Only the header section's lines are read now,

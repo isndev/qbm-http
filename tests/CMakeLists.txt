@@ -247,7 +247,7 @@ qhttp_test(system response-stream      system/routing/response-stream.cpp      R
 # its ctest name stays a target name.
 qhttp_test(system response-stream-huge-body system/routing/response-stream.cpp REQUIRES live
            DEFINES QBM_TEST_RESPONSE_STREAM_HUGE_BODY EXTRA_LABELS http1 routing huge-body)
-# ONE source, FOUR binaries (Huly QB-1283, round 63): its cases wait on purpose, and one binary ran them in 104 to 116 s on
+# ONE source, FOUR binaries (Huly QB-1283): its cases wait on purpose, and one binary ran them in 104 to 116 s on
 # Windows, past the system tier's 120 s in Debug. QB_HTTP2_CLIENT_CASES names the part each registers (the file's head
 # says which, suite by suite), each part at most half the tier's timeout; http2-client-parts holds that every case of
 # the file is registered by exactly one of them -- a case in no part, or in two, fails it, and a part that lost its

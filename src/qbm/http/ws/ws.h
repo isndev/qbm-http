@@ -449,7 +449,7 @@ class base
      * Contract:
      *   - The Close frame is **appended** to any already-queued outbound data
      *     so that in-flight frames are still delivered before the peer sees
-     *     the failure (addresses previous W20: `_io.out().reset()` used to
+     *     the failure (`_io.out().reset()` used to
      *     drop them).
      *   - The reassembly buffer (`_message`) is reset so that no half-frame
      *     leaks into a subsequent session if the I/O layer decides to stay
@@ -536,7 +536,7 @@ class base
 
             // Let any previously queued frames flush before the close is
             // observed by the peer. We used to `_io.out().reset()` here which
-            // silently dropped them (W20). The close frame is simply appended
+            // silently dropped them. The close frame is simply appended
             // after the in-flight data.
             if (_server_draining) {
                 // The Close may still be queued (simultaneous close). Deliver it before ending the transport.

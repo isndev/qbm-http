@@ -913,7 +913,7 @@ TEST(Http1Serialization, AMessageHeadCarriesTheVersionOfItsConnection) {
 // and sendable_field_value(), in place of a copy of its own, and its reason names the field, as the Request's does (Huly
 // QB-1246: "header name exceeds MAX_HEADER_NAME_LENGTH" or "header value exceeds MAX_HEADER_VALUE_LENGTH", whatever the
 // fault). Each of the 256 bytes in a name and inside a value, judged by the grammar written out below and never by the
-// predicates under test (the final review: a table that asked them which bytes they accept proved the two serializers
+// predicates under test (a table that asked them which bytes they accept proved the two serializers
 // agree, not what they accept -- a value predicate that took 0x0B passed it); then the rows qb decides beyond the
 // grammar, each with its reason; and, apart, that the two serializers agree on every row.
 TEST(Http1Serialization, TheRequestAndTheResponseSerializersRefuseTheSameFieldBytes) {

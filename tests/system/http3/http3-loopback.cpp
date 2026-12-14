@@ -9224,7 +9224,7 @@ TEST_F(Http3LoopbackTest, AStreamedResponseAbandonedWhileItsResetDeliversAThrowi
  *        here -- the producer begins the stream after its handler returned --, so what a handler under them throws goes
  *        on once the session holds its live stream; and the context, whose head may be on the wire, cancels the request
  *        before that exception goes on. Without the call, the exception left mid-head: the session knew no stream and
- *        nothing reset the one begun on the wire. With the stream cancelled before the context (round 9's first form),
+ *        nothing reset the one begun on the wire. With the stream cancelled before the context (a first form of the fix),
  *        the context's cancel found it cancelled and never aborted it. Either way the client waited for the rest. The
  *        hook is the documented `on(connection_closed)`, for a connection the server never had: nothing of this one
  *        closes.
@@ -9347,7 +9347,7 @@ protected:
 /**
  * @test A HEAD begun from the producer's turn, whose head's send delivers a hook that throws, is completed whole
  * @brief Huly QB-1283: the head is one call of the server's endpoint, so what a handler under its sends
- *        throws goes on once the HEAD's response left whole. The request was then cancelled (round 9's first form, for
+ *        throws goes on once the HEAD's response left whole. The request was then cancelled (a first form of the fix, for
  *        a failure whose head may not have left): the client had its whole response, the context's observers read a
  *        cancellation. A head that left is completed, as begin_stream() completes one.
  */

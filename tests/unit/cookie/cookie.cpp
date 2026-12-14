@@ -247,7 +247,7 @@ TEST_F(CookieTest, ParseCookiesExactlyLimitValueIsAccepted) {
 
 TEST_F(CookieTest, ParseCookiesOverLimitValueIsRejected) {
     // A value over COOKIE_VALUE_MAX costs its pair, not the header: a cookie planted with one must not take the
-    // others with it (the CSRF fifth review). At the cap it is kept.
+    // others with it. At the cap it is kept.
     std::string over_limit_value(COOKIE_VALUE_MAX + 1, 'v');
     auto        cookies = parse_cookies(std::string("big=" + over_limit_value + "; ok=1"), false);
     EXPECT_TRUE(cookies.find("big") == cookies.end());
@@ -381,8 +381,8 @@ TEST_F(CookieTest, ParseMultipleCookies) {
 TEST_F(CookieTest, ParseCookiesReadsQuotesAsABrowserSendsThem) {
     // A value wrapped in '"' is read without the two quotes, nothing inside unescaped (RFC 6265 has no quoted-pair,
     // and parse_set_cookie() strips the quotes alone). Any other '"' is a byte of the value -- a JSON value written
-    // through document.cookie, an unclosed quote -- and a quote never runs past its pair: the fifth review's drop of
-    // such a cookie lost what browsers send (the CSRF sixth review). A '\'' is no quote.
+    // through document.cookie, an unclosed quote -- and a quote never runs past its pair: an earlier drop of
+    // such a cookie lost what browsers send. A '\'' is no quote.
     struct Case {
         std::string header;
         std::string value;
@@ -410,7 +410,7 @@ TEST_F(CookieTest, ParseCookiesSplitsARequestHeaderOnSemicolonsAlone) {
     // A request Cookie header is pairs joined by "; " (RFC 6265 §5.4). After a quoted value the parser took ',' as a
     // separator and a quoted value ran across ';', so a cookie another host planted -- a value of `"x",__Host-csrf=E`,
     // or one opening a quote that a later cookie's closes -- added a pair of its choice ahead of the real one, or
-    // swallowed the real one (the CSRF fifth review). Neither ',' nor '"' separates; a quote ends at its part.
+    // swallowed the real one. Neither ',' nor '"' separates; a quote ends at its part.
     auto injected = parse_cookie_pairs(R"(a="x",__Host-csrf=evil; __Host-csrf=real)", false);
     ASSERT_EQ(injected.size(), 2u);
     EXPECT_EQ(injected[0], (std::pair<std::string, std::string>{"a", R"("x",__Host-csrf=evil)"})) << "the plant is a's value";
@@ -1049,7 +1049,7 @@ TEST_F(CookieTest, ParseCookiesRejectsOver16KBHeader) {
 
 // A part of a request header with no '=' is a nameless cookie, which a browser sends as its value alone (RFC 6265bis):
 // it has no name to be read by. Read as a name with an empty value, one planted before `__Host-csrf=...` hid the real
-// cookie from the exact-name read (the CSRF seventh review).
+// cookie from the exact-name read.
 TEST_F(CookieTest, ParseCookiesDropsARequestPairWithoutAnEqualsSign) {
     auto cookies = parse_cookies(std::string("flag; k=v; =; =v"), false);
     EXPECT_TRUE(cookies.find("flag") == cookies.end());
@@ -1059,8 +1059,8 @@ TEST_F(CookieTest, ParseCookiesDropsARequestPairWithoutAnEqualsSign) {
     EXPECT_EQ(cookies.size(), 1u);
 }
 
-// What a browser may send, kept byte for byte: only a control character other than HTAB costs a pair (the CSRF seventh
-// review named the shapes no case pinned).
+// What a browser may send, kept byte for byte: only a control character other than HTAB costs a pair (the
+// shapes no case pinned before).
 TEST_F(CookieTest, ParseCookiesKeepsEveryByteButAControlCharacter) {
     auto cookies =
         parse_cookies(std::string("a\tb=1; v=\xc3\xa9; a$b=2; q=\" x \"; cap=\"") + std::string(COOKIE_VALUE_MAX, 'c') + "\"", false);
@@ -1201,7 +1201,7 @@ TEST(RequestCookieHeader, ARefusedLineLeavesNoCookie) {
     EXPECT_EQ(none.cookie("a"), nullptr);
 }
 
-// The size cap is the header's, whatever its lines (Huly QB-1174 review): two lines of 10 KiB each pass the
+// The size cap is the header's, whatever its lines (Huly QB-1174): two lines of 10 KiB each pass the
 // per-line check and, joined, exceed max_cookie_header_size.
 namespace {
 /// A Cookie line of exactly @p size bytes: cookie-pairs `<tag><i>=vvv...` of at most 1000-byte values.
@@ -1244,7 +1244,7 @@ TEST(RequestCookieHeader, TheSizeCapIsTheJoinedHeaders) {
 
 // A received trailer field is also added to the header fields, after the header section's values: a Cookie line
 // in a trailer section is never read as a cookie (RFC 9110 §6.5.1) -- an intermediary that filters the header
-// section's cookies would otherwise be bypassed (Huly QB-1174 review). store_received_trailer() is how the three
+// section's cookies would otherwise be bypassed (Huly QB-1174). store_received_trailer() is how the three
 // protocols merge a trailer field.
 TEST(RequestCookieHeader, ACookieLineOfTheTrailerSectionIsNotRead) {
     Request req;
@@ -1271,8 +1271,8 @@ TEST(RequestCookieHeader, ACookieLineOfTheTrailerSectionIsNotRead) {
 // A request cookie's name is every byte a browser sends before its '=' but the whitespace around it, a control
 // character dropping the pair: a name with whitespace inside is a name of its own, as is one a PHP or a UTF-8 server
 // sets (`cart[1]`, `user:id`). `__Host -csrf` was read as `__Host-csrf`, the name a browser protects, so a cookie
-// another host planted under it took the real one's place (the CSRF fourth review); the fifth dropped every name that
-// is not a token, browsers' included (the sixth).
+// another host planted under it took the real one's place; a later form dropped every name that
+// is not a token, browsers' included.
 TEST_F(CookieTest, ParseCookiesKeepsTheWhitespaceInsideANameAndTrimsItsEnds) {
     auto cookies = parse_cookies(std::string("__Host -csrf=planted; __Host-csrf=real;  a =1 ; b= two words  ;c=3 ; d/e=4; "
                                              "cart[1]=5; user:id=6; \tt\t=7; \xc3\xa9t\xc3\xa9=8; bad\x01name=9"),
@@ -1328,7 +1328,7 @@ TEST(RequestCookieHeader, CookieValueExactReadsTheFirstPairOfThatExactName) {
     EXPECT_THROW(refused.parse_cookie_header(), std::runtime_error);
     EXPECT_EQ(refused.cookie_value_exact("__Host-csrf"), "");
 
-    Request bare; // a bare `__Host-csrf` sent first is a nameless cookie: it hides nothing (the CSRF seventh review)
+    Request bare; // a bare `__Host-csrf` sent first is a nameless cookie: it hides nothing
     bare.add_header("cookie", "__Host-csrf; __Host-csrf=real");
     bare.parse_cookie_header();
     EXPECT_EQ(bare.cookie_value_exact("__Host-csrf"), "real");

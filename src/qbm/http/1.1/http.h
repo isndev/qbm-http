@@ -167,7 +167,7 @@ public:
     using string_type = typename Protocol::string_type;
     /// The session's inactivity timer (`setTimeout()`), named for qb-io: `io_handler::extractSession()` stops this one,
     /// so that a `use<S>::timeout` a session type keeps of its own is not taken for it -- that one was stopped, and this
-    /// one left to time out a session held past its extraction (the fourteenth independent review of Huly QB-1248).
+    /// one left to time out a session held past its extraction (Huly QB-1248).
     using inactivity_timer_t = qb::io::async::with_timeout<session<Derived, Transport, TProtocol, Handler>>;
 
 private:
@@ -419,11 +419,11 @@ private:
      *
      * Nothing for a session that has ended (end_session()), a session type's own handler included: one ended earlier
      * in this pass of the loop, released a dispatch later, or held by a capture after its release, whose timer still
-     * ticks -- it keeps the reason it ended with (the twelfth independent review of Huly QB-1248; the handler ran there,
+     * ticks -- it keeps the reason it ended with (Huly QB-1248; the handler ran there,
      * and its disconnection, or the session's ByTimeout, was reported over that reason). Nor for one in qb-io's
      * lingering close -- a response delivered with `Connection: close`, waiting for its peer: the linger has its own
-     * bound, and the timeout cut it, the socket closed under a peer that may not have read the response (the
-     * thirteenth).
+     * bound, and the timeout cut it, the socket closed under a peer that may not have read the response (Huly
+     * QB-1248).
      */
     void
     on([[maybe_unused]] qb::io::async::event::timeout const &) { // handler-access: with_timeout (a friend) calls it
@@ -453,8 +453,8 @@ private:
     /// disconnect() updates the reason at each call; a session ended in a pass of the loop is released a dispatch
     /// later -- after the timers and the deferred completions of that pass when the poll had made its watcher pending
     /// (output queued, or input arrived), before them otherwise -- and, held by a capture after its release, still
-    /// takes the ticks of its timers: a later disconnection reported its reason over the cause (the eleventh to
-    /// thirteenth independent reviews of Huly QB-1248). Every disconnection of the session's own goes through here.
+    /// takes the ticks of its timers: a later disconnection reported its reason over the cause (Huly QB-1248).
+    /// Every disconnection of the session's own goes through here.
     void
     end_session(DisconnectedReason reason) noexcept {
         if (this->is_connected())
@@ -620,8 +620,8 @@ public:
     explicit session(Handler &server)
         : qb::io::async::tcp::client<session<Derived, Transport, TProtocol, Handler>, Transport, Handler>(server) {
         // The name qb-io reads for the timer an extraction stops is this session's (inactivity_timer_t): a session type
-        // that declared one of its own hid it, and the extraction stopped another timer (the fifteenth independent
-        // review of Huly QB-1248).
+        // that declared one of its own hid it, and the extraction stopped another timer (Huly QB-1248).
+        //
         static_assert(std::is_same_v<typename Derived::inactivity_timer_t, inactivity_timer_t>,
                       "inactivity_timer_t is the HTTP session's name for its inactivity timer: a session type cannot declare "
                       "one of its own");

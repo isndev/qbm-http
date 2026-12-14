@@ -189,7 +189,7 @@ get_mime_type_for_file(const std::filesystem::path &file_path, const StaticFiles
     if (!ext.empty()) {
         // Locale-independent ASCII lowercasing: file extensions are
         // ASCII by contract, we explicitly avoid std::tolower whose
-        // behaviour varies with the current C locale (F52).
+        // behaviour varies with the current C locale.
         for (char &c : ext) {
             const unsigned char uc = static_cast<unsigned char>(c);
             if (uc >= 'A' && uc <= 'Z') {

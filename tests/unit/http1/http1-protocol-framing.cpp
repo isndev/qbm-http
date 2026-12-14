@@ -1182,7 +1182,7 @@ TEST(Http1ProtocolFraming, AHostFieldThatNamesNoAuthorityIsRefusedWith400) {
 // An HTTP/0.9 request -- a request line with no version, which llhttp reads with the field lines that follow it, or
 // the version HTTP/0.9 written out -- is refused with 505, the answer to a major version the server does not support
 // (RFC 9110 §15.6.6), once its header section has ended. It was dispatched: the Host rule exempts a version below
-// 1.1, so `GET /admin` reached its route with no Host field and no version at all (review r1 N3).
+// 1.1, so `GET /admin` reached its route with no Host field and no version at all.
 TEST(Http1ProtocolFraming, AnHttp09RequestIsRefusedWith505) {
     for (const char *head : {"GET /\r\n\r\n", "GET /admin\r\nX-A: b\r\n\r\n", "GET /admin HTTP/0.9\r\nHost: h\r\n\r\n"}) {
         RefusingServerFakeIO                             io;
@@ -1197,7 +1197,7 @@ TEST(Http1ProtocolFraming, AnHttp09RequestIsRefusedWith505) {
 
 // So is a request line of HTTP/2.0, the one other version llhttp reads: HTTP/2 is no text protocol, and the server
 // read the request as HTTP/1.1 -- dispatched with its Host, or refused 400 for having none, its body read as HTTP/1.1
-// frames it. Refused with 505 before the Host rule and before a body byte (review r1 follow-up).
+// frames it. Refused with 505 before the Host rule and before a body byte.
 TEST(Http1ProtocolFraming, ARequestLineOfHttp20IsRefusedWith505) {
     for (const char *head :
          {"GET / HTTP/2.0\r\nHost: h\r\n\r\n", "GET /admin HTTP/2.0\r\n\r\n", "POST /x HTTP/2.0\r\nHost: h\r\nContent-Length: 3\r\n\r\nabc"}) {

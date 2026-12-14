@@ -113,7 +113,7 @@ public:
     using Http2Protocol = server_protocol<session<Derived, Handler>>;
     /// The session's inactivity timer (`setTimeout()`), named for qb-io: `io_handler::extractSession()` stops this one,
     /// so that a `use<S>::timeout` a session type keeps of its own is not taken for it -- that one was stopped, and this
-    /// one left to time out a session held past its extraction (the fourteenth independent review of Huly QB-1248).
+    /// one left to time out a session held past its extraction (Huly QB-1248).
     using inactivity_timer_t = qb::io::async::with_timeout<session<Derived, Handler>>;
 
     /// Every frame the HTTP/2 protocol writes goes through here (`_io << frame`): the bytes the output ever took are
@@ -192,7 +192,7 @@ private:
     /// the drain's deadline is, which nothing restarts. The session's inactivity timeout restarts at every write that
     /// leaves octets queued (on(pending_write)): set to the linger, as that delivery's bound was, it let a client whose
     /// reading made the server write within each linger keep the session, its contexts and its output for as long as
-    /// it wished (the ninth independent review, Huly QB-1248). Alive from the drain's deadline; stopped by
+    /// it wished (Huly QB-1248). Alive from the drain's deadline; stopped by
     /// connection_left().
     std::unique_ptr<qb::http::detail::loop_timer> _drain_delivery;
     /// The connection ended, or left this session (connection_left()): its HTTP/2 protocol is no longer live to it.
@@ -323,7 +323,7 @@ private:
     /// lifetime is read first: a protocol the application installs later at the address of the one it cleared is not it.
     /// Nor is the protocol live once the connection left the session: an extraction leaves it installed, and the
     /// session "connected" -- a reset, a response or a sweep then acted on streams whose connection another owner has,
-    /// and wrote into an output nothing drains (the third and fourth independent reviews, Huly QB-1248).
+    /// and wrote into an output nothing drains (Huly QB-1248).
     [[nodiscard]] Http2Protocol *
     live_http2_protocol() const noexcept {
         if (_connection_left || !_http2_protocol || _http2_lifetime.expired())
@@ -405,8 +405,8 @@ private:
     /// disconnect() updates the reason at each call; a session ended in a pass of the loop is released a dispatch
     /// later -- after the timers of that pass when the poll had made its watcher pending (output queued, or input
     /// arrived), before them otherwise -- and, held by a capture after its release, still takes the ticks of its
-    /// timers: a later disconnection reported its reason over the cause (the eleventh to thirteenth independent
-    /// reviews, Huly QB-1248). Every disconnection of the session's own goes through here.
+    /// timers: a later disconnection reported its reason over the cause (Huly QB-1248).
+    /// Every disconnection of the session's own goes through here.
     void
     end_session(qb::http::DisconnectedReason reason) noexcept {
         if (this->is_connected())
@@ -491,8 +491,8 @@ public:
         , _http1_protocol(nullptr)
         , _http2_protocol(nullptr) {
         // The name qb-io reads for the timer an extraction stops is this session's (inactivity_timer_t): a session type
-        // that declared one of its own hid it, and the extraction stopped another timer (the fifteenth independent
-        // review of Huly QB-1248).
+        // that declared one of its own hid it, and the extraction stopped another timer (Huly QB-1248).
+        //
         static_assert(std::is_same_v<typename Derived::inactivity_timer_t, inactivity_timer_t>,
                       "inactivity_timer_t is the HTTP session's name for its inactivity timer: a session type cannot declare "
                       "one of its own");
@@ -887,8 +887,8 @@ public:
      * no linger bound, or no timer for it, the session is aborted at once, as any other.
      *
      * The session's inactivity timeout is over: it restarts at every write that leaves octets queued, and bounded
-     * nothing against a client whose reading made the server write within each (the ninth independent review, Huly
-     * QB-1248).
+     * nothing against a client whose reading made the server write within each (Huly QB-1248).
+     *
      */
     void
     http2_abort_drain() noexcept {
@@ -1026,10 +1026,10 @@ public:
      *
      * Nothing for a session that has ended (end_session()): one ended earlier in this pass of the loop, released a
      * dispatch later, or held by a capture after its release, whose timer still ticks -- it keeps the reason it ended
-     * with; the timeout disconnected it again, `ByTimeout` over that reason (the eleventh and twelfth independent
-     * reviews, Huly QB-1248). Nor for one in qb-io's lingering close, delivered and waiting for its peer: the linger
+     * with; the timeout disconnected it again, `ByTimeout` over that reason (Huly QB-1248).
+     * Nor for one in qb-io's lingering close, delivered and waiting for its peer: the linger
      * has its own bound, and the timeout cut it, the socket closed under a peer that may not have read what was just
-     * delivered (the thirteenth).
+     * delivered (Huly QB-1248).
      */
     void
     on([[maybe_unused]] qb::io::async::event::timeout const &event) {
@@ -1190,7 +1190,7 @@ public:
             // from the sweep's timer, outside the read dispatch, where no write follows a disconnect(): it is dropped
             // with the session, and the client reads the end of its connection. Delivering it would keep a session
             // whose protocol has ended, with its contexts and its output, for as long as the client took to read:
-            // the bound on resources wins there too (the eighth independent review).
+            // the bound on resources wins there too.
             if (event.sent && event.error_code == qb::protocol::http2::ErrorCode::ENHANCE_YOUR_CALM)
                 this->set_linger(qb::duration::zero());
             end_session(qb::http::DisconnectedReason::ResponseTransmitted);
@@ -1660,8 +1660,8 @@ public:
  * @code
  * class MyHttp2Session : public qb::http2::internal::session<MyHttp2Session, qb::http2::Server<MyHttp2Session>> {
  * public:
- *   MyHttp2Session(qb::http2::Server<MyHttp2Session>& handler)
- *     : qb::http2::internal::session<MyHttp2Session, qb::http2::Server<MyHttp2Session>>(handler) {}
+ *   MyHttp2Session(qb::http2::Server<MyHttp2Session>& handler):
+ * qb::http2::internal::session<MyHttp2Session, qb::http2::Server<MyHttp2Session>>(handler) {}
  *   // ... custom session logic ...
  * };
  * auto server = qb::http2::make_server<MyHttp2Session>();

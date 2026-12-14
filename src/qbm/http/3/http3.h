@@ -67,8 +67,8 @@ struct stream_key {
 
 /**
  * @brief Runs @p step -- a call of the server's own QUIC endpoint made from a frame nothing may leave: a `noexcept`
- *        timer, the drain deadline, a streamed response's abort -- and logs what goes on from it (Huly QB-1283, review
- *        5, m6).
+ *        timer, the drain deadline, a streamed response's abort -- and logs what goes on from it (Huly QB-1283).
+ *
  * @details The endpoint holds what a handler under its calls throws -- the documented `on(connection_closed)` hook
  *          among them -- and lets it go on from its outermost call, once its own work is done: here, into a `noexcept`
  *          frame, which ended the process. Logged at WARN, in the form of the clients' `detail::contained()`, and no
@@ -598,7 +598,7 @@ private:
         if (it != _connections.end()) {
             return *it->second;
         }
-        // E7 opens this endpoint's own call_scope around the connection's drain: never the no-op of an owner that is
+        // The engine opens this endpoint's own call_scope around the connection's drain: never the no-op of an owner that is
         // no endpoint (Huly QB-1283).
         static_assert(
             std::is_same_v<typename qb::protocol::http3::detail::owner_call_scope<server>::type, qb::io::async::quic::endpoint::call_scope>,

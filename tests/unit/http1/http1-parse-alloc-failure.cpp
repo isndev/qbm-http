@@ -5,7 +5,7 @@
  * llhttp is C, and it calls the parser's callbacks from its own frames. An exception thrown in one -- an allocation
  * that stores a field line, the target, a chunk, a trailer field, the Host value an absolute-form target rewrites --
  * unwound through those frames, which is undefined behaviour, up to the protocol's noexcept getMessageSize(), which
- * terminated the process (review r1 N2 of Huly QB-1186). The callbacks are noexcept now, and the ones that allocate
+ * terminated the process (Huly QB-1186). The callbacks are noexcept now, and the ones that allocate
  * refuse the message instead: 503 for an allocation failure.
  *
  * This binary replaces the global operator new with one that can be told to fail its N-th allocation from now, once,

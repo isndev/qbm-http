@@ -3850,7 +3850,7 @@ TEST(HTTP2ClientProtocol, PushPromiseWhileNotOkIsIgnored) {
 // connection-specific header fields as discussed in Section 7.6.1 of [HTTP]". QB-1191 dropped them from the header
 // section only. Whether the request sets its trailer fields is read from the section it plans -- never from what is left
 // once they are dropped: a section whose every field is nominated still ends the stream, with an empty block, where a
-// first attempt waited for send_request_trailers() for ever (review R3 of QB-1191). The announcement the client composes
+// first attempt waited for send_request_trailers() for ever (Huly QB-1191). The announcement the client composes
 // for trailers() leaves them out too. Each request then crosses a qbm-http server and is served.
 // ===========================================================================
 TEST(HTTP2ClientProtocol, AFieldTheConnectionHeaderNamesNeverLeavesInTheTrailerSection) {

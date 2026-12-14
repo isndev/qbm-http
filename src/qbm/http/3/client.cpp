@@ -27,7 +27,7 @@ namespace qb::http3 {
 
 using qb::http::detail::notify; // a user callback's call: contained while the client is being destroyed (Huly QB-1246)
 
-// E7 opens this client's own endpoint call_scope around its connection's drain: never the no-op of an owner that is no
+// The engine opens this client's own endpoint call_scope around its connection's drain: never the no-op of an owner that is no
 // endpoint (Huly QB-1283).
 static_assert(std::is_same_v<qb::protocol::http3::detail::owner_call_scope<Client>::type, qb::io::async::quic::endpoint::call_scope>,
               "the HTTP/3 client's connection drains under its endpoint's call_scope");

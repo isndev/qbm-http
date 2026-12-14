@@ -470,7 +470,7 @@ split_string_by(std::string_view str, std::string_view boundary, std::size_t res
 }
 
 /**
- * @brief Lazy, allocation-free string split iterator (F54).
+ * @brief Lazy, allocation-free string split iterator.
  *
  * Models a single-pass forward range that yields `std::string_view`
  * slices of the input without allocating a `std::vector`. Use this

@@ -295,7 +295,7 @@ trim_optional_whitespace(std::string_view value) noexcept {
 /**
  * @brief Sanitises a request URI path and resolves it against a
  *        canonical base directory, returning an empty path if the
- *        input is unsafe or escapes the base (F44).
+ *        input is unsafe or escapes the base.
  *
  * The function is defence-in-depth: each security check is intentional
  * and independent so that a regression in one stage is still caught by
@@ -338,7 +338,7 @@ std::filesystem::path sanitize_and_resolve_path(const std::filesystem::path &bas
 std::string get_mime_type_for_file(const std::filesystem::path &file_path, const StaticFilesOptions &opts);
 
 /**
- * @brief Parses a single-range `Range: bytes=...` header (F44).
+ * @brief Parses a single-range `Range: bytes=...` header.
  *
  * Supported forms:
  *   - `bytes=start-end`

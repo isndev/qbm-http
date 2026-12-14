@@ -462,7 +462,7 @@ public:
         });
 
         // HEAD on a producer that runs until the test releases it: the exchange ends at the head, the connection is
-        // free for the next request at once (review m1).
+        // free for the next request at once.
         router().head("/slow", [](std::shared_ptr<Ctx> ctx) {
             ctx->response().status() = qb::http::status::OK;
             auto stream              = ctx->begin_stream();
@@ -481,7 +481,7 @@ public:
         });
 
         // A declared Content-Length, every byte written at once, end() 30 ms later: the output has drained by then,
-        // and nothing is left for end() to write (review B2).
+        // and nothing is left for end() to write.
         router().get("/length-drained", [](std::shared_ptr<Ctx> ctx) {
             ctx->response().status() = qb::http::status::OK;
             ctx->response().set_header("Content-Length", "11");
@@ -527,7 +527,7 @@ public:
         });
 
         // Backpressure: 256 MiB declared and streamed in 64 KiB pieces, watermarks 256 / 128 KiB -- far above what any
-        // loopback socket buffers absorb, so a client that reads nothing must stop the producer (review n9).
+        // loopback socket buffers absorb, so a client that reads nothing must stop the producer.
         router().get("/bulk", [](std::shared_ptr<Ctx> ctx) {
             ctx->response().status() = qb::http::status::OK;
             ctx->response().set_header("Content-Length", std::to_string(std::size_t{256} << 20));
@@ -548,7 +548,7 @@ public:
             std::make_shared<BulkProducer>(std::move(stream), std::size_t{1} << 30, std::size_t{64} << 10)->run();
         });
 
-        // The admission under a 1 MiB cap (review m4, m7): marks asked far above it are clamped, a piece that cannot fit
+        // The admission under a 1 MiB cap: marks asked far above it are clamped, a piece that cannot fit
         // after a drain is too_large, pieces written without asking needs_drain() reach `wait`, and the same piece is
         // taken after the drain.
         router().get("/clamp", [](std::shared_ptr<Ctx> ctx) {
@@ -625,7 +625,7 @@ public:
             g_seen.producer_done = true;
         });
 
-        // The stream owns the completion (review M2): a coroutine handler hands its stream to a timer chain and
+        // The stream owns the completion: a coroutine handler hands its stream to a timer chain and
         // returns. Its POST_HANDLER_EXECUTION hook says whether the stream had ended by then.
         router().get("/handoff", [](std::shared_ptr<Ctx> ctx) -> qb::io::async::task<void> {
             count_hooks(ctx);
@@ -666,7 +666,7 @@ public:
             throw std::runtime_error("the source failed mid-body");
         });
 
-        // The framing is decided after the hooks (review M3): a body already in the response is the first piece.
+        // The framing is decided after the hooks: a body already in the response is the first piece.
         router().get("/preamble", [](std::shared_ptr<Ctx> ctx) {
             count_hooks(ctx);
             ctx->response().status() = qb::http::status::OK;
@@ -722,7 +722,7 @@ public:
             stream->end();
         });
 
-        // The handler set `Transfer-Encoding: chunked` itself: it streams chunked, with no second header (review m6).
+        // The handler set `Transfer-Encoding: chunked` itself: it streams chunked, with no second header.
         router().get("/te-chunked", [](std::shared_ptr<Ctx> ctx) {
             ctx->response().status() = qb::http::status::OK;
             ctx->response().set_header("Transfer-Encoding", "chunked");
@@ -731,7 +731,7 @@ public:
             pieces_over_turns(std::move(stream), 0, 3);
         });
 
-        // Compression at the head of a stream (review M3, then Huly QB-1208): the hooks see an empty body and a stream
+        // Compression at the head of a stream (Huly QB-1208): the hooks see an empty body and a stream
         // beginning, so CompressionMiddleware sets a content coding on it -- the 1 KiB preamble, the first piece, and
         // every later one leave coded, chunked, under `Content-Encoding`.
         {
@@ -918,7 +918,7 @@ public:
             });
         }
 
-        // A piece past a declared length: the stream is aborted, the connection closed (review m7).
+        // A piece past a declared length: the stream is aborted, the connection closed.
         router().get("/overrun", [](std::shared_ptr<Ctx> ctx) {
             ctx->response().status() = qb::http::status::OK;
             ctx->response().set_header("Content-Length", "8");
@@ -962,7 +962,7 @@ public:
         });
 
         // The application cancels a streamed context: the connection closes, the producer is told, the observers keep
-        // the head's status (review m5).
+        // the head's status.
         router().get("/app-cancel", [](std::shared_ptr<Ctx> ctx) {
             ctx->response().status() = qb::http::status::OK;
             auto stream              = ctx->begin_stream();
@@ -1048,7 +1048,7 @@ public:
                 1ms);
         });
 
-        // A buffered stream (HTTP/1.0) aborted: a 500 without the failed body's headers (review m3).
+        // A buffered stream (HTTP/1.0) aborted: a 500 without the failed body's headers.
         router().get("/abort-buffered", [](std::shared_ptr<Ctx> ctx) {
             ctx->response().status() = qb::http::status::OK;
             ctx->response().set_header("Content-Encoding", "br");
@@ -1105,7 +1105,7 @@ public:
             ctx->cancel("cancelled before the end");
         });
 
-        // A buffered body stops at the protocol's bound (review m2). HTTP/1.0: buffered from the start.
+        // A buffered body stops at the protocol's bound. HTTP/1.0: buffered from the start.
         router().get("/huge", [](std::shared_ptr<Ctx> ctx) {
             ctx->response().status() = qb::http::status::OK;
             auto stream              = ctx->begin_stream();
@@ -1118,7 +1118,7 @@ public:
             stream->abort();                                                       // a 500, not a 100 MiB answer
         });
 
-        // HEAD with a declared length, and a producer that writes past it (review n7): the response was whole at its
+        // HEAD with a declared length, and a producer that writes past it: the response was whole at its
         // head, so the pieces are counted and discarded -- never faulted against the length, which would close the
         // connection under the next request.
         router().head("/head-length", [](std::shared_ptr<Ctx> ctx) {
@@ -1131,7 +1131,7 @@ public:
             g_seen.producer_done = true;
         });
 
-        // begin_stream() while the completion is held back (review n5): a finalisation is pending, so there is no
+        // begin_stream() while the completion is held back: a finalisation is pending, so there is no
         // stream to begin -- the response completed the ordinary way leaves once the hold is released, alone.
         router().get("/held", [](std::shared_ptr<Ctx> ctx) {
             ctx->response().status() = qb::http::status::OK;
@@ -1142,7 +1142,7 @@ public:
             g_seen.refused_stream = stream ? 0 : 1;
         });
 
-        // A stream dropped while its on_drain() callback is registered (review n3): the callback reports on a stream
+        // A stream dropped while its on_drain() callback is registered: the callback reports on a stream
         // that is gone, so it is released without running. The output holds far more than the low mark, so the
         // callback is registered rather than deferred at once.
         router().get("/drop-waiting", [](std::shared_ptr<Ctx> ctx) {
@@ -2287,7 +2287,7 @@ TEST_F(ResponseStreamTest, ABufferedAbortAfterACancellationLeavesTheAnswerSentAl
 }
 
 #ifdef QB_HAS_SSL
-// ------------------------------------------------------------------------------------------------ over TLS (review M1)
+// ------------------------------------------------------------------------------------------------ over TLS
 // The same session over transport::stcp: a response that ends with nothing left to write arms an empty write to be told
 // eos, which reached SSL_write() with 0 bytes until qb-io's stream stopped handing a transport an empty write
 // (Huly QB-1176).

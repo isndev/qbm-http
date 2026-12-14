@@ -1,6 +1,6 @@
 /**
  * @file qbm/http/tests/test-context-slots.cpp
- * @brief Unit tests for the `Context` typed-slot API (F23).
+ * @brief Unit tests for the `Context` typed-slot API.
  *
  * These tests exercise the strongly-typed `qb::http::Slot<T>` overloads of
  * `Context::set / get / get_if / get_or / emplace / contains / remove` in

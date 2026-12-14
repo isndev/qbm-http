@@ -400,8 +400,8 @@ TEST_F(Http1LoopbackBasicTest, MalformedAsyncResponseDoesNotWedgeServer) {
     EXPECT_EQ("GET Success", response.body().template as<std::string>());
 }
 
-// An HTTP/1.1 session keeps the first reason it ended with (Huly QB-1248; the eleventh and twelfth independent reviews
-// of its HTTP/2 counterpart). qb-io's disconnect() updates the reason at each call: a session that something ended in a
+// An HTTP/1.1 session keeps the first reason it ended with (Huly QB-1248, as
+// its HTTP/2 counterpart). qb-io's disconnect() updates the reason at each call: a session that something ended in a
 // pass of the loop, and that a later disconnection of the session's own ended again, reported the later reason -- its
 // inactivity timeout's ByTimeout, the drain deadline's ServerDraining, a session type's own timeout handler's. Each
 // case holds a request, answers it from a callback outside the read dispatch (nothing is written before the loop's
@@ -637,8 +637,8 @@ TEST(Http1SessionReason, ATimeoutInThePassOfTheDrainDeadlineKeepsItsReason) {
 }
 
 // A session in qb-io's lingering close -- its response delivered with `Connection: close`, its sending side shut down,
-// waiting for its client to close -- is not cut by its inactivity timeout (the thirteenth independent review of Huly
-// QB-1248): the linger has its own bound, and the timeout disconnected the session ByTimeout before its client had
+// waiting for its client to close -- is not cut by its inactivity timeout (Huly QB-1248):
+// the linger has its own bound, and the timeout disconnected the session ByTimeout before its client had
 // closed, the socket closed with it. The client keeps its end open a second, under a timeout of 150 ms and a linger of
 // 2 s: the session ends at the client's close, and its type is told ResponseTransmitted, the graceful end.
 namespace http1_linger_test {
@@ -719,7 +719,7 @@ TEST(Http1SessionReason, ALingeringSessionIsNotCutByItsInactivityTimeout) {
 }
 
 // A session held past its extraction runs no timeout, a session type's own handler included: qb-io stops its
-// inactivity timer with its watcher (Huly QB-1248's twelfth independent review) -- the HTTP/1.1 session's is the
+// inactivity timer with its watcher (Huly QB-1248) -- the HTTP/1.1 session's is the
 // `with_timeout` of its base template. Its timeout disconnected a session whose connection goes on under its next
 // owner, and told the server of a session it no longer had.
 namespace http1_extraction_test {
@@ -840,8 +840,8 @@ TEST(Http1SessionReason, ASessionHeldPastItsExtractionRunsNoTimeout) {
 }
 
 // The HTTP/1.1 server's deadline leaves a session that ended first with its reason, a bare qb-io session -- one with no
-// drain hooks of its own, which the deadline disconnects directly -- as well as an HTTP one (the thirteenth independent
-// review): disconnected by a callback in the pass of the deadline, its output queued so that its release comes after
+// drain hooks of its own, which the deadline disconnects directly -- as well as an HTTP one:
+// disconnected by a callback in the pass of the deadline, its output queued so that its release comes after
 // the timers.
 namespace http1_bare_test {
 using std::chrono::milliseconds;
@@ -926,8 +926,8 @@ TEST(Http1SessionReason, ABareSessionEndedInThePassOfTheDrainDeadlineKeepsItsRea
 }
 
 // A session held past its extraction has its INACTIVITY timer stopped -- the one the HTTP session names
-// (`inactivity_timer_t`) -- and a timer the session type keeps of its own is left to tick (the fourteenth independent
-// review of Huly QB-1248): with a `use<S>::timeout` of its own, qb-io's rule by type stopped that one and left the
+// (`inactivity_timer_t`) -- and a timer the session type keeps of its own is left to tick (Huly QB-1248):
+// with a `use<S>::timeout` of its own, qb-io's rule by type stopped that one and left the
 // inactivity timer armed, which timed the session out on a connection its next owner has; with a timer of its own type
 // as a base, neither was stopped. Inactivity 100 ms, own timer 300 ms, read 450 ms after the extraction.
 namespace http1_own_timer_test {
@@ -985,7 +985,7 @@ public:
     }
 };
 
-/// The same, declared final (the seventeenth independent review's W171): qb-io's probe cannot derive from it, and
+/// The same, declared final: qb-io's probe cannot derive from it, and
 /// the name -- the session's public alias -- is looked up in it directly.
 class FinalUseTimeoutSession final
     : public qb::http::use<FinalUseTimeoutSession>::session<Server<FinalUseTimeoutSession>>
@@ -1150,15 +1150,15 @@ TEST(Http1SessionReason, AnExtractedSessionWithATimerOfItsOwnHasItsInactivityTim
     expect_the_inactivity_timer_alone_stopped<TickSession>();
 }
 
-// The boundary of the lingering exemption (the fourteenth independent review): a session whose close is under way but
+// The boundary of the lingering exemption: a session whose close is under way but
 // whose output is not delivered -- a `Connection: close` response not yet written when its timeout runs -- is not
 // lingering, and its inactivity timeout still ends it, ByTimeout. Exempting every closing session left it held for as
 // long as its client read nothing. The response is completed from a callback, outside any dispatch of the session --
 // publish() queues it and arms the write --, which then holds the server's thread 250 ms: in the next pass the socket
 // is writable and the timeout (150 ms) and a check (100 ms) have expired, and libev runs expired timers before the
-// write, so the timeout ends a session whose close is under way, its output not delivered (the fifteenth independent
-// review's construction). The check finds the response still queued and the session not lingering: the write had not
-// run -- whichever of the two timers ran first, the check proves no order between them (the sixteenth). The premise
+// write, so the timeout ends a session whose close is under way, its output not delivered.
+// The check finds the response still queued and the session not lingering: the write had not
+// run -- whichever of the two timers ran first, the check proves no order between them. The premise
 // state 18 built on a client that reads nothing held on Linux only: Windows' loopback took a 32 MiB response whole
 // within 10 ms.
 namespace http1_closing_test {
