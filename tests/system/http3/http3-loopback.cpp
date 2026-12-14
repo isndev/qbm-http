@@ -5400,6 +5400,57 @@ TEST_F(Http3LoopbackTest, ThrowingConnectSuccessCallbackStillFlushesPendingReque
 // no window and no pacer holds back -- ahead of that tail, and the client is told the connection
 // closed under its request. The shutdown must hold until the request stream has CLOSED, that is
 // until the peer has acknowledged the last byte.
+// A graceful shutdown waits for every request it accepted, its upload still under way included: a request is dispatched
+// -- and its session made -- only once its body is whole, and the shutdown closed the connection, H3_NO_ERROR, once no
+// SESSION was left, under an upload the final GOAWAY had accepted (its stream below the GOAWAY's id). It waits now for
+// every request stream it accepted to close, bounded by the drain's deadline as before.
+TEST_F(Http3LoopbackTest, GracefulShutdownWaitsForAnUploadUnderWay) {
+    const auto  port     = next_port();
+    auto        server   = qb::http3::make_server();
+    std::size_t received = 0;
+    server->set_max_body_size(std::size_t{256} << 20u);
+    server->router().post("/upload", [&received](auto ctx) {
+        received                 = ctx->request().body().size();
+        ctx->response().status() = qb::http::status::OK;
+        ctx->response().body()   = std::to_string(received);
+        ctx->complete();
+    });
+    server->router().compile();
+    ASSERT_TRUE(server->listen(qb::io::uri(https_origin(port)), cert_path(), key_path()));
+
+    auto client = qb::http3::make_client(https_origin(port));
+    client->set_verify_peer(false);
+    client->set_request_timeout(30s);
+    client->set_max_body_size(0);
+    constexpr std::size_t upload = std::size_t{6} << 20u; // under qb-io's send queue, far more than one round's credit
+    qb::http::Request     request{qb::io::uri("/upload")};
+    request.method() = qb::http::method::POST;
+    request.body()   = std::string(upload, 'u');
+    std::atomic<bool>  done{false};
+    qb::http::Response response;
+    ASSERT_TRUE(client->push_request(std::move(request), [&](qb::http::Response res) {
+        response = std::move(res);
+        done     = true;
+    }));
+    // The request's stream open and its body under way: the shutdown accepts it (its id is below the final GOAWAY's).
+    pump([&] { return client->is_connected(); });
+    const auto started = std::chrono::steady_clock::now() + 5ms;
+    while (std::chrono::steady_clock::now() < started)
+        qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT);
+    ASSERT_FALSE(done.load()) << "the case proves nothing: the upload ended before the shutdown: " << response.status().code() << " "
+                              << response.body().as<std::string>();
+    ASSERT_EQ(received, 0u) << "the case proves nothing: the request was dispatched before the shutdown";
+    server->graceful_shutdown();
+    pump([&] { return done.load(); }, 20s);
+    std::cout << "[graceful shutdown] an upload of " << upload << " bytes under way: status " << response.status().code() << ", " << received
+              << " bytes received by the handler, body \"" << response.body().as<std::string>().substr(0, 40) << "\"" << std::endl;
+    ASSERT_TRUE(done.load());
+    EXPECT_EQ(response.status(), qb::http::status::OK);
+    EXPECT_EQ(received, upload);
+    client->disconnect();
+    server->close();
+}
+
 TEST_F(Http3LoopbackTest, GracefulShutdownDeliversResponseWiderThanTheCongestionWindow) {
     const auto                                                    port   = next_port();
     auto                                                          server = qb::http3::make_server();

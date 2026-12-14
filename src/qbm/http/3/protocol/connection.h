@@ -2358,6 +2358,17 @@ public:
         call.finish();
     }
 
+    /// Whether a request stream of the peer's is still open here (server role): its state is kept from its first byte to
+    /// its close (close_stream()), its request read whole or not, answered or not. A graceful shutdown waits for every
+    /// one it accepted -- an upload under way has no session yet (Huly QB-1284).
+    [[nodiscard]] bool
+    has_open_request_stream() const noexcept {
+        for (auto const &[stream_id, state] : _streams)
+            if ((stream_id & 0x3u) == 0 && state)
+                return true;
+        return false;
+    }
+
 private:
     /// What the transport took of a stream's batch, told to nghttp3 -- it hands out the rest next -- and counted on the
     /// control stream (control_stream_acknowledged()).

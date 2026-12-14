@@ -636,8 +636,8 @@ private:
         if (it == _shutdown_connections.end()) {
             return;
         }
-        if (has_sessions(connection_id)) {
-            return;
+        if (auto *conn = connection(connection_id); has_sessions(connection_id) || (conn && conn->has_open_request_stream())) {
+            return; // a request stream it accepted still open: an upload under way has no session yet (Huly QB-1284)
         }
         if (auto *conn = connection(connection_id); conn && !conn->control_stream_acknowledged()) {
             return; // on_http3_control_stream_acked() calls again

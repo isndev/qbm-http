@@ -1093,6 +1093,14 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Fixed
 
+- **An HTTP/3 graceful shutdown waits for every request it accepted, an upload still under way included (Huly
+  QB-1284).** The server dispatches a request -- and makes its session -- once its body is whole, and the shutdown
+  closed the connection, H3_NO_ERROR, once no session was left: an upload the final GOAWAY had accepted (its stream
+  below the GOAWAY's id) was cut under it, its client answered 503 -- measured with a 6 MiB upload under way when the
+  shutdown began, 3 runs of 3. 3.3.0 has the same lines (read). The shutdown now also waits for every request stream
+  still open (the engine's `has_open_request_stream()`), bounded by the drain's deadline as before. The system test
+  `http3-loopback` holds it: the upload is answered 200, whole.
+
 - **An HTTP/3 client whose QUIC backend is replaced under its connection ends that connection (Huly QB-1284).**
   `set_backend()` on a live endpoint ends the connection the old backend carried with no close told, and the client
   went on as if connected: `is_connected()` true, a request in flight or queued waited for its timeout -- 408 after 2
