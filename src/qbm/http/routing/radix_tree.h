@@ -522,7 +522,6 @@ private:
             return std::nullopt;
         }
 
-#ifndef NDEBUG // abi-lint: allow 8f1016ff9d70 two assertions in match_recursive()'s body: nothing is declared
         // Debug assertions: Verify tree structure integrity (detect corruption during development).
         if (current_node_ptr->param_child) {
             assert(current_node_ptr->param_child->type == NodeType::PARAMETER && "param_child must be of type PARAMETER");
@@ -530,7 +529,6 @@ private:
         if (current_node_ptr->wildcard_child) {
             assert(current_node_ptr->wildcard_child->type == NodeType::WILDCARD && "wildcard_child must be of type WILDCARD");
         }
-#endif
 
         // Base case: All path segments have been consumed
         if (segment_idx == segments.size()) {
