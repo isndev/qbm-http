@@ -388,6 +388,10 @@ struct Loopback {
     bool        responded_seen      = false;
     bool        responded_cancelled = false;
     std::size_t responded_streamed  = 0;
+    // The test this state is. A test's producer can be resumed in a LATER one -- a build that cannot hear a stop at
+    // its receipt leaves it parked when its test ends, and its stream is told at the next loop passes, the next
+    // test's --: it writes into `g` only while `test` is still the one it started in.
+    std::uint64_t test = 0;
 };
 inline Loopback              g;
 inline std::filesystem::path g_static_root; ///< a directory with big.bin: the static files are mounted when set (Huly QB-1212)
@@ -589,7 +593,9 @@ protected:
     SetUp() override {
         ASSERT_TRUE(qb::http::test::certs_available()) << "the HTTP/3 system tests need the TLS test certificates";
         qb::io::async::init();
-        g = Loopback{};
+        const auto test = g.test + 1;
+        g               = Loopback{};
+        g.test          = test;
     }
 
     static std::string
@@ -695,6 +701,7 @@ protected:
             ctx->response().status() = qb::http::status::OK;
             auto stream              = ctx->begin_stream();
             g.stream                 = stream;
+            const auto test          = g.test; // the test that asked (Loopback::test)
             stream->set_watermarks(16, 8);
             for (int i = 0; i < 100000; ++i) {
                 const auto verdict = stream->write("tick;");
@@ -703,9 +710,14 @@ protected:
                     g.written_at_close = stream->written();
                     co_return;
                 }
-                if (stream->needs_drain() && !co_await stream->drain()) {
-                    g.drain_verdict_false = true;
-                    co_return;
+                if (stream->needs_drain()) {
+                    const bool writes_on = co_await stream->drain();
+                    if (g.test != test)
+                        co_return; // resumed once its test had ended: the state is another test's
+                    if (!writes_on) {
+                        g.drain_verdict_false = true;
+                        co_return;
+                    }
                 }
             }
             stream->end();
