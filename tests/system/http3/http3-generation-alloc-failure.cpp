@@ -55,6 +55,7 @@
 
 #include "../../shared/loopback_server.h"
 #include "../../shared/ssl_test_resource.h"
+#include "qb_test_private_member.h"
 
 using namespace std::chrono_literals;
 
@@ -91,16 +92,15 @@ allocate(std::size_t const size) {
 
 } // namespace http3_generation_alloc_failure_test
 
-namespace qb::io::async::quic::detail {
-/// The door qb-io's endpoint befriends for its tests: its watcher, to plant the loop's kill as `fd_kill()` makes it.
-template <typename Endpoint>
-struct endpoint_test_access {
-    static qb::io::async::event::io *
-    watcher(Endpoint &endpoint) noexcept {
-        return static_cast<qb::io::async::quic::endpoint &>(endpoint)._io_event;
-    }
+namespace http3_generation_alloc_failure_test {
+/// The tag of qb's door to a private member (qb_test_private_member.h): the endpoint's watcher, to plant the loop's kill
+/// as `fd_kill()` makes it. The door is instantiated once, below, at global scope.
+struct endpoint_io_event {
+    using type = qb::io::async::event::io *qb::io::async::quic::endpoint::*;
 };
-} // namespace qb::io::async::quic::detail
+} // namespace http3_generation_alloc_failure_test
+template struct qb::io::test::private_member_door<http3_generation_alloc_failure_test::endpoint_io_event,
+                                                  &qb::io::async::quic::endpoint::_io_event>;
 
 namespace qb::http3 {
 /// The HTTP/3 server's per-connection state, read by the cases below.
@@ -435,7 +435,7 @@ push(qb::http3::Client &client, std::uint16_t const port, std::string const &pat
 /// The loop's kill of @p server's watcher, as `fd_kill()` makes it: stopped, then the three bits.
 inline bool
 plant_the_loops_kill(GenServer &server) {
-    auto *watcher = qb::io::async::quic::detail::endpoint_test_access<GenServer>::watcher(server);
+    auto *watcher = static_cast<qb::io::async::quic::endpoint &>(server).*qb::io::test::private_member<endpoint_io_event>::pointer;
     if (!watcher)
         return false;
     watcher->stop();
