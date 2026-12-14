@@ -3,7 +3,7 @@
  * @brief System tier: wire-level router behaviour over a real loopback HTTP/1.1 server.
  *
  * This is the focused successor to the pre-restructure `test-integration-advanced.cpp`
- * monolith (2188 LOC). Per the dedup decision (spec D3), pure router-matching
+ * monolith (2188 LOC). Per the dedup decision, pure router-matching
  * logic — static/param/wildcard precedence, middleware ordering, controller
  * mounting, group nesting, custom 404 — is already proven IN-PROCESS by the
  * `unit/routing/router-*` family with a mock session, and is NOT re-run here.
@@ -23,8 +23,8 @@
  *     inline before the handler returns, is kept as the control (Huly QB-300);
  *   - several requests in flight concurrently on the same loop all complete;
  *   - a middleware-induced error routes to the custom global error chain and
- *     yields EXACTLY 503 (the pre-restructure weak `EXPECT_NE(OK)` is gone; see
- *     spec D4 — the strong exact-503 assertion is the canonical one).
+ *     yields EXACTLY 503 (the pre-restructure weak `EXPECT_NE(OK)` is gone;
+ *     the strong exact-503 assertion is the canonical one).
  *
  * De-flake / quality notes (vs `test-integration-advanced.cpp`):
  *   - DELETED the three global magic-sum atomics (`adv_request_count_*`,

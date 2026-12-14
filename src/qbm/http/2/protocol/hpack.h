@@ -480,7 +480,7 @@ struct HeaderField {
     /**
      * @brief Check if this header is sensitive by default
      *
-     * F36 &mdash; uses `std::string_view::starts_with` instead of the legacy
+     * Uses `std::string_view::starts_with` instead of the legacy
      * `find(..., 0) == 0` idiom. HTTP/2 field names are always lowercase
      * (RFC 7540 §8.1.2), so no case-insensitive compare is needed here.
      *
@@ -496,7 +496,7 @@ struct HeaderField {
 /**
  * @brief Utility functions for static table lookups.
  *
- * F33 &mdash; the legacy O(N) linear scans have been replaced by a
+ * The legacy O(N) linear scans have been replaced by a
  * compile-time open-addressing index keyed on the header name. Lookup is now
  * O(1) average with an extremely short probe chain (load factor ≈ 0.48).
  *
@@ -650,7 +650,7 @@ is_valid_header_field(const HeaderField &field) {
 /**
  * @brief HPACK decoder (RFC 7541).
  *
- * F35 &mdash; this class used to inherit from an abstract `Decoder`
+ * This class used to inherit from an abstract `Decoder`
  * interface with a `create()` factory returning `std::unique_ptr<Decoder>`.
  * Since there is exactly one implementation and decoding is called in the
  * HTTP/2 hot path (once per header block, sometimes every frame), the base
@@ -664,7 +664,7 @@ is_valid_header_field(const HeaderField &field) {
  */
 class Decoder {
 private:
-    DynamicTable       _dynamic_table;                                                               ///< Dynamic header table (F34 ring buffer)
+    DynamicTable       _dynamic_table;                                                               ///< Dynamic header table (ring buffer)
     std::size_t        _max_dynamic_table_octets_limit_from_settings = HPACK_DEFAULT_MAX_TABLE_SIZE; ///< Settings limit
     std::size_t        _max_header_list_size_from_settings           = HPACK_DEFAULT_MAX_HEADER_LIST_SIZE; ///< Max header list
     mutable HpackStats _stats;                                                                             ///< Decoding statistics
@@ -802,7 +802,7 @@ public:
 /**
  * @brief HPACK encoder (RFC 7541).
  *
- * F35 &mdash; de-virtualised companion to `Decoder`. See that class's
+ * De-virtualised companion to `Decoder`. See that class's
  * comment for the rationale.
  *
  * Manages a dynamic table synchronized with the decoder's table and
@@ -810,7 +810,7 @@ public:
  */
 class Encoder {
 private:
-    DynamicTable       _dynamic_table;                                                ///< Dynamic header table (F34 ring buffer)
+    DynamicTable       _dynamic_table;                                                ///< Dynamic header table (ring buffer)
     std::size_t        _peer_max_dynamic_table_octets = HPACK_DEFAULT_MAX_TABLE_SIZE; ///< Peer's SETTINGS_HEADER_TABLE_SIZE
     std::size_t        _own_max_dynamic_table_octets  = HPACK_DEFAULT_MAX_TABLE_SIZE; ///< The size this encoder asks for (set_max_capacity)
     std::size_t        _pending_min_table_size        = 0;     ///< Smallest size reached since the last block (valid while pending)
@@ -945,7 +945,7 @@ public:
     }
 };
 
-// F35 &mdash; the former abstract interfaces and `create()` factories have
+// The former abstract interfaces and `create()` factories have
 // been removed. Consumers now own `Decoder` / `Encoder` by value.
 
 // Utility functions for converting between HeaderField and qb::http::Headers

@@ -107,7 +107,7 @@ RequestValidator::add_header_sanitizer(const std::string &header_name, Sanitizer
 
 bool
 RequestValidator::validate(qb::http::Request &request, Result &result, const qb::http::PathParameters *path_params) {
-    // F48 &mdash; propagate the configured policy to the caller-provided
+    // Propagate the configured policy to the caller-provided
     // `Result`. Every sub-validator merges into a temporary `Result` and
     // then into this one; the policy travels with each temporary via
     // explicit setup below.

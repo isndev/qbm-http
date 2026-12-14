@@ -4398,7 +4398,7 @@ TEST_F(Http2ClientTest, RequestAnnouncingUnsetTrailersCompletesPromptly) {
 
 // ===========================================================================
 // A response stream on HTTP/2 through the module's own client (Huly QB-86). The HTTP/2 session offers the streaming
-// hooks since train 6: begin_stream() sends the HEADERS at once and each piece as DATA frames (`end_of_stream`
+// hooks since QB-86: begin_stream() sends the HEADERS at once and each piece as DATA frames (`end_of_stream`
 // framing: no Transfer-Encoding, END_STREAM at end()), and a handler written for HTTP/1.1 runs unchanged. The stream
 // owns the completion here too: a coroutine handler that hands its stream to a timer chain and returns is not answered
 // under it. An application cancel() or an abort() under a streamed head resets THE STREAM (RST_STREAM INTERNAL_ERROR),
@@ -4553,7 +4553,7 @@ TEST_F(Http2ResponseStreamTest, AnAbortedStreamResetsItsStreamAndTheConnectionSe
 } // namespace http2_response_stream_test
 
 // ===========================================================================
-// Static files over HTTP/2 stream (Huly QB-101, QB-86): the HTTP/2 session offers the streaming hooks since train 6, so a
+// Static files over HTTP/2 stream (Huly QB-101, QB-86): the HTTP/2 session offers the streaming hooks since QB-86, so a
 // body over StaticFilesOptions::stream_threshold is served through a stream, never materialised, and max_file_size --
 // the bound of a body read whole -- no longer bounds it, exactly as on HTTP/1.1 (system/middleware/static-files-stream.cpp).
 // ===========================================================================
@@ -5417,7 +5417,7 @@ TEST_F(Http2StreamSweep, AHookThatClearsTheProtocolsUnderTheSweepsResetEndsOnlyI
 // A hook of a context the sweep's reset cancels extracts its session (as an ownership transfer does): on(extracted)
 // stops the sweep, and it stays stopped. The tick under which the extraction happened armed the next one -- an
 // extraction leaves the protocol in place and the session "connected" -- and that tick reset a stream of the session
-// the extraction had left behind, writing into it. Its witness: observed on the server's
+// the extraction had left behind, writing into it. The witness: observed on the server's
 // thread, the session's appended_total() 100 ms after the extraction and 1.5 s after (a period is 1 s here; the
 // session's own 2 s timeout cannot end it before).
 namespace http2_stream_sweep_extract_test {

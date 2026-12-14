@@ -231,8 +231,8 @@ private:
     /// The largest stream id there is (31 bits, RFC 9113 §5.1.1): a promised stream's id is at most this.
     static constexpr uint32_t MAX_STREAM_ID = 0x7FFFFFFFu;
 
-    qb::protocol::hpack::Decoder _hpack_decoder; ///< HPACK decoder (F35 &mdash; owned by value)
-    qb::protocol::hpack::Encoder _hpack_encoder; ///< HPACK encoder (F35 &mdash; owned by value)
+    qb::protocol::hpack::Decoder _hpack_decoder; ///< HPACK decoder (owned by value)
+    qb::protocol::hpack::Encoder _hpack_encoder; ///< HPACK encoder (owned by value)
 
     int64_t _connection_bytes_consumed_since_last_window_update = 0; ///< Bytes consumed for window update
 

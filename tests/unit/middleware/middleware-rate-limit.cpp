@@ -7,7 +7,7 @@
  * counting, `X-RateLimit-*` header emission, the default vs. custom client-id
  * extractor (incl. the throwing-extractor fallback and the type-erased
  * SessionType-mismatch guard), factory/preset configuration, the
- * `reset_client` / `reset_all_clients` admin API, the F41 stale-entry eviction
+ * `reset_client` / `reset_all_clients` admin API, the stale-entry eviction
  * API driven on-demand, and a concurrency / lost-update data-race probe.
  *
  * The window-EXPIRY (clock recovery) scenarios live in the sibling
@@ -484,7 +484,7 @@ TEST_F(RateLimitFastTest, SecurePresetEmitsExpectedHeadersOnFirstRequest) {
 }
 
 // ---------------------------------------------------------------------------
-// F41 stale-entry eviction (driven on-demand, no window crossing needed when
+// Stale-entry eviction (driven on-demand, no window crossing needed when
 // the window is zero-length: a 0 ms window makes every prior entry instantly
 // stale, so the sweep is deterministic without any sleep).
 // ---------------------------------------------------------------------------

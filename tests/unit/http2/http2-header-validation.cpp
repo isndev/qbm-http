@@ -3,8 +3,8 @@
  * @brief Unit tests for the HTTP/2 header / settings validators and strict
  *        field-value parsers.
  *
- * Pure-logic half split out of the legacy test-http2-header-validator.cpp (spec
- * §3 D7): every test is a direct call into a static helper of
+ * Pure-logic half split out of the legacy test-http2-header-validator.cpp:
+ * every test is a direct call into a static helper of
  * qb::protocol::http2::HeaderValidator / SettingsHelper / detail — no socket, no
  * event loop, no protocol instance. The framer / state-machine half lives in
  * http2-protocol-state.cpp.

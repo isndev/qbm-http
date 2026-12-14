@@ -59,7 +59,7 @@ public:
     /// Maximum file size (in bytes) eligible for full-body materialisation.
     /// Requests that would allocate more than this are refused with
     /// `413 Payload Too Large`. Defaults to 64 MiB; set to `0` to disable
-    /// the cap (not recommended for production). See F44. A body that
+    /// the cap (not recommended for production). A body that
     /// streams (`stream_threshold`) is not materialised, and this cap
     /// does not apply to it.
     std::size_t max_file_size = 64ULL * 1024 * 1024;
@@ -328,7 +328,7 @@ std::filesystem::path sanitize_and_resolve_path(const std::filesystem::path &bas
  *
  * The file extension is lowercased using locale-independent ASCII rules
  * (file extensions are ASCII by contract, so `std::tolower` is avoided as
- * its behaviour varies with the current C locale, F52).
+ * its behaviour varies with the current C locale).
  *
  * @param file_path The file whose extension is inspected.
  * @param opts      Options carrying the extension-to-MIME table and the
@@ -587,7 +587,7 @@ public:
         }
         std::optional<std::filesystem::path> index_mime_path;
 
-        // F44 defence-in-depth: `target_file_abs` is already the real,
+        // Defence in depth: `target_file_abs` is already the real,
         // canonicalised path, so `is_symlink(target_file_abs)` would
         // always be `false`. To implement `O_NOFOLLOW`-like semantics we
         // walk the *requested* path against the real filesystem, stopping
@@ -885,7 +885,7 @@ public:
             return length >= 0 && static_cast<unsigned long long>(length) > _options.stream_threshold && session_can_stream(*ctx);
         };
 
-        // F44 DoS guard: refuse full-body materialisation above the
+        // DoS guard: refuse full-body materialisation above the
         // configured budget. Zero means "unlimited" and is opt-in.
         if (_options.max_file_size != 0 && full_file_size >= 0 && static_cast<unsigned long long>(full_file_size) > _options.max_file_size
             && !streams(full_file_size)) {
@@ -919,7 +919,7 @@ public:
                 if (parsed_range_opt) {
                     offset         = parsed_range_opt->first;
                     length_to_read = parsed_range_opt->second;
-                    // F44 DoS guard: even for ranges, bound the single
+                    // DoS guard: even for ranges, bound the single
                     // allocation under `max_file_size`.
                     if (_options.max_file_size != 0 && length_to_read >= 0
                         && static_cast<unsigned long long>(length_to_read) > _options.max_file_size && !streams(length_to_read)) {

@@ -715,7 +715,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 - **The HTTP/2 server's request path allocates 14 blocks and 5 KiB less a request (Huly QB-1215).** A browser's
   18-field request cost the server 75 allocations and 17 385 bytes, and glibc's allocator 27 % of its instructions
-  (`qbm-http-bench-http2-server-request`, DHAT and callgrind on g++ 14; the P9 finding). Each stream owned a fresh
+  (`qbm-http-bench-http2-server-request`, DHAT and callgrind on g++ 14). Each stream owned a fresh
   `std::vector<HeaderField>` that grew 1 -> 2 -> 4 -> 8 -> 16 -> 32 fields for that request -- six allocations, 4 536
   bytes, two of them past 1 KiB --, copied every regular field's value into the request's header map, copied the raw
   header block into the stream "for PUSH_PROMISE validation" (read by nothing), carried a `qb::io::uri`, a `method`
@@ -2697,7 +2697,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   Green on that image with both majors: 20 runs of 20 in Release and under ThreadSanitizer. The server is unchanged.
 
 - **A streamed response's trailer section is held to the client's `SETTINGS_MAX_HEADER_LIST_SIZE`, as a buffered
-  response's is (Huly QB-86 with Huly QB-1240, a composition fix of the 3.4.0 train 6).** QB-1240 holds the trailer
+  response's is (Huly QB-86 with Huly QB-1240, a composition fix).** QB-1240 holds the trailer
   section `send_response()` sends to the bound RFC 9113 §6.5.2 counts -- judged before it is encoded, and again when it
   leaves, by the bound then in force -- and the second lot of QB-86, written on a tree without that bound, encoded the
   trailer section of a streamed response (`end()` with `trailers()`) past it. `end_streamed_response()` now refuses a

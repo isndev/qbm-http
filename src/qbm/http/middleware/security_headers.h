@@ -34,7 +34,7 @@
 namespace qb::http {
 namespace internal {
 /**
- * @brief Generate a cryptographically secure random nonce for CSP (F49/F50).
+ * @brief Generate a cryptographically secure random nonce for CSP.
  *
  * Delegates to `qb::crypto::generate_secure_random_string`, which is
  * backed by OpenSSL's `RAND_bytes` (system CSPRNG) regardless of the

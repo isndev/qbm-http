@@ -11,7 +11,7 @@
  *
  * Was `test-integration-basic.cpp` — renamed off the misleading "integration"
  * prefix (it needs no external daemon). Cookie wire routes were dropped: the
- * canonical cookie coverage lives in unit/cookie/cookie.cpp (spec D2).
+ * canonical cookie coverage lives in unit/cookie/cookie.cpp.
  *
  * @author qb - C++ Actor Framework
  * @copyright Copyright (c) 2011-2026 qb - isndev (cpp.actor)

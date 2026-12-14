@@ -11,7 +11,7 @@
  *     elapses (the post-429 "recover" arc collapsed out of the fast core);
  *   - same-window counting, separated from real-time expiry so no request is
  *     required to arrive before a short scheduler deadline;
- *   - the F41 opportunistic periodic cleanup recovering capacity once short
+ *   - the opportunistic periodic cleanup recovering capacity once short
  *     windows have genuinely elapsed;
  *   - a sub-millisecond window ending at its own length, in the sweep and in
  *     the reset (Huly QB-536).
@@ -127,7 +127,7 @@ TEST_F(RateLimitWindowTest, RequestsWithinOneWindowShareCounter) {
     EXPECT_EQ(_session->_response.status(), qb::http::status::TOO_MANY_REQUESTS);
 }
 
-// F41: a flood of short-lived clients must not permanently consume tracking
+// A flood of short-lived clients must not permanently consume tracking
 // slots. After their (short) windows elapse, an on-demand sweep reclaims every
 // slot. This requires a real elapsed window, hence it lives here.
 TEST_F(RateLimitWindowTest, OpportunisticCleanupRecoversCapacityAfterWindowElapses) {

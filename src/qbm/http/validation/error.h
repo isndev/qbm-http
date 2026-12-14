@@ -52,7 +52,7 @@ struct Error {
 /**
  * @brief Stores the result of a validation process.
  *
- * F48 &mdash; the `Result` owns an `ErrorValuePolicy` which applies to
+ * The `Result` owns an `ErrorValuePolicy` which applies to
  * every `Error` appended through `add_error(field, rule, message, value)`.
  * Rules and validators should use that overload; pre-constructed `Error`
  * objects passed to `add_error(Error)` are trusted as-is so the caller can

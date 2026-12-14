@@ -8428,7 +8428,7 @@ TEST(HTTP2ServerProtocol, ResetsOfRefusedStreamsCountAgainstTheRapidResetCeiling
 }
 
 // ===========================================================================
-// The resets the server sends before a request is dispatched (Huly QB-1270, train 7): the published form of
+// The resets the server sends before a request is dispatched (Huly QB-1270): the published form of
 // CVE-2019-9514 -- an invalid request on each new stream, each drawing a RST_STREAM -- and the PING/SETTINGS budget a
 // frame that moves no request forward forgave.
 // ===========================================================================

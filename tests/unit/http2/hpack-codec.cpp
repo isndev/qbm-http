@@ -1024,7 +1024,7 @@ TEST(HPACK_Integration, HttpResponseHeadersRoundTrip) {
 }
 
 // ====================================================================
-// F33 — Compile-time static-table index
+// Compile-time static-table index
 // ====================================================================
 
 TEST(HPACK_StaticTableIndex, FindNameMatchReturnsFirstOccurrence) {
@@ -1105,7 +1105,7 @@ TEST(HPACK_StaticTableIndex, IsValidIndexRange) {
 }
 
 // ---------------------------------------------------------------------------
-// F34 — DynamicTable ring buffer
+// DynamicTable ring buffer
 // ---------------------------------------------------------------------------
 
 TEST(HPACK_DynamicTable, DefaultStateIsEmpty) {

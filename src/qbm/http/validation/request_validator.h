@@ -104,7 +104,7 @@ public:
     bool validate(qb::http::Request &request, Result &result, const qb::http::PathParameters *path_params = nullptr);
 
     /**
-     * @brief F48 &mdash; configure the default error-value policy applied
+     * @brief Configure the default error-value policy applied
      *        to the `Result` passed to `validate()`. The policy is forwarded
      *        to the underlying body schema validator and to any parameter
      *        validators. Callers can still override the policy on the

@@ -444,7 +444,7 @@ BM_Huffman_EncodeLargeValue(benchmark::State &state) {
 }
 
 // ===========================================================================
-// DynamicTable churn / eviction (F34 ring buffer)
+// DynamicTable churn / eviction (ring buffer)
 // ===========================================================================
 
 // Tight 150-octet budget forces continuous eviction as 1000 entries stream

@@ -236,7 +236,7 @@ TEST_F(Http3LoopbackTest, SimpleGetRequest) {
     server->close();
 }
 
-// H7/H8 reentrancy repro: a routed handler emits a response far larger than a tiny configured
+// Reentrancy repro: a routed handler emits a response far larger than a tiny configured
 // QUIC stream TX budget. Serializing it overflows send_stream_data (quic.cpp), which queues a
 // connection close and reentrantly delivers dispatch(connection_closed) WHILE the server is still
 // inside nghttp3_conn_read_stream2 for this request. Before the fix, that reentrant close ran
@@ -6258,7 +6258,7 @@ TEST_F(Http3LoopbackTest, BodiesCrossSeveralSmallReceiveWindows) {
 }
 
 // ---------------------------------------------------------------------------
-// Static files over HTTP/3 stream (Huly QB-101, QB-86). The HTTP/3 session offers the streaming hooks since train 6, so a
+// Static files over HTTP/3 stream (Huly QB-101, QB-86). The HTTP/3 session offers the streaming hooks since QB-86, so a
 // body over StaticFilesOptions::stream_threshold is served through a stream, never materialised, and max_file_size --
 // the bound of a body read whole -- no longer bounds it, exactly as on HTTP/1.1 (system/middleware/static-files-stream.cpp).
 // ---------------------------------------------------------------------------

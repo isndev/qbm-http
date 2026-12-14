@@ -299,7 +299,7 @@ private:
     bool _connection_active           = true;  // Removed std::atomic
     bool _graceful_shutdown_initiated = false; // Removed std::atomic // True if we sent or received GOAWAY(NO_ERROR)
 
-    // HPACK (F35 &mdash; owned by value; no vtable, no heap allocation).
+    // HPACK (owned by value; no vtable, no heap allocation).
     hpack::Decoder _hpack_decoder;
     hpack::Encoder _hpack_encoder;
 
@@ -2239,7 +2239,7 @@ private:
     }
 
     // (dispatch_complete_response was removed: it had zero callers and carried the exact
-    //  capture-before-dispatch UAF the H5 fix closes — it did `_io.on(std::move(...))` and then
+    //  capture-before-dispatch UAF the dispatch order closes — it did `_io.on(std::move(...))` and then
     //  wrote/read the `stream` ref, which a handler that re-entrantly closes that stream has
     //  already erased (see the CAUTION in process_complete_response_if_ready: with ska's chained
     //  map the hazard is the erase, not a relocation). Deleted so it cannot be resurrected as a

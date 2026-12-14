@@ -38,7 +38,7 @@
 
 // Unified `qb::http::middleware::make<Tag, Session>(args...)` entry point that
 // aggregates every standard middleware factory under a single, tag-dispatched
-// API (see F45). The legacy `create_*_middleware` / `*_middleware` helpers are
+// API. The legacy `create_*_middleware` / `*_middleware` helpers are
 // still exported verbatim by the individual headers for source compatibility.
 #include "./make.h"
 

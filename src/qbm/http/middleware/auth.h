@@ -402,7 +402,7 @@ jwt_auth_middleware(const std::string &secret,
                     const std::string &name          = "JwtAuthMiddleware") {
     auth::Options options;
 
-    // Resolve the algorithm via the centralised (case-insensitive) parser (see F51). An
+    // Resolve the algorithm via the centralised (case-insensitive) parser. An
     // UNRECOGNISED string must fail loudly, NOT silently fall back to HMAC_SHA256: if the
     // caller meant an asymmetric algorithm and passed a PEM *public* key as `secret`, a
     // silent HS fallback would route that public key to secret_key() below and then verify

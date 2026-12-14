@@ -172,7 +172,7 @@ private:
     /// runs through const methods; always returns to 0 via the RAII guard in validate_recursive.
     mutable int _recursion_depth = 0;
 
-    /// F48 &mdash; offending-value policy. Default is `Full` (legacy).
+    /// Offending-value policy. Default is `Full` (legacy).
     ErrorValuePolicy _error_value_policy{ErrorValuePolicy::Full};
     std::size_t      _offending_value_preview_bytes{256};
 };

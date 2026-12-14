@@ -4,7 +4,7 @@
  *        the underlying framer error paths.
  *
  * Framer / state-machine half split out of the legacy
- * test-http2-header-validator.cpp (spec §3 D7). Drives real
+ * test-http2-header-validator.cpp. Drives real
  * ServerHttp2Protocol / ClientHttp2Protocol instances over the shared socket-less
  * FakeIO harness (qb::http::test::Http2FakeIO / Http2ClientFakeIO). Covers:
  *   - idle-stream rejections (DATA / RST_STREAM / WINDOW_UPDATE on a never-opened

@@ -491,7 +491,7 @@ public:
             qb::io::async::callback([stream]() { stream->end(); }, 30ms);
         });
 
-        // A synchronous handler: begin, write and end inside the handler, while the session is still routing (B1).
+        // A synchronous handler: begin, write and end inside the handler, while the session is still routing.
         router().get("/sync", [](std::shared_ptr<Ctx> ctx) {
             count_hooks(ctx);
             ctx->response().status() = qb::http::status::OK;

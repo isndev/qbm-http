@@ -4,7 +4,7 @@
  *        error-value policy (Full / Preview / None) shaping.
  *
  * Pure-logic coverage of the validation result container: error accumulation,
- * merge, clear, child-result inheritance, and the F48 error-value-policy that
+ * merge, clear, child-result inheritance, and the error-value-policy that
  * controls whether (and how much of) an offending value is retained on each
  * recorded error. No socket, no event loop.
  *
@@ -121,7 +121,7 @@ TEST_F(ValidationResultTest, AddErrorTakesEveryOffendingValueForm) {
     EXPECT_EQ(previewed.errors().front().offending_value->get<std::string>(), std::string(16, 'x'));
 }
 
-// --- F48: Error-value policy -------------------------------------------------
+// --- Error-value policy -------------------------------------------------
 
 // Full (default) keeps the offending value verbatim.
 TEST_F(ValidationResultTest, ErrorValuePolicyFullKeepsValue) {

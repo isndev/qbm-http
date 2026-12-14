@@ -1059,8 +1059,8 @@ TEST_F(CookieTest, ParseCookiesDropsARequestPairWithoutAnEqualsSign) {
     EXPECT_EQ(cookies.size(), 1u);
 }
 
-// What a browser may send, kept byte for byte: only a control character other than HTAB costs a pair (the
-// shapes no case pinned before).
+// What a browser may send, kept byte for byte: only a control character other than HTAB costs a pair (these
+// are the shapes no case pinned before).
 TEST_F(CookieTest, ParseCookiesKeepsEveryByteButAControlCharacter) {
     auto cookies =
         parse_cookies(std::string("a\tb=1; v=\xc3\xa9; a$b=2; q=\" x \"; cap=\"") + std::string(COOKIE_VALUE_MAX, 'c') + "\"", false);
