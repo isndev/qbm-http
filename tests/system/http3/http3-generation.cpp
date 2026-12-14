@@ -19,7 +19,7 @@
  *
  * The one real way to connection 0's close told alone is an allocation failure inside qb-io: a derived server that drops
  * its peers' closes stands for it here, and the loop's kill is planted on the endpoint's watcher as qb-io's own tests
- * plant it (`detail::endpoint_test_access`, which this file defines).
+ * plant it (the watcher reached through qb-io's `private_member.h`).
  *
  * Platforms: compiled wherever the module builds HTTP/3 (`QBM_HTTP_HAS_HTTP3`: Linux, macOS, Windows), and registered
  * `REQUIRES quic ssl live`. It holds no POSIX header, no errno value, no death test and no path: QUIC over UDP on the
@@ -49,19 +49,22 @@
 
 #include "../../shared/loopback_server.h"
 #include "../../shared/ssl_test_resource.h"
+#include "private_member.h" // qb-io's, from its tests' shared directory (tests/CMakeLists.txt)
 
 using namespace std::chrono_literals;
 
-namespace qb::io::async::quic::detail {
-/// The door qb-io's endpoint befriends for its tests: its watcher, to plant the loop's kill as `fd_kill()` makes it.
-template <typename Endpoint>
-struct endpoint_test_access {
-    static qb::io::async::event::io *
-    watcher(Endpoint &endpoint) noexcept {
-        return static_cast<qb::io::async::quic::endpoint &>(endpoint)._io_event;
-    }
+namespace http3_generation_test {
+/// The door to qb-io's endpoint's watcher, to plant the loop's kill as `fd_kill()` makes it: the private member read
+/// through qb-io's own `private_member.h`, opened below; no shipped header names a test (Huly QB-1284).
+struct endpoint_io_event {
+    using type = qb::io::async::event::io *qb::io::async::quic::endpoint::*;
 };
-} // namespace qb::io::async::quic::detail
+inline qb::io::async::event::io *
+watcher_of(qb::io::async::quic::endpoint &endpoint) noexcept {
+    return endpoint.*qb::io::test::private_member<endpoint_io_event>::pointer;
+}
+} // namespace http3_generation_test
+template struct qb::io::test::private_member_door<http3_generation_test::endpoint_io_event, &qb::io::async::quic::endpoint::_io_event>;
 
 namespace qb::http3 {
 /// The HTTP/3 server's per-connection state, read by the cases below.
@@ -343,7 +346,7 @@ push(qb::http3::Client &client, std::uint16_t const port, std::string const &pat
 /// The loop's kill of @p server's watcher, as `fd_kill()` makes it: stopped, then the three bits.
 inline bool
 plant_the_loops_kill(GenServer &server) {
-    auto *watcher = qb::io::async::quic::detail::endpoint_test_access<GenServer>::watcher(server);
+    auto *watcher = watcher_of(server);
     if (!watcher)
         return false;
     watcher->stop();

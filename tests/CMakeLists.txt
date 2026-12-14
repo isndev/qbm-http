@@ -347,6 +347,11 @@ if(QBM_HTTP_HAS_HTTP3)
     qhttp_test(system http3-response-stream system/http3/http3-response-stream.cpp REQUIRES quic ssl live EXTRA_LABELS http3 quic ssl routing) # Huly QB-86
     qhttp_test(system http3-client-failure system/http3/http3-client-failure.cpp REQUIRES quic ssl live EXTRA_LABELS http3 quic ssl) # Huly QB-1284: the failure each client-made response carries
     qhttp_test(system http3-generation system/http3/http3-generation.cpp REQUIRES quic ssl live EXTRA_LABELS http3 quic ssl) # Huly QB-1284: the end of a QUIC endpoint's generation of connections
+    # It reaches the endpoint's watcher as qb-io's own tests do, through qb-io's private_member.h: no shipped header
+    # befriends a test (Huly QB-1284).
+    if (TARGET qbm-http-test-system-http3-generation)
+        target_include_directories(qbm-http-test-system-http3-generation PRIVATE "${QB_ROOT_DIR}/tests/io/shared")
+    endif ()
     qhttp_test(system http3-interop    system/http3/http3-interop.cpp  REQUIRES quic ssl live EXTRA_LABELS http3 interop)
 endif()
 
@@ -378,6 +383,9 @@ if (NOT (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT APPLE
         # An HTTP/3 server whose generation's end cannot allocate (Huly QB-1284): the binary fails the n-th allocation of
         # that end, so it shares its binary with no other test.
         qhttp_test(system http3-generation-alloc-failure system/http3/http3-generation-alloc-failure.cpp REQUIRES quic ssl live EXTRA_LABELS http3 quic ssl)
+        if (TARGET qbm-http-test-system-http3-generation-alloc-failure) # the endpoint's watcher, as http3-generation reaches it
+            target_include_directories(qbm-http-test-system-http3-generation-alloc-failure PRIVATE "${QB_ROOT_DIR}/tests/io/shared")
+        endif ()
     endif()
     # A binary of the four below whose every case skipped itself -- MSVC's debug STL gives none of them its condition --
     # exits with this code: the entry is reported Skipped, by name, never Passed; a process that does not end cleanly
