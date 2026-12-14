@@ -1660,8 +1660,8 @@ public:
  * @code
  * class MyHttp2Session : public qb::http2::internal::session<MyHttp2Session, qb::http2::Server<MyHttp2Session>> {
  * public:
- *   MyHttp2Session(qb::http2::Server<MyHttp2Session>& handler):
- * qb::http2::internal::session<MyHttp2Session, qb::http2::Server<MyHttp2Session>>(handler) {}
+ *   MyHttp2Session(qb::http2::Server<MyHttp2Session>& handler)
+ *     : qb::http2::internal::session<MyHttp2Session, qb::http2::Server<MyHttp2Session>>(handler) {}
  *   // ... custom session logic ...
  * };
  * auto server = qb::http2::make_server<MyHttp2Session>();
