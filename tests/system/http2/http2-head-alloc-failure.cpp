@@ -6,17 +6,17 @@
  * END_STREAM -- with it for a HEAD. Its own work allocates (the context's adoption, the HPACK block, the frame, the
  * stream's entry), and an allocation that failed there left the exception going on with the stream neither reset nor
  * the request cancelled -- the session knew no live stream yet, so nothing it cancelled later reset the stream: the
- * peer waited (Huly QB-1283, review 9, m-5). The session resets the stream (RST_STREAM CANCEL) and cancels the request
+ * peer waited (Huly QB-1283). The session resets the stream (RST_STREAM CANCEL) and cancels the request
  * before the exception goes on; a request that is not cancelled went whole. An allocation that fails before the head --
  * the context's own preparation of it -- left the request with nothing that would ever complete it: it is cancelled
- * there, answered 503 (found by this sweep, review 10).
+ * there, answered 503 (found by this sweep).
  *
  * This binary replaces the global operator new with one that can be told to fail the N-th allocation of the thread that
  * arms it, once. The server's handler arms it around `begin_stream()` alone, on the server's own thread, for each N in
  * turn until `begin_stream()` makes no N-th allocation: every allocation of the head fails once. For each, the raw
  * HTTP/2 client on the test thread must be answered -- the response whole when the request was not cancelled, never
  * whole when it was (reset, or its 503) -- and at least one failure must have reached the handler as an
- * exception, or the sweep proves nothing (Huly QB-1283, review 10, E250). GET and HEAD.
+ * exception, or the sweep proves nothing (Huly QB-1283). GET and HEAD.
  *
  * @author qb - C++ Actor Framework
  * @copyright Copyright (c) 2011-2026 qb - isndev (cpp.actor)
@@ -224,7 +224,7 @@ constexpr bool kStlAllocatesInNoexcept =
 
 /**
  * @test Every allocation of a streamed response's head that fails leaves the client answered
- * @brief Huly QB-1283, reviews 9 (m-5) and 10 (E250): see the file's header. A request the failure cancelled is reset
+ * @brief Huly QB-1283: see the file's header. A request the failure cancelled is reset
  *        (or its connection ended); one it did not cancel goes whole. The sweep runs past the head's last allocation.
  */
 TEST_F(Http2HeadAllocFailureTest, EveryAllocationOfAStreamedHeadThatFailsLeavesTheClientAnswered) {

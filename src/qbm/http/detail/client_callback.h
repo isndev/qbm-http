@@ -28,7 +28,7 @@ namespace qb::http::detail {
 
 /**
  * @brief Runs @p fn; what it throws is logged at WARN under @p client and goes no further: this is noexcept, and a
- *        throw here would end the process -- a log statement throws none of its own (Huly QB-1283, review 29).
+ *        throw here would end the process -- a log statement throws none of its own (Huly QB-1283).
  * @param client The client's name in the line logged: `"HTTP/1.1"`, `"HTTP/2"`, `"HTTP/3"`.
  * @param fn The call: a user callback, or what the line names.
  * @param what What @p fn runs, in the line logged.

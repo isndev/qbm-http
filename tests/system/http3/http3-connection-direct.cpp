@@ -61,7 +61,7 @@
 // The heap in use, as glibc's mallinfo2() or Apple's malloc_zone_statistics() reports it: the measure of what a
 // stream's state keeps. Not where a sanitizer's allocator stands in for the system's -- AddressSanitizer's and
 // HWAddressSanitizer's, ThreadSanitizer's, MemorySanitizer's, DataFlowSanitizer's, LeakSanitizer's alone too
-// (QB-1283, review 55 m1: under clang 19's, glibc's count stood still and the case read 0 bytes kept; review 56 d7) --,
+// (QB-1283: under clang 19's, glibc's count stood still and the case read 0 bytes kept) --,
 // nor elsewhere.
 #if defined(__GLIBC__) || defined(__APPLE__)
 #if defined(__GLIBC__)
@@ -3319,7 +3319,7 @@ protected:
 };
 
 /// Started as qb::http3::Client is, a connection of its own: an endpoint no start returned on acts on no connection
-/// (Huly QB-1283, review 18, 4). The recording backend's start does nothing; the socket is a loopback one.
+/// (Huly QB-1283). The recording backend's start does nothing; the socket is a loopback one.
 inline bool
 started(EndpointClientOwner &owner) {
     return static_cast<qb::io::async::quic::endpoint &>(owner).connect(qb::io::uri{"quic://127.0.0.1:4433"});
@@ -3329,7 +3329,7 @@ started(EndpointClientOwner &owner) {
 
 /**
  * @test What a handler under one of the connection's sends throws goes on once nghttp3 is told the bytes went
- * @brief Huly QB-1283, review 4 (E7): the endpoint let the exception go on from the send, between the transport taking
+ * @brief Huly QB-1283: the endpoint let the exception go on from the send, between the transport taking
  *        the bytes and `nghttp3_conn_add_write_offset()`: nghttp3 wrote the same bytes again at the next drain -- on
  *        the QPACK encoder stream, an instruction the peer reads twice. drain() is one call of the owner's endpoint
  *        now: the send holds, the write offset is advanced, and the exception goes on from drain(). The same bytes
@@ -3368,7 +3368,7 @@ TEST(Http3ConnectionDirect, WhatAHandlerUnderASendThrowsGoesOnOnceTheBytesAreCou
 
 /**
  * @test A send the transport refuses leaves what went before it in the batch counted, never written again
- * @brief Huly QB-1283, review 10: a send throws only when the transport refused it, nothing of it taken. drain() hands
+ * @brief Huly QB-1283: a send throws only when the transport refused it, nothing of it taken. drain() hands
  *        a batch out a vector at a time and told nghttp3 the count after the whole batch: a refusal of its last bytes
  *        after the request's head and the DATA frame's header left skipped that count, and nghttp3 wrote them again --
  *        a second head read by the peer as a trailer section; on the QPACK encoder's stream an instruction read twice.

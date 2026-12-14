@@ -2216,7 +2216,7 @@ public:
     }
 
     /// Our half of `stream_id` given up whatever it reached -- a response whose head was refused, the half of a stream
-    /// the peer cancelled (Huly QB-1283, review 10): nghttp3's write of the stream is shut, nothing more of it handed
+    /// the peer cancelled (Huly QB-1283): nghttp3's write of the stream is shut, nothing more of it handed
     /// out, and a streamed response is ended, as abandon_streamed_response() ends one. The caller resets the QUIC
     /// stream.
     void
@@ -2346,7 +2346,7 @@ public:
      * held until the loop below has told nghttp3 how many bytes went (@c nghttp3_conn_add_write_offset), and goes on
      * from here, when this is the outermost call. Thrown from the send, it left between the two, and nghttp3 wrote the
      * same bytes again -- on the QPACK encoder stream, an instruction the peer reads twice. A send the transport
-     * refuses throws, nothing of it taken: what went before it in the batch is counted first (review 10). The program's
+     * refuses throws, nothing of it taken: what went before it in the batch is counted first. The program's
      * POST_RESPONSE_SEND hook runs under it (a response's FIN left: the owner's on_http3_stream_output_drained()), and
      * the engine is read after: a server destroyed from that hook is undefined, as in 3.3.0 (the contract of the HTTP/3
      * `Server`); `std::exit()` from it is legal.
@@ -2416,7 +2416,7 @@ private:
                 return;
             }
             // The FIN rides on the batch's last bytes: nghttp3 offers a FIN again only with bytes it still holds -- one
-            // refused on its own, once its bytes were counted, would never leave (Huly QB-1283, review 10).
+            // refused on its own, once its bytes were counted, would never leave (Huly QB-1283).
             nghttp3_ssize last = -1;
             for (nghttp3_ssize i = 0; i < nvec; ++i) {
                 if (vec[i].len != 0)
@@ -2443,7 +2443,7 @@ private:
             } catch (...) {
                 // A send the transport refused (it throws, nothing of it taken: Huly QB-1283): what the vectors before
                 // it handed over is counted, never written again -- a request's head read twice (the second as a
-                // trailer section), an instruction of the QPACK encoder's stream read twice (review 10). What it
+                // trailer section), an instruction of the encoder's stream read twice. What it
                 // refused, and the FIN with it, nghttp3 offers again; nothing counted keeps the whole batch to be
                 // offered again.
                 if (*alive && accepted > 0)

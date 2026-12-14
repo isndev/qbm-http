@@ -351,7 +351,7 @@ if(QBM_HTTP_HAS_HTTP3)
 endif()
 
 # Neither under clang's Thread-, Memory- or DataFlowSanitizer off Apple, nor its LeakSanitizer alone (Huly QB-1283,
-# review 52, M1; review 53, d6; review 55, m1): each runtime there is a static archive that defines every new/delete
+# found on three runtimes in turn): each runtime there is a static archive that defines every new/delete
 # form strong, each one a binary replaces a duplicate at its link -- the gate of qb's own three (qb/tests/io:
 # close-after-peer-alloc, uri-alloc, quic-native-alloc-failure). g++'s sanitizers and Apple's (shared runtimes), ASan
 # and every other build run both.
@@ -361,7 +361,7 @@ if (NOT (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT APPLE
     # of a parse at a time, so it shares its binary with no other test.
     qhttp_test(unit http1-parse-alloc-failure unit/http1/http1-parse-alloc-failure.cpp EXTRA_LABELS http1)
 
-    # A streamed response's head whose own work fails to allocate (QB-1283, review 10, E250): the binary replaces the
+    # A streamed response's head whose own work fails to allocate (QB-1283): the binary replaces the
     # global operator new to fail one server-thread allocation at a time, so it shares its binary with no other test.
     qhttp_test(system http2-head-alloc-failure system/http2/http2-head-alloc-failure.cpp REQUIRES ssl live EXTRA_LABELS http2 ssl routing)
 

@@ -728,7 +728,7 @@ public:
         } catch (...) {
             // This session's own work threw -- an allocation --: whether the head was queued is not known. The stream
             // is reset (RST_STREAM CANCEL) and the request cancelled here, before the exception goes on: nobody else
-            // would, and the peer waited (Huly QB-1283, review 9). The reset is contained: what threw first goes on.
+            // would, and the peer waited (Huly QB-1283). The reset is contained: what threw first goes on.
             _streams.erase(stream_id);
             try {
                 (void) reset_stream(stream_id, qb::protocol::http2::ErrorCode::CANCEL);

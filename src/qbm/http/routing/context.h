@@ -1537,7 +1537,7 @@ public:
         } catch (...) {
             if (!_streamed) [[unlikely]] {
                 // Nothing of the response is on the wire: the request is cancelled, as nothing else would end it -- the
-                // peer waited for ever (review 10, found by the HTTP/2 head's allocation sweep).
+                // peer waited for ever (found by the HTTP/2 head's allocation sweep).
                 _stream_hooks_running = false;
                 _pending_filter.reset();
                 _stream_completes = false;
@@ -1621,10 +1621,10 @@ private:
                 head_sent = session->stream_head(*this, stream);
             } catch (...) {
                 // The head's sends threw. The session's own work -- an allocation, a send the backend refused -- ended
-                // the stream and the request there (Huly QB-1283, review 9). Otherwise what threw is a handler's under
+                // the stream and the request there (Huly QB-1283). Otherwise what threw is a handler's under
                 // the head's sends, which HTTP/3 lets go on once its work is done (one call of its endpoint): the head
                 // left. A HEAD's response is whole at its head: completed, as below; another's request is cancelled,
-                // which aborts its live stream -- reset, the peer never waits for the rest (reviews 7 to 9).
+                // which aborts its live stream -- reset, the peer never waits for the rest.
                 _stream_completes = false;
                 if (!is_cancelled()) {
                     if (head_only) {

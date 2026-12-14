@@ -147,7 +147,7 @@ private:
     bool _cancelled_while_routed = false;
     /// `_stream_ending` raised for an ending's sends and lowered on every way out of them, an exception's included:
     /// what a handler under those sends throws is held by the endpoint's call around them, and goes on after it (Huly
-    /// QB-1283, review 6, m1).
+    /// QB-1283).
     struct ending_flag {
         bool &flag;
         explicit ending_flag(bool &f) noexcept
@@ -386,7 +386,7 @@ public:
         auto &response     = ctx.response();
         response.stream_id = _stream_id;
         if (_request_method == qb::http::method::HEAD) {
-            // One call of the server's endpoint (Huly QB-1283, review 6, m1): what a handler under the head's sends
+            // One call of the server's endpoint (Huly QB-1283): what a handler under the head's sends
             // throws goes on once the head is counted sent -- not from the middle of it, the ending flag left raised. The
             // program's POST_RESPONSE_SEND hook runs under it, and the session is read after: a server destroyed from
             // that hook is undefined, as in 3.3.0 (the contract of `Server`); `std::exit()` from it is legal.
@@ -399,12 +399,12 @@ public:
                 throw;
             }
             // The whole HEAD left, its FIN with it: what its hook's deferral fails at is not the head's -- reset behind
-            // the FIN and cancelled, a complete response was taken back (review 10).
+            // the FIN and cancelled, a complete response was taken back.
             finish_streamed_response_sent();
             call.finish();
             return true;
         }
-        // One call too (review 7): what a handler under the head's sends throws goes on once the session holds its live
+        // One call too: what a handler under the head's sends throws goes on once the session holds its live
         // stream -- from the middle, the stream was begun on the wire and the session knew none.
         qb::io::async::quic::endpoint::call_scope call{*_server};
         bool                                      begun = false;
@@ -425,7 +425,7 @@ public:
     /// The head's own work threw -- an allocation, a send the backend refused; a handler's throw under its sends is
     /// held by the call --: whether it left is not known. The response is given up -- nghttp3's write of the stream
     /// shut, then the stream reset (H3_REQUEST_CANCELLED) -- and the request cancelled here, before the exception goes
-    /// on: nobody else would, and the peer waited (Huly QB-1283, reviews 9 and 10). Contained: what threw first goes
+    /// on: nobody else would, and the peer waited (Huly QB-1283). Contained: what threw first goes
     /// on.
     void
     head_failed(ContextType &ctx) noexcept {
@@ -485,7 +485,7 @@ public:
         _stream_live = false;
         _stream.reset();
         const auto ctx = stream.context();
-        // One call of the server's endpoint (Huly QB-1283, review 6, m1): what a handler under the ending's sends
+        // One call of the server's endpoint (Huly QB-1283): what a handler under the ending's sends
         // throws goes on once this end is done -- the outcome counted, the context told --, not from the middle of it.
         qb::io::async::quic::endpoint::call_scope call{*_server};
         bool                                      ended = false;
@@ -509,7 +509,7 @@ public:
             return;
         _stream_live = false;
         _stream.reset();
-        if (!_stream_gone) // a reset of the endpoint, from a producer's turn: its outermost call (review 5, m6)
+        if (!_stream_gone) // a reset of the endpoint, from a producer's turn: its outermost call
             contained_step("streamed response's abort", [this] { _server->abandon_streamed_response(_connection_id, _stream_id); });
     }
 
@@ -599,7 +599,7 @@ private:
             return *it->second;
         }
         // E7 opens this endpoint's own call_scope around the connection's drain: never the no-op of an owner that is
-        // no endpoint (Huly QB-1283, review 5, d13).
+        // no endpoint (Huly QB-1283).
         static_assert(
             std::is_same_v<typename qb::protocol::http3::detail::owner_call_scope<server>::type, qb::io::async::quic::endpoint::call_scope>,
             "the HTTP/3 server's connection drains under its endpoint's call_scope");
@@ -729,7 +729,7 @@ private:
                 continue;
             _noticed_connections.erase(it); // a previous send can close another peer or start another notice
             // The GOAWAY's send, and the close it may bring, are calls of the endpoint from a timer: what goes on from
-            // one connection's is logged, and the others are still sent (review 5, m6).
+            // one connection's is logged, and the others are still sent.
             contained_step("final GOAWAY", [this, connection_id] { send_final_goaway(connection_id); });
         }
         arm_notice_timer(now);
@@ -764,7 +764,7 @@ private:
             _notice_timer->stop();
         // Each step is a call of the endpoint from the deadline's timer: what a handler under it throws -- the
         // on(connection_closed) hook -- is logged there, and the other connections are still closed, the drain still
-        // reported (review 5, m6: it went on into this noexcept frame and ended the process).
+        // reported (it went on into this noexcept frame and ended the process).
         for (auto connection_id : connection_ids) {
             contained_step("drain deadline's GOAWAY", [this, connection_id] {
                 if (auto *conn = connection(connection_id); conn && _shutdown_connections.find(connection_id) == _shutdown_connections.end()) {
@@ -1143,7 +1143,7 @@ public:
      */
     void
     graceful_shutdown() {
-        // One call of the endpoint (Huly QB-1283, review 6, m1): what a handler under a notice's send throws goes on
+        // One call of the endpoint (Huly QB-1283): what a handler under a notice's send throws goes on
         // once every connection has its notice and the notice timer is armed -- not from the middle of the loop.
         call_scope call{*this};
         begin_shutdown_notices(qb::duration::max());
@@ -1189,7 +1189,7 @@ public:
             drain_deadline_reached();
             return true;
         }
-        // One call of the endpoint (Huly QB-1283, review 6, m1): what a handler under a notice's send throws -- the
+        // One call of the endpoint (Huly QB-1283): what a handler under a notice's send throws -- the
         // documented on(connection_closed), for a close that send delivered -- goes on once every connection has its
         // notice and the deadline is armed. From the middle of the notices, it left the later connections un-noticed,
         // no timer and no deadline armed, and a drain begun that no later drain() could restart.
@@ -1455,7 +1455,7 @@ public:
         return false;
     }
 
-    /// Give up a response whatever it reached -- its head refused (Huly QB-1283, review 10): nghttp3's write of the
+    /// Give up a response whatever it reached -- its head refused (Huly QB-1283): nghttp3's write of the
     /// stream shut first, as abandon_streamed_response() shuts it -- what nghttp3 still held for it is never handed to
     /// a reset stream --, then the stream reset, H3_REQUEST_CANCELLED; the connection serves on.
     void

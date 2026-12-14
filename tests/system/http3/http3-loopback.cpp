@@ -8892,7 +8892,7 @@ public:
 
 /**
  * @test The close of a failed transport is asked once, whatever goes on from it
- * @brief Huly QB-1283, review 5, m5: Client::close_failed_transport() asked the endpoint's close() a second time when
+ * @brief Huly QB-1283: Client::close_failed_transport() asked the endpoint's close() a second time when
  *        the first threw -- written when a throw left that close half done, its socket open. The close always ends now,
  *        then lets go on what a handler or its backend threw: asked once, and what goes on from it is logged. The
  *        second ask closed the backend again.
@@ -8945,7 +8945,7 @@ public:
 
 /**
  * @test A drain deadline whose close hears the server's on(connection_closed) throw closes the connection and reports
- * @brief Huly QB-1283, review 5, m6: the deadline's timer is `noexcept` and its close of each connection still open is
+ * @brief Huly QB-1283: the deadline's timer is `noexcept` and its close of each connection still open is
  *        the endpoint's outermost call: what the hook threw under it went on into that frame -- std::terminate(), the
  *        process gone. Each step is contained there now, per connection: the process lives, the connection is closed,
  *        the drain reports `deadline`. Run in a child process: the defect kills the process that has it.
@@ -9175,11 +9175,11 @@ public:
 
 /**
  * @test A streamed response abandoned while its reset delivers a close whose hook throws: the process lives
- * @brief Huly QB-1283, the round-6 mutants (E149): `ResponseStream::abort()` from a producer's own turn -- no handler
+ * @brief Huly QB-1283: `ResponseStream::abort()` from a producer's own turn -- no handler
  *        of the endpoint under way -- reaches the session's `stream_abort()`, which is `noexcept`, and the stream's
  *        reset is the endpoint's outermost call: what a handler under it throws -- here the documented
  *        `on(connection_closed)`, for a close the reset's drain delivers -- went on into that frame, std::terminate().
- *        The step is contained there (review 5, m6): the process lives, the abort returns. Run in a child process: the
+ *        The step is contained there: the process lives, the abort returns. Run in a child process: the
  *        defect kills the process that has it.
  */
 TEST_F(Http3LoopbackTest, AStreamedResponseAbandonedWhileItsResetDeliversAThrowingCloseHookLeavesTheProcessAlive) {
@@ -9220,7 +9220,7 @@ TEST_F(Http3LoopbackTest, AStreamedResponseAbandonedWhileItsResetDeliversAThrowi
 /**
  * @test A stream begun from the producer's own turn, whose head's send delivers a hook that throws: the exception goes
  *       on from begin_stream(), the request is cancelled and its stream reset
- * @brief Huly QB-1283, review 8 (d7): the head's sends are one call of the server's endpoint (review 7), the outermost
+ * @brief Huly QB-1283: the head's sends are one call of the server's endpoint, the outermost
  *        here -- the producer begins the stream after its handler returned --, so what a handler under them throws goes
  *        on once the session holds its live stream; and the context, whose head may be on the wire, cancels the request
  *        before that exception goes on. Without the call, the exception left mid-head: the session knew no stream and
@@ -9346,7 +9346,7 @@ protected:
 
 /**
  * @test A HEAD begun from the producer's turn, whose head's send delivers a hook that throws, is completed whole
- * @brief Huly QB-1283, review 9 (m-5): the head is one call of the server's endpoint, so what a handler under its sends
+ * @brief Huly QB-1283: the head is one call of the server's endpoint, so what a handler under its sends
  *        throws goes on once the HEAD's response left whole. The request was then cancelled (round 9's first form, for
  *        a failure whose head may not have left): the client had its whole response, the context's observers read a
  *        cancellation. A head that left is completed, as begin_stream() completes one.
@@ -9365,7 +9365,7 @@ TEST_F(Http3HeadFailureTest, AHeadBegunFromTheProducersTurnWhoseHeadsSendDeliver
 
 /**
  * @test A head the backend refuses to send is reset and its request cancelled by the session, HEAD or not
- * @brief Huly QB-1283, review 9 (m-5): the head's own work threw -- the backend refused its send --, not a handler
+ * @brief Huly QB-1283: the head's own work threw -- the backend refused its send --, not a handler
  *        under it. The session knew no live stream (it is live once the head is begun), so the cancel of the request
  *        aborted nothing: the stream was submitted and never reset, and the client waited. The session resets it and
  *        cancels the request before the exception goes on.
@@ -9373,7 +9373,7 @@ TEST_F(Http3HeadFailureTest, AHeadBegunFromTheProducersTurnWhoseHeadsSendDeliver
 TEST_F(Http3HeadFailureTest, AHeadTheBackendRefusesToSendIsResetAndItsRequestCancelledByTheSession) {
     for (const auto method : {qb::http::method::GET, qb::http::method::HEAD}) {
         // The reset's own close cancels the request too, when the server hears it: filtered, the session's cancel is
-        // the only one -- a HEAD was otherwise completed by begin_stream()'s fallback (review 10, E249).
+        // the only one -- a HEAD was otherwise completed by begin_stream()'s fallback.
         for (const bool unheard : {false, true}) {
             SCOPED_TRACE(std::string(method == qb::http::method::HEAD ? "HEAD" : "GET") + (unheard ? ", its reset's close unheard" : ""));
             const auto out = begin_held_head(method, [unheard](auto &probe, auto &) {
@@ -9456,7 +9456,7 @@ protected:
 
 /**
  * @test A request still in its handler whose peer resets its half alone has our half reset too
- * @brief Huly QB-1283 (found answering review 10): the server read every close as the exchange's end -- the request
+ * @brief Huly QB-1283: the server read every close as the exchange's end -- the request
  *        cancelled, nghttp3's stream freed -- and left our sending half open at a close of one half: never finished nor
  *        reset, the client waited for a response nobody would give, and the stream never closed (its slot never given
  *        back). Every direction still open is terminated (RFC 9114 §4.1.1).
@@ -9508,10 +9508,10 @@ TEST_F(Http3HalfResetTest, AResponseWhoseFinWentIsNotResetWhenThePeerResetsItsHa
 
 /**
  * @test The final GOAWAY whose send delivers a close the server's hook throws for: the process lives
- * @brief Huly QB-1283, the round-6 mutants (E148): the notice's timer is `noexcept`, and the final GOAWAY it sends is
+ * @brief Huly QB-1283: the notice's timer is `noexcept`, and the final GOAWAY it sends is
  *        the endpoint's outermost call there: what a handler under that send throws -- here the documented
  *        `on(connection_closed)`, for a close the send's own drain delivers -- went on into that frame,
- *        std::terminate(). The step is contained there, as the drain deadline's are (review 5, m6): the process lives.
+ *        std::terminate(). The step is contained there, as the drain deadline's are: the process lives.
  *        The close the GOAWAY itself brings waits for the peer's acknowledgement (Huly QB-91), read in another frame:
  *        the backend delivers this one under the send, on the server's control stream -- the GOAWAY's. Run in a child
  *        process: the defect kills the process that has it.
@@ -9553,7 +9553,7 @@ TEST_F(Http3LoopbackTest, AFinalGoawayWhoseSendDeliversAThrowingCloseHookLeavesT
 /**
  * @test A drain whose notice's send delivers a close the hook throws for notices every connection, arms its deadline
  *       and reports
- * @brief Huly QB-1283, review 6, m1: round 5 made the HTTP/3 connection's drain() one call of the endpoint, and from
+ * @brief Huly QB-1283: an earlier change made the HTTP/3 connection's drain() one call of the endpoint, and from
  *        the program's server.drain() that call was the outermost: what a handler under a notice's send threw -- here
  *        the documented on(connection_closed), for a close that send delivers -- went on from the middle of the
  *        notices. The connections after it were never noticed, the notice timer and the deadline never armed, and the
@@ -9609,8 +9609,8 @@ TEST_F(Http3LoopbackTest, ADrainWhoseNoticeDeliversAThrowingCloseHookStillNotice
 /**
  * @test A drain deadline whose GOAWAY's send delivers a close the hook throws a non-std exception for: the process
  *       lives
- * @brief Huly QB-1283, review 6 (the round-6 mutants): the deadline's GOAWAY step and contained_step()'s `catch (...)`
- *        had no witness -- E147's case throws a std::runtime_error under the close step. drain(0) reaches the deadline
+ * @brief Huly QB-1283: the deadline's GOAWAY step and contained_step()'s `catch (...)`
+ *        had no witness -- the deadline's close-hook case throws a std::runtime_error under the close step. drain(0) reaches the deadline
  *        at once; the GOAWAY it sends to the connection, never noticed, delivers a close, and the documented hook
  *        throws something that is no std::exception. Uncontained, or caught as a std::exception alone, it went on into
  *        drain_deadline_reached(), `noexcept`: std::terminate(). Run in a child process.
@@ -9658,7 +9658,7 @@ TEST_F(Http3LoopbackTest, ADrainDeadlineWhoseGoawayDeliversANonStdThrowLeavesThe
 
 /**
  * @test A graceful shutdown whose notice's send delivers a close the hook throws for still notices every connection
- * @brief Huly QB-1283, review 6, m1, graceful_shutdown()'s form: called by the program, the notice of the first
+ * @brief Huly QB-1283, graceful_shutdown()'s form: called by the program, the notice of the first
  *        connection was the endpoint's outermost call, and what the documented on(connection_closed) threw under its
  *        send went on from the middle of the notices -- the next connection never noticed, the notice timer never
  *        armed: it was never sent its final GOAWAY, and never closed. graceful_shutdown() is one call of the server's

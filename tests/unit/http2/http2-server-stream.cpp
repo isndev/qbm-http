@@ -573,7 +573,7 @@ TEST(Http2ServerStream, AStreamedTrailerSectionIsJudgedByTheBoundInForceWhenItLe
     EXPECT_TRUE(h.protocol.is_stream_closed(id));
 }
 
-// The protocol's reset() returns it to its first state, the socket's wait included (Huly QB-86, review round 2): a flush
+// The protocol's reset() returns it to its first state, the socket's wait included (Huly QB-86): a flush
 // stopped at the io's write cap sets streams_wait_for_socket(), and reset() -- which drops every stream -- kept it, so
 // the protocol said streams wait for the socket while it had none, and the session's next write pass resumed nothing.
 TEST(Http2ServerStream, AResetForgetsThatStreamsWaitedForTheSocket) {
@@ -589,7 +589,7 @@ TEST(Http2ServerStream, AResetForgetsThatStreamsWaitedForTheSocket) {
     EXPECT_FALSE(h.protocol.is_streaming_response(id));
 }
 
-// A connection that is closing takes nothing more of a streamed response, its end included (Huly QB-86, review round 2):
+// A connection that is closing takes nothing more of a streamed response, its end included (Huly QB-86):
 // write_streamed_body() refused a piece once the connection had failed, and end_streamed_response() went on -- its
 // END_STREAM left after the GOAWAY, on a connection the server had ended.
 TEST(Http2ServerStream, AConnectionThatFailedTakesNoEndOfAStreamedResponse) {

@@ -1285,7 +1285,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   a peer that never answers holds it until the transport ends -- the application's `disconnect()` completes it, not
   clean (measured, `ws-coro-client`, `ws-coro-server`).
 
-- **A `LOG_HTTP_*` statement throws nothing of its own (Huly QB-1283, review 29).** The macros write through qb's
+- **A `LOG_HTTP_*` statement throws nothing of its own (Huly QB-1283).** The macros write through qb's
   logger, which builds and queues a line without a throw since this release (qb's CHANGELOG); their `QB_STDOUT_LOGGING`
   fallback now puts each statement in a `try`, as qb's own does -- a line that cannot be written is lost: the stream's
   construction can allocate. With nanolog, only the evaluation of a field's own expression is the caller's. So the
@@ -1311,20 +1311,20 @@ All notable changes to the qbm-http module are documented here. The format is ba
   armed, and the drain, begun, never reported; it goes on now once every notice is out and the deadline armed. A
   streamed response's end and a HEAD's head likewise go on after their own work -- the ending flag lowered on every
   way out, `ResponseStream::end()` completing its context before the exception goes on (no test tells those two apart:
-  the close that carries such a throw cancels the context too). The head of a streamed response is one call too
-  (review 7): what a handler under its sends throws goes on once the session holds its live stream -- from the middle,
+  the close that carries such a throw cancels the context too). The head of a streamed response is one call too:
+  what a handler under its sends throws goes on once the session holds its live stream -- from the middle,
   the stream was begun on the wire and the session knew none --, and what a handler under the head's sends throws goes
   on once the head left: a HEAD's request is completed (its response whole at its head), another's cancelled, which
   resets its live stream -- the peer never waits for the rest (the stream was cancelled before the context, whose
-  cancel then aborted nothing; and a HEAD was reported cancelled though its response had left whole: review 9). A head
+  cancel then aborted nothing; and a HEAD was reported cancelled though its response had left whole). A head
   whose own work throws -- an allocation, a send the backend refuses -- is ended by its session, HTTP/3 and HTTP/2
   alike: the stream reset (`H3_REQUEST_CANCELLED`, `RST_STREAM CANCEL`) and the request cancelled before the exception
-  goes on (the HTTP/3 session knew no live stream yet, and nothing reset it: review 9); on HTTP/3 its nghttp3 write
+  goes on (the HTTP/3 session knew no live stream yet, and nothing reset it); on HTTP/3 its nghttp3 write
   is shut first (`cancel_http3_response()`, new on the server), as an abandoned streamed response's is, and a HEAD's
-  head that left whole is not taken back for what fails after it -- the deferral of its hook (review 10: reset behind
+  head that left whole is not taken back for what fails after it -- the deferral of its hook (it was reset behind
   its FIN and cancelled, a complete response). A send the transport refuses -- it throws, nothing of it taken -- after
   another vector of the same batch went no longer leaves those bytes uncounted: `drain()` tells nghttp3 what went
-  before the refusal goes on (review 10: a GET's HEADERS left again behind its refused FIN, read as a trailer section;
+  before the refusal goes on (a GET's HEADERS left again behind its refused FIN, read as a trailer section;
   on the QPACK encoder's stream an instruction read twice). `drain(0)` runs the deadline's
   own steps at once, what a handler under them throws logged there as from the deadline's timer; with a later
   deadline, what a handler under a notice's send throws goes on from `drain()`. A `static_assert` holds both owners --
