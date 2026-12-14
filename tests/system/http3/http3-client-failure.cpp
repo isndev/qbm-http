@@ -1958,7 +1958,9 @@ TEST_F(Http3ClientFailure, AClientsStopOfARequestStreamCancelsTheRequestAtItsRec
 // Uploads larger than the stream's receive window, each stopped by its client as soon as it is pushed, on one
 // connection: what the client still sends on them is dropped as it arrives -- the server holds none of it, no handler
 // runs, and the connection serves the next request. Kept, each stopped upload held what it had received for the life
-// of its stream, which the client never ends.
+// of its stream, which the client never ends. The stop is a STOP_SENDING alone: the client still sends each body whole,
+// so a build that cannot hear the stop at its receipt knows it only at the stream's close, after the body -- there each
+// upload is a whole request, handled once, and the connection serves the next request alike.
 TEST_F(Http3ClientFailure, UploadsTheClientStoppedCostTheConnectionNothing) {
     int  uploads_handled = 0;
     auto server          = http3_client_failure_test::server_on(port, [&uploads_handled](qb::http3::Server<> &srv) {
@@ -1999,9 +2001,12 @@ TEST_F(Http3ClientFailure, UploadsTheClientStoppedCostTheConnectionNothing) {
     std::cout << "[stop sending] " << uploads << " uploads stopped: the server holds " << held << " byte(s) of them, ran " << uploads_handled
               << " handler(s); the next request " << next.text() << ", connect attempts "
               << qb::http3::ClientTestPeer::connect_attempts(*client) << std::endl;
-    EXPECT_EQ(uploads_handled, 0);
     if (hears) {
+        EXPECT_EQ(uploads_handled, 0) << "a handler ran for an upload its client stopped";
         EXPECT_EQ(held, 0u) << "the server kept what the client sent after its stop";
+    } else {
+        static_cast<void>(pump([&] { return uploads_handled == uploads; }));
+        EXPECT_EQ(uploads_handled, uploads) << "a build that cannot hear the stop at its receipt handles each upload, whole, once";
     }
     EXPECT_EQ(next.status, 200) << next.text();
     EXPECT_EQ(qb::http3::ClientTestPeer::connect_attempts(*client), 1u) << "the next request was not served on the same connection";
