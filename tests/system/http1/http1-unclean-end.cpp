@@ -43,6 +43,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -50,6 +51,7 @@
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -58,6 +60,7 @@
 #include <system_error>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -597,27 +600,126 @@ param_name(::testing::TestParamInfo<Client> const &info) {
     return name(info.param);
 }
 
-/// Every socket of this process whose own port is @p client_port and whose peer's is @p peer_port: the client's end of
-/// the peer's connection -- the peer's own end has the two ports the other way round, its listener no peer. POSIX:
-/// descriptors 3 to 4095; Windows: handles, multiples of four, below 0x40000.
-[[nodiscard]] inline std::vector<::socket_type>
-client_sockets(std::uint16_t const client_port, std::uint16_t const peer_port) {
-    std::vector<::socket_type> found;
-    // One loop for both: each arm of the #ifdef opening its own brace was two for a brace-counting reader, which
-    // check-namespace-scoped-includes.py is.
+/// A handle value of the process, as the socket scan walks them: POSIX descriptors 3 to 4095; Windows handles, multiples
+/// of four, below 0x40000.
 #ifdef _WIN32
-    using handle_type           = std::uintptr_t;
-    constexpr handle_type first = 4, limit = 0x40000, step = 4;
+using handle_value                     = std::uintptr_t;
+constexpr handle_value first_handle    = 4;
+constexpr handle_value handle_limit    = 0x40000;
+constexpr handle_value handle_interval = 4;
 #else
-    using handle_type           = int;
-    constexpr handle_type first = 3, limit = 4096, step = 1;
+using handle_value                     = int;
+constexpr handle_value first_handle    = 3;
+constexpr handle_value handle_limit    = 4096;
+constexpr handle_value handle_interval = 1;
 #endif
-    for (handle_type handle = first; handle < limit; handle += step) {
-        const auto socket = static_cast<::socket_type>(handle);
-        if (qb::io::socket::local_endpoint(socket).port() == client_port && qb::io::socket::peer_endpoint(socket).port() == peer_port)
-            found.push_back(socket);
+
+/// The handle values of the scan's range that are valid now, read from the process's handle table and nothing of the
+/// object behind each (Windows `GetHandleInformation`). POSIX records none: a socket call on a descriptor that is no
+/// socket returns at once (ENOTSOCK, EBADF), whatever the descriptor is.
+[[nodiscard]] inline std::vector<handle_value>
+handles_valid_now() {
+    std::vector<handle_value> valid;
+#ifdef _WIN32
+    for (handle_value value = first_handle; value < handle_limit; value += handle_interval) {
+        DWORD flags = 0;
+        if (::GetHandleInformation(reinterpret_cast<HANDLE>(value), &flags))
+            valid.push_back(value);
     }
-    return found;
+#endif
+    return valid;
+}
+
+/// The handles valid before the binary made any socket: taken at its static initialisation, before main() -- every
+/// socket of the binary is made by a case, under RUN_ALL_TESTS(). What is there then was inherited from the parent or
+/// made by the start-up, not by a case: the scan never asks it.
+const std::vector<handle_value> handles_before_any_socket = handles_valid_now();
+
+/**
+ * @brief Asks the process's handles, one by one, which of them a probe accepts -- the driver's way to the client's end of
+ *        the peer's connection -- without asking a handle of its record, and under a deadline.
+ *
+ * The values @p recorded holds are never asked (Windows: the handles valid before the binary made any socket). The rest
+ * are asked on a thread of the scan's own; if it does not come back within the deadline, the find fails by name -- the
+ * handle value it was asking, whether the record held it --, and every later find fails at once with the same words and
+ * starts nothing (the thread may still be waiting: the process's end ends it).
+ */
+class SocketScan {
+public:
+    using probe_type = std::function<bool(handle_value)>; ///< whether the handle is one sought
+
+    /// What a find found: the handles the probe accepted, or the failure that named why there are none.
+    struct Found {
+        std::vector<handle_value> handles;
+        std::string               failure;
+    };
+
+    SocketScan(std::vector<handle_value> recorded, std::chrono::milliseconds const deadline, handle_value const first = first_handle,
+               handle_value const limit = handle_limit, handle_value const interval = handle_interval)
+        : _recorded(std::move(recorded))
+        , _deadline(deadline)
+        , _first(first)
+        , _limit(limit)
+        , _interval(interval) {
+        std::sort(_recorded.begin(), _recorded.end());
+    }
+
+    [[nodiscard]] Found
+    find(probe_type probe) {
+        if (!_stuck.empty())
+            return {{}, _stuck}; // a scan that did not come back: nothing more is started
+        auto state = std::make_shared<Progress>();
+        std::thread([state, probe = std::move(probe), recorded = _recorded, first = _first, limit = _limit, interval = _interval] {
+            std::vector<handle_value> found;
+            for (handle_value value = first; value < limit; value += interval) {
+                if (std::binary_search(recorded.begin(), recorded.end(), value))
+                    continue;
+                state->asking.store(value);
+                if (probe(value))
+                    found.push_back(value);
+            }
+            std::lock_guard lock(state->mutex);
+            state->found = std::move(found);
+            state->done  = true;
+            state->changed.notify_all();
+        }).detach();
+        std::unique_lock lock(state->mutex);
+        if (!state->changed.wait_for(lock, _deadline, [&state] { return state->done; })) {
+            const auto value = state->asking.load();
+            _stuck           = "the scan for the client's socket did not come back within " + std::to_string(_deadline.count())
+                               + " ms: it was asking handle value " + std::to_string(value) + ", which the record of the "
+                               + std::to_string(_recorded.size()) + " handle(s) valid before the first socket "
+                               + (std::binary_search(_recorded.begin(), _recorded.end(), value) ? "held" : "did not hold");
+            return {{}, _stuck};
+        }
+        return {std::move(state->found), {}};
+    }
+
+private:
+    struct Progress {
+        std::mutex                mutex;
+        std::condition_variable   changed;
+        bool                      done = false;
+        std::vector<handle_value> found;
+        std::atomic<handle_value> asking{0};
+    };
+
+    std::vector<handle_value>       _recorded;
+    std::chrono::milliseconds const _deadline;
+    handle_value const              _first, _limit, _interval;
+    std::string                     _stuck;
+};
+
+/// Every socket of this process whose own port is @p client_port and whose peer's is @p peer_port -- the client's end of
+/// the peer's connection: the peer's own end has the two ports the other way round, its listener no peer --, found by
+/// the process's scan (`SocketScan`: the record taken before any socket, ten seconds at most).
+[[nodiscard]] inline SocketScan::Found
+client_sockets(std::uint16_t const client_port, std::uint16_t const peer_port) {
+    static SocketScan scan{handles_before_any_socket, 10s};
+    return scan.find([client_port, peer_port](handle_value const value) {
+        const auto socket = static_cast<::socket_type>(value);
+        return qb::io::socket::local_endpoint(socket).port() == client_port && qb::io::socket::peer_endpoint(socket).port() == peer_port;
+    });
 }
 
 /// The octets @p socket holds that its application has not read (FIONREAD); -1 when it cannot say.
@@ -663,7 +765,8 @@ reset_seen(::socket_type const socket, long const held) {
  *        two passes -- when the client reads nothing (`Premise`). No timer, no delay: each step waits for a fact.
  *
  * For `drained` and `unread`, the client's request is let through, then the loop is held and the peer told to write
- * (`Peer::may_write`); the client's socket -- found by its two ports, exactly one -- is seen holding every octet the
+ * (`Peer::may_write`); the client's socket -- found by its two ports, exactly one, by the process's socket scan
+ * (`client_sockets()`: never a handle valid before the first socket, ten seconds at most) -- is seen holding every octet the
  * response took on the wire. `drained`: then one pass at a time until the socket holds nothing -- the client read it all
  * -- and, for the loop's kill (POSIX), its descriptor closed behind it; then the peer ends. `unread`: the peer resets
  * at once, and the reset is seen at the socket before any pass -- under Windows, when the peer's FIN came first, the
@@ -752,12 +855,16 @@ private:
     [[nodiscard]] bool
     find() {
         const auto sockets = client_sockets(_peer.client_port, _peer.port);
-        if (sockets.size() != 1) {
-            fail(sockets.empty() ? std::string("no socket of the process has the client's two ports")
-                                 : std::to_string(sockets.size()) + " sockets have the client's two ports");
+        if (!sockets.failure.empty()) {
+            fail(sockets.failure);
             return false;
         }
-        _socket = sockets.front();
+        if (sockets.handles.size() != 1) {
+            fail(sockets.handles.empty() ? std::string("no socket of the process has the client's two ports")
+                                         : std::to_string(sockets.handles.size()) + " sockets have the client's two ports");
+            return false;
+        }
+        _socket = static_cast<::socket_type>(sockets.handles.front());
         return true;
     }
 
@@ -2570,3 +2677,60 @@ TEST(Http1UncleanEnd, ATlsSessionsDefaultLogLineNamesQbIosMessage) {
 }
 #endif
 #endif
+
+// The socket scan the driver finds the client's socket with (`SocketScan`), on planted probes and records: a handle that
+// does not answer fails the find by name within the deadline -- the value asked, whether the record held it -- and every
+// later find fails at once with the same words, asking nothing; a value of the record is never asked.
+TEST(Http1UncleanEnd, TheSocketScanFailsByNameWhenAHandleDoesNotAnswerAndAsksNothingAfter) {
+    using http1_unclean_end_test::handle_value;
+    using http1_unclean_end_test::SocketScan;
+    struct Planted {
+        std::mutex              mutex;
+        std::condition_variable changed;
+        bool                    released = false;
+        bool                    returned = false;
+        std::atomic<int>        asked{0};
+    };
+    auto       planted = std::make_shared<Planted>();
+    SocketScan scan{{}, 300ms, 3, 32, 1};
+    const auto probe = [planted](handle_value const value) {
+        ++planted->asked;
+        if (value != 17)
+            return false;
+        std::unique_lock lock(planted->mutex); // the planted handle: no answer until the case releases it
+        planted->changed.wait(lock, [&planted] { return planted->released; });
+        planted->returned = true;
+        planted->changed.notify_all();
+        return false;
+    };
+    const auto first = scan.find(probe);
+    EXPECT_TRUE(first.handles.empty());
+    EXPECT_NE(first.failure.find("did not come back within 300 ms: it was asking handle value 17, "), std::string::npos) << first.failure;
+    EXPECT_NE(first.failure.find("which the record of the 0 handle(s) valid before the first socket did not hold"), std::string::npos)
+        << first.failure;
+    EXPECT_EQ(planted->asked.load(), 15) << "the values 3 to 17 asked, in order, the scan then waiting on 17";
+    const auto second = scan.find(probe);
+    EXPECT_EQ(second.failure, first.failure) << "a later find does not fail at once with the same words";
+    EXPECT_EQ(planted->asked.load(), 15) << "a later find started a scan";
+    {
+        std::lock_guard lock(planted->mutex);
+        planted->released = true;
+    }
+    planted->changed.notify_all();
+    std::unique_lock lock(planted->mutex);
+    EXPECT_TRUE(planted->changed.wait_for(lock, 5s, [&planted] { return planted->returned; })) << "the planted handle never answered";
+}
+
+TEST(Http1UncleanEnd, TheSocketScanNeverAsksAHandleItsRecordHolds) {
+    using http1_unclean_end_test::handle_value;
+    using http1_unclean_end_test::SocketScan;
+    auto       asked = std::make_shared<std::vector<handle_value>>();
+    SocketScan scan{{9, 4, 12}, 5s, 3, 16, 1};
+    const auto found = scan.find([asked](handle_value const value) {
+        asked->push_back(value);
+        return value == 13;
+    });
+    EXPECT_TRUE(found.failure.empty()) << found.failure;
+    EXPECT_EQ(found.handles, std::vector<handle_value>{13});
+    EXPECT_EQ(*asked, (std::vector<handle_value>{3, 5, 6, 7, 8, 10, 11, 13, 14, 15})) << "a value of the record was asked, or one was missed";
+}
