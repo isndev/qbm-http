@@ -6858,11 +6858,63 @@ TEST_F(Http3LoopbackTest, DualStackDrainReportsOnceAndDeadlineWhenOneStackMetIt)
 
 namespace http3_shutdown_wire_test {
 
-// Real QUIC packets and TLS, with deterministic RTT estimates supplied only at the public cold query seam.
+/// A QUIC variable-length integer of @p bytes at @p at (RFC 9000 section 16), @p at moved past it; false when it is not
+/// all there yet.
+inline bool
+varint(std::string const &bytes, std::size_t &at, std::uint64_t &value) {
+    if (at >= bytes.size())
+        return false;
+    const auto        first  = static_cast<std::uint8_t>(bytes[at]);
+    const std::size_t length = std::size_t{1} << (first >> 6);
+    if (at + length > bytes.size())
+        return false;
+    value = first & 0x3Fu;
+    for (std::size_t i = 1; i < length; ++i)
+        value = (value << 8) | static_cast<std::uint8_t>(bytes[at + i]);
+    at += length;
+    return true;
+}
+
+/// The identifiers of the GOAWAY frames a stream's bytes carry whole so far, in order (none before the stream's type,
+/// 0x00 -- the HTTP/3 control type -- is there).
+inline std::vector<std::uint64_t>
+goaways_in(std::string const &control) {
+    std::vector<std::uint64_t> ids;
+    std::size_t                at = 0;
+    std::uint64_t              value;
+    if (!varint(control, at, value) || value != 0x00)
+        return ids;
+    while (true) {
+        std::uint64_t type, length;
+        std::size_t   frame = at;
+        if (!varint(control, frame, type) || !varint(control, frame, length) || frame + length > control.size())
+            return ids;
+        if (type == 0x07) {
+            std::size_t   id_at = frame;
+            std::uint64_t id    = 0;
+            (void) varint(control, id_at, id);
+            ids.push_back(id);
+        }
+        at = frame + length;
+    }
+}
+
+// Real QUIC packets and TLS, with deterministic RTT estimates supplied only at the public cold query seam. It also records
+// what the server sends on its first unidirectional stream (id 3): each GOAWAY, and the instant the server handed it --
+// where the server decides when it sends, whatever the reader's scheduling.
 class ControlledRttBackend final : public qb::io::quic::backend {
-    std::unique_ptr<qb::io::quic::backend> _native = qb::io::quic::make_native_backend();
+    std::unique_ptr<qb::io::quic::backend>        _native = qb::io::quic::make_native_backend();
+    qb::unordered_map<std::uint64_t, std::string> _controls; ///< each connection's bytes of its stream 3 so far
 
 public:
+    /// A GOAWAY the server handed to the backend: its connection, its identifier, the instant.
+    struct GoawaySent {
+        std::uint64_t                         connection_id;
+        std::uint64_t                         id;
+        std::chrono::steady_clock::time_point at;
+    };
+    std::vector<GoawaySent> goaways_sent;
+
     std::vector<std::uint64_t>                          connections;
     std::vector<std::uint64_t>                          close_codes;
     std::vector<std::pair<std::uint64_t, qb::duration>> estimates;
@@ -6921,6 +6973,16 @@ public:
     }
     void
     send_stream_data(std::uint64_t id, std::uint64_t stream, std::span<const std::byte> bytes, bool fin) override {
+        if (stream == 3) {
+            auto &control = _controls[id];
+            control.append(reinterpret_cast<char const *>(bytes.data()), bytes.size());
+            const auto  ids = goaways_in(control);
+            std::size_t had = 0;
+            for (auto const &sent : goaways_sent)
+                had += sent.connection_id == id ? 1 : 0;
+            for (auto i = had; i < ids.size(); ++i)
+                goaways_sent.push_back({id, ids[i], std::chrono::steady_clock::now()});
+        }
         _native->send_stream_data(id, stream, bytes, fin);
     }
     void
@@ -6978,43 +7040,12 @@ public:
 class RawH3Peer : public qb::io::async::quic::endpoint {
     std::string _control; ///< The bytes of the server's control stream (its first unidirectional stream, id 3)
 
-    static bool
-    varint(std::string const &bytes, std::size_t &at, std::uint64_t &value) {
-        if (at >= bytes.size())
-            return false;
-        const auto        first  = static_cast<std::uint8_t>(bytes[at]);
-        const std::size_t length = std::size_t{1} << (first >> 6);
-        if (at + length > bytes.size())
-            return false;
-        value = first & 0x3Fu;
-        for (std::size_t i = 1; i < length; ++i)
-            value = (value << 8) | static_cast<std::uint8_t>(bytes[at + i]);
-        at += length;
-        return true;
-    }
-
     void
     parse_goaways() {
-        std::size_t   at = 0;
-        std::uint64_t value;
-        if (!varint(_control, at, value) || value != 0x00)
-            return; // not a control stream (yet)
-        std::size_t seen = 0;
-        while (true) {
-            std::uint64_t type, length;
-            std::size_t   frame = at;
-            if (!varint(_control, frame, type) || !varint(_control, frame, length) || frame + length > _control.size())
-                return;
-            if (type == 0x07) {
-                std::size_t   id_at = frame;
-                std::uint64_t id    = 0;
-                (void) varint(_control, id_at, id);
-                if (++seen > goaway_ids.size()) {
-                    goaway_ids.push_back(id);
-                    goaway_arrivals.push_back(std::chrono::steady_clock::now());
-                }
-            }
-            at = frame + length;
+        const auto ids = goaways_in(_control);
+        for (auto i = goaway_ids.size(); i < ids.size(); ++i) {
+            goaway_ids.push_back(ids[i]);
+            goaway_arrivals.push_back(std::chrono::steady_clock::now());
         }
     }
 
@@ -7054,10 +7085,18 @@ public:
 // graceful_shutdown() in two phases (RFC 9114 section 5.2, Huly QB-91): the notice -- a GOAWAY naming the largest
 // stream id -- then, at least a millisecond later, the final GOAWAY naming the first request not read (0: none was
 // sent); the connection closes once that GOAWAY is acknowledged. Until 3.3 the two GOAWAYs went back to back, which
-// left no round trip for the requests already on their way.
+// left no round trip for the requests already on their way. The spacing is read where the server decides it: from the
+// instant the test calls graceful_shutdown() -- before the server reads its clock for the notice -- to the instant the
+// server hands its final GOAWAY to the backend, at least the notice delay -- two of the peer's round trips, here none
+// told, so the delay's floor, 1 ms. A late timer, a late reader or a loaded host only widen it; the peer's own reading
+// of the two frames, on the same thread, is not timed.
 TEST_F(Http3LoopbackTest, GracefulShutdownSendsTheNoticeThenTheFinalGoawayARoundTripLater) {
-    const auto port   = next_port();
-    auto       server = qb::http3::make_server();
+    const auto port           = next_port();
+    auto       server         = qb::http3::make_server();
+    auto       controlled     = std::make_unique<http3_shutdown_wire_test::ControlledRttBackend>();
+    auto      *backend        = controlled.get();
+    backend->aggregate_rtt_us = 0; // no round trip told: the notice delay is its floor
+    server->set_backend(std::move(controlled));
     server->router().compile();
     ASSERT_TRUE(server->listen(qb::io::uri(https_origin(port)), cert_path(), key_path()));
 
@@ -7070,6 +7109,7 @@ TEST_F(Http3LoopbackTest, GracefulShutdownSendsTheNoticeThenTheFinalGoawayARound
     }
     ASSERT_TRUE(peer.goaway_ids.empty());
 
+    const auto asked = std::chrono::steady_clock::now();
     server->graceful_shutdown();
     // Pumped without pump()'s idle sleep: its 1 ms nap after a pass that invokes nothing is the server's minimal
     // wait, so a pass that ran before the notice's datagram was readable let the final GOAWAY leave during the
@@ -7082,7 +7122,13 @@ TEST_F(Http3LoopbackTest, GracefulShutdownSendsTheNoticeThenTheFinalGoawayARound
     ASSERT_EQ(peer.goaway_ids.size(), 2u);
     EXPECT_EQ(peer.goaway_ids[0], (std::uint64_t{1} << 62) - 4) << "the notice names the largest stream id";
     EXPECT_EQ(peer.goaway_ids[1], 0u) << "the final GOAWAY: no request was read";
-    EXPECT_GE(peer.goaway_arrivals[1] - peer.goaway_arrivals[0], 500us) << "a round trip separates the two GOAWAYs";
+    ASSERT_EQ(backend->goaways_sent.size(), 2u) << "the server handed the backend " << backend->goaways_sent.size() << " GOAWAY(s)";
+    EXPECT_EQ(backend->goaways_sent[1].id, 0u);
+    std::cout << "[shutdown] the final GOAWAY handed "
+              << std::chrono::duration_cast<std::chrono::microseconds>(backend->goaways_sent[1].at - asked).count()
+              << " us after graceful_shutdown() was called, the notice "
+              << std::chrono::duration_cast<std::chrono::microseconds>(backend->goaways_sent[0].at - asked).count() << " us after" << std::endl;
+    EXPECT_GE(backend->goaways_sent[1].at - asked, 1ms) << "the server sent its final GOAWAY sooner than its notice delay after the notice";
 
     server->close();
 }
