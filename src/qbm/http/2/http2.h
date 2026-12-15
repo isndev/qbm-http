@@ -1342,15 +1342,15 @@ class server
 
     qb::http::detail::drain_state _drain; ///< drain() (Huly QB-91): begun once -- the listener closed -- reported once
 
-    /// The sessions a drain waits for: those still speaking HTTP, lingering ones included (they are closing).
-    [[nodiscard]] std::size_t
-    http_sessions_left() noexcept {
-        std::size_t left = 0;
-        for (auto const &[id, session] : this->sessions()) {
-            if (session && session->http2_speaks_http())
-                ++left;
-        }
-        return left;
+    /// Whether the drain waits for a session (one still speaking HTTP, lingering included): the walk stops at the first that does -- one asked
+    /// when all do, after those a program switched to a protocol of its own, past the slots the map left empty (Huly QB-1284).
+    [[nodiscard]] bool
+    a_session_takes_part() noexcept {
+        if (!this->sessions().empty()) // the walk of an empty map would read every slot
+            for (auto const &[id, session] : this->sessions())
+                if (session && session->http2_speaks_http())
+                    return true;
+        return false;
     }
 
     void
@@ -1410,7 +1410,7 @@ public:
             if (session)
                 session->http2_begin_drain();
         }
-        if (http_sessions_left() == 0) {
+        if (!a_session_takes_part()) {
             _drain.report(qb::http::drain_outcome::drained, "HTTP/2");
             return true;
         }
@@ -1437,7 +1437,7 @@ public:
     void
     disconnected(qb::uuid ident) {
         qb::io::async::io_handler<Derived, Session>::disconnected(ident);
-        if (_drain.pending() && http_sessions_left() == 0)
+        if (_drain.pending() && !a_session_takes_part())
             _drain.report(qb::http::drain_outcome::drained, "HTTP/2");
     }
 
@@ -1460,7 +1460,7 @@ public:
             }
         }
         auto extracted = qb::io::async::io_handler<Derived, Session>::extractSession(ident);
-        if (_drain.pending() && http_sessions_left() == 0)
+        if (_drain.pending() && !a_session_takes_part())
             _drain.report(qb::http::drain_outcome::drained, "HTTP/2");
         return extracted;
     }

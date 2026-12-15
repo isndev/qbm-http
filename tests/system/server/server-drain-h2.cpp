@@ -41,6 +41,7 @@
 #include <vector>
 
 #include <qb/io/async.h>
+#include <qb/io/tcp/socket.h>
 #include <qb/io/tcp/ssl/socket.h>
 
 #include <qbm/http/http.h>
@@ -1032,3 +1033,143 @@ TEST_F(Http2ServerDrainDelivery, TheDeadlinesCloseAfterDeliveringIsToldAsTheSess
     EXPECT_EQ(server_drain_h2_log_test::count_of(lines, server_drain_h2_log_test::kByPeer), 0u);
 }
 #endif
+
+// --- What a session's end reads while a drain is pending (Huly QB-1284) -------------------------------------------
+//
+// The server and its clients run on the case's own thread. The clients connect over plain TCP and send nothing: each
+// session stays in its TLS handshake, which takes part in the drain, and the drain leaves it as it is.
+namespace server_drain_h2_count_test {
+
+class CountingServer;
+/// The server asks a session whether it takes part in the drain through the session type: this one counts each
+/// question (the session's own reads go to its base, and are not counted).
+class CountingSession : public qb::http2::use<CountingSession>::session<CountingServer> {
+public:
+    using Base                      = qb::http2::use<CountingSession>::session<CountingServer>;
+    static inline std::size_t asked = 0;
+    explicit CountingSession(CountingServer &server);
+    [[nodiscard]] bool
+    http2_speaks_http() const noexcept {
+        ++asked;
+        return Base::http2_speaks_http();
+    }
+};
+class CountingServer : public qb::http2::use<CountingServer>::server<CountingSession> {};
+CountingSession::CountingSession(CountingServer &server)
+    : Base(server) {}
+
+template <typename Pred>
+bool
+pump(Pred pred, std::chrono::milliseconds limit = 5000ms) {
+    const auto end = std::chrono::steady_clock::now() + limit;
+    while (!pred() && std::chrono::steady_clock::now() < end)
+        qb::io::async::run(EVRUN_NOWAIT);
+    return pred();
+}
+
+/// What the ends of a drain asked.
+struct EndsRead {
+    std::size_t                            most  = 0;     ///< the most sessions one end asked about
+    bool                                   early = false; ///< the drain reported before the last end
+    std::optional<qb::http::drain_outcome> outcome;
+};
+
+/// @p n clients connected, each session in its TLS handshake; the drain begun; then every session ends in turn: its
+/// client closes, or the case extracts it. Each end's questions are counted from just before it.
+EndsRead
+end_every_session_during_a_drain(std::size_t n, bool by_extraction) {
+    EndsRead read;
+    if (!qb::http::test::certs_available()) {
+        ADD_FAILURE() << "no test certificate";
+        return read;
+    }
+    qb::io::async::init();
+    CountingServer                                  server;
+    std::vector<CountingSession::transport_io_type> extracted;
+    struct Teardown { // the sessions and the extracted transports go while the server is alive, early returns included
+        CountingServer                                  &server;
+        std::vector<CountingSession::transport_io_type> &extracted;
+        ~Teardown() {
+            server.sessions().clear();
+            extracted.clear();
+        }
+    } teardown{server, extracted};
+    server.router().get("/ping", [](std::shared_ptr<qb::http::Context<CountingSession>> ctx) { ctx->text("pong"); });
+    server.router().compile();
+    server.transport().init(qb::io::ssl::Context::server(qb::http::test::ssl_cert_path().string(), qb::http::test::ssl_key_path().string())
+                                .alpn({"h2", "http/1.1"}));
+    if (server.transport().listen_v4(0, "127.0.0.1") != 0) {
+        ADD_FAILURE() << "listen";
+        return read;
+    }
+    server.start();
+    const auto                                        port = server.transport().local_endpoint().port();
+    std::vector<std::unique_ptr<qb::io::tcp::socket>> clients;
+    for (std::size_t i = 0; i < n; ++i) {
+        clients.push_back(std::make_unique<qb::io::tcp::socket>());
+        if (clients.back()->connect_v4("127.0.0.1", port) != 0) {
+            ADD_FAILURE() << "client " << i << " did not connect";
+            return read;
+        }
+    }
+    if (!pump([&] { return server.session_count() == n; })) {
+        ADD_FAILURE() << n << " sessions expected, " << server.session_count() << " registered";
+        return read;
+    }
+    std::vector<qb::uuid> ids;
+    for (auto const &[id, session] : server.sessions())
+        ids.push_back(id);
+    if (!server.drain(30s, [&read](qb::http::drain_outcome outcome) { read.outcome = outcome; })) {
+        ADD_FAILURE() << "drain";
+        return read;
+    }
+    (void) pump([] { return false; }, 50ms);
+    if (read.outcome) {
+        ADD_FAILURE() << "the drain reported with " << server.session_count() << " sessions open";
+        return read;
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        CountingSession::asked = 0;
+        if (by_extraction) {
+            auto [io, found] = server.extractSession(ids[i]);
+            EXPECT_TRUE(found) << i;
+            extracted.push_back(std::move(io));
+        } else {
+            clients[i]->close();
+        }
+        if (!pump([&] { return server.session_count() == n - i - 1; })) {
+            ADD_FAILURE() << "end " << i << " did not come";
+            return read;
+        }
+        read.most = std::max(read.most, CountingSession::asked);
+        if (i + 1 < n && read.outcome)
+            read.early = true;
+    }
+    return read;
+}
+
+} // namespace server_drain_h2_count_test
+
+// While a drain is pending, a session's end asks whether one session still takes part, and the first that does
+// answers: when every session takes part, an end reads one session, whatever the number open; it counted every
+// session (Huly QB-1284). The drain reports at the last end, not one before.
+TEST(Http2ServerDrain, EachEndDuringTheDrainReadsOneSessionWhenEverySessionTakesPart) {
+    for (std::size_t n : {4u, 32u}) {
+        const auto read = server_drain_h2_count_test::end_every_session_during_a_drain(n, false);
+        EXPECT_LE(read.most, 1u) << n << " sessions: one end asked about " << read.most;
+        EXPECT_FALSE(read.early) << n << " sessions: the drain reported before the last end";
+        ASSERT_TRUE(read.outcome.has_value()) << n << " sessions: no report at the last end";
+        EXPECT_TRUE(*read.outcome == qb::http::drain_outcome::drained) << n;
+    }
+}
+
+// The same for each extraction the drain waits on.
+TEST(Http2ServerDrain, EachExtractionDuringTheDrainReadsOneSessionWhenEverySessionTakesPart) {
+    for (std::size_t n : {4u, 32u}) {
+        const auto read = server_drain_h2_count_test::end_every_session_during_a_drain(n, true);
+        EXPECT_LE(read.most, 1u) << n << " sessions: one extraction asked about " << read.most;
+        EXPECT_FALSE(read.early) << n << " sessions: the drain reported before the last extraction";
+        ASSERT_TRUE(read.outcome.has_value()) << n << " sessions: no report at the last extraction";
+        EXPECT_TRUE(*read.outcome == qb::http::drain_outcome::drained) << n;
+    }
+}
