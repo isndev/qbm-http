@@ -50,9 +50,3 @@ TEST(AuthOptionsAlgorithm, UnknownResolvesToNullopt) {
         EXPECT_FALSE(Options::algorithm_from_string(bad).has_value()) << "unexpectedly mapped: [" << bad << "]";
     }
 }
-
-int
-main(int argc, char **argv) {
-    ::testing::InitGoogleTest(&argc, argv);
-    return RUN_ALL_TESTS();
-}
