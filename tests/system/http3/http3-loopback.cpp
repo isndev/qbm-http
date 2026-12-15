@@ -9167,6 +9167,8 @@ class CloseInjectingBackend final : public qb::io::quic::backend {
     std::unique_ptr<qb::io::quic::backend>   _native = qb::io::quic::make_native_backend();
     std::vector<qb::io::quic::backend_event> _injected;
     std::vector<qb::io::quic::backend_event> _injected_first; ///< delivered ahead of the drain's own events
+    std::vector<qb::io::quic::backend_event> _held_closes;    ///< the closes of `hold_closes_of`, held
+    std::vector<qb::io::quic::backend_event> _released;       ///< held closes released: after the next drain's own events
 
 public:
     int delivered_first = 0; ///< the events injected ahead that a drain delivered
@@ -9191,8 +9193,25 @@ public:
     int                        injected                 = 0;         ///< the closes delivered so far
     std::uint64_t              refuse_next_send_on = kNoStream; ///< the stream whose next send the backend refuses: it throws, taking nothing
     std::uint64_t              drop_closes_of      = kNoStream; ///< the stream whose closes the endpoint never hears (its reset's own, say)
+    std::uint64_t              hold_closes_of      = kNoStream; ///< the stream whose closes are held until released
+    int                        released_delivered  = 0;         ///< the held closes a drain delivered once released
     std::uint64_t              last_connection_id  = 0;         ///< the connection of the last send
     std::vector<std::uint64_t> reset_streams;                   ///< the streams reset, in order
+
+    /// The closes held of `hold_closes_of`.
+    [[nodiscard]] std::size_t
+    held_closes() const noexcept {
+        return _held_closes.size();
+    }
+
+    /// The closes held, delivered by the next drain after its own events -- any event a backend holds may come in any
+    /// drain --; nothing more is held.
+    void
+    release_held_closes() {
+        hold_closes_of = kNoStream;
+        for (auto &event : std::exchange(_held_closes, {}))
+            _released.push_back(std::move(event));
+    }
 
     /// The peer's reset of its half of `stream` alone -- a close of one half (Huly QB-1283) -- delivered by the next
     /// drain, on the connection of the last send.
@@ -9248,6 +9267,16 @@ public:
             std::erase_if(events, [this](qb::io::quic::backend_event const &event) {
                 return event.type == qb::io::quic::backend_event::kind::stream_closed && event.stream_id == drop_closes_of;
             });
+        if (hold_closes_of != kNoStream)
+            std::erase_if(events, [this](qb::io::quic::backend_event const &event) {
+                const bool held = event.type == qb::io::quic::backend_event::kind::stream_closed && event.stream_id == hold_closes_of;
+                if (held)
+                    _held_closes.push_back(event);
+                return held;
+            });
+        released_delivered += static_cast<int>(_released.size());
+        for (auto &event : std::exchange(_released, {}))
+            events.push_back(std::move(event));
         for (auto &event : std::exchange(_injected, {}))
             events.push_back(std::move(event));
         if (!_injected_first.empty()) {
@@ -9758,6 +9787,313 @@ TEST_F(Http3HalfResetTest, ADrainEndsWhenItsLastStreamClosesInTheDrainOfThatStre
         client->disconnect();
         server.close();
     }
+}
+
+namespace http3_close_under_a_throw_test {
+
+/// The call of the server's response the peer's reset of the last stream comes under.
+enum class call { answer, head, piece, end };
+
+inline char const *
+name(call c) noexcept {
+    switch (c) {
+        case call::answer:
+            return "a response answered from the loop's turn";
+        case call::head:
+            return "a streamed head begun from the producer's turn";
+        case call::piece:
+            return "a streamed piece written from the producer's turn";
+        case call::end:
+            return "a streamed end from the producer's turn";
+    }
+    return "?";
+}
+
+/// What a drain, or a graceful shutdown, read once the close of its last request stream came in a drain under which a
+/// handler threw.
+struct Outcome {
+    int                       delivered = 0;     ///< the peer's reset came in the call's own drain
+    int                       threw_in  = 0;     ///< the server's on(connection_closed) threw under the call
+    bool                      went_on   = false; ///< what it threw went on from the call
+    bool                      reported  = false; ///< the drain reported (drain form)
+    qb::http::drain_outcome   outcome   = qb::http::drain_outcome::deadline;
+    std::chrono::milliseconds took{}; ///< from the call to the drain's report, or to the client's close
+    int                       closes = 0;
+    std::string               words;
+    std::uint64_t             code = 0;
+};
+
+} // namespace http3_close_under_a_throw_test
+
+/// The half-reset fixture, with a case whose last request stream closes in the drain of a call under which a handler
+/// throws.
+class Http3CloseUnderAThrowTest : public Http3HalfResetTest {
+protected:
+    using call    = http3_close_under_a_throw_test::call;
+    using Outcome = http3_close_under_a_throw_test::Outcome;
+
+    /// One GET on /held, the server draining (`drains`, deadline 10 s) or shutting down gracefully: the response's call
+    /// `c` is made from the loop's own turn, and in its drain come the peer's reset of the stream's half -- the last
+    /// stream the shutdown waits for -- and the close of a connection the server never had, whose documented
+    /// `on(connection_closed)` throws: held by the QUIC endpoint, it goes on from the outermost call. `own_close`: no
+    /// other connection's close; the hook throws for the close the end of the shutdown makes, under that call.
+    static Outcome
+    close_under_a_throw(call c, bool drains, bool own_close = false) {
+        using http3_abort_close_hook_test::AbortHookServer;
+        Outcome                                            out;
+        std::shared_ptr<Context>                           held;
+        std::shared_ptr<qb::http::ResponseStream<Session>> stream;
+        AbortHookServer                                    server;
+        auto                                               backend = std::make_unique<http3_abort_close_hook_test::CloseInjectingBackend>();
+        auto                                              *probe   = backend.get();
+        server.set_backend(std::move(backend));
+        const bool begun = c == call::piece || c == call::end;
+        server.router().get("/held", [&held, &stream, begun](auto ctx) {
+            ctx->response().status() = qb::http::status::OK;
+            if (begun)
+                stream = ctx->begin_stream();
+            held = ctx;
+        });
+        server.router().compile();
+        const auto port = next_port();
+        if (!server.listen(qb::io::uri(https_origin(port)), cert_path(), key_path()))
+            return out;
+        auto client = std::make_shared<http3_loopback_parked_close_test::PhraseClient>(https_origin(port));
+        client->set_verify_peer(false);
+        client->set_auto_reconnect(false);
+        client->set_request_timeout(60s); // past every bound below: the client's own timeout ends nothing here
+        if (!client->push_request(qb::http::Request{qb::io::uri("/held")}, [](qb::http::Response) {}))
+            return out;
+        if (!pump([&] { return held != nullptr; }))
+            return out;
+
+        int  reports = 0;
+        auto ended   = std::chrono::steady_clock::now();
+        if (drains) {
+            if (!server.drain(10s, [&](qb::http::drain_outcome o) {
+                    out.outcome = o;
+                    ended       = std::chrono::steady_clock::now();
+                    ++reports;
+                }))
+                return out;
+        } else
+            server.graceful_shutdown();
+        // The final GOAWAY has gone (two smoothed round trips after the notice): only the held request keeps the shutdown.
+        const auto settle = std::chrono::steady_clock::now() + 100ms;
+        while (std::chrono::steady_clock::now() < settle)
+            qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT);
+        if (reports != 0 || client->closes != 0) {
+            ADD_FAILURE() << "the case proves nothing: the shutdown ended with its request in flight";
+            return out;
+        }
+
+        auto handed_at = std::chrono::steady_clock::now();
+        qb::io::async::callback([&] { // the loop's own callback: no transport event under it
+            probe->inject_half_reset(0);
+            if (!own_close) {
+                probe->close_another_connection = true;
+                probe->close_at_next_send_on    = 0; // the stream's next send delivers the close the hook throws for
+            }
+            server.throw_on_close = true;
+            handed_at             = std::chrono::steady_clock::now();
+            try {
+                switch (c) {
+                    case call::answer:
+                        held->text("held-ok"); // the context's completion contains what its send throws
+                        break;
+                    case call::head:
+                        stream = held->begin_stream();
+                        break;
+                    case call::piece:
+                        (void) stream->write("piece");
+                        break;
+                    case call::end:
+                        stream->end();
+                        break;
+                }
+            } catch (std::runtime_error const &) {
+                out.went_on = true;
+            }
+            server.throw_on_close = false;
+            out.delivered         = probe->delivered_first;
+            out.threw_in          = server.closes;
+        });
+        if (drains) {
+            out.reported = pump([&] { return reports == 1; }, 12s);
+            out.took     = std::chrono::duration_cast<std::chrono::milliseconds>(ended - handed_at);
+            pump([&] { return client->closes > 0; });
+        } else {
+            pump([&] { return client->closes > 0; }, 40s); // past the transport's idle timeout, 30 s
+            out.took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - handed_at);
+        }
+        out.closes = client->closes;
+        out.words  = client->told_words;
+        out.code   = client->told_code;
+        stream.reset();
+        held.reset();
+        client->disconnect();
+        server.close();
+        return out;
+    }
+};
+
+/**
+ * @test A drain ends at the close of its last request stream when a handler throws in the drain that tells that close
+ * @brief The close of the stream the drain waited for last comes in the drain of a response's own call -- the peer's
+ *        reset of the stream's half, any event a backend holds may come in any drain --, with the HTTP/3 engine's call
+ *        on the stack: the engine parks it and replays it as the call unwinds. In the same drain a handler of the
+ *        endpoint throws -- the documented `on(connection_closed)`, for a close of a connection the server never had
+ *        --: the QUIC endpoint holds it, and it goes on from the outermost call. The drain reports `drained` at once,
+ *        the close carrying the graceful shutdown's words, whichever call that is.
+ */
+TEST_F(Http3CloseUnderAThrowTest, ADrainEndsAtTheCloseOfItsLastStreamWhenAHandlerThrowsInTheDrainThatTellsIt) {
+    for (const auto c : {call::answer, call::head, call::piece, call::end}) {
+        SCOPED_TRACE(http3_close_under_a_throw_test::name(c));
+        const auto out = close_under_a_throw(c, true);
+        std::cout << "[drain] " << http3_close_under_a_throw_test::name(c) << ": reset delivered in the call " << out.delivered
+                  << ", the hook threw " << out.threw_in << ", went on from the call " << out.went_on << "; outcome "
+                  << (out.outcome == qb::http::drain_outcome::drained ? "drained" : "deadline") << " " << out.took.count()
+                  << " ms after the call (deadline 10000 ms), the client told \"" << out.words << "\" (" << out.code << ")" << std::endl;
+        ASSERT_EQ(out.delivered, 1) << "the case proves nothing: the peer's reset did not come in the call's drain";
+        ASSERT_GE(out.threw_in, 1) << "the case proves nothing: no handler threw under the call";
+        ASSERT_TRUE(out.reported) << "the drain never reported";
+        EXPECT_EQ(out.outcome, qb::http::drain_outcome::drained);
+        EXPECT_LT(out.took, 2s) << "the drain waited for its deadline";
+        EXPECT_EQ(out.words, "HTTP/3 graceful shutdown");
+        EXPECT_EQ(out.code, std::uint64_t{NGHTTP3_H3_NO_ERROR});
+    }
+}
+
+/**
+ * @test A graceful shutdown ends at the close of its last request stream when a handler throws in the drain that tells
+ *       that close
+ * @brief The same close under the same throw, the shutdown begun by graceful_shutdown(), which carries no deadline: the
+ *        connection closes at once, H3_NO_ERROR, with the graceful shutdown's words -- not at the transport's idle
+ *        timeout.
+ */
+TEST_F(Http3CloseUnderAThrowTest, AGracefulShutdownEndsAtTheCloseOfItsLastStreamWhenAHandlerThrowsInTheDrainThatTellsIt) {
+    for (const auto c : {call::answer, call::piece}) {
+        SCOPED_TRACE(http3_close_under_a_throw_test::name(c));
+        const auto out = close_under_a_throw(c, false);
+        std::cout << "[graceful] " << http3_close_under_a_throw_test::name(c) << ": reset delivered in the call " << out.delivered
+                  << ", the hook threw " << out.threw_in << ", went on from the call " << out.went_on << "; the client told \"" << out.words
+                  << "\" (" << out.code << ") " << out.took.count() << " ms after the call" << std::endl;
+        ASSERT_EQ(out.delivered, 1) << "the case proves nothing: the peer's reset did not come in the call's drain";
+        ASSERT_GE(out.threw_in, 1) << "the case proves nothing: no handler threw under the call";
+        ASSERT_GT(out.closes, 0) << "the connection never closed";
+        EXPECT_LT(out.took, 2s) << "the connection waited for the transport's idle timeout";
+        EXPECT_EQ(out.words, "HTTP/3 graceful shutdown");
+        EXPECT_EQ(out.code, std::uint64_t{NGHTTP3_H3_NO_ERROR});
+    }
+}
+
+/**
+ * @test The close that ends a graceful shutdown, made once the engine's call has replayed the last stream's close, is
+ *       told to a documented hook that throws: the process lives and the exception goes on once, from the call
+ * @brief The shutdown's close is asked by the engine as its parked close is replayed -- under the response's call, the
+ *        server's endpoint call around the engine's drain being the outermost --, and the close the QUIC endpoint then
+ *        tells reaches `on(connection_closed)`, which throws. The endpoint holds it: the engine's call ends, the
+ *        connection is closed and reaped -- the drain reports `drained` --, and the exception goes on once from that
+ *        call: out of a streamed piece's `write()`; under the context's own completion, which contains what a
+ *        response's send throws, for a response.
+ */
+TEST_F(Http3CloseUnderAThrowTest, TheCloseThatEndsADrainToldToAThrowingHookGoesOnOnceFromTheCall) {
+    for (const auto c : {call::answer, call::piece}) {
+        SCOPED_TRACE(http3_close_under_a_throw_test::name(c));
+        const auto out = close_under_a_throw(c, true, true);
+        std::cout << "[drain] " << http3_close_under_a_throw_test::name(c)
+                  << ", the hook throwing for the shutdown's own close: " << out.threw_in << " throw, went on from the call " << out.went_on
+                  << "; outcome " << (out.outcome == qb::http::drain_outcome::drained ? "drained" : "deadline") << " " << out.took.count()
+                  << " ms after the call, the client told \"" << out.words << "\" (" << out.code << ")" << std::endl;
+        ASSERT_EQ(out.delivered, 1) << "the case proves nothing: the peer's reset did not come in the call's drain";
+        EXPECT_EQ(out.threw_in, 1) << "the hook was not told the shutdown's close once, under the call";
+        EXPECT_EQ(out.went_on, c == call::piece) << "what the hook threw did not go on from the piece's write() alone";
+        ASSERT_TRUE(out.reported) << "the drain never reported";
+        EXPECT_EQ(out.outcome, qb::http::drain_outcome::drained);
+        EXPECT_LT(out.took, 2s) << "the drain waited for its deadline";
+        EXPECT_EQ(out.words, "HTTP/3 graceful shutdown");
+        EXPECT_EQ(out.code, std::uint64_t{NGHTTP3_H3_NO_ERROR});
+    }
+}
+
+/**
+ * @test A drain ends at the close of its last request stream when a peer's unidirectional stream of a type HTTP/3 does
+ *       not know closes after it, in the same drain of the engine
+ * @brief The engine tells the server a stream's close, and asks whether a graceful shutdown can end, once nghttp3 has
+ *        returned from the call that closed the stream (Huly QB-1284). The last request stream's close -- the peer's
+ *        reset of its half -- and then the close of the client's unidirectional stream of a reserved type, which nghttp3
+ *        deletes when told (and tells the engine of, from nghttp3 1.16), come in the drain of the request's answer: the
+ *        backend holds the second until then. The engine parks both and replays them as the answer's call unwinds: the
+ *        drain reports `drained` at once, the connection closed with the graceful shutdown's words, H3_NO_ERROR, once
+ *        nghttp3 has returned from the second.
+ */
+TEST_F(Http3HalfResetTest, ADrainEndsWhenAPeersUnidirectionalStreamClosesAfterItsLastRequestStreamInOneDrain) {
+    using http3_abort_close_hook_test::AbortHookServer;
+    std::shared_ptr<Context> held;
+    AbortHookServer          server;
+    auto                     backend = std::make_unique<http3_abort_close_hook_test::CloseInjectingBackend>();
+    auto                    *probe   = backend.get();
+    server.set_backend(std::move(backend));
+    server.router().get("/held", [&held](auto ctx) {
+        ctx->response().status() = qb::http::status::OK;
+        held                     = ctx; // answered later, from the loop's own turn
+    });
+    server.router().compile();
+    const auto port = next_port();
+    ASSERT_TRUE(server.listen(qb::io::uri(https_origin(port)), cert_path(), key_path()));
+    auto client = std::make_shared<http3_loopback_parked_close_test::PhraseClient>(https_origin(port));
+    client->set_verify_peer(false);
+    client->set_auto_reconnect(false);
+    client->set_request_timeout(30s);
+    ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri("/held")}, [](qb::http::Response) {}));
+    ASSERT_TRUE(pump([&] { return held != nullptr; }));
+    // A unidirectional stream of a reserved type (0x21, RFC 9114 section 6.2.3): nghttp3 stops reading it at once, and
+    // the backend holds its close.
+    const auto unidirectional = client->open_unidirectional_stream().id();
+    probe->hold_closes_of     = unidirectional;
+    client->send_stream_data(unidirectional, std::string_view("\x21", 1), false);
+    ASSERT_TRUE(pump([&] { return probe->held_closes() >= 1; })) << "the stream's close never came";
+
+    constexpr auto deadline = 10s;
+    auto           outcome  = qb::http::drain_outcome::deadline;
+    int            reports  = 0;
+    auto           ended    = std::chrono::steady_clock::now();
+    ASSERT_TRUE(server.drain(deadline, [&](qb::http::drain_outcome o) {
+        outcome = o;
+        ended   = std::chrono::steady_clock::now();
+        ++reports;
+    }));
+    // The final GOAWAY has gone (two smoothed round trips after the notice): only the held request keeps the drain.
+    const auto settle = std::chrono::steady_clock::now() + 100ms;
+    while (std::chrono::steady_clock::now() < settle)
+        qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT);
+    ASSERT_EQ(reports, 0) << "the case proves nothing: the drain ended with its request in flight";
+
+    int  first = -1, released = -1;
+    auto handed_at = std::chrono::steady_clock::now();
+    qb::io::async::callback([&] {     // the loop's own callback: no transport event under it
+        probe->inject_half_reset(0);  // ahead of the drain's own events: the request stream's close
+        probe->release_held_closes(); // after them: the unidirectional stream's
+        handed_at = std::chrono::steady_clock::now();
+        held->text("held-ok");
+        first    = probe->delivered_first;
+        released = probe->released_delivered;
+    });
+    ASSERT_TRUE(pump([&] { return reports == 1; }, 12s)) << "the drain never reported";
+    const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(ended - handed_at);
+    std::cout << "[drain] the last request stream's close, then a peer's unidirectional stream's, in the answer's drain (delivered there: "
+              << first << ", " << released << "): outcome " << (outcome == qb::http::drain_outcome::drained ? "drained" : "deadline") << " "
+              << took.count() << " ms after it" << std::endl;
+    ASSERT_EQ(first, 1) << "the case proves nothing: the request stream's close did not come in the answer's drain";
+    ASSERT_GE(released, 1) << "the case proves nothing: the unidirectional stream's close did not come in the answer's drain";
+    EXPECT_EQ(outcome, qb::http::drain_outcome::drained);
+    EXPECT_LT(took, 2s) << "the drain waited for its deadline";
+    ASSERT_TRUE(pump([&] { return client->closes > 0; }));
+    EXPECT_EQ(client->told_words, "HTTP/3 graceful shutdown");
+    EXPECT_EQ(client->told_code, std::uint64_t{NGHTTP3_H3_NO_ERROR});
+    held.reset();
+    client->disconnect();
+    server.close();
 }
 
 /**

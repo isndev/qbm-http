@@ -910,11 +910,11 @@ protected:
             cancel_http3_response(ev.connection_id, ev.id);
         // nghttp3 frees a stream only when told, and the per-stream state of the HTTP/3 connection
         // (request, response, body copy) goes with it; until 3.2 nobody told it, and a long-lived
-        // connection kept every request it had ever served.
+        // connection kept every request it had ever served. The engine asks whether a graceful shutdown can end once
+        // the state is gone (on_http3_stream_released()), now or when a close it parks is replayed (Huly QB-1284).
         if (auto *conn = connection(ev.connection_id)) {
             conn->close_stream(ev.id, ev.error_code);
         }
-        maybe_finish_graceful_shutdown(ev.connection_id);
     }
 
     /**
@@ -1295,19 +1295,34 @@ public:
     }
 
     /**
-     * @brief Protocol callback: a stream has been closed.
+     * @brief Protocol callback: a stream has been closed -- told once nghttp3 has returned, the stream's state still kept.
      *
-     * Flushes any pending response-sent bookkeeping, erases the session, and
-     * advances graceful shutdown if it is in progress.
+     * Flushes any pending response-sent bookkeeping and erases the session. It asks nothing of a graceful shutdown: the
+     * stream's state is still there, and on_http3_stream_released() follows once it is gone (Huly QB-1284).
      *
      * @param connection_id Owning QUIC connection.
      * @param stream_id     Closed stream.
      */
     void
     on_http3_stream_closed(std::uint64_t connection_id, std::uint64_t stream_id, std::uint64_t) {
-        on_http3_stream_output_drained(connection_id, stream_id);
         stream_key key{connection_id, stream_id};
+        if (auto it = _sessions.find(key); it != _sessions.end())
+            it->second->mark_response_sent();
         _sessions.erase(key);
+    }
+
+    /**
+     * @brief Protocol callback: a stream's state left the connection -- its close told or refused by nghttp3, once
+     *        nghttp3 has returned -- and nothing of the connection is read after this call (Huly QB-1284).
+     *
+     * A graceful shutdown ends here at the close of the last request stream it waited for: whoever told that close (the
+     * transport at once, or a close the connection parked under one of its calls and replayed as that call unwound), and
+     * however the call under which it was told ends.
+     *
+     * @param connection_id Owning QUIC connection.
+     */
+    void
+    on_http3_stream_released(std::uint64_t connection_id) {
         maybe_finish_graceful_shutdown(connection_id);
     }
 
@@ -1385,7 +1400,7 @@ public:
      * @brief Encode and submit an HTTP response onto a stream.
      *
      * On submission failure the stream is reset with H3_REQUEST_CANCELLED, a response abandoned (RFC 9114 §4.1.1;
-     * H3_MESSAGE_ERROR, a malformed request's code, until Huly QB-1241); on success, graceful shutdown is re-evaluated.
+     * H3_MESSAGE_ERROR, a malformed request's code, until Huly QB-1241); a close it tells asks the graceful shutdown itself.
      *
      * @param connection_id Owning QUIC connection.
      * @param stream_id     Target stream.
@@ -1403,7 +1418,6 @@ public:
             return false;
         }
         if (conn->submit_response(stream_id, response)) {
-            maybe_finish_graceful_shutdown(connection_id);
             return true;
         }
         reset_http3_stream(connection_id, stream_id, NGHTTP3_H3_REQUEST_CANCELLED);
@@ -1423,25 +1437,17 @@ public:
             return false;
         }
         if (conn->begin_streamed_response(stream_id, response)) {
-            maybe_finish_graceful_shutdown(connection_id); // as send_response(): a close parked under the head's drain
             return true;
         }
         reset_http3_stream(connection_id, stream_id, NGHTTP3_H3_REQUEST_CANCELLED);
         return false;
     }
 
-    /// Append a piece to a streamed response (Huly QB-86): handed to nghttp3, sent as the stream's credit allows. A
-    /// stream's close told while the write's drain was under way -- the engine parks it, and replays it as the drain
-    /// unwinds -- may be the last a graceful shutdown waited for: asked again here, as after every engine call that drains.
+    /// Append a piece to a streamed response (Huly QB-86): handed to nghttp3, sent as the stream's credit allows.
     bool
     write_streamed_body(std::uint64_t connection_id, std::uint64_t stream_id, std::string_view bytes) {
         auto *conn = connection(connection_id);
-        if (!conn) {
-            return false;
-        }
-        const bool written = conn->write_streamed_body(stream_id, bytes);
-        maybe_finish_graceful_shutdown(connection_id);
-        return written;
+        return conn && conn->write_streamed_body(stream_id, bytes);
     }
 
     /**
@@ -1456,7 +1462,6 @@ public:
             return false;
         }
         if (conn->end_streamed_response(stream_id, final_response)) {
-            maybe_finish_graceful_shutdown(connection_id);
             return true;
         }
         reset_http3_stream(connection_id, stream_id, NGHTTP3_H3_REQUEST_CANCELLED);

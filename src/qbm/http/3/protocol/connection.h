@@ -890,14 +890,13 @@ private:
     void
     do_close_stream(std::uint64_t stream_id, std::uint64_t app_error_code) {
         const auto alive = _alive;
-        const auto rv    = nghttp3_conn_close_stream(_conn, static_cast<int64_t>(stream_id), app_error_code);
+        // Told (stream_close_cb recorded it) or refused (a stream nghttp3 does not know, or one it keeps): one path, once
+        // nghttp3 has returned -- the owner told what nghttp3 told, the state erased, the owner asked (settle_close()).
+        // Nothing of the owner runs inside the call: nghttp3 reads its connection after the callback (Huly QB-1284).
+        (void) nghttp3_conn_close_stream(_conn, static_cast<int64_t>(stream_id), app_error_code);
         if (!*alive)
-            return; // the owner tore this connection down from stream_close_cb
-        if (rv != 0) {
-            // nghttp3 did not know the stream (or refused the close): stream_close_cb did not run,
-            // and nothing in nghttp3 points into the state kept here.
-            _streams.erase(stream_id);
-        }
+            return; // held for defense: nothing nghttp3 calls back under a close reaches the owner's teardown
+        settle_close(stream_id);
     }
 
     void
@@ -1164,15 +1163,12 @@ private:
     static int
     stream_close_cb(nghttp3_conn *, int64_t stream_id, uint64_t app_error_code, void *conn_user_data, void *) {
         return guard_callback([&]() -> int {
-            auto *me = self(conn_user_data);
-            if constexpr (requires(Owner &owner, std::uint64_t connection_id, std::uint64_t sid, std::uint64_t code) {
-                              owner.on_http3_stream_closed(connection_id, sid, code);
-                          }) {
-                me->_owner.on_http3_stream_closed(me->_connection_id, static_cast<std::uint64_t>(stream_id), app_error_code);
-            } else {
-                me->_owner.on_http3_stream_closed(static_cast<std::uint64_t>(stream_id), app_error_code);
-            }
-            me->_streams.erase(static_cast<std::uint64_t>(stream_id));
+            // Recorded, and nothing more (Huly QB-1284): nghttp3 deletes the stream after this callback and reads its
+            // connection, so the owner -- which may end the connection, or run program code in a session it destroys -- is
+            // told once nghttp3 has returned (settle_close()), and the state goes then. One record: nghttp3 deletes, in
+            // one call, the stream it was given -- nghttp3_conn_close_stream()'s, or (1.16 and later) the stream
+            // nghttp3_conn_read_stream2() reads, unidirectional, ended before its type.
+            self(conn_user_data)->_told_close = told_close{static_cast<std::uint64_t>(stream_id), app_error_code, true};
             return 0;
         });
     }
@@ -1732,6 +1728,9 @@ public:
         : _owner(owner)
         , _role(r)
         , _connection_id(connection_id) {
+        // The decoder's dynamic table capacity stays nghttp3's default, 0 (pinned below), and a stream's close relies on it
+        // too: no stream ever waits for its header section to become decodable, so nghttp3 holds no byte of a stream it
+        // deletes, and deferred_consume_cb never runs under a close (Huly QB-1284).
         nghttp3_settings settings;
         nghttp3_settings_default(&settings);
         settings.qpack_blocked_streams     = 32;
@@ -1830,18 +1829,18 @@ public:
     bool
     read_stream(std::uint64_t stream_id, std::string_view data, bool fin) {
         (void) state_for(stream_id);
-        // Hold the alive flag across the read. nghttp3_conn_read_stream2 runs owner callbacks
-        // (on_http3_response / on_http3_request) that can synchronously trigger a send large
-        // enough to overflow the QUIC TX cap, which makes the backend queue a connection close
-        // and reentrantly tear this connection down (nghttp3_conn_del + `*_alive = false` in
-        // ~connection). The owner defers that teardown while a read is on the stack (see the
-        // read-depth guards in Client::dispatch(stream_data) and server::after_dispatch_events),
-        // so *alive should remain true here — these checks are the defense-in-depth backstop
-        // against any teardown path that slips through, so we never touch freed _conn/this.
+        // Hold the alive flag across the read. nghttp3_conn_read_stream2 runs owner callbacks (on_http3_response /
+        // on_http3_request) that can synchronously trigger a send large enough to overflow the QUIC TX cap, which makes
+        // the backend queue a connection close and reentrantly tear this connection down (nghttp3_conn_del + `*_alive =
+        // false` in ~connection). The owner defers that teardown while a read is on the stack (the read-depth guards in
+        // Client::dispatch(stream_data) and server::after_dispatch_events): these checks are the backstop, so we never
+        // touch freed _conn/this. A close nghttp3 told under the read is settled once it has returned.
         const auto         alive = _alive;
         const engine_scope scope(*this);
         auto rv = nghttp3_conn_read_stream2(_conn, static_cast<int64_t>(stream_id), reinterpret_cast<const uint8_t *>(data.data()), data.size(),
                                             fin ? 1 : 0, now_ts());
+        if (*alive && _told_close.told)
+            settle_close(stream_id);
         if (!*alive)
             return false; // connection destroyed mid-read; _conn and *this are gone
         if (rv < 0) {
@@ -2475,6 +2474,39 @@ private:
             }
         }
         notify_drained();
+    }
+
+    /// What stream_close_cb recorded under the nghttp3 call on the stack: settled, and emptied, once it has returned.
+    struct told_close {
+        std::uint64_t stream_id = 0;
+        std::uint64_t code      = 0;
+        bool          told      = false;
+    };
+    told_close _told_close;
+
+    /// The end of a stream's close, once nghttp3 has returned (Huly QB-1284): the owner told the close nghttp3 told --
+    /// on_http3_stream_closed(), the stream's state still there --, the state erased, whether nghttp3 told or refused the
+    /// close, then the owner asked what may have waited for it (on_http3_stream_released(): the server's graceful
+    /// shutdown, for a request stream's state that left). The owner may end the connection, and *this with it, from either
+    /// call: the ask is the last statement, and nothing is touched after the telling once *this is gone.
+    void
+    settle_close(std::uint64_t stream_id) {
+        const auto alive = _alive;
+        if (const auto told = std::exchange(_told_close, told_close{}); told.told) {
+            stream_id = told.stream_id;
+            if constexpr (requires(Owner &owner, std::uint64_t connection_id, std::uint64_t sid, std::uint64_t code) {
+                              owner.on_http3_stream_closed(connection_id, sid, code);
+                          }) {
+                _owner.on_http3_stream_closed(_connection_id, told.stream_id, told.code);
+            } else {
+                _owner.on_http3_stream_closed(told.stream_id, told.code);
+            }
+            if (!*alive)
+                return;
+        }
+        _streams.erase(stream_id);
+        if constexpr (requires(Owner &owner, std::uint64_t connection_id) { owner.on_http3_stream_released(connection_id); })
+            _owner.on_http3_stream_released(_connection_id); // may destroy *this: nothing after it
     }
 };
 
