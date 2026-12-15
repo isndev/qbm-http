@@ -1101,20 +1101,21 @@ All notable changes to the qbm-http module are documented here. The format is ba
   still open (the engine's `has_open_request_stream()`), bounded by the drain's deadline as before, and ends at the
   close of the last of them, whoever tells that close -- the transport at once, or a close the engine parked under one
   of its calls and replays as that call unwinds -- and however the call under which it is told ends, by a return or by
-  an exception. The engine tells the server a stream's close (`on_http3_stream_closed()`, which marks the response sent
-  and erases the session, and asks nothing), erases the stream's state and asks the server whether a shutdown can end
-  (`on_http3_stream_released()`, a new protocol callback) once nghttp3 has returned from the call that closed the
-  stream; nothing of the server runs inside that call. The server's asks after its own calls that drain are gone: an
-  exception a handler threw under such a call -- held by the QUIC endpoint, and going on from its outermost call --
-  skipped them, and the shutdown then waited, measured, for the drain's deadline (`deadline` 9.9 s after a response or
-  a streamed piece, deadline 10 s) or, from `graceful_shutdown()`, for the transport's idle timeout (30 s). The system
-  test `http3-loopback` holds it: the upload is answered 200, whole; a drain whose last stream's close is parked under
-  the engine -- by a reset in its head's or a piece's drain, or by a stop or a reset its `POST_RESPONSE_SEND` hook asks
-  -- reports `drained` at once, the close carrying "HTTP/3 graceful shutdown"; so do a drain and a
-  `graceful_shutdown()` whose last stream's close comes in the drain of a response, a streamed head, piece or end in
-  which the server's `on(connection_closed)` throws, a drain whose own close is told to a hook that throws (the
-  exception goes on once, from the call), and a drain whose last request stream closes in one drain with a peer's
-  unidirectional stream of a type HTTP/3 does not know, the backend telling the second after the first.
+  an exception. The engine tells the server a stream's close (`on_http3_stream_closed()`, which marks the response
+  sent and erases the session, and asks nothing), erases the stream's state and asks the server whether a shutdown can
+  end (`on_http3_stream_released()`, a new protocol callback) once nghttp3 has returned from the call that closed the
+  stream; nothing of the server runs inside that call. The ask reads one number: the connection counts its open
+  request streams where a stream's state enters and leaves it -- the ask read every session the server held, 3.3.0
+  included, at each stream's close and at each response's last byte of a connection that shuts down; it is no longer
+  made at a response's last byte, the stream being open then. The system test `http3-loopback` holds it: the upload is
+  answered 200, whole; a drain whose last stream's close is parked under the engine -- by a reset in its head's or a
+  piece's drain, or by a stop or a reset its `POST_RESPONSE_SEND` hook asks -- reports `drained` at once, the close
+  carrying "HTTP/3 graceful shutdown"; so do a drain and a `graceful_shutdown()` whose last stream's close comes in
+  the drain of a response, a streamed head, piece or end in which the server's `on(connection_closed)` throws, a drain
+  whose own close is told to a hook that throws (the exception goes on once, from the call), and a drain whose last
+  request stream closes in one drain with a peer's unidirectional stream of a type HTTP/3 does not know, the backend
+  telling the second after the first; `http3-connection-direct` holds the count against a walk of the streams' states
+  on every path (opened, a close told, a close refused, a reset, a read error with streams open, a move).
 
 - **An HTTP/3 client whose QUIC backend is replaced under its connection ends that connection (Huly QB-1284).**
   `set_backend()` on a live endpoint ends the connection the old backend carried with no close told, and the client

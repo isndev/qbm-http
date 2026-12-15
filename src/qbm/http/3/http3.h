@@ -610,22 +610,12 @@ private:
         return ref;
     }
 
-    [[nodiscard]] bool
-    has_sessions(std::uint64_t connection_id) const noexcept {
-        for (auto const &[key, _] : _sessions) {
-            if (key.connection_id == connection_id) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     // A connection that is shutting down closes once no request stream is OPEN — not once the last
     // response has been handed to the transport. "Handed" is not "sent": the QUIC send queue holds
     // whatever the congestion window or the pacer would not let out, and CONNECTION_CLOSE, which
     // neither holds back, overtakes it. Closing as soon as no handler context was left truncated every response
     // wider than one flight, and on a real round trip any response at all (the pacer alone defers
-    // the second packet). A session lives until its QUIC stream closes, which the transport reports
+    // the second packet). A request stream stays open until its QUIC stream closes, which the transport reports
     // once the peer has acknowledged the last byte: that is the event to wait for. The GOAWAY is
     // waited for the same way: the close comes once the peer has acknowledged the control stream that
     // carries it, or the client could miss the one frame that says which requests were never processed
@@ -636,8 +626,11 @@ private:
         if (it == _shutdown_connections.end()) {
             return;
         }
-        if (auto *conn = connection(connection_id); has_sessions(connection_id) || (conn && conn->has_open_request_stream())) {
-            return; // a request stream it accepted still open: an upload under way has no session yet (Huly QB-1284)
+        // Every request stream it accepted, an upload under way included (Huly QB-1284): the connection counts them, so the
+        // ask reads one number whatever the server's other connections hold. A session never outlives its stream's state
+        // (the session goes first), so the count alone answers.
+        if (auto *conn = connection(connection_id); conn && conn->has_open_request_stream()) {
+            return;
         }
         if (auto *conn = connection(connection_id); conn && !conn->control_stream_acknowledged()) {
             return; // on_http3_control_stream_acked() calls again
@@ -1329,8 +1322,8 @@ public:
     /**
      * @brief Protocol callback: a stream's output buffer has fully drained.
      *
-     * Marks the matching session's response as sent and advances graceful
-     * shutdown if it is in progress.
+     * Marks the matching session's response as sent. A graceful shutdown is not asked here: the stream is still open --
+     * its close, which on_http3_stream_released() follows, comes once the peer has acknowledged the response.
      *
      * @param connection_id Owning QUIC connection.
      * @param stream_id     Drained stream.
@@ -1341,7 +1334,6 @@ public:
         if (auto it = _sessions.find(key); it != _sessions.end()) {
             it->second->mark_response_sent();
         }
-        maybe_finish_graceful_shutdown(connection_id);
     }
 
     /**

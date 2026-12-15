@@ -1495,6 +1495,107 @@ TEST(Http3ConnectionDirect, ShutdownThenDrainedGateReportsCompletion) {
 }
 
 // =============================================================================
+// THE OPEN REQUEST STREAMS -- a count kept where a stream's state enters and leaves (Huly QB-1284)
+// =============================================================================
+
+/// The test's door to a connection of this file: the count it keeps, and the walk of its streams' states the count
+/// replaced -- the request streams (client-initiated bidirectional) whose state is in the map.
+template <typename Owner>
+struct qb::protocol::http3::ConnectionTestPeer<qb::protocol::http3::connection<Owner>> {
+    static std::size_t
+    counted(qb::protocol::http3::connection<Owner> const &conn) noexcept {
+        return conn._open_request_streams;
+    }
+    static std::size_t
+    walked(qb::protocol::http3::connection<Owner> const &conn) noexcept {
+        std::size_t requests = 0;
+        for (auto const &[stream_id, state] : conn._streams)
+            if ((stream_id & 0x3u) == 0 && state)
+                ++requests;
+        return requests;
+    }
+};
+
+namespace {
+
+/// The count against the walk, and the number of request streams the step leaves.
+template <typename Connection>
+void
+expect_open_requests(Connection const &conn, std::size_t expected, char const *step) {
+    using Peer = qb::protocol::http3::ConnectionTestPeer<Connection>;
+    EXPECT_EQ(Peer::walked(conn), expected) << step << ": the request streams' states";
+    EXPECT_EQ(Peer::counted(conn), Peer::walked(conn)) << step << ": the count is not the walk";
+    EXPECT_EQ(conn.has_open_request_stream(), expected != 0) << step;
+}
+
+} // namespace
+
+/**
+ * @test The open request streams' count is the walk of the streams' states at every step of every path
+ * @brief A graceful shutdown asks whether a connection still has a request stream open at each close it waits for; the
+ *        connection keeps a count where a request stream's state enters its map and leaves it, carried by a move, so
+ *        the ask reads one number. At each step -- requests opened on both roles; a close told; a close refused (the
+ *        stream's second close, and a client's request the engine refused before nghttp3 knew it); a request the server
+ *        refuses and resets, then its close; a read error with streams open; each role moved --
+ *        the count is the walk, and the walk the number of request streams left.
+ */
+TEST(Http3ConnectionDirect, TheOpenRequestStreamCountIsTheWalkOfTheStreamStatesOnEveryPath) {
+    Pair pair;
+    expect_open_requests(pair.server, 0, "server, bound");
+    expect_open_requests(pair.client, 0, "client, bound");
+
+    // Opened: two requests, read whole by the server.
+    for (std::uint64_t const id : {0u, 4u})
+        ASSERT_TRUE(pair.client.submit_request(id, qb::http::Request{qb::http::method::GET, qb::io::uri("https://example.test/open")}));
+    pair.settle();
+    ASSERT_EQ(pair.server_owner.requests.size(), 2u);
+    expect_open_requests(pair.server, 2, "server, two requests opened");
+    expect_open_requests(pair.client, 2, "client, two requests opened");
+
+    // Closed, told: nghttp3 knows the stream.
+    pair.server.close_stream(0, 0);
+    pair.client.close_stream(0, 0);
+    expect_open_requests(pair.server, 1, "server, a close told");
+    expect_open_requests(pair.client, 1, "client, a close told");
+
+    // Closed, refused: the same stream again (no state, nghttp3 knows it no more) ...
+    pair.server.close_stream(0, 0);
+    expect_open_requests(pair.server, 1, "server, a second close refused");
+    // ... and a request the client refused before nghttp3 knew it: its state kept, its close refused.
+    qb::http::Request refused{qb::http::method::POST, qb::io::uri("https://example.test/refused")};
+    refused.body() = "abc";
+    refused.trailers().set_header("content-length", "3");
+    ASSERT_FALSE(pair.client.submit_request(8, refused));
+    expect_open_requests(pair.client, 2, "client, a refused submission keeps its state");
+    pair.client.close_stream(8, NGHTTP3_H3_REQUEST_CANCELLED);
+    expect_open_requests(pair.client, 1, "client, a close nghttp3 refuses");
+
+    // Reset: a request the server refuses (an unknown method) is reset, its state kept to its close.
+    auto fields           = request_fields();
+    fields.front().second = "FETCH";
+    pair.server.read_stream(8, h3_headers_frame(8, fields), true);
+    ASSERT_FALSE(pair.server_owner.resets.empty());
+    expect_open_requests(pair.server, 2, "server, a request refused and reset");
+    pair.server.close_stream(8, NGHTTP3_H3_MESSAGE_ERROR);
+    expect_open_requests(pair.server, 1, "server, the reset request's close");
+
+    // A read error with streams open: a malformation nghttp3 rejects on a third stream.
+    auto malformed = request_fields();
+    malformed.insert(malformed.begin(), {"x-first", "1"});
+    EXPECT_FALSE(pair.server.read_stream(12, h3_headers_frame(12, malformed), true));
+    ASSERT_TRUE(pair.server_owner.close.has_value()) << "nghttp3's rejection is a connection error";
+    expect_open_requests(pair.server, 2, "server, a read error with streams open");
+
+    // Moved: the count goes with the streams; the source keeps neither.
+    ServerConnection server{std::move(pair.server)};
+    expect_open_requests(server, 2, "server, moved");
+    expect_open_requests(pair.server, 0, "server, moved from");
+    ClientConnection client{std::move(pair.client)};
+    expect_open_requests(client, 1, "client, moved");
+    expect_open_requests(pair.client, 0, "client, moved from");
+}
+
+// =============================================================================
 // MOVE — a moved connection is the connection (Huly QB-502)
 // =============================================================================
 
