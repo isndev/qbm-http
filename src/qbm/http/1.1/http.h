@@ -1124,16 +1124,16 @@ class server
             return true;
     }
 
-    /// The drain waits for owned HTTP and upgraded WebSocket sessions, including a lingering close.
-    [[nodiscard]] std::size_t
-    http_sessions_left() noexcept {
-        std::size_t left = 0;
-        for (auto const &[id, session] : this->sessions()) {
-            if (session && participates_in_drain(*session)) {
-                ++left;
-            }
-        }
-        return left;
+    /// Whether the drain waits for a session (owned HTTP, upgraded WebSocket, lingering): the walk stops at the first that takes part -- one
+    /// asked when all do, after those a program switched to a protocol of its own, past the slots the map left empty (Huly QB-1284).
+    [[nodiscard]] bool
+    a_session_takes_part() noexcept {
+        if (this->sessions().empty()) // the walk of an empty map would read every slot
+            return false;
+        for (auto const &[id, session] : this->sessions())
+            if (session && participates_in_drain(*session))
+                return true;
+        return false;
     }
 
     void
@@ -1201,7 +1201,7 @@ public:
                     session->http1_begin_drain();
             }
         }
-        if (http_sessions_left() == 0) {
+        if (!a_session_takes_part()) {
             _drain.report(qb::http::drain_outcome::drained, "HTTP/1.1");
             return true;
         }
@@ -1228,7 +1228,7 @@ public:
     void
     disconnected(qb::uuid ident) {
         qb::io::async::io_handler<Derived, Session>::disconnected(ident);
-        if (_drain.pending() && http_sessions_left() == 0)
+        if (_drain.pending() && !a_session_takes_part())
             _drain.report(qb::http::drain_outcome::drained, "HTTP/1.1");
     }
 
@@ -1252,7 +1252,7 @@ public:
             }
         }
         auto extracted = qb::io::async::io_handler<Derived, Session>::extractSession(ident);
-        if (_drain.pending() && http_sessions_left() == 0)
+        if (_drain.pending() && !a_session_takes_part())
             _drain.report(qb::http::drain_outcome::drained, "HTTP/1.1");
         return extracted;
     }
