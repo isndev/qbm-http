@@ -17,6 +17,10 @@
  * The client: a backend replaced under its connection ends that connection; what it carried is told once, on the
  * client's turn, never from inside `set_backend()`.
  *
+ * What a step reads: the server's steps run once a connection, or once a firing of the shutdown notice's timer, read
+ * that connection's own entries -- a close, its sessions; the question whether a connection is closing, one entry; a
+ * firing, the connections due at it and the next instant --, counted by the server and read through its test door.
+ *
  * The one real way to connection 0's close told alone is an allocation failure inside qb-io: a derived server that drops
  * its peers' closes stands for it here, and the loop's kill is planted on the endpoint's watcher as qb-io's own tests
  * plant it (through qb's door to a private member, qb_test_private_member.h).
@@ -76,10 +80,14 @@ struct ServerTestPeer {
     ended(internal::server<Derived, Session> const &server) {
         return server._ended_engines.size();
     }
+    /// The sessions of every connection.
     template <typename Derived, typename Session>
     static std::size_t
     sessions(internal::server<Derived, Session> const &server) {
-        return server._sessions.size();
+        std::size_t count = 0;
+        for (auto const &[connection_id, own] : server._sessions)
+            count += own.size();
+        return count;
     }
     template <typename Derived, typename Session>
     static std::size_t
@@ -95,6 +103,74 @@ struct ServerTestPeer {
     static bool
     notice_timer_armed(internal::server<Derived, Session> const &server) {
         return server._notice_timer && server._notice_timer->getTimeout() > qb::duration::zero();
+    }
+
+    // What a step reads (the cases of that section): the entries three steps read, counted by the server; the doors that
+    // make the state they read -- engines with no transport, sessions with no stream, notices with no GOAWAY -- and the
+    // steps themselves, called as the transport's events and the notice's timer call them.
+    template <typename Derived, typename Session>
+    static std::uint64_t
+    sessions_read_at_close(internal::server<Derived, Session> const &server) {
+        return server._step_reads.sessions_at_close;
+    }
+    template <typename Derived, typename Session>
+    static std::uint64_t
+    closing_entries_read(internal::server<Derived, Session> const &server) {
+        return server._step_reads.closing_entries;
+    }
+    template <typename Derived, typename Session>
+    static std::uint64_t
+    notice_entries_read(internal::server<Derived, Session> const &server) {
+        return server._step_reads.notice_entries;
+    }
+    /// The sessions of connection @p id.
+    template <typename Derived, typename Session>
+    static std::size_t
+    sessions_of(internal::server<Derived, Session> const &server, std::uint64_t const id) {
+        std::size_t count = 0;
+        for (auto const &[connection_id, own] : server._sessions)
+            if (connection_id == id)
+                count += own.size();
+        return count;
+    }
+    /// A session on stream @p stream of connection @p id, as a request read whole makes it.
+    template <typename Derived, typename Session>
+    static std::shared_ptr<Session>
+    open_session(internal::server<Derived, Session> &server, std::uint64_t const id, std::uint64_t const stream) {
+        return server.ensure_session(id, stream);
+    }
+    /// An engine for connection @p id, bound to no transport: what the server holds of an accepted connection.
+    template <typename Derived, typename Session>
+    static void
+    add_engine(internal::server<Derived, Session> &server, std::uint64_t const id) {
+        using engine = typename internal::server<Derived, Session>::h3_connection;
+        server._connections.emplace(id, std::make_unique<engine>(server, id, engine::role::server));
+    }
+    /// The transport's close of connection @p id, dispatched as the endpoint dispatches it.
+    template <typename Derived, typename Session>
+    static void
+    close(internal::server<Derived, Session> &server, std::uint64_t const id) {
+        qb::io::async::quic::event::connection_closed closed;
+        closed.connection_id = id;
+        server.dispatch(closed);
+    }
+    /// The end of the dispatch: the reap of the connections it closed.
+    template <typename Derived, typename Session>
+    static void
+    reap(internal::server<Derived, Session> &server) {
+        server.reap_closed_connections();
+    }
+    /// Connection @p id waits for its final GOAWAY, due at @p due.
+    template <typename Derived, typename Session>
+    static void
+    notice(internal::server<Derived, Session> &server, std::uint64_t const id, qb::mono_time const due) {
+        server._noticed_connections.emplace(id, due);
+    }
+    /// A firing of the notice's timer.
+    template <typename Derived, typename Session>
+    static void
+    fire_notices(internal::server<Derived, Session> &server) {
+        server.send_final_goaways();
     }
 };
 } // namespace qb::http3
@@ -833,4 +909,112 @@ TEST_F(Http3Generation, TheClientsOwnRestartEndsNothing) {
     EXPECT_EQ(ClientTestPeer::attempts(*client), 2u);
     client->disconnect();
     server->close();
+}
+
+// ------------------------------------------------------------------------------------------------- what a step reads
+// Three steps of the server, each run once a connection or once a firing, read their own entries: a connection's close,
+// the sessions of that connection; the question whether a connection is already closing, one entry; a firing of the
+// shutdown notice's timer, the connections due at it and the next instant. The server counts what each reads; the cases
+// make the state they read through the door -- engines bound to no transport, requests routed with no stream, notices
+// with no GOAWAY -- and call the steps as the transport's events and the timer call them. No clock is read.
+namespace http3_generation_test {
+
+/// A server with no listener whose route `/hold` keeps its context: a session that lives, as a request in flight makes.
+inline std::unique_ptr<GenServer>
+holding_server() {
+    auto  server = std::make_unique<GenServer>();
+    auto *self   = server.get();
+    server->router().get("/hold", [self](std::shared_ptr<GenCtx> ctx) { self->held.push_back(std::move(ctx)); });
+    server->router().compile();
+    return server;
+}
+
+/// A request read whole on @p stream of connection @p id: its session made, its context held.
+inline void
+hold_request(GenServer &server, std::uint64_t const id, std::uint64_t const stream) {
+    server.on_http3_request(id, stream, qb::http::Request{qb::io::uri("/hold")});
+}
+
+} // namespace http3_generation_test
+
+// A connection's close reads its own sessions: four, whatever the other connections hold (12, then 96 sessions). Its
+// requests read cancelled, the others' do not, and their sessions stay.
+TEST_F(Http3Generation, AConnectionsCloseReadsItsOwnSessionsWhateverTheOtherConnectionsHold) {
+    for (std::size_t const others : {std::size_t{12}, std::size_t{96}}) {
+        auto server = http3_generation_test::holding_server();
+        for (std::uint64_t stream = 0; stream < 16; stream += 4)
+            http3_generation_test::hold_request(*server, 1, stream);
+        for (std::size_t i = 0; i < others; ++i)
+            http3_generation_test::hold_request(*server, 2 + i / 4, 4 * (i % 4));
+        ASSERT_EQ(server->held.size(), 4 + others) << "a request was not held";
+        ASSERT_EQ(ServerTestPeer::sessions(*server), 4 + others);
+        const auto before = ServerTestPeer::sessions_read_at_close(*server);
+        ServerTestPeer::close(*server, 1);
+        const auto read = ServerTestPeer::sessions_read_at_close(*server) - before;
+        std::cout << "[steps] a connection's close with " << others << " sessions on the others read " << read << " session(s)" << std::endl;
+        EXPECT_EQ(read, 4u) << "with " << others << " sessions on the other connections";
+        EXPECT_EQ(ServerTestPeer::sessions_of(*server, 1), 0u);
+        EXPECT_EQ(ServerTestPeer::sessions(*server), others) << "the other connections' sessions are theirs";
+        for (std::size_t i = 0; i < server->held.size(); ++i)
+            EXPECT_EQ(server->held[i]->is_cancelled(), i < 4) << "request " << i << " (the first four on the closed connection)";
+        server->held.clear();
+    }
+}
+
+// Connections that close in one dispatch ask, each, whether it is already closing: one entry read a question, 8 then 64
+// connections -- the closed ones were a list read from its start, its whole length when the answer was no. The reap
+// then destroys every engine.
+TEST_F(Http3Generation, ConnectionsClosingInOneDispatchReadOneEntryEachToKnowTheyAreClosing) {
+    for (std::uint64_t const count : {std::uint64_t{8}, std::uint64_t{64}}) {
+        auto server = http3_generation_test::holding_server();
+        for (std::uint64_t id = 1; id <= count; ++id)
+            ServerTestPeer::add_engine(*server, id);
+        ASSERT_EQ(ServerTestPeer::engines(*server), count);
+        const auto before = ServerTestPeer::closing_entries_read(*server);
+        for (std::uint64_t id = 1; id <= count; ++id)
+            ServerTestPeer::close(*server, id);
+        const auto read = ServerTestPeer::closing_entries_read(*server) - before;
+        std::cout << "[steps] " << count << " closes in one dispatch read " << read << " entr(ies) to know they were closing" << std::endl;
+        EXPECT_EQ(read, count);
+        ServerTestPeer::close(*server, 1); // told twice: still closing, scheduled once
+        ServerTestPeer::reap(*server);
+        EXPECT_EQ(ServerTestPeer::engines(*server), 0u);
+    }
+}
+
+// A firing of the notice's timer reads the connections due at it and the next instant: the same count with one
+// connection due among 8 and among 64 waiting. The due one is taken out, the others wait, the timer is armed for them.
+TEST_F(Http3Generation, ANoticeFiringReadsTheConnectionsDueAtItWhateverTheOthersWaiting) {
+    std::vector<std::uint64_t> reads;
+    for (std::uint64_t const waiting : {std::uint64_t{8}, std::uint64_t{64}}) {
+        auto       server = http3_generation_test::holding_server();
+        const auto now    = qb::mono_now();
+        ServerTestPeer::notice(*server, 1, now - 1ms); // due
+        for (std::uint64_t id = 2; id <= waiting; ++id)
+            ServerTestPeer::notice(*server, id, now + 1h);
+        const auto before = ServerTestPeer::notice_entries_read(*server);
+        ServerTestPeer::fire_notices(*server);
+        reads.push_back(ServerTestPeer::notice_entries_read(*server) - before);
+        std::cout << "[steps] a firing with one connection due among " << waiting << " read " << reads.back() << " entr(ies)" << std::endl;
+        EXPECT_EQ(ServerTestPeer::noticed(*server), waiting - 1) << "the due connection was not taken";
+        EXPECT_TRUE(ServerTestPeer::notice_timer_armed(*server)) << "the timer was not armed for the connections still waiting";
+    }
+    EXPECT_EQ(reads.front(), reads.back()) << "a firing read more with more connections waiting";
+    EXPECT_LE(reads.front(), 3u);
+}
+
+// A connection's close takes it out of the notice: the firing that follows reads, and takes, the two connections still
+// due, and nothing of the closed one; the timer then stops -- no connection waits.
+TEST_F(Http3Generation, AConnectionsCloseTakesItOutOfTheNotice) {
+    auto       server = http3_generation_test::holding_server();
+    const auto now    = qb::mono_now();
+    for (std::uint64_t id = 1; id <= 3; ++id)
+        ServerTestPeer::notice(*server, id, now - 1ms);
+    ServerTestPeer::close(*server, 2);
+    EXPECT_EQ(ServerTestPeer::noticed(*server), 2u) << "the closed connection still waits for its final GOAWAY";
+    const auto before = ServerTestPeer::notice_entries_read(*server);
+    ServerTestPeer::fire_notices(*server);
+    EXPECT_EQ(ServerTestPeer::notice_entries_read(*server) - before, 2u) << "the firing read the closed connection's entry";
+    EXPECT_EQ(ServerTestPeer::noticed(*server), 0u);
+    EXPECT_FALSE(ServerTestPeer::notice_timer_armed(*server)) << "the timer is armed while no connection waits";
 }

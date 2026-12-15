@@ -441,7 +441,7 @@ The connection's `drain()` is one call of the QUIC endpoint that owns it (`endpo
 
 Nothing of the owner runs inside nghttp3's close of a stream: the connection records it, and once nghttp3 has returned tells the owner (`on_http3_stream_closed()`), erases the stream's state and, last, asks the server (`on_http3_stream_released()`), where a graceful shutdown ends at its last request stream's close, whoever told it and however the call under which it was told ends (Huly QB-1284).
 
-A QUIC endpoint ends its connections three ways -- each one's close, its listener's own close (connection 0: after each peer's close, or alone), a replaced backend (`set_backend()` on a live endpoint, or a start after a close: `backend_replaced()`) --, and a `listen()` again counts ids from 1. The HTTP/3 server ends the whole generation at the two last (`end_generation()`): every session cancelled -- one still routed, once its context is attached --, every engine reaped, never under a read, the graceful shutdown's entries and timer dropped; a new connection reusing an id gets a fresh engine. On `close()` the sessions are cancelled at connection 0's close, before its `on(connection_closed)`. The HTTP/3 client's connection ends with a replaced backend: nothing told inside `set_backend()`, not connected from there, a `connect()` held; on its turn in flight `connection_closed`, queued `unavailable`, each once; if that turn cannot be scheduled (an allocation fails) the end is owed, paid by the first of a push, `connect()`, `disconnect()`, a request's timeout, an event the loop delivers, its destruction -- with none, a request in flight waits. _(src/qbm/http/3/http3.h:145,794,825,973; src/qbm/http/3/client.cpp:680,686)_
+A QUIC endpoint ends its connections three ways -- each one's close, its listener's own close (connection 0: after each peer's close, or alone), a replaced backend (`set_backend()` on a live endpoint, or a start after a close: `backend_replaced()`) --, and a `listen()` again counts ids from 1. The HTTP/3 server ends the whole generation at the two last (`end_generation()`): every session cancelled -- one still routed, once its context is attached --, every engine reaped, never under a read, the graceful shutdown's entries and timer dropped; a new connection reusing an id gets a fresh engine. On `close()` the sessions are cancelled at connection 0's close, before its `on(connection_closed)`. The HTTP/3 client's connection ends with a replaced backend: nothing told inside `set_backend()`, not connected from there, a `connect()` held; on its turn in flight `connection_closed`, queued `unavailable`, each once; if that turn cannot be scheduled (an allocation fails) the end is owed, paid by the first of a push, `connect()`, `disconnect()`, a request's timeout, an event the loop delivers, its destruction -- with none, a request in flight waits. _(src/qbm/http/3/http3.h:197,871,902,1051; src/qbm/http/3/client.cpp:680,686)_
 
 ```cpp
 #ifdef QBM_HTTP_HAS_HTTP3
@@ -598,7 +598,7 @@ A client kept in static storage is destroyed at process exit AFTER its thread's 
   field count, `413` body (or an h1 chunk); h1 with `Connection: close` and the close after its delivery, h2 on the
   stream then `RST_STREAM(NO_ERROR)`, h3 on the stream then STOP_SENDING(`H3_NO_ERROR`) (Huly QB-168, QB-94; until 3.3
   h1 closed with no answer, h2 had no field limits and h3 reset the stream). _(1.1/http.h:1001-1003; 2/http2.h:1262-1264;
-  3/http3.h:1037-1039)_
+  3/http3.h:1116-1118)_
 - An h1 request whose framing is refused is answered `400`, then closed (RFC 9112 §6.3; QB-1248): a `Content-Length`
   llhttp refuses (past 2^64-1, not a number, twice, beside `Transfer-Encoding`), `chunked` named twice or not last, a
   chunk size llhttp refuses (not hexadecimal, past 2^64-1), a framing field in the trailer section; `501` for a coding before a final `chunked`
@@ -626,7 +626,7 @@ A client kept in static storage is destroyed at process exit AFTER its thread's 
   aggregate fallback. HTTP/3 drain disables native admission of new Initial packets; pre-existing handshakes and
   legacy backends without admission control retain the final stream-0 GOAWAY fallback (QB-1098).
   `graceful_shutdown()` does not disable admission and serves connections made afterwards; the dual stack
-  reports once for both sides. _(2/http2.h:1404; 3/http3.h:648-737,1135-1190; 3/dual_stack.h:322)_
+  reports once for both sides. _(2/http2.h:1404; 3/http3.h:714-799,1214-1269; 3/dual_stack.h:322)_
 - `verify_peer` defaults to `true`; disable only for trusted/self-signed endpoints, and set it before connecting on persistent clients.
 - Validation `validate()` mutates the request; type-gated rules pass silently for the wrong kind (assert `type` first).
 - `PRE_ROUTING` is observable only via `router().add_lifecycle_hook(...)`, not a per-context hook.

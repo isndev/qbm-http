@@ -123,10 +123,14 @@ struct ServerTestPeer {
     ended(internal::server<Derived, Session> const &server) {
         return server._ended_engines.size();
     }
+    /// The sessions of every connection.
     template <typename Derived, typename Session>
     static std::size_t
     sessions(internal::server<Derived, Session> const &server) {
-        return server._sessions.size();
+        std::size_t count = 0;
+        for (auto const &[connection_id, own] : server._sessions)
+            count += own.size();
+        return count;
     }
     template <typename Derived, typename Session>
     static std::size_t

@@ -28,6 +28,7 @@
 #include <exception>
 #include <filesystem>
 #include <memory>
+#include <set>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -53,19 +54,6 @@ struct ServerTestPeer;
 namespace internal {
 
 /**
- * @brief Composite key identifying a single HTTP/3 request stream.
- *
- * Pairs the owning QUIC connection id with the stream id; used to index the
- * per-stream session map. Equality is member-wise (defaulted).
- */
-struct stream_key {
-    std::uint64_t connection_id = 0; ///< Owning QUIC connection identifier.
-    std::uint64_t stream_id     = 0; ///< Stream identifier within the connection.
-
-    friend bool operator==(stream_key const &, stream_key const &) = default;
-};
-
-/**
  * @brief Runs @p step -- a call of the server's own QUIC endpoint made from a frame nothing may leave: a `noexcept`
  *        timer, the drain deadline, a streamed response's abort -- and logs what goes on from it (Huly QB-1283).
  *
@@ -89,20 +77,84 @@ contained_step([[maybe_unused]] char const *const what, Step &&step) noexcept {
 }
 
 /**
- * @brief Hash functor for @ref stream_key, suitable for unordered containers.
+ * @brief The connections a graceful shutdown sent its notice, waiting for their final GOAWAY (Huly QB-91), each with the
+ *        instant it is due, in the order of those instants (Huly QB-1284): a firing of the notice's timer reads the
+ *        connections due at it and the next instant, a notice and a removal the entries of one connection.
+ * @details Two indexes, changed together by each member and by nothing else: the instants in order, each with its
+ *          connection, and each connection's instant -- what its removal looks up.
  */
-struct stream_key_hash {
-    /**
-     * @brief Combine the two key fields into a single hash value.
-     * @param key Stream key to hash.
-     * @return Combined hash of the connection and stream identifiers.
-     */
-    std::size_t
-    operator()(stream_key const &key) const noexcept {
-        auto h1 = std::hash<std::uint64_t>{}(key.connection_id);
-        auto h2 = std::hash<std::uint64_t>{}(key.stream_id);
-        return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6U) + (h1 >> 2U));
+class notice_queue {
+public:
+    [[nodiscard]] bool
+    empty() const noexcept {
+        return _due_of.empty();
     }
+    [[nodiscard]] std::size_t
+    size() const noexcept {
+        return _due_of.size();
+    }
+    [[nodiscard]] bool
+    contains(std::uint64_t connection_id) const noexcept {
+        return _due_of.find(connection_id) != _due_of.end();
+    }
+    /// @p connection_id due at @p due, unless it waits already (its instant kept): whether it was added. Nothing is added
+    /// when an allocation fails.
+    bool
+    emplace(std::uint64_t connection_id, qb::mono_time due) {
+        const auto [it, added] = _due_of.emplace(connection_id, due);
+        if (!added)
+            return false;
+        try {
+            _by_due.emplace(due, connection_id);
+        } catch (...) {
+            _due_of.erase(it);
+            throw;
+        }
+        return true;
+    }
+    /// @p connection_id out of the queue, if it waits.
+    void
+    erase(std::uint64_t connection_id) noexcept {
+        if (const auto it = _due_of.find(connection_id); it != _due_of.end()) {
+            _by_due.erase({it->second, connection_id});
+            _due_of.erase(it);
+        }
+    }
+    void
+    clear() noexcept {
+        _by_due.clear();
+        _due_of.clear();
+    }
+    /// The earliest instant a connection is due at: the first entry, read when the queue is not empty.
+    [[nodiscard]] qb::mono_time
+    next_due() const noexcept {
+        return _by_due.begin()->first;
+    }
+    /// The connections due at @p now, appended to @p out in the order of their instants: the entries read, counted in
+    /// @p reads, are theirs and the first that is not due.
+    void
+    due_at(qb::mono_time now, std::vector<std::uint64_t> &out, std::uint64_t &reads) const {
+        for (auto const &[due, connection_id] : _by_due) {
+            ++reads;
+            if (due > now)
+                break;
+            out.push_back(connection_id);
+        }
+    }
+    /// @p connection_id out of the queue if it still waits and is due at @p now: whether it was.
+    bool
+    take_if_due(std::uint64_t connection_id, qb::mono_time now) noexcept {
+        const auto it = _due_of.find(connection_id);
+        if (it == _due_of.end() || it->second > now)
+            return false;
+        _by_due.erase({it->second, connection_id});
+        _due_of.erase(it);
+        return true;
+    }
+
+private:
+    std::set<std::pair<qb::mono_time, std::uint64_t>> _by_due;
+    qb::unordered_map<std::uint64_t, qb::mono_time>   _due_of;
 };
 
 /**
@@ -547,11 +599,15 @@ public:
     using h3_connection = qb::protocol::http3::connection<server<Derived, SessionType>>;
 
 private:
-    Router                                                                       _router;
-    qb::unordered_map<std::uint64_t, std::unique_ptr<h3_connection>>             _connections;
-    qb::unordered_map<stream_key, std::shared_ptr<SessionType>, stream_key_hash> _sessions;
-    qb::unordered_set<std::uint64_t>                                             _shutdown_connections;
-    std::vector<std::uint64_t>                                                   _closed_connections;
+    Router                                                           _router;
+    qb::unordered_map<std::uint64_t, std::unique_ptr<h3_connection>> _connections;
+    /// A connection's sessions, by stream.
+    using connection_sessions = qb::unordered_map<std::uint64_t, std::shared_ptr<SessionType>>;
+    /// The sessions of each connection, by its id (Huly QB-1284): a connection's close finds its own.
+    qb::unordered_map<std::uint64_t, connection_sessions> _sessions;
+    qb::unordered_set<std::uint64_t>                      _shutdown_connections;
+    /// The connections closed in the dispatch under way, which the reap destroys (reap_closed_connections()).
+    qb::unordered_set<std::uint64_t> _closed_connections;
     /// The engines of a generation that ended (end_generation()): out of `_connections` at once -- no lookup finds them
     /// --, destroyed by the reap, never under a read.
     std::vector<std::unique_ptr<h3_connection>> _ended_engines;
@@ -559,10 +615,19 @@ private:
     /// (pay_owed_generation_end()).
     bool _generation_end_owed = false;
     /// Connections sent the shutdown notice that wait for their final GOAWAY (Huly QB-91), and its timer.
-    qb::unordered_map<std::uint64_t, qb::mono_time> _noticed_connections;
-    std::unique_ptr<qb::http::detail::loop_timer>   _notice_timer;
-    qb::http::detail::drain_state                   _drain;                  ///< drain(), begun once, reported once
-    bool                                            _drain_aborting = false; ///< The deadline closes what is open
+    notice_queue                                  _noticed_connections;
+    std::unique_ptr<qb::http::detail::loop_timer> _notice_timer;
+    /// What three steps read, counted for the suite's door (ServerTestPeer, Huly QB-1284): a connection's close, the
+    /// sessions it cancels; closing(), the entries it compares; a firing of the notice's timer, the entries of the
+    /// waiting connections it reads.
+    struct step_reads {
+        std::uint64_t sessions_at_close = 0;
+        std::uint64_t closing_entries   = 0;
+        std::uint64_t notice_entries    = 0;
+    };
+    mutable step_reads            _step_reads;
+    qb::http::detail::drain_state _drain;                  ///< drain(), begun once, reported once
+    bool                          _drain_aborting = false; ///< The deadline closes what is open
     // >0 while an HTTP/3 read (nghttp3_conn_read_stream2) is on the stack. A request callback
     // reached from that read can synchronously fail a connection — a send larger than the QUIC
     // TX cap makes the backend queue a close and reentrantly deliver dispatch(connection_closed),
@@ -642,7 +707,8 @@ private:
 
     [[nodiscard]] bool
     closing(std::uint64_t connection_id) const noexcept {
-        return std::find(_closed_connections.begin(), _closed_connections.end(), connection_id) != _closed_connections.end();
+        ++_step_reads.closing_entries; // one membership
+        return _closed_connections.find(connection_id) != _closed_connections.end();
     }
 
     /// Two of this peer's smoothed round trips, at least 1 ms. Older custom backends keep the aggregate fallback.
@@ -668,9 +734,8 @@ private:
                 _notice_timer->stop();
             return;
         }
-        auto due = qb::mono_time::max();
-        for (auto const &[_, deadline] : _noticed_connections)
-            due = std::min(due, deadline);
+        ++_step_reads.notice_entries; // the earliest instant: the queue's first entry
+        const auto due = _noticed_connections.next_due();
         // A zero timeout stops loop_timer. An overdue deadline must run on the next loop turn.
         const auto wait = due <= now ? qb::duration{1} : std::chrono::duration_cast<qb::duration>(due - now);
         if (_notice_timer) {
@@ -689,8 +754,8 @@ private:
         std::vector<std::uint64_t> connection_ids;
         connection_ids.reserve(_connections.size());
         for (auto const &[connection_id, _] : _connections) {
-            if (_shutdown_connections.find(connection_id) == _shutdown_connections.end()
-                && _noticed_connections.find(connection_id) == _noticed_connections.end() && !closing(connection_id)) {
+            if (_shutdown_connections.find(connection_id) == _shutdown_connections.end() && !_noticed_connections.contains(connection_id)
+                && !closing(connection_id)) {
                 connection_ids.push_back(connection_id);
             }
         }
@@ -711,16 +776,13 @@ private:
     /// Phase 2: finalize only peers whose own notice delay elapsed, then rearm the shared timer.
     void
     send_final_goaways() noexcept {
+        // A firing reads the peers due at it, in the order of their instants, and the next instant (Huly QB-1284).
         const auto                 now = qb::mono_now();
         std::vector<std::uint64_t> connection_ids;
-        for (auto const &[connection_id, due] : _noticed_connections)
-            if (due <= now)
-                connection_ids.push_back(connection_id);
+        _noticed_connections.due_at(now, connection_ids, _step_reads.notice_entries);
         for (auto connection_id : connection_ids) {
-            auto it = _noticed_connections.find(connection_id);
-            if (it == _noticed_connections.end() || it->second > now)
-                continue;
-            _noticed_connections.erase(it); // a previous send can close another peer or start another notice
+            if (!_noticed_connections.take_if_due(connection_id, now))
+                continue; // a previous send can close another peer or start another notice
             // The GOAWAY's send, and the close it may bring, are calls of the endpoint from a timer: what goes on from
             // one connection's is logged, and the others are still sent.
             contained_step("final GOAWAY", [this, connection_id] { send_final_goaway(connection_id); });
@@ -775,15 +837,30 @@ private:
 
     [[nodiscard]] std::shared_ptr<SessionType>
     ensure_session(std::uint64_t connection_id, std::uint64_t stream_id) {
-        stream_key key{connection_id, stream_id};
-        auto       it = _sessions.find(key);
-        if (it != _sessions.end()) {
-            return it->second;
-        }
+        if (auto const *session = find_session(connection_id, stream_id))
+            return *session;
         auto session = std::make_shared<SessionType>(static_cast<Derived &>(*this));
         session->bind_http3_stream(connection_id, stream_id);
-        _sessions.emplace(key, session);
+        _sessions[connection_id].emplace(stream_id, session);
         return session;
+    }
+
+    /// @p connection_id's session on @p stream_id, or null.
+    [[nodiscard]] std::shared_ptr<SessionType> const *
+    find_session(std::uint64_t connection_id, std::uint64_t stream_id) const noexcept {
+        const auto own = _sessions.find(connection_id);
+        if (own == _sessions.end())
+            return nullptr;
+        const auto it = own->second.find(stream_id);
+        return it == own->second.end() ? nullptr : &it->second;
+    }
+
+    /// @p connection_id's session on @p stream_id out of the map, if it is there; the connection's entry stays to
+    /// the connection's close.
+    void
+    erase_session(std::uint64_t connection_id, std::uint64_t stream_id) noexcept {
+        if (const auto own = _sessions.find(connection_id); own != _sessions.end())
+            own->second.erase(stream_id);
     }
 
 protected:
@@ -824,16 +901,18 @@ protected:
         if (ev.connection_id == 0) {
             end_generation(); // the listener's own close: its generation ends with it (end_generation())
         }
-        for (auto it = _sessions.begin(); it != _sessions.end();) {
-            if (it->first.connection_id == ev.connection_id) {
-                it->second->cancel_context("HTTP/3 connection closed");
-                it = _sessions.erase(it);
-            } else {
-                ++it;
+        // The connection's own sessions, found by its id: the close reads them and nothing of the other connections'
+        // (Huly QB-1284). Out of the map before the first is cancelled: a cancellation runs the program's code.
+        if (auto own = _sessions.find(ev.connection_id); own != _sessions.end()) {
+            auto sessions = std::move(own->second);
+            _sessions.erase(own);
+            for (auto const &[stream_id, session] : sessions) {
+                ++_step_reads.sessions_at_close;
+                session->cancel_context("HTTP/3 connection closed");
             }
         }
         if (connection(ev.connection_id) && !closing(ev.connection_id)) {
-            _closed_connections.push_back(ev.connection_id);
+            _closed_connections.insert(ev.connection_id);
         }
         _shutdown_connections.erase(ev.connection_id);
         _noticed_connections.erase(ev.connection_id);
@@ -890,11 +969,10 @@ protected:
             if (auto *conn = connection(ev.connection_id))
                 give_up_ours = !conn->output_finished(ev.id);
         }
-        stream_key key{ev.connection_id, ev.id};
-        auto       it = _sessions.find(key);
-        if (it != _sessions.end()) {
-            it->second->cancel_context("HTTP/3 stream closed");
-            _sessions.erase(it);
+        if (auto const *found = find_session(ev.connection_id, ev.id)) {
+            const auto session = *found; // the cancellation runs the program's code
+            session->cancel_context("HTTP/3 stream closed");
+            erase_session(ev.connection_id, ev.id);
         }
         // Left open, our half waited for a response nobody would finish -- an incomplete request nobody answers, a
         // handler still working, a streamed response under way --: the peer waited, and the stream never closed, its
@@ -924,10 +1002,10 @@ protected:
     void
     dispatch(qb::io::async::quic::event::peer_stop_sending const &ev) override {
         if ((ev.id & 0x3u) == 0) { // a client-initiated bidirectional stream: a request
-            stream_key key{ev.connection_id, ev.id};
-            if (auto it = _sessions.find(key); it != _sessions.end()) {
-                it->second->cancel_context("HTTP/3 request stopped by the client");
-                _sessions.erase(key);
+            if (auto const *found = find_session(ev.connection_id, ev.id)) {
+                const auto session = *found; // the cancellation runs the program's code
+                session->cancel_context("HTTP/3 request stopped by the client");
+                erase_session(ev.connection_id, ev.id);
             }
             if (connection(ev.connection_id))
                 cancel_http3_response(ev.connection_id, ev.id);
@@ -981,10 +1059,11 @@ protected:
             return;
         }
         _generation_end_owed = false;
-        for (auto it = _sessions.begin(); it != _sessions.end();) {
-            it->second->cancel_context(reason);
-            it = _sessions.erase(it);
-        }
+        auto sessions        = std::move(_sessions); // out of the map before the first is cancelled: it runs the program's code
+        _sessions.clear();
+        for (auto const &[connection_id, own] : sessions)
+            for (auto const &[stream_id, session] : own)
+                session->cancel_context(reason);
         _shutdown_connections.clear();
         _noticed_connections.clear();
         if (_notice_timer)
@@ -1282,9 +1361,8 @@ public:
      */
     void
     on_http3_stream_acked(std::uint64_t connection_id, std::uint64_t stream_id, std::uint64_t) {
-        if (auto it = _sessions.find(stream_key{connection_id, stream_id}); it != _sessions.end()) {
-            it->second->http3_stream_acked();
-        }
+        if (auto const *session = find_session(connection_id, stream_id))
+            (*session)->http3_stream_acked();
     }
 
     /**
@@ -1298,10 +1376,9 @@ public:
      */
     void
     on_http3_stream_closed(std::uint64_t connection_id, std::uint64_t stream_id, std::uint64_t) {
-        stream_key key{connection_id, stream_id};
-        if (auto it = _sessions.find(key); it != _sessions.end())
-            it->second->mark_response_sent();
-        _sessions.erase(key);
+        if (auto const *session = find_session(connection_id, stream_id))
+            (*session)->mark_response_sent();
+        erase_session(connection_id, stream_id);
     }
 
     /**
@@ -1330,10 +1407,8 @@ public:
      */
     void
     on_http3_stream_output_drained(std::uint64_t connection_id, std::uint64_t stream_id) {
-        stream_key key{connection_id, stream_id};
-        if (auto it = _sessions.find(key); it != _sessions.end()) {
-            it->second->mark_response_sent();
-        }
+        if (auto const *session = find_session(connection_id, stream_id))
+            (*session)->mark_response_sent();
     }
 
     /**
