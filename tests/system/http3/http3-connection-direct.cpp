@@ -1514,6 +1514,15 @@ struct qb::protocol::http3::ConnectionTestPeer<qb::protocol::http3::connection<O
                 ++requests;
         return requests;
     }
+    /// A close of @p stream_id recorded as stream_close_cb records one nghttp3 tells under a call.
+    static void
+    tell_close(qb::protocol::http3::connection<Owner> &conn, std::uint64_t stream_id, std::uint64_t code) {
+        conn._told_closes.push_back({stream_id, code});
+    }
+    static bool
+    has_state(qb::protocol::http3::connection<Owner> const &conn, std::uint64_t stream_id) noexcept {
+        return conn._streams.find(stream_id) != conn._streams.end();
+    }
 };
 
 namespace {
@@ -1593,6 +1602,57 @@ TEST(Http3ConnectionDirect, TheOpenRequestStreamCountIsTheWalkOfTheStreamStatesO
     ClientConnection client{std::move(pair.client)};
     expect_open_requests(client, 1, "client, moved");
     expect_open_requests(pair.client, 0, "client, moved from");
+}
+
+namespace {
+
+/// A server owner that writes down the closes it is told and counts the asks that follow a state's release.
+struct SettleCountingOwner : ServerOwner {
+    std::vector<std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>> told; ///< (connection, stream, code)
+    int                                                                  released = 0;
+
+    void
+    on_http3_stream_closed(std::uint64_t connection_id, std::uint64_t stream_id, std::uint64_t code) {
+        told.emplace_back(connection_id, stream_id, code);
+    }
+    void
+    on_http3_stream_released(std::uint64_t) {
+        ++released;
+    }
+};
+
+} // namespace
+
+/**
+ * @test A close nghttp3 tells under a read is settled once the read has returned
+ * @brief nghttp3 deletes, under nghttp3_conn_read_stream2(), a unidirectional stream ended before its type (from 1.16,
+ *        telling its close). nghttp3 1.19.0, which this host links, tells none there: a unidirectional stream ended
+ *        with no byte is read with nothing told, one ended inside its type closes the connection
+ *        (H3_GENERAL_PROTOCOL_ERROR). The record is told through the door, as stream_close_cb records one, then the
+ *        connection reads: once the read has returned, the owner is told the close once, the stream's state is gone
+ *        and the owner asked once.
+ */
+TEST(Http3ConnectionDirect, ACloseToldUnderAReadIsSettledOnceTheReadHasReturned) {
+    using Server = connection<SettleCountingOwner>;
+    using Peer   = qb::protocol::http3::ConnectionTestPeer<Server>;
+    ClientOwner         client_owner;
+    SettleCountingOwner server_owner;
+    ClientConnection    client{client_owner, 1, ClientConnection::role::client};
+    Server              server{server_owner, 1, Server::role::server};
+    ASSERT_TRUE(client.bind_local_streams());
+    ASSERT_TRUE(server.bind_local_streams());
+    pump(client_owner, client, server_owner, server);
+
+    constexpr std::uint64_t uni    = 14; // the next client-initiated unidirectional stream id after those bind_local_streams() opened
+    const auto              states = server.stream_state_count();
+    Peer::tell_close(server, uni, NGHTTP3_H3_GENERAL_PROTOCOL_ERROR);
+    EXPECT_TRUE(server.read_stream(uni, {}, false));
+    ASSERT_EQ(server_owner.told.size(), 1u) << "the close told under the read was not told to the owner once";
+    EXPECT_EQ(server_owner.told.front(), std::make_tuple(std::uint64_t{1}, uni, std::uint64_t{NGHTTP3_H3_GENERAL_PROTOCOL_ERROR}));
+    EXPECT_FALSE(Peer::has_state(server, uni)) << "the stream's state was kept";
+    EXPECT_EQ(server.stream_state_count(), states);
+    EXPECT_EQ(server_owner.released, 1) << "the owner was not asked once after the state left";
+    EXPECT_FALSE(server_owner.close.has_value()) << server_owner.close->second;
 }
 
 // =============================================================================
