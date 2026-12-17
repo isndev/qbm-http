@@ -40,6 +40,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -1523,6 +1524,11 @@ struct qb::protocol::http3::ConnectionTestPeer<qb::protocol::http3::connection<O
     has_state(qb::protocol::http3::connection<Owner> const &conn, std::uint64_t stream_id) noexcept {
         return conn._streams.find(stream_id) != conn._streams.end();
     }
+    /// Whether nghttp3 still holds @p stream_id with the connection's user data on it (set when a response is submitted).
+    static bool
+    library_holds(qb::protocol::http3::connection<Owner> const &conn, std::uint64_t stream_id) noexcept {
+        return nghttp3_conn_get_stream_user_data(conn._conn, static_cast<int64_t>(stream_id)) != nullptr;
+    }
 };
 
 namespace {
@@ -1652,6 +1658,90 @@ TEST(Http3ConnectionDirect, ACloseToldUnderAReadIsSettledOnceTheReadHasReturned)
     EXPECT_FALSE(Peer::has_state(server, uni)) << "the stream's state was kept";
     EXPECT_EQ(server.stream_state_count(), states);
     EXPECT_EQ(server_owner.released, 1) << "the owner was not asked once after the state left";
+    EXPECT_FALSE(server_owner.close.has_value()) << server_owner.close->second;
+}
+
+namespace {
+
+/// A SettleCountingOwner that runs the case's own reading at each close it is told and at each ask.
+struct SettleWitnessOwner : SettleCountingOwner {
+    std::function<void(std::uint64_t)> at_close;
+    std::function<void()>              at_ask;
+
+    void
+    on_http3_stream_closed(std::uint64_t connection_id, std::uint64_t stream_id, std::uint64_t code) {
+        SettleCountingOwner::on_http3_stream_closed(connection_id, stream_id, code);
+        if (at_close)
+            at_close(stream_id);
+    }
+    void
+    on_http3_stream_released(std::uint64_t connection_id) {
+        SettleCountingOwner::on_http3_stream_released(connection_id);
+        if (at_ask)
+            at_ask();
+    }
+};
+
+} // namespace
+
+/**
+ * @test Two closes told under one call are both settled, and the owner is asked once that call has returned
+ * @brief Every close nghttp3 tells under one call is recorded, in the order told (stream_close_cb), and the records are
+ *        settled once the call has returned: each told to the owner, its stream's state still there; the states
+ *        erased; the owner asked once, last. The first record is planted through the door, as stream_close_cb records
+ *        one; the second is nghttp3's own, told under its close of an answered request stream. At the ask, both closes
+ *        are told and nghttp3 holds that stream no more: its call has returned.
+ */
+TEST(Http3ConnectionDirect, TwoClosesToldUnderOneCallAreBothSettledAndTheOwnerAskedOnceThatCallHasReturned) {
+    using Server = connection<SettleWitnessOwner>;
+    using Peer   = qb::protocol::http3::ConnectionTestPeer<Server>;
+    ClientOwner        client_owner;
+    SettleWitnessOwner server_owner;
+    ClientConnection   client{client_owner, 1, ClientConnection::role::client};
+    Server             server{server_owner, 1, Server::role::server};
+    ASSERT_TRUE(client.bind_local_streams());
+    ASSERT_TRUE(server.bind_local_streams());
+    pump(client_owner, client, server_owner, server);
+    for (std::uint64_t const id : {0u, 4u})
+        ASSERT_TRUE(client.submit_request(id, qb::http::Request{qb::http::method::GET, qb::io::uri("https://example.test/told")}));
+    pump(client_owner, client, server_owner, server);
+    ASSERT_EQ(server_owner.requests.size(), 2u);
+    qb::http::Response response;
+    response.status() = qb::http::status::OK;
+    response.body()   = "answered";
+    ASSERT_TRUE(server.submit_response(0, response));
+    ASSERT_TRUE(Peer::library_holds(server, 0)) << "the case proves nothing: nghttp3 holds no answered stream to close";
+
+    /// What the owner reads at an ask: the closes told so far, whether nghttp3 still holds the stream it closes, whether
+    /// a state of the two streams is still there.
+    struct ask {
+        std::size_t told;
+        bool        library_holds;
+        bool        a_state;
+    };
+    std::vector<std::pair<std::uint64_t, bool>> told_with_state; ///< (stream, its state there when told)
+    std::vector<ask>                            asks;
+    server_owner.at_close = [&](std::uint64_t stream) {
+        told_with_state.emplace_back(stream, Peer::has_state(server, stream));
+    };
+    server_owner.at_ask = [&] {
+        asks.push_back({server_owner.told.size(), Peer::library_holds(server, 0), Peer::has_state(server, 0) || Peer::has_state(server, 4)});
+    };
+
+    Peer::tell_close(server, 4, NGHTTP3_H3_REQUEST_CANCELLED); // told under the call below, first
+    server.close_stream(0, NGHTTP3_H3_NO_ERROR);               // nghttp3 tells this one under its close
+    ASSERT_EQ(server_owner.told.size(), 2u) << "a close told under the call was not recorded, or not told to the owner once";
+    EXPECT_EQ(server_owner.told[0], std::make_tuple(std::uint64_t{1}, std::uint64_t{4}, std::uint64_t{NGHTTP3_H3_REQUEST_CANCELLED}));
+    EXPECT_EQ(server_owner.told[1], std::make_tuple(std::uint64_t{1}, std::uint64_t{0}, std::uint64_t{NGHTTP3_H3_NO_ERROR}));
+    for (auto const &[stream, had_state] : told_with_state)
+        EXPECT_TRUE(had_state) << "stream " << stream << " was told after its state had gone";
+    EXPECT_FALSE(Peer::has_state(server, 0));
+    EXPECT_FALSE(Peer::has_state(server, 4));
+    EXPECT_EQ(asks.size(), 1u) << "the owner was not asked once";
+    ASSERT_FALSE(asks.empty());
+    EXPECT_FALSE(asks.front().library_holds) << "the owner was asked while nghttp3 still held the stream it was closing: inside its call";
+    EXPECT_EQ(asks.front().told, 2u) << "the owner was asked before both closes were told";
+    EXPECT_FALSE(asks.front().a_state) << "the owner was asked before the states had gone";
     EXPECT_FALSE(server_owner.close.has_value()) << server_owner.close->second;
 }
 

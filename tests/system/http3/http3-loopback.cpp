@@ -10140,17 +10140,18 @@ TEST_F(Http3CloseUnderAThrowTest, TheCloseThatEndsADrainToldToAThrowingHookGoesO
 }
 
 /**
- * @test A drain ends at the close of its last request stream when a peer's unidirectional stream of a type HTTP/3 does
- *       not know closes after it, in the same drain of the engine
- * @brief The engine tells the server a stream's close, and asks whether a graceful shutdown can end, once nghttp3 has
- *        returned from the call that closed the stream (Huly QB-1284). The last request stream's close -- the peer's
- *        reset of its half -- and then the close of the client's unidirectional stream of a reserved type, which nghttp3
- *        deletes when told (and tells the engine of, from nghttp3 1.16), come in the drain of the request's answer: the
- *        backend holds the second until then. The engine parks both and replays them as the answer's call unwinds: the
- *        drain reports `drained` at once, the connection closed with the graceful shutdown's words, H3_NO_ERROR, once
- *        nghttp3 has returned from the second.
+ * @test A drain ends at the close of its last request stream when the close of a peer's unidirectional stream of a type
+ *       HTTP/3 does not know, which nghttp3 refuses, comes after it in the same drain of the engine
+ * @brief The engine settles a close nghttp3 refuses as it settles one nghttp3 tells -- the stream's state erased, the
+ *        server asked whether a graceful shutdown can end -- once nghttp3 has returned (Huly QB-1284). The last request
+ *        stream's close -- the peer's reset of its half -- and then the close of the client's unidirectional stream of a
+ *        reserved type come in the drain of the request's answer: the backend holds the second until then. The engine
+ *        parks both and replays them as the answer's call unwinds. nghttp3 holds no such stream by then: on nghttp3
+ *        1.19.0, which this host links, the second close is refused (NGHTTP3_ERR_STREAM_NOT_FOUND) and nothing is told.
+ *        The drain reports `drained` at once, the connection closed with the graceful shutdown's words, H3_NO_ERROR. A
+ *        close told under one call, and the ask once that call has returned, are held by http3-connection-direct.
  */
-TEST_F(Http3HalfResetTest, ADrainEndsWhenAPeersUnidirectionalStreamClosesAfterItsLastRequestStreamInOneDrain) {
+TEST_F(Http3HalfResetTest, ADrainEndsWhenAPeersUnidirectionalStreamsRefusedCloseComesAfterItsLastRequestStreamInOneDrain) {
     using http3_abort_close_hook_test::AbortHookServer;
     std::shared_ptr<Context> held;
     AbortHookServer          server;
@@ -10170,8 +10171,7 @@ TEST_F(Http3HalfResetTest, ADrainEndsWhenAPeersUnidirectionalStreamClosesAfterIt
     client->set_request_timeout(30s);
     ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri("/held")}, [](qb::http::Response) {}));
     ASSERT_TRUE(pump([&] { return held != nullptr; }));
-    // A unidirectional stream of a reserved type (0x21, RFC 9114 section 6.2.3): nghttp3 stops reading it at once, and
-    // the backend holds its close.
+    // A unidirectional stream of a reserved type (0x21, RFC 9114 section 6.2.3), whose close the backend holds.
     const auto unidirectional = client->open_unidirectional_stream().id();
     probe->hold_closes_of     = unidirectional;
     client->send_stream_data(unidirectional, std::string_view("\x21", 1), false);

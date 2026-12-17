@@ -1114,8 +1114,10 @@ All notable changes to the qbm-http module are documented here. The format is ba
   the drain of a response, a streamed head, piece or end in which the server's `on(connection_closed)` throws, a drain
   whose own close is told to a hook that throws (the exception goes on once, from the call), and a drain whose last
   request stream closes in one drain with a peer's unidirectional stream of a type HTTP/3 does not know, the backend
-  telling the second after the first; `http3-connection-direct` holds the count against a walk of the streams' states
-  on every path (opened, a close told, a close refused, a reset, a read error with streams open, a move).
+  telling the second after the first and nghttp3 refusing it; `http3-connection-direct` holds the count against a walk
+  of the streams' states on every path (opened, a close told, a close refused, a reset, a read error with streams
+  open, a move), and two closes told under one call: both told to the server, which is asked once, when that call has
+  returned.
 
 - **A streamed HTTP/3 response's `POST_RESPONSE_SEND` hook runs with its session held until it has returned (Huly
   QB-1284).** The hook of a streamed response's end -- or of a HEAD's head -- runs at the tail of its turn, on a
