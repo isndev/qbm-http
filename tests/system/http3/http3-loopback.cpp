@@ -2236,6 +2236,32 @@ struct ClientTestPeer {
     }
 };
 
+/// The server's graceful shutdown as the server records it, read by hand as the one friend the server declares.
+struct ServerTestPeer {
+    /// The instant the first connection waiting for its final GOAWAY is due at, as the notice recorded it; none when no
+    /// connection waits.
+    template <typename Derived, typename Session>
+    static std::optional<qb::mono_time>
+    first_final_goaway_due(internal::server<Derived, Session> const &server) {
+        if (server._noticed_connections.empty())
+            return std::nullopt;
+        return server._noticed_connections.next_due();
+    }
+    /// Whether every connection of the server has its final GOAWAY sent and acknowledged by the peer -- all a
+    /// shutdown waits for besides its request streams --; false with no connection.
+    template <typename Derived, typename Session>
+    static bool
+    final_goaways_acknowledged(internal::server<Derived, Session> const &server) {
+        if (server._connections.empty())
+            return false;
+        for (auto const &[connection_id, engine] : server._connections)
+            if (server._shutdown_connections.find(connection_id) == server._shutdown_connections.end()
+                || !engine->control_stream_acknowledged())
+                return false;
+        return true;
+    }
+};
+
 } // namespace qb::http3
 
 namespace http3_client_redial_test {
@@ -6634,10 +6660,9 @@ TEST_F(Http3LoopbackTest, ADrainEndsAtTheCloseOfItsLastStreamWhenThatCloseIsPark
             ended   = std::chrono::steady_clock::now();
             ++reports;
         }));
-        // The final GOAWAY has gone (two smoothed round trips after the notice): only the held request keeps the drain.
-        const auto settle = std::chrono::steady_clock::now() + 100ms;
-        while (std::chrono::steady_clock::now() < settle)
-            qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT);
+        // The final GOAWAY sent and acknowledged before the close: only the held request keeps the drain.
+        ASSERT_TRUE(pump([&] { return qb::http3::ServerTestPeer::final_goaways_acknowledged(*server); }, 10s))
+            << "the case proves nothing: the final GOAWAY was not sent and acknowledged before the close";
         ASSERT_EQ(reports, 0) << "the case proves nothing: the drain ended with its request in flight";
 
         int         hooked = 0;
@@ -7162,11 +7187,12 @@ public:
 // graceful_shutdown() in two phases (RFC 9114 section 5.2, Huly QB-91): the notice -- a GOAWAY naming the largest
 // stream id -- then, at least a millisecond later, the final GOAWAY naming the first request not read (0: none was
 // sent); the connection closes once that GOAWAY is acknowledged. Until 3.3 the two GOAWAYs went back to back, which
-// left no round trip for the requests already on their way. The spacing is read where the server decides it: from the
-// instant the test calls graceful_shutdown() -- before the server reads its clock for the notice -- to the instant the
-// server hands its final GOAWAY to the backend, at least the notice delay -- two of the peer's round trips, here none
-// told, so the delay's floor, 1 ms. A late timer, a late reader or a loaded host only widen it; the peer's own reading
-// of the two frames, on the same thread, is not timed.
+// left no round trip for the requests already on their way. The order is read on the server's own record: the instant
+// the notice recorded for the final GOAWAY (the suite's door), read as graceful_shutdown() returns, is at least the
+// notice delay -- two of the peer's round trips, here none told, so the delay's floor, 1 ms -- after the instant the
+// test called it, which comes before the server reads its clock for the notice; and the server hands the backend its
+// final GOAWAY no sooner than that instant. Neither reads when a loop turn came: a late timer, a late reader or a
+// loaded host change neither.
 TEST_F(Http3LoopbackTest, GracefulShutdownSendsTheNoticeThenTheFinalGoawayARoundTripLater) {
     const auto port           = next_port();
     auto       server         = qb::http3::make_server();
@@ -7186,26 +7212,24 @@ TEST_F(Http3LoopbackTest, GracefulShutdownSendsTheNoticeThenTheFinalGoawayARound
     }
     ASSERT_TRUE(peer.goaway_ids.empty());
 
-    const auto asked = std::chrono::steady_clock::now();
+    const auto asked = qb::mono_now();
     server->graceful_shutdown();
-    // Pumped without pump()'s idle sleep: its 1 ms nap after a pass that invokes nothing is the server's minimal
-    // wait, so a pass that ran before the notice's datagram was readable let the final GOAWAY leave during the
-    // nap, and the peer then read both in consecutive passes -- the spacing measured was the harness's.
-    const auto deadline = std::chrono::steady_clock::now() + 5s;
-    while (!peer.closed && std::chrono::steady_clock::now() < deadline) {
-        qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT);
-    }
-    ASSERT_TRUE(peer.closed) << "the connection did not close within 5 s of graceful_shutdown()";
+    const auto due = qb::http3::ServerTestPeer::first_final_goaway_due(*server);
+    ASSERT_TRUE(due.has_value()) << "the notice recorded no final GOAWAY to come";
+    ASSERT_TRUE(pump([&] { return peer.closed; })) << "the connection did not close within 5 s of graceful_shutdown()";
     ASSERT_EQ(peer.goaway_ids.size(), 2u);
     EXPECT_EQ(peer.goaway_ids[0], (std::uint64_t{1} << 62) - 4) << "the notice names the largest stream id";
     EXPECT_EQ(peer.goaway_ids[1], 0u) << "the final GOAWAY: no request was read";
     ASSERT_EQ(backend->goaways_sent.size(), 2u) << "the server handed the backend " << backend->goaways_sent.size() << " GOAWAY(s)";
     EXPECT_EQ(backend->goaways_sent[1].id, 0u);
-    std::cout << "[shutdown] the final GOAWAY handed "
-              << std::chrono::duration_cast<std::chrono::microseconds>(backend->goaways_sent[1].at - asked).count()
-              << " us after graceful_shutdown() was called, the notice "
-              << std::chrono::duration_cast<std::chrono::microseconds>(backend->goaways_sent[0].at - asked).count() << " us after" << std::endl;
-    EXPECT_GE(backend->goaways_sent[1].at - asked, 1ms) << "the server sent its final GOAWAY sooner than its notice delay after the notice";
+    const auto since_asked = [asked](qb::mono_time const at) {
+        return std::chrono::duration_cast<std::chrono::microseconds>(at - asked).count();
+    };
+    std::cout << "[shutdown] after graceful_shutdown() was called: the notice handed " << since_asked(backend->goaways_sent[0].at)
+              << " us, the final GOAWAY due " << since_asked(*due) << " us, handed " << since_asked(backend->goaways_sent[1].at) << " us"
+              << std::endl;
+    EXPECT_GE(*due - asked, 1ms) << "the final GOAWAY was due sooner than the notice delay after the notice";
+    EXPECT_GE(backend->goaways_sent[1].at, *due) << "the server handed its final GOAWAY before the instant it was due";
 
     server->close();
 }
@@ -9876,10 +9900,9 @@ TEST_F(Http3HalfResetTest, ADrainEndsWhenItsLastStreamClosesInTheDrainOfThatStre
             ended   = std::chrono::steady_clock::now();
             ++reports;
         }));
-        // The final GOAWAY has gone (two smoothed round trips after the notice): only the streamed request keeps the drain.
-        const auto settle = std::chrono::steady_clock::now() + 100ms;
-        while (std::chrono::steady_clock::now() < settle)
-            qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT);
+        // The final GOAWAY sent and acknowledged before the close: only the streamed request keeps the drain.
+        ASSERT_TRUE(pump([&] { return qb::http3::ServerTestPeer::final_goaways_acknowledged(server); }, 10s))
+            << "the case proves nothing: the final GOAWAY was not sent and acknowledged before the close";
         ASSERT_EQ(reports, 0) << "the case proves nothing: the drain ended with its request in flight";
 
         int  in_the_call = -1;
@@ -10001,10 +10024,11 @@ protected:
                 return out;
         } else
             server.graceful_shutdown();
-        // The final GOAWAY has gone (two smoothed round trips after the notice): only the held request keeps the shutdown.
-        const auto settle = std::chrono::steady_clock::now() + 100ms;
-        while (std::chrono::steady_clock::now() < settle)
-            qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT);
+        // The final GOAWAY sent and acknowledged before the close: only the held request keeps the shutdown.
+        if (!pump([&] { return qb::http3::ServerTestPeer::final_goaways_acknowledged(server); }, 10s)) {
+            ADD_FAILURE() << "the case proves nothing: the final GOAWAY was not sent and acknowledged before the close";
+            return out;
+        }
         if (reports != 0 || client->closes != 0) {
             ADD_FAILURE() << "the case proves nothing: the shutdown ended with its request in flight";
             return out;
@@ -10186,10 +10210,9 @@ TEST_F(Http3HalfResetTest, ADrainEndsWhenAPeersUnidirectionalStreamsRefusedClose
         ended   = std::chrono::steady_clock::now();
         ++reports;
     }));
-    // The final GOAWAY has gone (two smoothed round trips after the notice): only the held request keeps the drain.
-    const auto settle = std::chrono::steady_clock::now() + 100ms;
-    while (std::chrono::steady_clock::now() < settle)
-        qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT);
+    // The final GOAWAY sent and acknowledged before the close: only the held request keeps the drain.
+    ASSERT_TRUE(pump([&] { return qb::http3::ServerTestPeer::final_goaways_acknowledged(server); }, 10s))
+        << "the case proves nothing: the final GOAWAY was not sent and acknowledged before the close";
     ASSERT_EQ(reports, 0) << "the case proves nothing: the drain ended with its request in flight";
 
     int  first = -1, released = -1;
