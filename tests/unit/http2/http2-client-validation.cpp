@@ -46,6 +46,7 @@
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
+#include <type_traits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -230,6 +231,8 @@ struct ClientTestPeer {
     armed_for(Client const &client) {
         return client.getTimeout();
     }
+    /// The client's registry of the requests in flight (Huly QB-1284).
+    using in_flight_requests_type = decltype(Client::_active_requests);
 };
 } // namespace qb::http2
 
@@ -1161,6 +1164,17 @@ TEST(Http2ClientStepReads, APushTakenBackReadsWhatItQueuedAndNothingPushedBefore
     EXPECT_FALSE(batch_heard) << "a batch taken back was heard";
     client.reset();
     qb::io::async::listener::current.clear();
+}
+
+// The client's registry is its own, where it made it: it and its requests are linked to one another by address, in
+// the order they come due -- never copied nor moved (Huly QB-1284); it is made by its default constructor.
+TEST(Http2ClientRequestHolders, AreNeitherCopiedNorMoved) {
+    using in_flight = qb::http2::ClientTestPeer::in_flight_requests_type;
+    EXPECT_TRUE(std::is_default_constructible_v<in_flight>) << "the registry";
+    EXPECT_FALSE(std::is_copy_constructible_v<in_flight>) << "the registry is copied";
+    EXPECT_FALSE(std::is_copy_assignable_v<in_flight>) << "the registry is copied";
+    EXPECT_FALSE(std::is_move_constructible_v<in_flight>) << "the registry is moved";
+    EXPECT_FALSE(std::is_move_assignable_v<in_flight>) << "the registry is moved";
 }
 
 } // namespace

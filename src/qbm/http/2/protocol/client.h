@@ -189,6 +189,13 @@ private:
      */
     class stream_map {
     public:
+        /// The protocol's own, never copied nor moved: its list of the streams holding data links them by address.
+        stream_map()                              = default;
+        stream_map(stream_map const &)            = delete;
+        stream_map &operator=(stream_map const &) = delete;
+        stream_map(stream_map &&)                 = delete;
+        stream_map &operator=(stream_map &&)      = delete;
+
         using map_type       = qb::unordered_map<uint32_t, Http2ClientStream>;
         using iterator       = typename map_type::iterator;
         using const_iterator = typename map_type::const_iterator;

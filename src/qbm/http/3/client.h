@@ -270,6 +270,13 @@ private:
      */
     class in_flight_requests {
     public:
+        /// The client's own, never copied nor moved: its map and its index change together, by its members alone.
+        in_flight_requests()                                      = default;
+        in_flight_requests(in_flight_requests const &)            = delete;
+        in_flight_requests &operator=(in_flight_requests const &) = delete;
+        in_flight_requests(in_flight_requests &&)                 = delete;
+        in_flight_requests &operator=(in_flight_requests &&)      = delete;
+
         using map_type       = qb::unordered_map<std::uint64_t, std::unique_ptr<RequestContext>>;
         using iterator       = map_type::iterator;
         using const_iterator = map_type::const_iterator;
@@ -333,6 +340,13 @@ private:
     /// that no step walks owns them by id (Huly QB-1284).
     class waiting_requests {
     public:
+        /// The client's own, never copied nor moved: it and its requests are linked to one another by address.
+        waiting_requests()                                    = default;
+        waiting_requests(waiting_requests const &)            = delete;
+        waiting_requests &operator=(waiting_requests const &) = delete;
+        waiting_requests(waiting_requests &&)                 = delete;
+        waiting_requests &operator=(waiting_requests &&)      = delete;
+
         [[nodiscard]] std::size_t
         size() const noexcept {
             return _by_id.size();

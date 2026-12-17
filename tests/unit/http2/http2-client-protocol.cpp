@@ -341,6 +341,17 @@ the_list_says_what_the_flags_say(qb::protocol::http2::ClientHttp2Protocol<Http2C
 }
 } // namespace
 
+// The client protocol's stream map is its own, where it made it: its list of the streams holding data links them by
+// address -- never copied nor moved (Huly QB-1284); it is made by its default constructor.
+TEST(HTTP2ClientProtocol, TheStreamMapIsNeitherCopiedNorMoved) {
+    using stream_map = qb::protocol::http2::ProtocolTestPeer<qb::protocol::http2::ClientHttp2Protocol<Http2ClientFakeIO>>::stream_map;
+    EXPECT_TRUE(std::is_default_constructible_v<stream_map>) << "the stream map";
+    EXPECT_FALSE(std::is_copy_constructible_v<stream_map>) << "the stream map is copied";
+    EXPECT_FALSE(std::is_copy_assignable_v<stream_map>) << "the stream map is copied";
+    EXPECT_FALSE(std::is_move_constructible_v<stream_map>) << "the stream map is moved";
+    EXPECT_FALSE(std::is_move_assignable_v<stream_map>) << "the stream map is moved";
+}
+
 // The stream map holds the streams not closed, and its size is what at_peer_stream_limit() reads before it walks (Huly
 // QB-1284): one, 99 and 100 streams open under a limit of 100 -- the server's limit reached at 100 alone --, and every
 // stream answered leaves the map, so a connection's map does not grow with the requests it has carried.

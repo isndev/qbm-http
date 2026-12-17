@@ -252,6 +252,13 @@ private:
      */
     class in_flight_requests {
     public:
+        /// The client's own, never copied nor moved: it and its requests are linked to one another by address.
+        in_flight_requests()                                      = default;
+        in_flight_requests(in_flight_requests const &)            = delete;
+        in_flight_requests &operator=(in_flight_requests const &) = delete;
+        in_flight_requests(in_flight_requests &&)                 = delete;
+        in_flight_requests &operator=(in_flight_requests &&)      = delete;
+
         using map_type       = qb::unordered_map<uint32_t, std::unique_ptr<RequestContext>>;
         using iterator       = map_type::iterator;
         using const_iterator = map_type::const_iterator;
