@@ -9504,9 +9504,13 @@ public:
     bool throw_on_close = false;
     bool throw_non_std  = false; ///< what it throws is no std::exception
     int  closes         = 0;     ///< the closes it heard armed
+    /// What the case reads at each close the server hears, before the hook throws (if armed): the reap is to come.
+    std::function<void(qb::io::async::quic::event::connection_closed const &)> at_close;
 
     void
-    on(qb::io::async::quic::event::connection_closed const &) {
+    on(qb::io::async::quic::event::connection_closed const &ev) {
+        if (at_close)
+            at_close(ev);
         if (!throw_on_close)
             return;
         ++closes;
@@ -9522,7 +9526,35 @@ public:
         : Base(server) {}
 };
 
+/// The tags of qb's doors to two private members (qb_test_private_member.h): this server's engines, and an engine's
+/// parked stream closes. The doors are instantiated once, below, at global scope.
+using AbortServerBase = qb::http3::internal::server<AbortHookServer, AbortHookSession>;
+using AbortEngine     = qb::protocol::http3::connection<AbortServerBase>;
+struct abort_server_engines {
+    using type = qb::unordered_map<std::uint64_t, std::unique_ptr<AbortEngine>> AbortServerBase::*;
+};
+struct abort_engine_parked_closes {
+    using type = std::vector<std::pair<std::uint64_t, std::uint64_t>> AbortEngine::*;
+};
+/// The streams whose closes the server's engine of @p connection_id holds parked now, in the order they were parked.
+std::vector<std::uint64_t> parked_streams(AbortHookServer &server, std::uint64_t connection_id);
+
 } // namespace http3_abort_close_hook_test
+template struct qb::io::test::private_member_door<http3_abort_close_hook_test::abort_server_engines,
+                                                  &http3_abort_close_hook_test::AbortServerBase::_connections>;
+template struct qb::io::test::private_member_door<http3_abort_close_hook_test::abort_engine_parked_closes,
+                                                  &http3_abort_close_hook_test::AbortEngine::_parked_closes>;
+
+std::vector<std::uint64_t>
+http3_abort_close_hook_test::parked_streams(AbortHookServer &server, std::uint64_t connection_id) {
+    auto                      &engines = static_cast<AbortServerBase &>(server).*qb::io::test::private_member<abort_server_engines>::pointer;
+    const auto                 it      = engines.find(connection_id);
+    std::vector<std::uint64_t> streams;
+    if (it != engines.end() && it->second)
+        for (auto const &[stream_id, code] : (*it->second).*qb::io::test::private_member<abort_engine_parked_closes>::pointer)
+            streams.push_back(stream_id);
+    return streams;
+}
 
 /**
  * @test A streamed response abandoned while its reset delivers a close whose hook throws: the process lives
@@ -10166,22 +10198,29 @@ TEST_F(Http3CloseUnderAThrowTest, TheCloseThatEndsADrainToldToAThrowingHookGoesO
 
 /**
  * @test A drain ends at the close of its last request stream when the close of a peer's unidirectional stream of a type
- *       HTTP/3 does not know, which nghttp3 refuses, comes after it in the same drain of the engine
- * @brief The engine settles a close nghttp3 refuses as it settles one nghttp3 tells -- the stream's state erased, the
- *        server asked whether a graceful shutdown can end -- once nghttp3 has returned (Huly QB-1284). The last request
- *        stream's close -- the peer's reset of its half -- and then the close of the client's unidirectional stream of a
- *        reserved type come in the drain of the request's answer: the backend holds the second until then. The engine
- *        parks both and replays them as the answer's call unwinds. nghttp3 holds no such stream by then: on nghttp3
- *        1.19.0, which this host links, the second close is refused (NGHTTP3_ERR_STREAM_NOT_FOUND) and nothing is told.
- *        The drain reports `drained` at once, the connection closed with the graceful shutdown's words, H3_NO_ERROR. A
- *        close told under one call, and the ask once that call has returned, are held by http3-connection-direct.
+ *       HTTP/3 does not know comes after it in the same drain of the engine
+ * @brief A graceful shutdown ends at the close of the last request stream it waited for, whatever close the engine
+ *        holds behind it (Huly QB-1284). That close -- the peer's reset of its half -- and then the close of the
+ *        client's unidirectional stream of a reserved type come in the drain of the request's answer: the backend holds
+ *        the second until then -- as many closes of that stream as it delivered. The engine parks them all and
+ *        replays them in order as the answer's call unwinds: the first, told, ends the shutdown -- the server closes the
+ *        connection there, and hears its close with every close of the unidirectional stream still parked; the reap
+ *        then destroys the engine with them, and nghttp3 is never asked to close that stream. The drain reports
+ *        `drained` at once, the connection closed with the graceful shutdown's words, H3_NO_ERROR. A close told under
+ *        one call, and the ask once that call has returned, are held by http3-connection-direct.
  */
-TEST_F(Http3HalfResetTest, ADrainEndsWhenAPeersUnidirectionalStreamsRefusedCloseComesAfterItsLastRequestStreamInOneDrain) {
+TEST_F(Http3HalfResetTest, ADrainEndsWhenAPeersUnidirectionalStreamsCloseComesAfterItsLastRequestStreamInOneDrain) {
     using http3_abort_close_hook_test::AbortHookServer;
-    std::shared_ptr<Context> held;
-    AbortHookServer          server;
-    auto                     backend = std::make_unique<http3_abort_close_hook_test::CloseInjectingBackend>();
-    auto                    *probe   = backend.get();
+    std::shared_ptr<Context>   held;
+    AbortHookServer            server;
+    std::vector<std::uint64_t> parked_at_close; ///< at the first close of a connection of the server's that it hears
+    int                        closes_heard = 0;
+    server.at_close = [&server, &parked_at_close, &closes_heard](qb::io::async::quic::event::connection_closed const &ev) {
+        if (ev.connection_id != 0 && closes_heard++ == 0)
+            parked_at_close = http3_abort_close_hook_test::parked_streams(server, ev.connection_id);
+    };
+    auto  backend = std::make_unique<http3_abort_close_hook_test::CloseInjectingBackend>();
+    auto *probe   = backend.get();
     server.set_backend(std::move(backend));
     server.router().get("/held", [&held](auto ctx) {
         ctx->response().status() = qb::http::status::OK;
@@ -10230,11 +10269,17 @@ TEST_F(Http3HalfResetTest, ADrainEndsWhenAPeersUnidirectionalStreamsRefusedClose
     const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(ended - handed_at);
     std::cout << "[drain] the last request stream's close, then a peer's unidirectional stream's, in the answer's drain (delivered there: "
               << first << ", " << released << "): outcome " << (outcome == qb::http::drain_outcome::drained ? "drained" : "deadline") << " "
-              << took.count() << " ms after it" << std::endl;
+              << took.count() << " ms after it; the closes still parked when the connection closed, by stream:";
+    for (auto const stream : parked_at_close)
+        std::cout << " " << stream;
+    std::cout << " (the unidirectional stream " << unidirectional << ")" << std::endl;
     ASSERT_EQ(first, 1) << "the case proves nothing: the request stream's close did not come in the answer's drain";
     ASSERT_GE(released, 1) << "the case proves nothing: the unidirectional stream's close did not come in the answer's drain";
     EXPECT_EQ(outcome, qb::http::drain_outcome::drained);
     EXPECT_LT(took, 2s) << "the drain waited for its deadline";
+    ASSERT_EQ(closes_heard, 1) << "the server did not hear its connection's close once";
+    EXPECT_EQ(std::count(parked_at_close.begin(), parked_at_close.end(), unidirectional), released)
+        << "the connection did not close with every close of the unidirectional stream still parked";
     ASSERT_TRUE(pump([&] { return client->closes > 0; }));
     EXPECT_EQ(client->told_words, "HTTP/3 graceful shutdown");
     EXPECT_EQ(client->told_code, std::uint64_t{NGHTTP3_H3_NO_ERROR});
