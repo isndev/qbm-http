@@ -139,6 +139,12 @@ struct ServerTestPeer {
                 count += own.size();
         return count;
     }
+    /// Whether the sessions map holds an entry for connection @p id, empty or not.
+    template <typename Derived, typename Session>
+    static bool
+    sessions_entry(internal::server<Derived, Session> const &server, std::uint64_t const id) {
+        return server._sessions.find(id) != server._sessions.end();
+    }
     /// A session on stream @p stream of connection @p id, as a request read whole makes it.
     template <typename Derived, typename Session>
     static std::shared_ptr<Session>
@@ -944,7 +950,8 @@ hold_request(GenServer &server, std::uint64_t const id, std::uint64_t const stre
 } // namespace http3_generation_test
 
 // A connection's close reads its own sessions: four, whatever the other connections hold (12, then 96 sessions). Its
-// requests read cancelled, the others' do not, and their sessions stay.
+// requests read cancelled, the others' do not, and their sessions stay; its entry leaves the map -- kept, one per
+// connection ever closed would stay until the generation's end.
 TEST_F(Http3Generation, AConnectionsCloseReadsItsOwnSessionsWhateverTheOtherConnectionsHold) {
     for (std::size_t const others : {std::size_t{12}, std::size_t{96}}) {
         auto server = http3_generation_test::holding_server();
@@ -960,6 +967,7 @@ TEST_F(Http3Generation, AConnectionsCloseReadsItsOwnSessionsWhateverTheOtherConn
         std::cout << "[steps] a connection's close with " << others << " sessions on the others read " << read << " session(s)" << std::endl;
         EXPECT_EQ(read, 4u) << "with " << others << " sessions on the other connections";
         EXPECT_EQ(ServerTestPeer::sessions_of(*server, 1), 0u);
+        EXPECT_FALSE(ServerTestPeer::sessions_entry(*server, 1)) << "the closed connection's entry stayed in the sessions map";
         EXPECT_EQ(ServerTestPeer::sessions(*server), others) << "the other connections' sessions are theirs";
         for (std::size_t i = 0; i < server->held.size(); ++i)
             EXPECT_EQ(server->held[i]->is_cancelled(), i < 4) << "request " << i << " (the first four on the closed connection)";

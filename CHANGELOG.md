@@ -1138,10 +1138,10 @@ All notable changes to the qbm-http module are documented here. The format is ba
   and a firing reads those due at it and the next one, a notice and a removal the entries of one connection. The
   connections that get their final GOAWAY at a firing are the same; they get it in the order of their instants. The
   system test `http3-generation` holds each count, read by the server and taken through its test door: a connection's
-  close reads its four sessions whatever the other connections hold (12, then 96), connections closing in one dispatch
-  read one mark each to know they are closing (8, then 64) and a close told twice lists its connection once, a firing
-  reads the same entries with one connection due among 8 and among 64 waiting, and a connection's close takes it out
-  of the notice.
+  close reads its four sessions whatever the other connections hold (12, then 96) and takes its entry out of the map,
+  connections closing in one dispatch read one mark each to know they are closing (8, then 64) and a close told twice
+  lists its connection once, a firing reads the same entries with one connection due among 8 and among 64 waiting, and
+  a connection's close takes it out of the notice.
 
 - **An HTTP/3 client whose QUIC backend is replaced under its connection ends that connection (Huly QB-1284).**
   `set_backend()` on a live endpoint ends the connection the old backend carried with no close told, and the client
