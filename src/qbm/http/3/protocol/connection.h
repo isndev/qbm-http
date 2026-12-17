@@ -1780,7 +1780,8 @@ public:
         , _engine_depth(std::exchange(rhs._engine_depth, 0))
         , _parked_closes(std::move(rhs._parked_closes))
         , _anchor(std::move(rhs._anchor))
-        , _open_request_streams(std::exchange(rhs._open_request_streams, 0)) {
+        , _open_request_streams(std::exchange(rhs._open_request_streams, 0))
+        , _closing(std::exchange(rhs._closing, false)) {
         if (_anchor) {
             _anchor->self = this;
         }
@@ -2368,6 +2369,20 @@ public:
         return _open_request_streams != 0;
     }
 
+    /// Whether the owner marked this connection closing (mark_closing()): the HTTP/3 server marks a connection at the first
+    /// close the transport tells of it, lists it once for the reap that destroys it, and asks whether it is closing by
+    /// this mark, one read (Huly QB-1284). Nothing of the connection reads it; a move carries it.
+    [[nodiscard]] bool
+    closing() const noexcept {
+        return _closing;
+    }
+
+    /// Marks this connection closing (closing()).
+    void
+    mark_closing() noexcept {
+        _closing = true;
+    }
+
 private:
     /// What the transport took of a stream's batch, told to nghttp3 -- it hands out the rest next -- and counted on the
     /// control stream (control_stream_acknowledged()).
@@ -2490,6 +2505,8 @@ private:
     }();
     /// The request streams (client-initiated bidirectional) whose state is in `_streams`: has_open_request_stream().
     std::size_t _open_request_streams = 0;
+    /// The owner's mark: closing().
+    bool _closing = false;
 
     /// A stream's state out of the map, and out of the request streams' count when it is one.
     void

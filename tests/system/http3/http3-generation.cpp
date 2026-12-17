@@ -18,7 +18,7 @@
  * client's turn, never from inside `set_backend()`.
  *
  * What a step reads: the server's steps run once a connection, or once a firing of the shutdown notice's timer, read
- * that connection's own entries -- a close, its sessions; the question whether a connection is closing, one entry; a
+ * that connection's own entries -- a close, its sessions; the question whether a connection is closing, one mark; a
  * firing, the connections due at it and the next instant --, counted by the server and read through its test door.
  *
  * The one real way to connection 0's close told alone is an allocation failure inside qb-io: a derived server that drops
@@ -122,6 +122,12 @@ struct ServerTestPeer {
     static std::uint64_t
     notice_entries_read(internal::server<Derived, Session> const &server) {
         return server._step_reads.notice_entries;
+    }
+    /// The entries of the list the reap reads: the connections closed in the dispatch under way.
+    template <typename Derived, typename Session>
+    static std::size_t
+    listed_for_reap(internal::server<Derived, Session> const &server) {
+        return server._closed_connections.size();
     }
     /// The sessions of connection @p id.
     template <typename Derived, typename Session>
@@ -913,7 +919,7 @@ TEST_F(Http3Generation, TheClientsOwnRestartEndsNothing) {
 
 // ------------------------------------------------------------------------------------------------- what a step reads
 // Three steps of the server, each run once a connection or once a firing, read their own entries: a connection's close,
-// the sessions of that connection; the question whether a connection is already closing, one entry; a firing of the
+// the sessions of that connection; the question whether a connection is already closing, one mark; a firing of the
 // shutdown notice's timer, the connections due at it and the next instant. The server counts what each reads; the cases
 // make the state they read through the door -- engines bound to no transport, requests routed with no stream, notices
 // with no GOAWAY -- and call the steps as the transport's events and the timer call them. No clock is read.
@@ -961,9 +967,9 @@ TEST_F(Http3Generation, AConnectionsCloseReadsItsOwnSessionsWhateverTheOtherConn
     }
 }
 
-// Connections that close in one dispatch ask, each, whether it is already closing: one entry read a question, 8 then 64
-// connections -- the closed ones were a list read from its start, its whole length when the answer was no. The reap
-// then destroys every engine.
+// Connections that close in one dispatch ask, each, whether it is already closing: one mark read a question, its
+// engine's, 8 then 64 connections -- the closed ones were a list read from its start, its whole length when the answer
+// was no. A close told twice lists its connection once; the reap then destroys every engine.
 TEST_F(Http3Generation, ConnectionsClosingInOneDispatchReadOneEntryEachToKnowTheyAreClosing) {
     for (std::uint64_t const count : {std::uint64_t{8}, std::uint64_t{64}}) {
         auto server = http3_generation_test::holding_server();
@@ -976,7 +982,8 @@ TEST_F(Http3Generation, ConnectionsClosingInOneDispatchReadOneEntryEachToKnowThe
         const auto read = ServerTestPeer::closing_entries_read(*server) - before;
         std::cout << "[steps] " << count << " closes in one dispatch read " << read << " entr(ies) to know they were closing" << std::endl;
         EXPECT_EQ(read, count);
-        ServerTestPeer::close(*server, 1); // told twice: still closing, scheduled once
+        ServerTestPeer::close(*server, 1); // told twice: still closing, listed once
+        EXPECT_EQ(ServerTestPeer::listed_for_reap(*server), count) << "a connection told closed twice was listed twice";
         ServerTestPeer::reap(*server);
         EXPECT_EQ(ServerTestPeer::engines(*server), 0u);
     }

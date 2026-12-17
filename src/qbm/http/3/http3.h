@@ -612,8 +612,10 @@ private:
     /// The sessions of each connection, by its id (Huly QB-1284): a connection's close finds its own.
     qb::unordered_map<std::uint64_t, connection_sessions> _sessions;
     qb::unordered_set<std::uint64_t>                      _shutdown_connections;
-    /// The connections closed in the dispatch under way, which the reap destroys (reap_closed_connections()).
-    qb::unordered_set<std::uint64_t> _closed_connections;
+    /// The connections closed in the dispatch under way, which the reap destroys (reap_closed_connections()): each listed
+    /// once, at its first close told, its engine marked closing (Huly QB-1284). A vector, so a reap reads these entries
+    /// alone -- an empty one nothing --, whatever an earlier dispatch closed: a hash table's walk reads every slot it grew.
+    std::vector<std::uint64_t> _closed_connections;
     /// The engines of a generation that ended (end_generation()): out of `_connections` at once -- no lookup finds them
     /// --, destroyed by the reap, never under a read.
     std::vector<std::unique_ptr<h3_connection>> _ended_engines;
@@ -624,7 +626,7 @@ private:
     notice_queue                                  _noticed_connections;
     std::unique_ptr<qb::http::detail::loop_timer> _notice_timer;
     /// What three steps read, counted for the suite's door (ServerTestPeer, Huly QB-1284): a connection's close, the
-    /// sessions it cancels; closing(), the entries it compares; a firing of the notice's timer, the entries of the
+    /// sessions it cancels; closing(), the marks it reads; a firing of the notice's timer, the entries of the
     /// waiting connections it reads.
     struct step_reads {
         std::uint64_t sessions_at_close = 0;
@@ -711,10 +713,11 @@ private:
         close_http3_connection(connection_id, NGHTTP3_H3_NO_ERROR, "HTTP/3 graceful shutdown");
     }
 
+    /// Whether @p conn closes in the dispatch under way, its reap to come: the mark its engine holds (Huly QB-1284).
     [[nodiscard]] bool
-    closing(std::uint64_t connection_id) const noexcept {
-        ++_step_reads.closing_entries; // one membership
-        return _closed_connections.find(connection_id) != _closed_connections.end();
+    closing(h3_connection const &conn) const noexcept {
+        ++_step_reads.closing_entries; // one mark
+        return conn.closing();
     }
 
     /// Two of this peer's smoothed round trips, at least 1 ms. Older custom backends keep the aggregate fallback.
@@ -759,17 +762,17 @@ private:
         const auto                 now = qb::mono_now();
         std::vector<std::uint64_t> connection_ids;
         connection_ids.reserve(_connections.size());
-        for (auto const &[connection_id, _] : _connections) {
+        for (auto const &[connection_id, engine] : _connections) {
             if (_shutdown_connections.find(connection_id) == _shutdown_connections.end() && !_noticed_connections.contains(connection_id)
-                && !closing(connection_id)) {
+                && !closing(*engine)) {
                 connection_ids.push_back(connection_id);
             }
         }
         for (auto connection_id : connection_ids) {
             if (auto *conn = connection(connection_id); conn && conn->submit_shutdown_notice()) {
                 // Submitting may close this peer reentrantly. Do not publish a stale notice or move an existing deadline.
-                if (connection(connection_id) && !closing(connection_id)
-                    && _shutdown_connections.find(connection_id) == _shutdown_connections.end()) {
+                if (auto const *still = connection(connection_id);
+                    still && !closing(*still) && _shutdown_connections.find(connection_id) == _shutdown_connections.end()) {
                     const auto wait = std::min(
                         {shutdown_notice_wait(connection_id), cap, std::chrono::duration_cast<qb::duration>(qb::mono_time::max() - now)});
                     _noticed_connections.emplace(connection_id, now + wait);
@@ -799,7 +802,7 @@ private:
     void
     send_final_goaway(std::uint64_t connection_id) {
         auto *conn = connection(connection_id);
-        if (!conn || _shutdown_connections.find(connection_id) != _shutdown_connections.end() || closing(connection_id)) {
+        if (!conn || _shutdown_connections.find(connection_id) != _shutdown_connections.end() || closing(*conn)) {
             return;
         }
         _shutdown_connections.insert(connection_id); // first: a close the GOAWAY's send causes erases it
@@ -815,8 +818,8 @@ private:
         _drain_aborting = true; // the closes below reap connections: the report is the deadline's
         std::vector<std::uint64_t> connection_ids;
         connection_ids.reserve(_connections.size());
-        for (auto const &[connection_id, _] : _connections) {
-            if (!closing(connection_id)) {
+        for (auto const &[connection_id, engine] : _connections) {
+            if (!closing(*engine)) {
                 connection_ids.push_back(connection_id);
             }
         }
@@ -917,8 +920,9 @@ protected:
                 session->cancel_context("HTTP/3 connection closed");
             }
         }
-        if (connection(ev.connection_id) && !closing(ev.connection_id)) {
-            _closed_connections.insert(ev.connection_id);
+        if (auto *conn = connection(ev.connection_id); conn && !closing(*conn)) {
+            _closed_connections.push_back(ev.connection_id); // first: listed and marked, or neither
+            conn->mark_closing();
         }
         _shutdown_connections.erase(ev.connection_id);
         _noticed_connections.erase(ev.connection_id);
@@ -1082,8 +1086,11 @@ protected:
 
     void
     reap_closed_connections() {
+        // The engine listed, by its mark: under its id the map may hold a new generation's by now, unmarked -- the listed
+        // one left it for the ended engines destroyed below (end_generation()).
         for (auto connection_id : _closed_connections) {
-            _connections.erase(connection_id);
+            if (const auto it = _connections.find(connection_id); it != _connections.end() && it->second->closing())
+                _connections.erase(it);
         }
         _closed_connections.clear();
         _ended_engines.clear();
