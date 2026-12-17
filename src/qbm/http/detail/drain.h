@@ -5,7 +5,9 @@
  * Every server drains with one contract -- `drain(deadline, on_drained)` begins once and reports once,
  * `qb::http::drain_outcome::drained` or `qb::http::drain_outcome::deadline`, on the server's loop -- and keeps
  * its state here: whether a drain began, whether it was reported, the callback, and the deadline's timer. What a
- * drain does to a connection is each protocol's own. Not part of the public API.
+ * drain does to a connection is each protocol's own. The HTTP/1.1 and HTTP/2 servers, whose connections are the
+ * sessions of a table, also keep here who a pending drain still waits for (drain_state::a_session_takes_part(), Huly
+ * QB-1284). Not part of the public API.
  *
  * @author qb - C++ Actor Framework
  * @copyright Copyright (c) 2011-2026 qb - isndev (cpp.actor)
@@ -14,18 +16,24 @@
  */
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <functional>
 #include <memory>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <qb/io/async.h>
+#include <qb/uuid.h>
 
 #include "../logger.h"
 #include "../types.h"
 
 namespace qb::http::detail {
+
+struct drain_test_peer; ///< the suites' door to what a drain's question read: declared here, defined by a test alone
 
 /// Cold shutdown capability of a protocol upgraded in place. No hook runs during ordinary HTTP traffic.
 class websocket_drain {
@@ -78,10 +86,26 @@ public:
  * @brief A server's drain: begun once, reported once.
  */
 class drain_state {
+    friend struct drain_test_peer;
+
     bool                                         _started  = false;
     bool                                         _reported = false;
     std::function<void(qb::http::drain_outcome)> _on_drained;
     std::unique_ptr<loop_timer>                  _deadline;
+
+    // Who to ask whether the drain still waits (a_session_takes_part()): the ids of the sessions that took part at the
+    // last walk of the server's table, in the order of that walk, and the first of them not dropped yet.
+    std::vector<qb::uuid> _took_part;
+    std::size_t           _first_to_ask = 0;
+
+    /// What the question read, counted for the suites' door (drain_test_peer): the remembered ids it looked up, its
+    /// walks of the table, and the slots those walks read.
+    struct question_reads {
+        std::uint64_t looked_up = 0;
+        std::uint64_t walks     = 0;
+        std::uint64_t slots     = 0;
+    };
+    question_reads _question_reads;
 
 public:
     /**
@@ -121,6 +145,55 @@ public:
     }
 
     /**
+     * @brief Whether a session of @p sessions still takes part in the drain: what a server asks when the drain begins
+     *        and at each session's end while it is pending. The drain is over when the answer is no.
+     *
+     * The answer is the one a walk of the table gives -- one of its sessions takes part -- for every sequence of
+     * ends. A session's part changes where no function of the server runs: a protocol its program switches it to, or
+     * back from. So no count is kept and no answer is remembered; what is remembered is who to ask: the ids of the
+     * sessions that took part at the last walk of the table. The first of them the table still holds is asked. One
+     * that is gone, or that takes part no more, is dropped, and the next is asked; one that takes part answers for
+     * the table, whatever the others became. When none is left the table is walked again -- a session may have
+     * begun to take part since the last walk --, those that take part are remembered, and the answer is no when
+     * that walk finds none.
+     *
+     * A session's end thus asks the first remembered session that still takes part and drops those that left the
+     * table or the drain before it, each once; it reads no slot of the table, whose walk reads every slot it ever
+     * grew to. The table is walked when the drain begins, and again each time every session remembered has left it
+     * or the drain.
+     * @param sessions   The server's table: session ids to shared sessions.
+     * @param takes_part The server's question to one session; must not throw, nor change the table.
+     */
+    template <typename Sessions, typename TakesPart>
+    [[nodiscard]] bool
+    a_session_takes_part(Sessions &sessions, TakesPart const &takes_part) noexcept {
+        for (; _first_to_ask < _took_part.size(); ++_first_to_ask) {
+            ++_question_reads.looked_up;
+            const auto remembered = sessions.find(_took_part[_first_to_ask]);
+            if (remembered != sessions.end() && remembered->second && takes_part(*remembered->second))
+                return true;
+        }
+        _took_part.clear();
+        _first_to_ask = 0;
+        if (sessions.empty()) // the walk of an empty table would read every slot
+            return false;
+        ++_question_reads.walks;
+        _question_reads.slots += sessions.bucket_count();
+        bool one_takes_part = false;
+        try {
+            for (auto const &[id, session] : sessions) {
+                if (session && takes_part(*session)) {
+                    one_takes_part = true; // before it is remembered: the answer stands if that fails
+                    _took_part.push_back(id);
+                }
+            }
+        } catch (...) {
+            _took_part.clear(); // no room to remember them: none is, and the next question walks the table again
+        }
+        return one_takes_part;
+    }
+
+    /**
      * @brief Reports the drain, once: stops the deadline -- this may run from its own action -- then runs the
      *        callback, whose exception is contained and logged.
      * @param outcome How the drain ended.
@@ -131,6 +204,8 @@ public:
         if (!pending())
             return;
         _reported = true;
+        std::vector<qb::uuid>{}.swap(_took_part); // no question is asked of a drain reported: nothing stays remembered
+        _first_to_ask = 0;
         if (_deadline)
             _deadline->stop();
         auto on_drained = std::move(_on_drained);

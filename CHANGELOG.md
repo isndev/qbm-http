@@ -429,6 +429,22 @@ All notable changes to the qbm-http module are documented here. The format is ba
   answered before its request ends leaves the map under the frame that serves it and the two behind it are served,
   and a reset leaves none listed.
 
+- **While an HTTP/1.1 or HTTP/2 server drains, a session's end asks the sessions that took part and reads no slot of
+  the session table (Huly QB-1284).** At each session's end a draining server asks whether a session still takes
+  part in the drain, and the drain is over when none does. A session's part changes with no function of the server
+  running -- a program switches a session to a protocol of its own, or back --, so no count is kept: the server
+  remembers the ids of the sessions that took part at its last walk of the table and asks the first of them that is
+  left, dropping those that ended or take part no more; it walks the table again when none of them is left, and the
+  drain is over when that walk finds none. An end asks one session, whatever the number open and whatever the table
+  grew to, and the drain is reported at the end it was reported at, a session that stops or begins to take part
+  silently included. One piece of code serves both servers (`qb::http::detail::drain_state`). Proven by
+  `qbm-http-test-system-server-drain` and `qbm-http-test-system-server-drain-h2`, the same cases on each: 32
+  sessions on a table that grew to 10000 entries end in the order they are asked in and in the opposite one, by
+  their client's close and by extraction -- no end reads a slot, each asks one session at most, 63 ids are looked
+  up in all, and the drain is reported once, at the last end; a remembered session that stops taking part is asked,
+  dropped, and no longer waited for; a session that begins to take part after the drain's walk is found by the walk
+  made when the remembered ones have left, and the drain waits for it.
+
 - **The HTTP/3 client finds the request it cancels or times out by its id (Huly QB-1284).** The requests in flight
   are held by their stream; `cancel_request(id)` and a request's own timer name a request by its id. The client
   keeps the stream of each id in an index changed with the registry, and both look the request up, one entry read.

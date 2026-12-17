@@ -1124,17 +1124,17 @@ class server
             return true;
     }
 
-    /// Whether the drain waits for a session (owned HTTP, upgraded WebSocket, lingering): the walk stops at the first that takes part -- one
-    /// asked when all do, after those a program switched to a protocol of its own, past the slots the map left empty (Huly QB-1284).
+    /// Whether the drain waits for a session (owned HTTP, upgraded WebSocket, lingering). A session's part changes with no function of the
+    /// server running -- a program switches it to a protocol of its own --, so no count is kept: the sessions that took part at the last
+    /// walk of the table are asked, the first of them that is left. An end asks one session and reads no slot of the table, which is
+    /// walked again when none of them is left (drain_state::a_session_takes_part(), shared with the HTTP/2 server; Huly QB-1284).
     [[nodiscard]] bool
     a_session_takes_part() noexcept {
-        if (this->sessions().empty()) // the walk of an empty map would read every slot
-            return false;
-        for (auto const &[id, session] : this->sessions())
-            if (session && participates_in_drain(*session))
-                return true;
-        return false;
+        return _drain.a_session_takes_part(this->sessions(), [](Session &session) noexcept { return participates_in_drain(session); });
     }
+
+    /// The suites' door to what the drain's question read (defined by a test alone).
+    friend struct qb::http::detail::drain_test_peer;
 
     void
     drain_deadline_reached() noexcept {

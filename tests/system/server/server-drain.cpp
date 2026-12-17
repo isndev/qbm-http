@@ -33,6 +33,7 @@
 
 #include <qbm/http/http.h>
 
+#include "../../shared/drain_question.h"
 #include "../../shared/loopback_server.h"
 #ifdef QB_HAS_SSL
 #include "../../shared/ws_loopback.h"
@@ -549,19 +550,35 @@ namespace server_drain_count_test {
 class CountingSession;
 using CountingServer = qb::http::Server<CountingSession>;
 /// The server asks a session whether it takes part in the drain through the session type: this one counts each
-/// question (the session's own reads go to its base, and are not counted).
+/// question (the session's own reads go to its base, and are not counted), and answers it as a session whose program
+/// switched it to a protocol of its own while `out` is set.
 class CountingSession : public qb::http::use<CountingSession>::session<CountingServer> {
 public:
-    using Base                      = qb::http::use<CountingSession>::session<CountingServer>;
-    static inline std::size_t asked = 0;
+    using Base                          = qb::http::use<CountingSession>::session<CountingServer>;
+    static inline std::size_t asked     = 0;     ///< the questions asked of any session
+    mutable std::size_t       questions = 0;     ///< those asked of this one
+    bool                      out       = false; ///< takes no part, whatever its base answers
     explicit CountingSession(CountingServer &server)
         : Base(server) {}
     [[nodiscard]] bool
     http1_speaks_http() const noexcept {
         ++asked;
-        return Base::http1_speaks_http();
+        ++questions;
+        return !out && Base::http1_speaks_http();
     }
 };
+
+/// The shared scenarios' run (drain_question.h) with this suite's server, and what binds and starts it.
+using QuestionRun = qb::http::test::DrainQuestionRun<CountingServer, CountingSession>;
+[[nodiscard]] bool
+bind_and_start(CountingServer &server) {
+    server.router().get("/ping", [](std::shared_ptr<qb::http::Context<CountingSession>> ctx) { ctx->text("pong"); });
+    server.router().compile();
+    if (server.transport().listen_v4(0, "127.0.0.1") != 0)
+        return false;
+    server.start();
+    return true;
+}
 
 template <typename Pred>
 bool
@@ -671,6 +688,48 @@ TEST(HttpServerDrain, EachExtractionDuringTheDrainReadsOneSessionWhenEverySessio
         EXPECT_FALSE(read.early) << n << " sessions: the drain reported before the last extraction";
         ASSERT_TRUE(read.outcome.has_value()) << n << " sessions: no report at the last extraction";
         EXPECT_TRUE(*read.outcome == qb::http::drain_outcome::drained) << n;
+    }
+}
+
+// While a drain is pending no session's end reads a slot of the server's table, whatever the table grew to -- 10000
+// sessions once, 32 now (Huly QB-1284): the server remembers who took part at its last walk of the table, asks the
+// first of them that is left, and walks the table again only when none is. Each end asks one session at most, whether
+// the sessions end in the order they are asked in or in the opposite one, by their client's close or by extraction,
+// and the drain is over once, at the last end.
+TEST(HttpServerDrain, NoEndDuringTheDrainReadsASlotOfTheTable) {
+    using namespace server_drain_count_test;
+    for (const bool by_extraction : {false, true}) {
+        for (const bool reversed : {false, true}) {
+            SCOPED_TRACE(std::string(by_extraction ? "extracted" : "closed by their clients")
+                         + (reversed ? ", last asked first" : ", first asked first"));
+            QuestionRun run(32, 10000, bind_and_start);
+            qb::http::test::no_end_during_a_drain_reads_a_slot_of_the_table(run, 10000, reversed, by_extraction);
+        }
+    }
+}
+
+// A session the server remembers stops taking part while the drain is pending, with no function of the server on the
+// stack: it is asked when its turn comes -- not believed --, and dropped; the drain is over at the end of the last
+// session that takes part, as a walk of the table answers, the silent one still registered. Whether it is the first
+// the server asks or the last.
+TEST(HttpServerDrain, ASessionThatStopsTakingPartSilentlyIsAskedAndDropped) {
+    using namespace server_drain_count_test;
+    for (const std::size_t which : {std::size_t{0}, std::size_t{3}}) {
+        SCOPED_TRACE("the silent session is asked " + std::string(which == 0 ? "first" : "last"));
+        QuestionRun run(4, 0, bind_and_start);
+        qb::http::test::a_session_that_stops_taking_part_silently_is_asked_and_dropped(run, which);
+    }
+}
+
+// A session that takes no part when the drain begins starts to while it is pending, with no function of the server on
+// the stack: the server does not remember it; when the last session it remembers has ended, it walks the table again,
+// finds it, and the drain is not over until that session ends.
+TEST(HttpServerDrain, ASessionThatBeginsToTakePartAfterTheDrainsWalkIsFound) {
+    using namespace server_drain_count_test;
+    for (const std::size_t which : {std::size_t{0}, std::size_t{2}}) {
+        SCOPED_TRACE("the late session is " + std::string(which == 0 ? "the first" : "the last") + " a walk of the table reads");
+        QuestionRun run(3, 0, bind_and_start);
+        qb::http::test::a_session_that_begins_to_take_part_after_the_walk_is_found(run, which);
     }
 }
 
