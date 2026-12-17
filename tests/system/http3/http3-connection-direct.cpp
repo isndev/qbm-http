@@ -1858,6 +1858,29 @@ TEST(Http3ConnectionDirect, AMovedConnectionKeepsItsControlStreamAndItsAcknowled
 }
 
 /**
+ * @test A moved connection keeps the mark its owner set (Huly QB-1284)
+ * @brief The HTTP/3 server marks a connection closing at the first close the transport tells of it (mark_closing())
+ *        and asks by that mark whether it is closing (closing()). The move carries it: the destination reads it, the
+ *        source -- left empty -- does not; an unmarked connection moves unmarked.
+ */
+TEST(Http3ConnectionDirect, AMovedConnectionKeepsTheMarkItsOwnerSet) {
+    ServerOwner      server_owner;
+    ServerConnection marked{server_owner, 1, ServerConnection::role::server};
+    ServerConnection unmarked{server_owner, 2, ServerConnection::role::server};
+    ASSERT_TRUE(marked.bind_local_streams());
+    ASSERT_TRUE(unmarked.bind_local_streams());
+    ASSERT_FALSE(marked.closing());
+    marked.mark_closing();
+    ASSERT_TRUE(marked.closing());
+
+    ServerConnection moved{std::move(marked)};
+    EXPECT_TRUE(moved.closing()) << "the move lost the owner's mark";
+    EXPECT_FALSE(marked.closing()) << "the source, left empty, kept the mark";
+    ServerConnection moved_unmarked{std::move(unmarked)};
+    EXPECT_FALSE(moved_unmarked.closing()) << "an unmarked connection moved marked";
+}
+
+/**
  * @test A started shutdown is drained only once its request streams are (Huly QB-1242)
  * @brief A regression guard of is_drained(), which reads nghttp3_conn_is_drained2 from 1.16 (nghttp3_conn_is_drained,
  *        deprecated since, below; the two agree, so this test cannot tell them apart): a server connection that shuts
