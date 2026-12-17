@@ -172,6 +172,19 @@ struct ServerTestPeer {
     reap(internal::server<Derived, Session> &server) {
         server.reap_closed_connections();
     }
+    /// The engine the server holds under connection @p id, as an address to compare; null with none.
+    template <typename Derived, typename Session>
+    static void const *
+    engine_of(internal::server<Derived, Session> const &server, std::uint64_t const id) {
+        const auto it = server._connections.find(id);
+        return it == server._connections.end() ? nullptr : static_cast<void const *>(it->second.get());
+    }
+    /// The end of the generation, as the listener's close and a replaced backend end it.
+    template <typename Derived, typename Session>
+    static void
+    end_generation(internal::server<Derived, Session> &server) {
+        server.end_generation();
+    }
     /// Connection @p id waits for its final GOAWAY, due at @p due.
     template <typename Derived, typename Session>
     static void
@@ -1032,4 +1045,27 @@ TEST_F(Http3Generation, AConnectionsCloseTakesItOutOfTheNotice) {
     EXPECT_EQ(ServerTestPeer::notice_entries_read(*server) - before, 2u) << "the firing read the closed connection's entry";
     EXPECT_EQ(ServerTestPeer::noticed(*server), 0u);
     EXPECT_FALSE(ServerTestPeer::notice_timer_armed(*server)) << "the timer is armed while no connection waits";
+}
+
+// The reap destroys the engine it listed, by its mark: connection 1 closes -- listed, its engine marked --, the
+// generation ends -- that engine leaves the map for the ended engines --, and a new generation's engine takes id 1
+// before the reap. The new engine never closed: it outlives the reap, under its id; the ended one is destroyed.
+TEST_F(Http3Generation, TheReapDestroysTheEngineItListedNotANewGenerationsUnderItsId) {
+    auto server = http3_generation_test::holding_server();
+    ServerTestPeer::add_engine(*server, 1);
+    void const *const listed = ServerTestPeer::engine_of(*server, 1);
+    ServerTestPeer::close(*server, 1);
+    ASSERT_EQ(ServerTestPeer::listed_for_reap(*server), 1u) << "the case proves nothing: the close was not listed";
+    ServerTestPeer::end_generation(*server);
+    ASSERT_EQ(ServerTestPeer::ended(*server), 1u) << "the case proves nothing: the generation's end did not take the engine";
+    ServerTestPeer::add_engine(*server, 1);
+    void const *const fresh = ServerTestPeer::engine_of(*server, 1);
+    ASSERT_NE(fresh, nullptr);
+    ASSERT_NE(fresh, listed) << "the case proves nothing: the new engine is the listed one";
+    ServerTestPeer::reap(*server);
+    std::cout << "[reap] a new generation's engine under the listed id: engines " << ServerTestPeer::engines(*server)
+              << " after the reap, ended " << ServerTestPeer::ended(*server) << std::endl;
+    EXPECT_EQ(ServerTestPeer::engines(*server), 1u) << "the reap destroyed the new generation's engine under the listed id";
+    EXPECT_EQ(ServerTestPeer::engine_of(*server, 1), fresh);
+    EXPECT_EQ(ServerTestPeer::ended(*server), 0u) << "the ended engine outlived the reap";
 }
