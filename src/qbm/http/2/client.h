@@ -126,6 +126,11 @@ struct RequestContext {
     /// Its number among the requests pushed alone on this client; 0 for a member of a batch. What a push names when an
     /// exception leaves it and it takes its request back.
     std::uint64_t id = 0;
+    /// In flight: the number it was sent under -- its key in the client's registry --, and its neighbours in the order
+    /// the requests in flight come due, the one due before it and the one due after (Client::in_flight_requests).
+    std::uint32_t   sent_as    = 0;
+    RequestContext *due_before = nullptr;
+    RequestContext *due_after  = nullptr;
 };
 
 /**
@@ -140,6 +145,13 @@ struct BatchRequestContext {
     size_t                                completed_count = 0;
     bool                                  all_completed   = false;
 };
+
+/**
+ * @brief Test seam: what no call of the public surface reaches -- requests in flight with no connection, the steps the
+ *        loop runs for them, and what those steps read. Declared only; the qbm-http test suite defines it, no production
+ *        code names it.
+ */
+struct ClientTestPeer;
 
 /**
  * @brief Modern HTTP/2 client with elegant async API
@@ -175,6 +187,7 @@ public:
     using H2Protocol        = qb::protocol::http2::ClientHttp2Protocol<Client>;
     using HandshakeProtocol = qb::io::protocol::handshake<Client>;
     using BaseTcpClient     = qb::io::async::tcp::client<Client, qb::io::transport::stcp>;
+    friend struct ClientTestPeer;
 
 private:
     // Connection state
@@ -218,8 +231,100 @@ private:
     H2Protocol *_h2_protocol = nullptr;
 
     // Request management
+    /**
+     * @brief The requests in flight -- sent, not answered --, by the number each was sent under, with two indexes changed
+     *        together by each member and by nothing else (Huly QB-1284): the order they come due in, and the stream of
+     *        each. A request enters through hold() and leaves through release() or release_all(): the map's own insert
+     *        and erase are not reachable from the client.
+     * @details A walk of the map reads every slot it ever grew to, whatever it holds now: no step that concerns one
+     *          request walks it. The earliest deadline is read from the order: a request's deadline is its push's instant
+     *          plus the client's one timeout, so the requests come due in the order of those instants, and the first of
+     *          the order holds the earliest -- libev's way with many timeouts of one value, a list in deadline order and
+     *          one timer for its head. The queue is sent from its front, so a request sent is the latest pushed of those
+     *          in flight and hold() reads none to place it; one sent after a later-pushed one -- a callback under a send
+     *          that sends another first -- is placed by its instant, the requests pushed after it read. A request that
+     *          fails on its stream is found by that stream. The map's keys, insertions and erasures are what they were:
+     *          its walk order -- the order a close, a GOAWAY and a timeout of several requests answer in -- is unchanged.
+     */
+    class in_flight_requests {
+    public:
+        using map_type       = qb::unordered_map<uint32_t, std::unique_ptr<RequestContext>>;
+        using iterator       = map_type::iterator;
+        using const_iterator = map_type::const_iterator;
+
+        [[nodiscard]] iterator
+        begin() noexcept {
+            return _by_key.begin();
+        }
+        [[nodiscard]] iterator
+        end() noexcept {
+            return _by_key.end();
+        }
+        [[nodiscard]] const_iterator
+        begin() const noexcept {
+            return _by_key.begin();
+        }
+        [[nodiscard]] const_iterator
+        end() const noexcept {
+            return _by_key.end();
+        }
+        [[nodiscard]] iterator
+        find(uint32_t const key) {
+            return _by_key.find(key);
+        }
+        [[nodiscard]] std::size_t
+        size() const noexcept {
+            return _by_key.size();
+        }
+        [[nodiscard]] bool
+        empty() const noexcept {
+            return _by_key.empty();
+        }
+        /// The slots a walk of the map reads: every one it ever grew to.
+        [[nodiscard]] std::size_t
+        slots() const noexcept {
+            return _by_key.bucket_count();
+        }
+        /// @p context, sent on its stream under @p key, placed in the order by its push's instant: after every request
+        /// pushed no later. Nothing is held when an allocation fails.
+        void hold(uint32_t key, std::unique_ptr<RequestContext> context);
+        /// The request at @p it, out of the registry and of both indexes; @return it, and in @p next the entry after it.
+        [[nodiscard]] std::unique_ptr<RequestContext> release(iterator it, iterator *next = nullptr) noexcept;
+        /// Every request, out: the map as it was, for what answers them in its order; the indexes are empty.
+        [[nodiscard]] map_type release_all() noexcept;
+        /// The oldest request in flight -- the first pushed of those not answered, the first due --, null with none.
+        [[nodiscard]] RequestContext const *
+        oldest() const noexcept {
+            return _oldest;
+        }
+        /// The request in flight on @p stream_id; end() with none. One entry is read, counted in @p reads. Were two
+        /// requests ever held on streams of one number -- two connections' -- the registry is searched as it always was,
+        /// its slots counted: the request under that number if it is on that stream, else the first a walk reads.
+        [[nodiscard]] iterator on_stream(uint32_t stream_id, std::uint64_t &reads);
+        /// The streams indexed: as many as requests in flight.
+        [[nodiscard]] std::size_t
+        indexed() const noexcept {
+            return _on_stream.size();
+        }
+
+    private:
+        /// @p context out of the order and of the streams' index.
+        void forget(RequestContext &context) noexcept;
+
+        /// What a stream's number names: the key of the request held last on it, and how many requests are held on it.
+        struct on_a_stream {
+            uint32_t key  = 0;
+            uint32_t held = 0;
+        };
+
+        map_type                                      _by_key;
+        qb::unordered_flat_map<uint32_t, on_a_stream> _on_stream; ///< never walked: looked up, added to, erased from
+        RequestContext                               *_oldest = nullptr;
+        RequestContext                               *_newest = nullptr;
+    };
+
     std::deque<std::unique_ptr<RequestContext>>                       _pending_requests;
-    qb::unordered_map<uint32_t, std::unique_ptr<RequestContext>>      _active_requests;
+    in_flight_requests                                                _active_requests;
     qb::unordered_map<uint64_t, std::unique_ptr<BatchRequestContext>> _active_batches;
     uint64_t                                                          _next_batch_id   = 1;
     uint64_t                                                          _next_request_id = 1; ///< RequestContext::id
@@ -280,6 +385,16 @@ private:
     int              _destroy_answers = 0;           ///< Pushes the destructor's callbacks made, being answered inside themselves
     struct CallbackScope;                            ///< Counts one callback while it runs
     enum class from : bool { the_client, the_loop }; ///< Who gives an answer: the client by itself, or the loop that brings it
+
+    /// What three steps read, counted for the suite's door (ClientTestPeer, Huly QB-1284): arming the timeout and a
+    /// firing of it, the requests whose instant they read -- and the registry's slots, when a firing walks them --; a
+    /// request failing on its stream, the entries looked up for it.
+    struct step_reads {
+        std::uint64_t arming  = 0;
+        std::uint64_t firing  = 0;
+        std::uint64_t failing = 0;
+    };
+    step_reads _step_reads;
 
     // Statistics
     uint64_t _total_requests{0};
@@ -687,7 +802,7 @@ private:
     void fail_all_requests(const std::string &error_message, std::error_code const &in_flight);
     /// The outstanding work, out of the client: what a failure answers once the registries no longer hold it.
     struct DetachedRequests {
-        qb::unordered_map<uint32_t, std::unique_ptr<RequestContext>>      active;
+        in_flight_requests::map_type                                      active;
         std::deque<std::unique_ptr<RequestContext>>                       pending;
         qb::unordered_map<uint64_t, std::unique_ptr<BatchRequestContext>> batches;
     };
@@ -735,12 +850,13 @@ private:
     int _closing_callbacks = 0;
 
     /**
-     * @brief Check and handle request timeouts
+     * @brief Check and handle request timeouts: the requests due are read, oldest first, and the first that is not.
      */
     void check_request_timeouts();
 
     /**
-     * @brief Arm a one-shot timeout for the earliest connect, pending, or active request deadline.
+     * @brief Arm a one-shot timeout for the earliest connect, pending, or active request deadline: of the requests, the
+     *        oldest in flight's and the queue's first are read, never the registry.
      */
     void arm_request_timeout();
 

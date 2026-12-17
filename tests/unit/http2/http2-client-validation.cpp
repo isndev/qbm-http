@@ -40,7 +40,10 @@
  * Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
  * @ingroup Http
  */
+#include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -64,6 +67,136 @@ await_one_request(std::shared_ptr<qb::http2::Client> client, bool &entered, bool
     entered = true;
     (void) co_await client->push_request(std::move(request));
     resumed = true;
+}
+
+} // namespace http2_client_validation_test
+
+// The suite's door to the client (declared by client.h, defined here, in the test alone): requests in flight and
+// queued with no connection, held as the client's own pass holds them; the steps the loop runs for them, called as the
+// loop calls them; and what those steps read (Huly QB-1284).
+namespace qb::http2 {
+struct ClientTestPeer {
+    using instant = std::chrono::steady_clock::time_point;
+
+    /// A request in flight, as send_pending() holds one: sent under @p key on @p stream_id, pushed at @p pushed_at.
+    static void
+    hold(Client &client, std::uint32_t const key, std::uint32_t const stream_id, instant const pushed_at, ResponseCallback callback) {
+        auto context        = std::make_unique<RequestContext>();
+        context->callback   = std::move(callback);
+        context->created_at = pushed_at;
+        context->stream_id  = stream_id;
+        client._active_requests.hold(key, std::move(context));
+    }
+    /// A request in the queue, as push_request() leaves one: pushed at @p pushed_at.
+    static void
+    queue(Client &client, instant const pushed_at, ResponseCallback callback) {
+        auto context        = std::make_unique<RequestContext>();
+        context->callback   = std::move(callback);
+        context->created_at = pushed_at;
+        context->id         = client._next_request_id++;
+        client._pending_requests.push_back(std::move(context));
+    }
+    /// The steps: a response heard for the request sent under @p key; the timeout armed; the timer's firing; the stream
+    /// @p stream_id reset by the server.
+    static void
+    answer(Client &client, std::uint32_t const key) {
+        client.on(qb::http::Response{}, key);
+    }
+    static void
+    arm(Client &client) {
+        client.arm_request_timeout();
+    }
+    static void
+    fire(Client &client) {
+        client.check_request_timeouts();
+    }
+    static void
+    reset_by_the_server(Client &client, std::uint32_t const stream_id) {
+        client.on(qb::protocol::http2::Http2StreamErrorEvent{stream_id, qb::protocol::http2::ErrorCode::CANCEL, "reset by the test"});
+    }
+    /// What the steps read.
+    static std::uint64_t
+    arming_reads(Client const &client) {
+        return client._step_reads.arming;
+    }
+    static std::uint64_t
+    firing_reads(Client const &client) {
+        return client._step_reads.firing;
+    }
+    static std::uint64_t
+    failing_reads(Client const &client) {
+        return client._step_reads.failing;
+    }
+    /// The registry: the slots a walk of it reads, the streams it indexes, and its keys in the order a walk reads them.
+    static std::size_t
+    registry_slots(Client const &client) {
+        return client._active_requests.slots();
+    }
+    static std::size_t
+    indexed(Client const &client) {
+        return client._active_requests.indexed();
+    }
+    static std::vector<std::uint32_t>
+    keys_in_walk_order(Client const &client) {
+        std::vector<std::uint32_t> keys;
+        for (auto const &[key, context] : client._active_requests)
+            keys.push_back(key);
+        return keys;
+    }
+    static std::size_t
+    queued(Client const &client) {
+        return client._pending_requests.size();
+    }
+    /// What the client's timer is armed for; zero when it is not armed.
+    static qb::duration
+    armed_for(Client const &client) {
+        return client.getTimeout();
+    }
+};
+} // namespace qb::http2
+
+namespace http2_client_validation_test {
+
+using peer    = qb::http2::ClientTestPeer;
+using instant = std::chrono::steady_clock::time_point;
+
+/// What the callbacks of a case's requests heard, in the order they heard it: the request's key (0 for a queued one)
+/// and the status. Declared before the case's client (the file's note).
+struct Heard {
+    std::vector<std::pair<std::uint32_t, int>> answers;
+
+    [[nodiscard]] qb::http2::ResponseCallback
+    by(std::uint32_t const key) {
+        return [this, key](qb::http::Response response) {
+            answers.emplace_back(key, static_cast<int>(response.status().code()));
+        };
+    }
+};
+
+/// A registry that grew to @p grown requests in flight and holds one: the requests sent under 1..@p grown, on the
+/// streams 1, 3, 5, ..., each pushed @p age ago, and every one but the last answered.
+void
+grow_then_answer_all_but_one(qb::http2::Client &client, Heard &heard, std::uint32_t const grown, std::chrono::seconds const age) {
+    const auto pushed = std::chrono::steady_clock::now() - age;
+    for (std::uint32_t key = 1; key <= grown; ++key)
+        peer::hold(client, key, 2 * key - 1, pushed, heard.by(key));
+    for (std::uint32_t key = 1; key < grown; ++key)
+        peer::answer(client, key);
+}
+
+/// Whether the timer is armed for the deadline of a request pushed at @p pushed, under a timeout of @p timeout: the
+/// time left read between two readings of the clock, one before the arming and one after.
+::testing::AssertionResult
+armed_for_the_request_pushed_at(qb::http2::Client const &client, instant const pushed, qb::duration const timeout, instant const before,
+                                instant const after) {
+    const auto armed    = peer::armed_for(client);
+    const auto at_most  = timeout - std::chrono::duration_cast<qb::duration>(before - pushed) + std::chrono::microseconds(1);
+    const auto at_least = timeout - std::chrono::duration_cast<qb::duration>(after - pushed) - std::chrono::microseconds(1);
+    if (armed >= at_least && armed <= at_most)
+        return ::testing::AssertionSuccess();
+    return ::testing::AssertionFailure() << "armed for " << std::chrono::duration_cast<std::chrono::microseconds>(armed).count()
+                                         << " us, expected between " << std::chrono::duration_cast<std::chrono::microseconds>(at_least).count()
+                                         << " and " << std::chrono::duration_cast<std::chrono::microseconds>(at_most).count() << " us";
 }
 
 } // namespace http2_client_validation_test
@@ -523,6 +656,263 @@ TEST(Http2ClientLifetimeTest, DestroyedSuspendedRequestFrameIgnoresLateCompletio
     EXPECT_EQ(total, 1u);
     EXPECT_EQ(successful, 0u);
     EXPECT_EQ(failed, 1u);
+    client.reset();
+    qb::io::async::listener::current.clear();
+}
+
+// ---------------------------------------------------------------------------
+// What a recurring step reads (Huly QB-1284): the registry of requests in flight is a hash table, whose walk reads
+// every slot it ever grew to. The cases hold requests with no connection, through the suite's door, and run the steps
+// as the loop runs them; what a step read is the client's own count.
+// ---------------------------------------------------------------------------
+
+// Arming the timeout -- after each answer, each failure, each push -- reads the oldest request in flight and the
+// queue's first, whatever the registry grew to and however many wait: it walked the registry and the queue.
+TEST(Http2ClientStepReads, ArmingTheTimeoutReadsTwoRequestsWhateverTheRegistryGrewTo) {
+    using namespace http2_client_validation_test;
+    qb::io::async::init();
+    Heard heard;
+    auto  client = qb::http2::make_client("https://localhost:1");
+    grow_then_answer_all_but_one(*client, heard, 10000, 30s);
+    ASSERT_EQ(client->get_active_request_count(), 1u);
+    ASSERT_EQ(heard.answers.size(), 9999u);
+    ASSERT_GE(peer::registry_slots(*client), 10000u) << "the case proves nothing: the registry did not grow";
+    EXPECT_EQ(peer::indexed(*client), 1u) << "the streams' index kept an answered request";
+
+    auto before = peer::arming_reads(*client);
+    peer::arm(*client);
+    EXPECT_EQ(peer::arming_reads(*client) - before, 1u) << "one in flight, none queued: one request is read";
+
+    // An answer: the request sent under 10001 is held, then heard.
+    peer::hold(*client, 10001, 20001, std::chrono::steady_clock::now(), heard.by(10001));
+    before = peer::arming_reads(*client);
+    peer::answer(*client, 10001);
+    EXPECT_EQ(heard.answers.size(), 10000u);
+    EXPECT_LE(peer::arming_reads(*client) - before, 1u) << "an answer armed the timeout by reading more than the oldest in flight";
+
+    // With 500 requests queued behind: the queue's first is read, not the queue.
+    for (int i = 0; i < 500; ++i)
+        peer::queue(*client, std::chrono::steady_clock::now(), heard.by(0));
+    before = peer::arming_reads(*client);
+    peer::arm(*client);
+    EXPECT_EQ(peer::arming_reads(*client) - before, 2u) << "the oldest in flight and the queue's first";
+    client.reset();
+    qb::io::async::listener::current.clear();
+}
+
+// The timer is armed for the earliest deadline: the oldest request in flight's, whichever request is answered -- the
+// oldest, or another --, then with none in flight the queue's first; and for nothing once no request is left.
+TEST(Http2ClientStepReads, TheTimeoutIsArmedForTheOldestRequestInFlightThenForTheQueuesFirst) {
+    using namespace http2_client_validation_test;
+    qb::io::async::init();
+    Heard heard;
+    auto  client = qb::http2::make_client("https://localhost:1");
+    client->set_request_timeout(60s);
+    const auto now = std::chrono::steady_clock::now();
+    // In the order they were sent, which is the order they were pushed: 50, 40 and 10 seconds ago; two more wait.
+    const std::array<instant, 3> sent{now - 50s, now - 40s, now - 10s};
+    const std::array<instant, 2> waiting{now - 5s, now - 1s};
+    // Their keys are not in that order: the order is the sending's, not the keys'.
+    peer::hold(*client, 30, 1, sent[0], heard.by(30));
+    peer::hold(*client, 10, 3, sent[1], heard.by(10));
+    peer::hold(*client, 20, 5, sent[2], heard.by(20));
+    for (const auto pushed : waiting)
+        peer::queue(*client, pushed, heard.by(0));
+
+    const auto armed_after = [&](auto &&step, instant const expected) {
+        const auto before = std::chrono::steady_clock::now();
+        step();
+        const auto after = std::chrono::steady_clock::now();
+        return armed_for_the_request_pushed_at(*client, expected, 60s, before, after);
+    };
+    EXPECT_TRUE(armed_after([&] { peer::arm(*client); }, sent[0])) << "three in flight: the oldest's deadline";
+    EXPECT_TRUE(armed_after([&] { peer::answer(*client, 20); }, sent[0])) << "the newest answered: still the oldest's";
+    EXPECT_TRUE(armed_after([&] { peer::answer(*client, 30); }, sent[1])) << "the oldest answered: the next sent";
+    EXPECT_TRUE(armed_after([&] { peer::answer(*client, 10); }, waiting[0])) << "none in flight: the queue's first";
+    EXPECT_EQ(heard.answers.size(), 3u);
+    EXPECT_EQ(peer::indexed(*client), 0u);
+
+    // A request held after one pushed later -- a callback under a send that sent another first -- is still the first
+    // due: the timer is armed for it, and it alone is answered when it alone is due.
+    peer::hold(*client, 41, 7, now - 12s, heard.by(41));
+    peer::hold(*client, 42, 9, now - 3s, heard.by(42));
+    EXPECT_TRUE(armed_after(
+        [&] {
+            peer::hold(*client, 43, 11, now - 55s, heard.by(43));
+            peer::arm(*client);
+        },
+        now - 55s))
+        << "held last, pushed first: its deadline";
+    peer::hold(*client, 44, 13, now - 61s, heard.by(44)); // due
+    peer::fire(*client);
+    ASSERT_EQ(heard.answers.size(), 4u) << "the request pushed 61 s ago under a timeout of 60 s was not answered, or not alone";
+    EXPECT_EQ(heard.answers.back(), (std::pair<std::uint32_t, int>{44u, 408}));
+    EXPECT_TRUE(armed_after([&] { peer::arm(*client); }, now - 55s));
+    EXPECT_TRUE(armed_after([&] { peer::answer(*client, 43); }, now - 12s));
+    EXPECT_TRUE(armed_after([&] { peer::answer(*client, 42); }, now - 12s));
+    EXPECT_TRUE(armed_after([&] { peer::answer(*client, 41); }, waiting[0])) << "none in flight: the queue's first";
+    ASSERT_EQ(heard.answers.size(), 7u);
+    EXPECT_EQ(peer::indexed(*client), 0u);
+
+    // The queue's requests time out in their turn; with none left the timer is not armed.
+    client->set_request_timeout(2s); // both are due: pushed 5 s and 1 s ago... the second is not
+    peer::fire(*client);
+    ASSERT_EQ(heard.answers.size(), 8u) << "the queue's first, pushed 5 s ago under a timeout of 2 s, was not answered";
+    EXPECT_EQ(heard.answers.back(), (std::pair<std::uint32_t, int>{0u, 408}));
+    EXPECT_EQ(peer::queued(*client), 1u);
+    client->set_request_timeout(500ms);
+    peer::fire(*client);
+    ASSERT_EQ(heard.answers.size(), 9u);
+    EXPECT_EQ(peer::queued(*client), 0u);
+    EXPECT_EQ(peer::armed_for(*client), qb::duration::zero()) << "no request is left: the timer is armed for one";
+    client.reset();
+    qb::io::async::listener::current.clear();
+}
+
+// A firing reads the requests that are due and the first that is not: with one request in flight due, that one and
+// the one sent after it, and the queue's first -- whatever the registry grew to. It walked the registry and took every
+// queued request out and back.
+TEST(Http2ClientStepReads, AFiringReadsTheRequestThatIsDueAndTheFirstThatIsNot) {
+    using namespace http2_client_validation_test;
+    qb::io::async::init();
+    Heard heard;
+    auto  client = qb::http2::make_client("https://localhost:1");
+    client->set_request_timeout(60s);
+    grow_then_answer_all_but_one(*client, heard, 10000, 70s); // the one left, sent under 10000, is due
+    const auto now = std::chrono::steady_clock::now();
+    peer::hold(*client, 10001, 20001, now - 30s, heard.by(10001));
+    peer::hold(*client, 10002, 20003, now - 10s, heard.by(10002));
+    for (int i = 0; i < 500; ++i)
+        peer::queue(*client, now - 5s, heard.by(0));
+    ASSERT_GE(peer::registry_slots(*client), 10000u) << "the case proves nothing: the registry did not grow";
+    heard.answers.clear();
+
+    auto before = peer::firing_reads(*client);
+    peer::fire(*client);
+    EXPECT_EQ(peer::firing_reads(*client) - before, 3u) << "the oldest in flight, the one sent after it, the queue's first";
+    ASSERT_EQ(heard.answers.size(), 1u) << "one request was due";
+    EXPECT_EQ(heard.answers.front(), (std::pair<std::uint32_t, int>{10000u, 408}));
+    EXPECT_EQ(client->get_active_request_count(), 2u);
+    EXPECT_EQ(peer::queued(*client), 500u);
+    EXPECT_EQ(peer::indexed(*client), 2u);
+
+    before = peer::firing_reads(*client);
+    peer::fire(*client); // none is due
+    EXPECT_EQ(peer::firing_reads(*client) - before, 2u) << "the oldest in flight and the queue's first";
+    EXPECT_EQ(heard.answers.size(), 1u) << "a request that was not due was answered";
+    client.reset();
+    qb::io::async::listener::current.clear();
+}
+
+// Several requests in flight due at one firing are all answered at it, in the order a walk of the registry reads them
+// -- the order they always were --, then the queue's due ones in the queue's order; what is not due stays.
+TEST(Http2ClientStepReads, SeveralRequestsDueAtOneFiringAreAnsweredInTheRegistrysOrder) {
+    using namespace http2_client_validation_test;
+    qb::io::async::init();
+    Heard heard;
+    auto  client = qb::http2::make_client("https://localhost:1");
+    client->set_request_timeout(60s);
+    const auto now = std::chrono::steady_clock::now();
+    for (std::uint32_t i = 0; i < 37; ++i) // due: sent under keys that are neither in the sending's order nor in a row
+        peer::hold(*client, 1000 + (i * 7919u) % 4001u, 2 * i + 1, now - 120s + std::chrono::seconds(i), heard.by(1000 + (i * 7919u) % 4001u));
+    peer::hold(*client, 7, 101, now - 20s, heard.by(7)); // not due
+    peer::queue(*client, now - 62s, heard.by(0));        // due
+    peer::queue(*client, now - 61s, heard.by(0));        // due
+    peer::queue(*client, now - 5s, heard.by(0));         // not due
+    auto expected = peer::keys_in_walk_order(*client);
+    expected.erase(std::remove(expected.begin(), expected.end(), 7u), expected.end());
+    ASSERT_EQ(expected.size(), 37u);
+
+    peer::fire(*client);
+    ASSERT_EQ(heard.answers.size(), 39u);
+    for (std::size_t i = 0; i < expected.size(); ++i)
+        EXPECT_EQ(heard.answers[i], (std::pair<std::uint32_t, int>{expected[i], 408})) << "answer " << i;
+    EXPECT_EQ(heard.answers[37], (std::pair<std::uint32_t, int>{0u, 408}));
+    EXPECT_EQ(heard.answers[38], (std::pair<std::uint32_t, int>{0u, 408}));
+    EXPECT_EQ(client->get_active_request_count(), 1u) << "the request that was not due";
+    EXPECT_EQ(peer::queued(*client), 1u);
+    EXPECT_EQ(peer::indexed(*client), 1u);
+    client.reset();
+    qb::io::async::listener::current.clear();
+}
+
+// A request that fails on its stream -- the server's reset -- is found by that stream, one entry read whatever the
+// registry grew to: the registry's key is the number the request was sent under, and the registry was walked. Two
+// requests whose keys are each other's streams are not taken for one another.
+TEST(Http2ClientStepReads, ARequestFailingOnItsStreamIsFoundByThatStream) {
+    using namespace http2_client_validation_test;
+    qb::io::async::init();
+    Heard heard;
+    auto  client = qb::http2::make_client("https://localhost:1");
+    grow_then_answer_all_but_one(*client, heard, 10000, 1s); // the one left: sent under 10000, on stream 19999
+    const auto now = std::chrono::steady_clock::now();
+    peer::hold(*client, 20007, 20009, now, heard.by(20007));
+    peer::hold(*client, 20009, 20007, now, heard.by(20009));
+    ASSERT_GE(peer::registry_slots(*client), 10000u) << "the case proves nothing: the registry did not grow";
+    heard.answers.clear();
+
+    auto before = peer::failing_reads(*client);
+    peer::reset_by_the_server(*client, 19999);
+    EXPECT_EQ(peer::failing_reads(*client) - before, 1u);
+    ASSERT_EQ(heard.answers.size(), 1u);
+    EXPECT_EQ(heard.answers.back(), (std::pair<std::uint32_t, int>{10000u, 502}));
+
+    before = peer::failing_reads(*client);
+    peer::reset_by_the_server(*client, 20007); // the stream of the request sent under 20009
+    EXPECT_EQ(peer::failing_reads(*client) - before, 1u);
+    ASSERT_EQ(heard.answers.size(), 2u);
+    EXPECT_EQ(heard.answers.back(), (std::pair<std::uint32_t, int>{20009u, 502})) << "taken for the request whose KEY is that stream's number";
+
+    before = peer::failing_reads(*client);
+    peer::reset_by_the_server(*client, 20007); // answered already: nothing is on that stream
+    peer::reset_by_the_server(*client, 4242);  // never a stream of this client
+    EXPECT_EQ(peer::failing_reads(*client) - before, 2u);
+    EXPECT_EQ(heard.answers.size(), 2u);
+    EXPECT_EQ(client->get_active_request_count(), 1u);
+    EXPECT_EQ(peer::indexed(*client), 1u) << "the streams' index kept a request that failed";
+    client.reset();
+    qb::io::async::listener::current.clear();
+}
+
+// Two requests held on streams of one number -- one connection's and the next one's, each numbering its streams from 1 --
+// are found as a request on a stream always was: the one sent under that number if it is on that stream, else the
+// first a walk of the registry reads; and the one left after it is found in its turn.
+TEST(Http2ClientStepReads, TwoRequestsOnStreamsOfOneNumberAreFoundAsTheyAlwaysWere) {
+    using namespace http2_client_validation_test;
+    qb::io::async::init();
+    Heard      heard;
+    auto       client = qb::http2::make_client("https://localhost:1");
+    const auto now    = std::chrono::steady_clock::now();
+    // The request sent under 9 is on stream 9, and so is the one sent under 5: the first is found, then the other.
+    peer::hold(*client, 9, 9, now, heard.by(9));
+    peer::hold(*client, 5, 9, now, heard.by(5));
+    peer::reset_by_the_server(*client, 9);
+    ASSERT_EQ(heard.answers.size(), 1u);
+    EXPECT_EQ(heard.answers.back().first, 9u);
+    peer::reset_by_the_server(*client, 9);
+    ASSERT_EQ(heard.answers.size(), 2u);
+    EXPECT_EQ(heard.answers.back().first, 5u);
+    peer::reset_by_the_server(*client, 9);
+    EXPECT_EQ(heard.answers.size(), 2u);
+    EXPECT_EQ(peer::indexed(*client), 0u);
+
+    // Neither of two requests on stream 13 was sent under 13: the first a walk reads, then the other -- whichever was
+    // held last.
+    for (const bool reversed : {false, true}) {
+        heard.answers.clear();
+        peer::hold(*client, reversed ? 71 : 70, 13, now, heard.by(reversed ? 71 : 70));
+        peer::hold(*client, reversed ? 70 : 71, 13, now, heard.by(reversed ? 70 : 71));
+        const auto walked = peer::keys_in_walk_order(*client);
+        ASSERT_EQ(walked.size(), 2u);
+        peer::reset_by_the_server(*client, 13);
+        ASSERT_EQ(heard.answers.size(), 1u);
+        EXPECT_EQ(heard.answers.back().first, walked.front()) << (reversed ? "held 71 then 70" : "held 70 then 71");
+        peer::reset_by_the_server(*client, 13);
+        ASSERT_EQ(heard.answers.size(), 2u);
+        EXPECT_EQ(heard.answers.back().first, walked.back());
+        EXPECT_EQ(client->get_active_request_count(), 0u);
+        EXPECT_EQ(peer::indexed(*client), 0u);
+    }
     client.reset();
     qb::io::async::listener::current.clear();
 }

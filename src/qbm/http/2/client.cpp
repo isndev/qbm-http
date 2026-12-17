@@ -1034,8 +1034,8 @@ Client::send_pending(from who, bool a_throw_is_kept) {
 
         if (_h2_protocol->send_request(std::move(context->request), app_request_id, &field_refusal)) [[likely]] {
             context->stream_id = _h2_protocol->last_initiated_stream_id();
-            // Store context with app_request_id as key (will be mapped to stream_id)
-            _active_requests[app_request_id] = std::move(context);
+            // Held under app_request_id, placed by its push's instant, found by its stream too (in_flight_requests)
+            _active_requests.hold(app_request_id, std::move(context));
 
             LOG_HTTP_DEBUG_PA(_client_id, "Request sent successfully (app_id: " << app_request_id << ")");
         } else {
@@ -1169,8 +1169,7 @@ Client::complete_request(uint32_t stream_id, qb::http::Response response) {
         return;
     }
 
-    auto context = std::move(it->second);
-    _active_requests.erase(it);
+    auto context = _active_requests.release(it);
 
     LOG_HTTP_DEBUG_PA(_client_id, "Request completed successfully (stream: " << stream_id << ")");
 
@@ -1187,18 +1186,15 @@ Client::complete_request(uint32_t stream_id, qb::http::Response response) {
 
 bool
 Client::fail_request(uint32_t stream_id, const std::string &error_message, qb::http::status status, std::error_code const &failure) {
-    auto it = _active_requests.find(stream_id);
-    if (it == _active_requests.end() || !it->second || it->second->stream_id != stream_id) {
-        it = std::find_if(_active_requests.begin(), _active_requests.end(),
-                          [stream_id](const auto &entry) { return entry.second && entry.second->stream_id == stream_id; });
-    }
+    // Found by its stream, one entry read: the registry's key is the number the request was sent under, which is its
+    // stream's by chance alone, and the registry was walked for every other request (Huly QB-1284).
+    const auto it = _active_requests.on_stream(stream_id, _step_reads.failing);
     if (it == _active_requests.end()) {
         LOG_HTTP_WARN_PA(_client_id, "Tried to fail unknown stream " << stream_id);
         return false;
     }
 
-    auto context = std::move(it->second);
-    _active_requests.erase(it);
+    auto context = _active_requests.release(it);
 
     LOG_HTTP_WARN_PA(_client_id, "Request failed (stream: " << stream_id << "): " << error_message);
 
@@ -1214,12 +1210,12 @@ Client::fail_request(uint32_t stream_id, const std::string &error_message, qb::h
 void
 Client::fail_active_requests_after_goaway(uint32_t last_stream_id, const std::string &error_message,
                                           std::vector<uint32_t> const &responses_begun) {
-    qb::unordered_map<uint32_t, std::unique_ptr<RequestContext>> requests_to_fail;
+    in_flight_requests::map_type requests_to_fail;
     for (auto it = _active_requests.begin(); it != _active_requests.end();) {
         const auto &context = it->second;
         if (context && context->stream_id > last_stream_id) {
-            requests_to_fail.emplace(it->first, std::move(it->second));
-            it = _active_requests.erase(it);
+            const auto failed = requests_to_fail.emplace(it->first, nullptr).first; // its place first: nothing has left yet
+            failed->second    = _active_requests.release(it, &it);
         } else {
             ++it;
         }
@@ -1297,7 +1293,7 @@ Client::detach_requests() {
     // We move current work out before invoking any callback so newly queued work
     // is not lost or invalidated by this failure pass.
     DetachedRequests detached;
-    detached.active.swap(_active_requests);
+    detached.active = _active_requests.release_all();
     detached.pending.swap(_pending_requests);
     detached.batches.swap(_active_batches);
     return detached;
@@ -1384,28 +1380,49 @@ Client::check_request_timeouts() {
     }
     auto       now              = std::chrono::steady_clock::now();
     const auto timeout_duration = _request_timeout;
+    const auto due              = [&](RequestContext const &context) {
+        return now - context.created_at >= timeout_duration;
+    };
 
     // The requests in flight that timed out, taken by their place in the registry -- a number no other request of this
     // client holds -- and by the connection they were sent on, and each looked up again before it is answered. A 408
     // callback is the program's: it may disconnect, connect again and run the loop until connected, and a new connection
     // numbers its streams from 1 again. Taken by stream number, what the pass still held then named the new connection's
     // requests, which were answered 408 and reset in their place (Huly QB-1246).
+    // The requests in flight are kept in the order they come due (in_flight_requests): none is due when the oldest is
+    // not, and the oldest alone when the one due after it is not -- two requests read, never the registry. With several
+    // due at one firing the registry is walked as it always was, and they are answered in its order (Huly QB-1284).
     std::vector<uint32_t> timed_out_requests;
-    for (const auto &entry : _active_requests) {
-        if (entry.second && now - entry.second->created_at >= timeout_duration) {
-            timed_out_requests.push_back(entry.first);
+    if (const auto *const oldest = _active_requests.oldest()) {
+        ++_step_reads.firing;
+        if (due(*oldest)) {
+            const auto *const after = oldest->due_after;
+            _step_reads.firing += after ? 1 : 0;
+            if (!after || !due(*after)) {
+                timed_out_requests.push_back(oldest->sent_as);
+            } else {
+                _step_reads.firing += _active_requests.slots();
+                for (const auto &entry : _active_requests) {
+                    if (entry.second && due(*entry.second)) {
+                        timed_out_requests.push_back(entry.first);
+                    }
+                }
+            }
         }
     }
     // The queue's requests that timed out, set aside before any 408 below runs a callback: one that pushes while
     // connected runs a pass, which sent them too -- a request that had timed out already, on a stream of its own, reset
-    // and answered 408 at the next tick (Huly QB-1246).
-    std::deque<std::unique_ptr<RequestContext>> timed_out_pending, still_waiting;
+    // and answered 408 at the next tick (Huly QB-1246). They are the queue's first: its instants never decrease from its
+    // front, so the due ones are read, and the first that is not (Huly QB-1284).
+    std::deque<std::unique_ptr<RequestContext>> timed_out_pending;
     while (!_pending_requests.empty()) {
-        auto context = std::move(_pending_requests.front());
+        ++_step_reads.firing;
+        if (!due(*_pending_requests.front())) {
+            break;
+        }
+        timed_out_pending.push_back(std::move(_pending_requests.front()));
         _pending_requests.pop_front();
-        (now - context->created_at >= timeout_duration ? timed_out_pending : still_waiting).push_back(std::move(context));
     }
-    _pending_requests = std::move(still_waiting);
 
     const auto sent_on = _transports_started;
     for (const uint32_t key : timed_out_requests) {
@@ -1480,16 +1497,17 @@ Client::arm_request_timeout() {
     }
 
     if (_request_timeout > qb::duration::zero()) {
-        for (const auto &context : _pending_requests) {
-            if (context) {
-                update_delay(context->created_at, _request_timeout);
-            }
+        // The requests' deadlines are in the order they were pushed -- one timeout a client, read here; a request's
+        // instant taken at its push --, the order the queue holds them in and the one in flight are kept in: the
+        // earliest is the oldest request in flight's or the queue's first. Two instants read, never the registry, whose
+        // walk reads every slot it ever grew to, after each answer (Huly QB-1284).
+        if (const auto *const oldest = _active_requests.oldest()) {
+            ++_step_reads.arming;
+            update_delay(oldest->created_at, _request_timeout);
         }
-        for (const auto &[stream_id, context] : _active_requests) {
-            (void) stream_id;
-            if (context) {
-                update_delay(context->created_at, _request_timeout);
-            }
+        if (!_pending_requests.empty() && _pending_requests.front()) {
+            ++_step_reads.arming;
+            update_delay(_pending_requests.front()->created_at, _request_timeout);
         }
     }
 
@@ -1989,6 +2007,101 @@ Client::push_requests(std::vector<qb::http::Request> requests) {
                 complete(std::move(responses));
             });
         });
+}
+
+void
+Client::in_flight_requests::hold(uint32_t const key, std::unique_ptr<RequestContext> context) {
+    auto &held = _by_key[key]; // as the registry always took one in: a request already under that key is replaced
+    if (held) {
+        forget(*held);
+    }
+    try {
+        auto &there = _on_stream[context->stream_id];
+        there.key   = key;
+        ++there.held;
+    } catch (...) {
+        _by_key.erase(key); // nothing is held under that key, and both indexes say so
+        throw;
+    }
+    // Placed by its instant, from the newest end: after every request pushed no later. The queue is sent from its front,
+    // so none is read -- unless a callback under a send sent a later-pushed request first.
+    RequestContext *before = _newest;
+    while (before && before->created_at > context->created_at) {
+        before = before->due_before;
+    }
+    RequestContext *const after            = before ? before->due_after : _oldest;
+    context->sent_as                       = key;
+    context->due_before                    = before;
+    context->due_after                     = after;
+    (before ? before->due_after : _oldest) = context.get();
+    (after ? after->due_before : _newest)  = context.get();
+    held                                   = std::move(context);
+}
+
+std::unique_ptr<RequestContext>
+Client::in_flight_requests::release(iterator const it, iterator *const next) noexcept {
+    auto context = std::move(it->second);
+    if (context) {
+        forget(*context);
+    }
+    if (next) {
+        *next = _by_key.erase(it);
+    } else {
+        _by_key.erase(it); // its result unread: made an iterator, it reads the slots up to the next entry
+    }
+    return context;
+}
+
+Client::in_flight_requests::map_type
+Client::in_flight_requests::release_all() noexcept {
+    // The order is walked, not the map: what is read here is the requests in flight, whatever the map grew to.
+    for (auto *context = _oldest; context;) {
+        auto *const after   = std::exchange(context->due_after, nullptr);
+        context->due_before = nullptr;
+        _on_stream.erase(context->stream_id);
+        context = after;
+    }
+    _oldest = _newest = nullptr;
+    map_type all;
+    all.swap(_by_key);
+    return all;
+}
+
+Client::in_flight_requests::iterator
+Client::in_flight_requests::on_stream(uint32_t const stream_id, std::uint64_t &reads) {
+    const auto there = _on_stream.find(stream_id);
+    if (there == _on_stream.end()) {
+        ++reads;
+        return _by_key.end();
+    }
+    if (there->second.held == 1) {
+        ++reads;
+        if (const auto it = _by_key.find(there->second.key); it != _by_key.end() && it->second && it->second->stream_id == stream_id) {
+            return it;
+        }
+    }
+    // Two requests on streams of that number, or one left of two whose key the index does not name: found as a request
+    // on a stream always was, and named for the next time when it is the one left.
+    reads += _by_key.bucket_count();
+    auto it = _by_key.find(stream_id);
+    if (it == _by_key.end() || !it->second || it->second->stream_id != stream_id) {
+        it = std::find_if(_by_key.begin(), _by_key.end(),
+                          [stream_id](const auto &entry) { return entry.second && entry.second->stream_id == stream_id; });
+    }
+    if (it != _by_key.end() && there->second.held == 1) {
+        there->second.key = it->first;
+    }
+    return it;
+}
+
+void
+Client::in_flight_requests::forget(RequestContext &context) noexcept {
+    (context.due_before ? context.due_before->due_after : _oldest) = context.due_after;
+    (context.due_after ? context.due_after->due_before : _newest)  = context.due_before;
+    context.due_before = context.due_after = nullptr;
+    if (const auto there = _on_stream.find(context.stream_id); there != _on_stream.end() && --there->second.held == 0) {
+        _on_stream.erase(there);
+    }
 }
 
 } // namespace qb::http2
