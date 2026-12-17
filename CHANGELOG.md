@@ -453,6 +453,19 @@ All notable changes to the qbm-http module are documented here. The format is ba
   and one that is each read one entry, and the index holds as many requests as are in flight, after a disconnect
   included.
 
+- **A step of the HTTP/3 client about one request that waits reads that request (Huly QB-1284).** The requests that
+  wait to be sent -- for the connection, for a stream -- are sent in the order they were pushed. The client links
+  each to the one that waits ahead of it and to the one behind it, and owns them in a table by id:
+  `cancel_request(id)`, a request's own timer and the taking back of a push an exception leaves find the request by
+  its id and take it from the place it has; a batch names the ids of its queued members, and is taken back by them.
+  A step about a request in flight reads none of those that wait, and a push taken back looks its request up in the
+  registry of the requests in flight. The answers, the call they are given in and the order the others are sent in
+  are those of a queue taken from its front. Proven by `qbm-http-test-system-http3-client-failure`: with three
+  hundred requests waiting behind one stream, a cancellation in the middle, of the last pushed and of the first, a
+  timer that fires early, a timeout and a push taken back each read one request, a batch of three taken back reads
+  its three members, and the server then receives the others in the order they were pushed; a batch with one member
+  in flight and two that wait leaves the registry and the queue, and is never heard.
+
 - **An HTTP/3 request the client stops is cancelled when the stop arrives; a server's early answer to an upload is
   read whole (Huly QB-1284).** A client that stops reading a response sends STOP_SENDING on its request stream. In
   3.3.0 the server heard nothing of it until the stream closed -- once the reset QUIC answers with was acknowledged

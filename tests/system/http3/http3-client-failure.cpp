@@ -542,6 +542,57 @@ struct ClientTestPeer {
     timer_fires(Client &client, request_id const id) {
         client.request_timed_out(id);
     }
+    /// The requests that wait which the steps about one request have read, and the lookups of the registry the pushes
+    /// taken back have made.
+    static std::uint64_t
+    waiting_reads(Client const &client) {
+        return client._step_reads.waiting;
+    }
+    static std::uint64_t
+    taking_back_reads(Client const &client) {
+        return client._step_reads.taking_back;
+    }
+    /// The request @p id, or the batch @p batch, taken back as the push an exception leaves takes it back.
+    static void
+    taken_back(Client &client, request_id const id, std::uint64_t const batch) {
+        client.withdraw(id, batch);
+    }
+    /// The batch pushed last.
+    static std::uint64_t
+    last_batch(Client const &client) {
+        return client._next_batch_id - 1;
+    }
+    /// The ids of the requests that wait, the first to be sent first; and read from the last pushed.
+    static std::vector<request_id>
+    waiting_order(Client const &client) {
+        std::vector<request_id> order;
+        for (auto const *waits = client._pending_requests.first(); waits != nullptr; waits = waits->waits_behind)
+            order.push_back(waits->request_id);
+        return order;
+    }
+    static std::vector<request_id>
+    waiting_order_from_the_last(Client const &client) {
+        std::vector<request_id> order;
+        for (auto const *waits = client._pending_requests.last(); waits != nullptr; waits = waits->waits_ahead)
+            order.push_back(waits->request_id);
+        return order;
+    }
+    /// The requests that wait with no timer armed.
+    static std::size_t
+    waiting_untimed(Client const &client) {
+        std::size_t untimed = 0;
+        for (auto const *waits = client._pending_requests.first(); waits != nullptr; waits = waits->waits_behind)
+            untimed += waits->timed && waits->timer ? 0 : 1;
+        return untimed;
+    }
+    /// As if the request @p id, which waits, had been pushed @p ago earlier.
+    static void
+    waiting_pushed_earlier(Client &client, request_id const id, std::chrono::seconds const ago) {
+        std::uint64_t unread = 0;
+        auto *const   waits  = client._pending_requests.of(id, unread);
+        ASSERT_TRUE(waits != nullptr) << "request " << id << " does not wait";
+        waits->created_at -= ago;
+    }
     /// As if the request in flight @p id had been pushed @p ago earlier.
     static void
     pushed_earlier(Client &client, request_id const id, std::chrono::seconds const ago) {
@@ -2213,5 +2264,218 @@ TEST_F(Http3ClientFailure, ACancellationAndATimeoutReadOneRequestWhateverTheRegi
     EXPECT_EQ(held.status, 503) << held.text();
     EXPECT_EQ(peer::in_flight(*client), 0u);
     EXPECT_EQ(peer::indexed(*client), 0u) << "the index kept a request the disconnect answered";
+    server->close();
+}
+
+// A step about one request that waits to be sent -- its cancellation, its timeout, the taking back of its push -- reads
+// that request, whatever waits beside it (Huly QB-1284): three hundred wait here behind one stream. The request is
+// answered as it is with one alone in the queue, a step about a request in flight or about none reads no request that
+// waits, and the others are sent in the order they were pushed.
+TEST_F(Http3ClientFailure, AStepAboutOneRequestThatWaitsReadsThatRequestWhateverWaitsBesideIt) {
+    using peer                       = qb::http3::ClientTestPeer;
+    using id_t                       = qb::http3::request_id;
+    constexpr std::size_t    waiting = 300;
+    std::vector<std::string> served; // before the server: its route writes here
+    auto                     server = http3_client_failure_test::server_on(port, [&served](qb::http3::Server<> &srv) {
+        srv.router().get("/order/:id", [&served](std::shared_ptr<http3_client_failure_test::H3Ctx> ctx) {
+            served.push_back(ctx->path_param("id"));
+            ctx->response().status() = qb::http::status::OK;
+            ctx->complete();
+        });
+    });
+    ASSERT_TRUE(server);
+    Outcome              held;
+    std::vector<Outcome> outcomes(waiting); // before the client
+    auto                 client = http3_client_failure_test::client_of(port);
+    client->set_max_concurrent_streams(1); // every request but the first waits
+    peer::grow_then_empty(*client, 10000);
+    const auto held_id = client->push_request_with_id(http3_client_failure_test::get(port, "/hold"),
+                                                      [&held](qb::http::Response response) { held.take(std::move(response)); });
+    ASSERT_NE(held_id, 0u);
+    ASSERT_TRUE(pump([&] { return peer::in_flight(*client) == 1; })) << "the case proves nothing: no request is in flight";
+    std::vector<id_t> ids;
+    for (std::size_t i = 0; i < waiting; ++i) {
+        ids.push_back(client->push_request_with_id(http3_client_failure_test::get(port, "/order/" + std::to_string(i)),
+                                                   [&outcomes, i](qb::http::Response response) { outcomes[i].take(std::move(response)); }));
+        ASSERT_NE(ids.back(), 0u);
+    }
+    ASSERT_EQ(peer::queued(*client), waiting) << "the case proves nothing: the requests do not wait";
+    ASSERT_EQ(peer::waiting_order(*client), ids);
+    EXPECT_EQ(peer::waiting_untimed(*client), 0u) << "a request waits with no timer armed";
+
+    std::vector<std::size_t> gone; // the places, in the push order, of the requests that left the queue unsent
+    const auto               still_waiting = [&] {
+        std::vector<id_t> left;
+        for (std::size_t i = 0; i < waiting; ++i)
+            if (std::find(gone.begin(), gone.end(), i) == gone.end())
+                left.push_back(ids[i]);
+        return left;
+    };
+    const auto in_order = [&](char const *const after) {
+        const auto left = still_waiting();
+        EXPECT_EQ(peer::waiting_order(*client), left) << after;
+        EXPECT_EQ(peer::waiting_order_from_the_last(*client), std::vector<id_t>(left.rbegin(), left.rend())) << after;
+        EXPECT_EQ(peer::queued(*client), left.size()) << after;
+    };
+
+    // Cancelled: in the middle, the last pushed, the first to be sent.
+    for (const std::size_t place : {waiting / 2, waiting - 1, std::size_t{0}}) {
+        const auto before = peer::waiting_reads(*client);
+        EXPECT_TRUE(client->cancel_request(ids[place]));
+        EXPECT_EQ(peer::waiting_reads(*client) - before, 1u) << "the cancellation of the request at " << place << " read others";
+        EXPECT_EQ(outcomes[place].count, 1) << "a request that waits is answered inside its cancellation";
+        EXPECT_EQ(outcomes[place].status, 499) << outcomes[place].text();
+        EXPECT_EQ(outcomes[place].failure, client_errc::cancelled) << outcomes[place].text();
+        gone.push_back(place);
+        in_order("after a cancellation");
+        const auto again = peer::waiting_reads(*client);
+        EXPECT_FALSE(client->cancel_request(ids[place])) << "a request was cancelled twice";
+        EXPECT_EQ(peer::waiting_reads(*client) - again, 0u) << "the cancellation of no request read requests that wait";
+    }
+
+    // Its timer fires: early, the request stays and is armed again; due, it is answered 408.
+    {
+        const std::size_t place  = waiting / 3;
+        auto              before = peer::waiting_reads(*client);
+        peer::timer_fires(*client, ids[place]);
+        EXPECT_EQ(peer::waiting_reads(*client) - before, 1u) << "a timer that fired early read others";
+        EXPECT_EQ(outcomes[place].count, 0) << outcomes[place].text();
+        in_order("after a timer that fired early");
+        peer::waiting_pushed_earlier(*client, ids[place], 10s); // its deadline of 5 s has passed
+        before = peer::waiting_reads(*client);
+        peer::timer_fires(*client, ids[place]);
+        EXPECT_EQ(peer::waiting_reads(*client) - before, 1u) << "the timeout of a request that waits read others";
+        EXPECT_EQ(outcomes[place].count, 1) << "a request that waits is answered inside its timeout";
+        EXPECT_EQ(outcomes[place].status, 408) << outcomes[place].text();
+        EXPECT_EQ(outcomes[place].failure, client_errc::timeout) << outcomes[place].text();
+        gone.push_back(place);
+        in_order("after a timeout");
+    }
+
+    // The timer of the request in flight fires early: no request that waits is read.
+    {
+        const auto before = peer::waiting_reads(*client);
+        peer::timer_fires(*client, held_id);
+        EXPECT_EQ(peer::waiting_reads(*client) - before, 0u) << "the timer of a request in flight read requests that wait";
+        EXPECT_EQ(held.count, 0) << held.text();
+    }
+
+    // Its push taken back: it leaves the queue unanswered, and the registry is looked up once, not walked.
+    {
+        const std::size_t place   = 2 * waiting / 3;
+        const auto        before  = peer::waiting_reads(*client);
+        const auto        lookups = peer::taking_back_reads(*client);
+        peer::taken_back(*client, ids[place], 0);
+        EXPECT_EQ(peer::waiting_reads(*client) - before, 1u) << "the taking back of a request that waits read others";
+        EXPECT_EQ(peer::taking_back_reads(*client) - lookups, 1u) << "the taking back of one request read the registry";
+        gone.push_back(place);
+        in_order("after a push taken back");
+    }
+
+    // A batch whose members wait, taken back: its members are read, by their ids, and nothing of what waits beside them.
+    {
+        bool                           heard = false;
+        std::vector<qb::http::Request> members;
+        for (int i = 0; i < 3; ++i)
+            members.push_back(http3_client_failure_test::get(port, "/order/member"));
+        ASSERT_TRUE(client->push_requests(std::move(members), [&heard](std::vector<qb::http::Response>) { heard = true; }));
+        ASSERT_EQ(peer::queued(*client), still_waiting().size() + 3) << "the case proves nothing: the members do not wait";
+        const auto before  = peer::waiting_reads(*client);
+        const auto lookups = peer::taking_back_reads(*client);
+        peer::taken_back(*client, 0, peer::last_batch(*client));
+        EXPECT_EQ(peer::waiting_reads(*client) - before, 3u) << "the taking back of a batch of three read more than its members";
+        EXPECT_EQ(peer::taking_back_reads(*client) - lookups, 3u);
+        in_order("after a batch taken back");
+        static_cast<void>(pump([] { return false; }, 20ms));
+        EXPECT_FALSE(heard) << "a batch taken back was heard";
+    }
+
+    // The request in flight, taken back: one lookup of the registry, which grew to ten thousand requests.
+    {
+        ASSERT_GE(peer::registry_slots(*client), 10000u) << "the case proves nothing: the registry did not grow";
+        const auto before  = peer::waiting_reads(*client);
+        const auto lookups = peer::taking_back_reads(*client);
+        peer::taken_back(*client, held_id, 0);
+        EXPECT_EQ(peer::waiting_reads(*client) - before, 0u) << "the taking back of a request in flight read requests that wait";
+        EXPECT_EQ(peer::taking_back_reads(*client) - lookups, 1u) << "the taking back of one request read more of the registry";
+        EXPECT_EQ(peer::in_flight(*client), 0u) << "a request taken back stayed in flight";
+        in_order("after a request in flight taken back");
+    }
+
+    // The others are sent in the order they were pushed: one stream at a time, each answered before the next leaves.
+    // Nothing is in flight: one more push runs the pass that sends them, and waits behind them all.
+    Outcome last;
+    ASSERT_NE(client->push_request_with_id(http3_client_failure_test::get(port, "/order/last"),
+                                           [&last](qb::http::Response response) { last.take(std::move(response)); }),
+              0u);
+    ASSERT_TRUE(pump([&] { return last.count > 0; }, 30s)) << "the requests that waited never left";
+    EXPECT_EQ(last.status, 200) << last.text();
+    std::vector<std::string> expected;
+    for (std::size_t i = 0; i < waiting; ++i)
+        if (std::find(gone.begin(), gone.end(), i) == gone.end())
+            expected.push_back(std::to_string(i));
+    expected.emplace_back("last");
+    EXPECT_EQ(served, expected) << "the requests that waited were not sent in the order they were pushed";
+    for (std::size_t i = 0; i < waiting; ++i) {
+        if (i == 2 * waiting / 3) {
+            EXPECT_EQ(outcomes[i].count, 0) << "a request taken back was answered: " << outcomes[i].text();
+        } else {
+            EXPECT_EQ(outcomes[i].count, 1) << "request " << i << ": " << outcomes[i].text();
+            if (std::find(gone.begin(), gone.end(), i) == gone.end()) {
+                EXPECT_EQ(outcomes[i].status, 200) << "request " << i << ": " << outcomes[i].text();
+            }
+        }
+    }
+    EXPECT_EQ(peer::queued(*client), 0u);
+    EXPECT_EQ(peer::in_flight(*client), 0u);
+    EXPECT_EQ(held.count, 0) << "a request taken back was answered: " << held.text();
+    client->disconnect();
+    server->close();
+}
+
+// A batch pushed before the connection is made: each member that waits is timed, the last pushed and those ahead of
+// it. One member in flight and two that wait, taken back: every member is found by its id, the one in flight leaves the
+// registry, and the batch is never heard. What a disconnect finds waiting is answered 503, each request once.
+TEST_F(Http3ClientFailure, ABatchTakenBackIsFoundByItsMembersIdsWhereverTheyAre) {
+    using peer  = qb::http3::ClientTestPeer;
+    auto server = http3_client_failure_test::server_on(port);
+    ASSERT_TRUE(server);
+    Outcome first, second; // before the client
+    bool    heard  = false;
+    auto    client = http3_client_failure_test::client_of(port);
+    client->set_max_concurrent_streams(1);
+    std::vector<qb::http::Request> members;
+    for (int i = 0; i < 3; ++i)
+        members.push_back(http3_client_failure_test::get(port, "/hold"));
+    ASSERT_TRUE(client->push_requests(std::move(members), [&heard](std::vector<qb::http::Response>) { heard = true; }));
+    ASSERT_EQ(peer::queued(*client), 3u) << "the case proves nothing: the members do not wait for the connection";
+    EXPECT_EQ(peer::waiting_untimed(*client), 0u) << "a member waits for the connection with no timer armed";
+    const auto first_id  = client->push_request_with_id(http3_client_failure_test::get(port, "/hold"),
+                                                        [&first](qb::http::Response response) { first.take(std::move(response)); });
+    const auto second_id = client->push_request_with_id(http3_client_failure_test::get(port, "/hold"),
+                                                        [&second](qb::http::Response response) { second.take(std::move(response)); });
+    ASSERT_NE(first_id, 0u);
+    ASSERT_NE(second_id, 0u);
+    ASSERT_TRUE(pump([&] { return peer::in_flight(*client) == 1; })) << "the case proves nothing: no member is in flight";
+    ASSERT_EQ(peer::queued(*client), 4u);
+
+    const auto before  = peer::waiting_reads(*client);
+    const auto lookups = peer::taking_back_reads(*client);
+    peer::taken_back(*client, 0, peer::last_batch(*client));
+    EXPECT_EQ(peer::waiting_reads(*client) - before, 2u) << "two members waited";
+    EXPECT_EQ(peer::taking_back_reads(*client) - lookups, 3u) << "the registry is looked up once for each member";
+    EXPECT_EQ(peer::in_flight(*client), 0u) << "the member in flight stayed there";
+    EXPECT_EQ(peer::waiting_order(*client), (std::vector<qb::http3::request_id>{first_id, second_id}));
+    static_cast<void>(pump([] { return false; }, 20ms));
+    EXPECT_FALSE(heard) << "a batch taken back was heard";
+
+    client->disconnect();
+    EXPECT_TRUE(pump([&] { return first.count > 0 && second.count > 0; }));
+    EXPECT_EQ(first.count, 1) << first.text();
+    EXPECT_EQ(second.count, 1) << second.text();
+    EXPECT_EQ(first.status, 503) << first.text();
+    EXPECT_EQ(second.status, 503) << second.text();
+    EXPECT_EQ(peer::queued(*client), 0u);
+    EXPECT_FALSE(heard) << "a batch taken back was heard at the disconnect";
     server->close();
 }

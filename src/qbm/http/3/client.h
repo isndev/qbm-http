@@ -102,6 +102,10 @@ struct RequestContext {
     std::size_t                           batch_index = 0;     ///< Its place in its batch; a member has no callback of its own
     bool                                  timed       = false; ///< It has come to rest -- queued, or in flight -- and was timed there
     std::optional<request_timer>          timer;               ///< Armed from there to its answer, when a request timeout is set
+    /// While it waits to be sent: the request that waits ahead of it -- sent just before it -- and the one that waits
+    /// behind it (Client::waiting_requests). Null in flight.
+    RequestContext *waits_ahead  = nullptr;
+    RequestContext *waits_behind = nullptr;
 };
 
 /**
@@ -115,6 +119,10 @@ struct BatchRequestContext {
     std::vector<qb::http::Response> responses;           ///< Per-request responses, indexed by submission order.
     std::vector<bool>               completed;           ///< Per-request completion flags.
     std::size_t                     completed_count = 0; ///< Number of requests completed so far.
+    /// The ids its queued members were given, one after the other: from @c first_member up to, not including,
+    /// @c members_end. What takes a batch back finds its members by them.
+    std::uint64_t first_member = 0;
+    std::uint64_t members_end  = 0;
 };
 
 /**
@@ -319,7 +327,45 @@ private:
         qb::unordered_flat_map<request_id, std::uint64_t> _stream_of; ///< never walked by a step that concerns one request
     };
 
-    std::deque<std::unique_ptr<RequestContext>>                            _pending_requests;
+    /// The requests that wait to be sent, in the order they were pushed, which is the order they are sent in. A request
+    /// leaves from the place it has, found by its id, and no request that waits beside it is read: each is linked to the
+    /// one that waits ahead of it and to the one behind it (RequestContext::waits_ahead, waits_behind), and a table
+    /// that no step walks owns them by id (Huly QB-1284).
+    class waiting_requests {
+    public:
+        [[nodiscard]] std::size_t
+        size() const noexcept {
+            return _by_id.size();
+        }
+        [[nodiscard]] bool
+        empty() const noexcept {
+            return _first == nullptr;
+        }
+        /// The first to be sent; null with none.
+        [[nodiscard]] RequestContext *
+        first() const noexcept {
+            return _first;
+        }
+        /// The last pushed; null with none.
+        [[nodiscard]] RequestContext *
+        last() const noexcept {
+            return _last;
+        }
+        /// @p context waits behind every other. Nothing is queued when an allocation fails.
+        void push_back(std::unique_ptr<RequestContext> context);
+        /// The request whose id is @p id if it waits, null otherwise. One request is read, counted in @p reads.
+        [[nodiscard]] RequestContext *of(request_id id, std::uint64_t &reads) noexcept;
+        /// @p context, which waits here, out of the queue: the one ahead of it and the one behind it are joined.
+        [[nodiscard]] std::unique_ptr<RequestContext> take(RequestContext &context) noexcept;
+        void                                          swap(waiting_requests &other) noexcept;
+
+    private:
+        qb::unordered_flat_map<request_id, std::unique_ptr<RequestContext>> _by_id; ///< looked up, added to, erased from
+        RequestContext                                                     *_first = nullptr;
+        RequestContext                                                     *_last  = nullptr;
+    };
+
+    waiting_requests                                                       _pending_requests;
     in_flight_requests                                                     _active_requests;
     qb::unordered_map<std::uint64_t, std::unique_ptr<BatchRequestContext>> _active_batches;
     std::uint64_t                                                          _next_request_id = 1;
@@ -338,11 +384,14 @@ private:
     std::uint64_t _total_requests      = 0;
     std::uint64_t _successful_requests = 0;
     std::uint64_t _failed_requests     = 0;
-    /// The entries of the requests in flight two steps read, counted for the suite's door (ClientTestPeer, Huly QB-1284):
-    /// a request's timeout and its cancellation, each looking one request up by its id.
+    /// The entries of the requests in flight three steps read, counted for the suite's door (ClientTestPeer, Huly
+    /// QB-1284): a request's timeout, its cancellation and the taking back of a push, each looking a request up by its
+    /// id. And the requests that wait which those steps read.
     struct step_reads {
-        std::uint64_t timing_out = 0;
-        std::uint64_t cancelling = 0;
+        std::uint64_t timing_out  = 0;
+        std::uint64_t cancelling  = 0;
+        std::uint64_t taking_back = 0;
+        std::uint64_t waiting     = 0;
     };
     step_reads _step_reads;
 
@@ -656,7 +705,7 @@ private:
     void fail_request(std::uint64_t stream_id, std::string const &error, qb::http::status status, std::error_code const &failure,
                       from who = from::the_loop);
     /// Fail the pending request with @p request_id with @p status and @p error.
-    void fail_pending_request(std::uint64_t request_id, std::string const &error, qb::http::status status, std::error_code const &failure);
+    void fail_pending_request(RequestContext &waits, std::string const &error, qb::http::status status, std::error_code const &failure);
     /// Whether an answer @p who gives is given now, or kept for the client's turn (the rule above `_owed`).
     [[nodiscard]] bool given_now(from who) const noexcept;
     /// Calls @p fn, a callback of the program, now: counted while it runs. The caller holds the client; what @p fn throws

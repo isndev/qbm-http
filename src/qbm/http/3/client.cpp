@@ -920,11 +920,8 @@ Client::cancel_request(request_id id, std::string const &reason) {
     // The answer below, given inside this call when nothing forbids it, may drop the last reference: the client lives to
     // the end of this call (Huly QB-1246).
     auto owner = weak_from_this().lock();
-    auto pending =
-        std::find_if(_pending_requests.begin(), _pending_requests.end(), [id](auto const &ctx) { return ctx && ctx->request_id == id; });
-    if (pending != _pending_requests.end()) {
-        auto ctx = std::move(*pending);
-        _pending_requests.erase(pending);
+    if (auto *const waits = _pending_requests.of(id, _step_reads.waiting)) { // found by its id, and no other read (Huly QB-1284)
+        auto ctx = _pending_requests.take(*waits);
         ++_failed_requests;
         give(*ctx, create_error_response(qb::http::status::CLIENT_CLOSED_REQUEST, reason, qb::http::client_errc::cancelled), from::the_client);
         return true;
@@ -1021,6 +1018,7 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
     auto       batch    = std::make_unique<BatchRequestContext>();
     batch->callback     = std::move(callback);
     batch->responses.resize(requests.size());
+    batch->first_member = batch->members_end = _next_request_id; // the ids its queued members are given: none yet
     batch->completed.assign(requests.size(), false);
     bool admitted_all = true; // false once the bound refuses a member, as push_request() answers
 
@@ -1046,12 +1044,13 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
             admitted_all = false;
             continue;
         }
-        auto ctx         = std::make_unique<RequestContext>();
-        ctx->request     = std::move(requests[i]);
-        ctx->created_at  = std::chrono::steady_clock::now();
-        ctx->request_id  = _next_request_id++;
-        ctx->batch_id    = batch_id;
-        ctx->batch_index = i;                        // no callback of its own: its answer is recorded in its batch (give())
+        auto ctx           = std::make_unique<RequestContext>();
+        ctx->request       = std::move(requests[i]);
+        ctx->created_at    = std::chrono::steady_clock::now();
+        ctx->request_id    = _next_request_id++;
+        batch->members_end = _next_request_id; // its members' ids follow one another: nothing else is pushed meanwhile
+        ctx->batch_id      = batch_id;
+        ctx->batch_index   = i;                      // no callback of its own: its answer is recorded in its batch (give())
         _pending_requests.push_back(std::move(ctx)); // timed once it has come to rest, as a single request (admit_request())
     }
 
@@ -1088,8 +1087,8 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
 void
 Client::time_pending() noexcept {
     try {
-        for (auto queued = _pending_requests.rbegin(); queued != _pending_requests.rend() && *queued && !(*queued)->timed; ++queued) {
-            time(**queued);
+        for (auto *queued = _pending_requests.last(); queued != nullptr && !queued->timed; queued = queued->waits_ahead) {
+            time(*queued);
         }
     } catch (...) {
         // no timer could be armed (an allocation): that request waits without one, as with no request timeout
@@ -1098,15 +1097,28 @@ Client::time_pending() noexcept {
 
 void
 Client::withdraw(std::uint64_t request_id, std::uint64_t batch_id) noexcept {
-    // Out of the queue, and the batch with its callback. A member already in flight needs nothing here: its answer
-    // finds no batch, and is dropped (batch_member_answered()).
-    for (auto queued = _pending_requests.begin(); queued != _pending_requests.end();) {
-        if (*queued && ((request_id != 0 && (*queued)->request_id == request_id) || (batch_id != 0 && (*queued)->batch_id == batch_id))) {
-            ++_failed_requests;
-            queued = _pending_requests.erase(queued); // its timer goes with it
-        } else {
-            ++queued;
+    // Out of the queue, and the batch with its callback. The request is found by its id, the members of a batch by
+    // theirs, which the batch names: no request that waits beside them is read, and none in flight (Huly QB-1284). A
+    // member already in flight needs nothing here: its answer finds no batch, and is dropped (batch_member_answered()).
+    std::uint64_t first_member = 0;
+    std::uint64_t members_end  = 0;
+    if (batch_id != 0) {
+        if (const auto batch = _active_batches.find(batch_id); batch != _active_batches.end() && batch->second) {
+            first_member = batch->second->first_member;
+            members_end  = batch->second->members_end;
         }
+    }
+    const auto leaves_the_queue = [this](std::uint64_t const id) noexcept {
+        if (auto *const waits = _pending_requests.of(id, _step_reads.waiting)) {
+            ++_failed_requests;
+            (void) _pending_requests.take(*waits); // its timer goes with it
+        }
+    };
+    if (request_id != 0) {
+        leaves_the_queue(request_id);
+    }
+    for (auto member = first_member; member != members_end; ++member) {
+        leaves_the_queue(member);
     }
     if (batch_id != 0) {
         _active_batches.erase(batch_id); // with its callback, unheard
@@ -1120,17 +1132,26 @@ Client::withdraw(std::uint64_t request_id, std::uint64_t batch_id) noexcept {
     // nothing, and that close ends it. Left in flight, it was answered after its push had thrown, and held its stream
     // until the server answered (Huly QB-1246).
     std::vector<std::uint64_t> submitted; // their streams, taken first: a reset may end the connection and the registry
-    for (auto &[stream, ctx] : _active_requests) {
-        if (ctx && ((request_id != 0 && ctx->request_id == request_id) || (batch_id != 0 && ctx->batch_id == batch_id))) {
-            if (ctx->batch_id == 0) {
-                ctx->callback = &dropped;
-            }
-            try {
-                submitted.push_back(stream);
-            } catch (...) {
-                // no room to name it (an allocation): it stays in flight, and its answer is dropped
-            }
+    const auto                 given_up_in_flight = [&](std::uint64_t const id) noexcept {
+        ++_step_reads.taking_back;
+        const auto held = _active_requests.of_request(id); // looked up, one entry read: the registry is not walked
+        if (held == _active_requests.end() || !held->second) {
+            return;
         }
+        if (held->second->batch_id == 0) {
+            held->second->callback = &dropped;
+        }
+        try {
+            submitted.push_back(held->first);
+        } catch (...) {
+            // no room to name it (an allocation): it stays in flight, and its answer is dropped
+        }
+    };
+    if (request_id != 0) {
+        given_up_in_flight(request_id);
+    }
+    for (auto member = first_member; member != members_end; ++member) {
+        given_up_in_flight(member);
     }
     for (const auto stream : submitted) {
         if (!_h3 || !is_connected() || _deferred_close) {
@@ -1249,8 +1270,7 @@ Client::submit_pending(from who, std::uint64_t own_request, std::uint64_t own_ba
         if (_deferred_close) {
             return;
         }
-        auto ctx = std::move(_pending_requests.front());
-        _pending_requests.pop_front();
+        auto ctx = _pending_requests.take(*_pending_requests.first());
 
         // A submission that an exception cuts short -- an allocation, or what a hook of the transport throws under the
         // send it makes -- ends the connection, and gives its request one outcome (Huly QB-1246):
@@ -1542,7 +1562,7 @@ Client::close_failed_transport(std::string_view reason) noexcept {
 std::exception_ptr
 Client::fail_all_requests(std::string const &error, std::error_code const &in_flight, from who) {
     in_flight_requests::map_type                                           active = _active_requests.release_all();
-    std::deque<std::unique_ptr<RequestContext>>                            pending;
+    waiting_requests                                                       pending;
     qb::unordered_map<std::uint64_t, std::unique_ptr<BatchRequestContext>> batches;
     pending.swap(_pending_requests);
     batches.swap(_active_batches);
@@ -1552,7 +1572,7 @@ Client::fail_all_requests(std::string const &error, std::error_code const &in_fl
         (void) id;
         ctx->timer.reset();
     }
-    for (auto &ctx : pending) {
+    for (auto *ctx = pending.first(); ctx != nullptr; ctx = ctx->waits_behind) {
         ctx->timer.reset();
     }
     std::exception_ptr callback_error;
@@ -1586,8 +1606,7 @@ Client::fail_all_requests(std::string const &error, std::error_code const &in_fl
         capture([&] { give(*ctx, create_error_response(qb::http::status::SERVICE_UNAVAILABLE, error, in_flight), who); });
     }
     while (!pending.empty()) {
-        auto ctx = std::move(pending.front());
-        pending.pop_front();
+        auto ctx = pending.take(*pending.first());
         if (ctx->batch_id != 0) {
             continue;
         }
@@ -1620,14 +1639,11 @@ Client::fail_request(std::uint64_t stream_id, std::string const &error, qb::http
 }
 
 void
-Client::fail_pending_request(std::uint64_t request_id, std::string const &error, qb::http::status status, std::error_code const &failure) {
-    auto it = std::find_if(_pending_requests.begin(), _pending_requests.end(),
-                           [request_id](auto const &ctx) { return ctx && ctx->request_id == request_id; });
-    if (it == _pending_requests.end()) {
+Client::fail_pending_request(RequestContext &waits, std::string const &error, qb::http::status status, std::error_code const &failure) {
+    auto ctx = _pending_requests.take(waits);
+    if (!ctx) {
         return;
     }
-    auto ctx = std::move(*it);
-    _pending_requests.erase(it);
     ++_failed_requests;
     give(*ctx, create_error_response(status, error, failure));
 }
@@ -1699,20 +1715,18 @@ Client::request_timed_out(std::uint64_t request_id) noexcept {
         "HTTP/3",
         [&] {
             const auto now = std::chrono::steady_clock::now();
-            for (auto const &ctx : _pending_requests) {
-                if (!ctx || ctx->request_id != request_id) {
-                    continue;
-                }
-                const auto elapsed = std::chrono::duration_cast<qb::duration>(now - ctx->created_at);
+            // The request is found by its id where it waits, and no other that waits is read (Huly QB-1284).
+            if (auto *const waits = _pending_requests.of(request_id, _step_reads.waiting)) {
+                const auto elapsed = std::chrono::duration_cast<qb::duration>(now - waits->created_at);
                 if (elapsed >= _request_timeout) {
-                    fail_pending_request(request_id, "HTTP/3 request timeout while pending", qb::http::status::REQUEST_TIMEOUT,
+                    fail_pending_request(*waits, "HTTP/3 request timeout while pending", qb::http::status::REQUEST_TIMEOUT,
                                          qb::http::client_errc::timeout);
                     process_pending_requests();
-                } else if (ctx->timer) {
+                } else if (waits->timer) {
                     // The event-loop timer source can wake this callback slightly before the steady_clock deadline (the
                     // two clocks are not the same). Armed again, in place, for the time left: dropped, the one-shot fire
                     // is lost and the request stays queued for ever.
-                    ctx->timer->setTimeout(_request_timeout - elapsed);
+                    waits->timer->setTimeout(_request_timeout - elapsed);
                 }
                 return;
             }
@@ -1859,8 +1873,7 @@ Client::on_http3_shutdown(std::uint64_t, std::uint64_t last_stream_id) {
     // what one throws. Thrown on, it left the others queued on a connection that takes nothing more, to be failed with
     // it under another text (Huly QB-1246).
     while (!_pending_requests.empty()) {
-        auto ctx = std::move(_pending_requests.front());
-        _pending_requests.pop_front();
+        auto ctx = _pending_requests.take(*_pending_requests.first());
         ++_failed_requests;
         give(*ctx, create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/3 server is shutting down",
                                          qb::http::client_errc::unavailable));
@@ -2186,6 +2199,62 @@ Client::in_flight_requests::release(iterator const it) noexcept {
     }
     _by_stream.erase(it);
     return context;
+}
+
+void
+Client::waiting_requests::push_back(std::unique_ptr<RequestContext> context) {
+    RequestContext *const pushed = context.get();
+    if (!_by_id.emplace(pushed->request_id, std::move(context)).second) {
+        return; // an id names one request: none is given twice (Client::_next_request_id)
+    }
+    pushed->waits_ahead  = _last;
+    pushed->waits_behind = nullptr;
+    if (_last != nullptr) {
+        _last->waits_behind = pushed;
+    } else {
+        _first = pushed;
+    }
+    _last = pushed;
+}
+
+RequestContext *
+Client::waiting_requests::of(request_id const id, std::uint64_t &reads) noexcept {
+    const auto waits = _by_id.find(id);
+    if (waits == _by_id.end()) {
+        return nullptr;
+    }
+    ++reads;
+    return waits->second.get();
+}
+
+std::unique_ptr<RequestContext>
+Client::waiting_requests::take(RequestContext &context) noexcept {
+    const auto owned = _by_id.find(context.request_id);
+    if (owned == _by_id.end() || owned->second.get() != &context) {
+        return nullptr; // it does not wait here
+    }
+    auto taken = std::move(owned->second);
+    _by_id.erase(owned);
+    if (context.waits_ahead != nullptr) {
+        context.waits_ahead->waits_behind = context.waits_behind;
+    } else {
+        _first = context.waits_behind;
+    }
+    if (context.waits_behind != nullptr) {
+        context.waits_behind->waits_ahead = context.waits_ahead;
+    } else {
+        _last = context.waits_ahead;
+    }
+    context.waits_ahead  = nullptr;
+    context.waits_behind = nullptr;
+    return taken;
+}
+
+void
+Client::waiting_requests::swap(waiting_requests &other) noexcept {
+    _by_id.swap(other._by_id);
+    std::swap(_first, other._first);
+    std::swap(_last, other._last);
 }
 
 Client::in_flight_requests::map_type
