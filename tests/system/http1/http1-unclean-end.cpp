@@ -683,6 +683,8 @@ public:
             state->done  = true;
             state->changed.notify_all();
         }).detach();
+        if (before_deadline)
+            before_deadline();
         std::unique_lock lock(state->mutex);
         if (!state->changed.wait_for(lock, _deadline, [&state] { return state->done; })) {
             const auto value = state->asking.load();
@@ -694,6 +696,11 @@ public:
         }
         return {std::move(state->found), {}};
     }
+
+    /// Run by find() once its scan's thread is started, before the deadline is counted: the planted case waits there for
+    /// the scan to reach the planted value, so that the deadline passes with that value asked, however the host
+    /// schedules the scan's thread.
+    std::function<void()> before_deadline;
 
 private:
     struct Progress {
@@ -2680,30 +2687,41 @@ TEST(Http1UncleanEnd, ATlsSessionsDefaultLogLineNamesQbIosMessage) {
 
 // The socket scan the driver finds the client's socket with (`SocketScan`), on planted probes and records: a handle that
 // does not answer fails the find by name within the deadline -- the value asked, whether the record held it -- and every
-// later find fails at once with the same words, asking nothing; a value of the record is never asked.
+// later find fails at once with the same words, asking nothing; a value of the record is never asked. The planted case
+// counts the deadline once its scan has reached the planted value -- ten seconds at most --, not from the find's start:
+// a host that schedules the scan's thread late does not make it fail with another value asked.
 TEST(Http1UncleanEnd, TheSocketScanFailsByNameWhenAHandleDoesNotAnswerAndAsksNothingAfter) {
     using http1_unclean_end_test::handle_value;
     using http1_unclean_end_test::SocketScan;
     struct Planted {
         std::mutex              mutex;
         std::condition_variable changed;
-        bool                    released = false;
-        bool                    returned = false;
+        bool                    reached         = false; ///< the scan asks the planted handle
+        bool                    reached_in_time = false;
+        bool                    released        = false;
+        bool                    returned        = false;
         std::atomic<int>        asked{0};
     };
     auto       planted = std::make_shared<Planted>();
     SocketScan scan{{}, 300ms, 3, 32, 1};
+    scan.before_deadline = [planted] {
+        std::unique_lock lock(planted->mutex);
+        planted->reached_in_time = planted->changed.wait_for(lock, 10s, [&planted] { return planted->reached; });
+    };
     const auto probe = [planted](handle_value const value) {
         ++planted->asked;
         if (value != 17)
             return false;
         std::unique_lock lock(planted->mutex); // the planted handle: no answer until the case releases it
+        planted->reached = true;
+        planted->changed.notify_all();
         planted->changed.wait(lock, [&planted] { return planted->released; });
         planted->returned = true;
         planted->changed.notify_all();
         return false;
     };
     const auto first = scan.find(probe);
+    EXPECT_TRUE(planted->reached_in_time) << "the scan never reached the planted handle within 10 s";
     EXPECT_TRUE(first.handles.empty());
     EXPECT_NE(first.failure.find("did not come back within 300 ms: it was asking handle value 17, "), std::string::npos) << first.failure;
     EXPECT_NE(first.failure.find("which the record of the 0 handle(s) valid before the first socket did not hold"), std::string::npos)
