@@ -930,8 +930,8 @@ Client::cancel_request(request_id id, std::string const &reason) {
         return true;
     }
 
-    auto active = std::find_if(_active_requests.begin(), _active_requests.end(),
-                               [id](auto const &entry) { return entry.second && entry.second->request_id == id; });
+    const auto active = _active_requests.of_request(id); // looked up, one entry read: the registry is not walked (Huly QB-1284)
+    ++_step_reads.cancelling;
     if (active == _active_requests.end()) {
         return false;
     }
@@ -1136,9 +1136,11 @@ Client::withdraw(std::uint64_t request_id, std::uint64_t batch_id) noexcept {
         if (!_h3 || !is_connected() || _deferred_close) {
             break;
         }
-        if (_active_requests.erase(stream) == 0) {
+        const auto held = _active_requests.find(stream);
+        if (held == _active_requests.end()) {
             continue; // ended under a reset before this one
         }
+        (void) _active_requests.release(held); // destroyed here, unanswered
         ++_failed_requests;
         try {
             reset_stream(0, stream, NGHTTP3_H3_REQUEST_CANCELLED);
@@ -1448,7 +1450,7 @@ Client::submit_pending(from who, std::uint64_t own_request, std::uint64_t own_ba
             continue;
         }
         time(*ctx); // in flight: timed from here if it was not while it waited, its timeout counted from its push (created_at)
-        _active_requests.emplace(stream_id, std::move(ctx));
+        _active_requests.hold(stream_id, std::move(ctx));
     }
 }
 
@@ -1539,10 +1541,9 @@ Client::close_failed_transport(std::string_view reason) noexcept {
 
 std::exception_ptr
 Client::fail_all_requests(std::string const &error, std::error_code const &in_flight, from who) {
-    qb::unordered_map<std::uint64_t, std::unique_ptr<RequestContext>>      active;
+    in_flight_requests::map_type                                           active = _active_requests.release_all();
     std::deque<std::unique_ptr<RequestContext>>                            pending;
     qb::unordered_map<std::uint64_t, std::unique_ptr<BatchRequestContext>> batches;
-    active.swap(_active_requests);
     pending.swap(_pending_requests);
     batches.swap(_active_batches);
     // Every one of them is answered by this pass, a member of a batch with its batch: none stays timed while the
@@ -1613,8 +1614,7 @@ Client::fail_request(std::uint64_t stream_id, std::string const &error, qb::http
     if (it == _active_requests.end()) {
         return;
     }
-    auto ctx = std::move(it->second);
-    _active_requests.erase(it);
+    auto ctx = _active_requests.release(it);
     ++_failed_requests;
     give(*ctx, create_error_response(status, error, failure), who);
 }
@@ -1716,8 +1716,8 @@ Client::request_timed_out(std::uint64_t request_id) noexcept {
                 }
                 return;
             }
-            auto it = std::find_if(_active_requests.begin(), _active_requests.end(),
-                                   [request_id](auto const &entry) { return entry.second && entry.second->request_id == request_id; });
+            ++_step_reads.timing_out;
+            const auto it = _active_requests.of_request(request_id); // looked up, one entry read (Huly QB-1284)
             if (it == _active_requests.end()) {
                 return;
             }
@@ -1873,8 +1873,7 @@ Client::on_http3_response(std::uint64_t stream_id, qb::http::Response response) 
     if (it == _active_requests.end()) {
         return;
     }
-    auto ctx = std::move(it->second);
-    _active_requests.erase(it);
+    auto ctx = _active_requests.release(it);
     ++_successful_requests;
     give(*ctx, std::move(response)); // called at once when nothing is owed, kept behind what is otherwise
     process_pending_requests();
@@ -2160,6 +2159,53 @@ make_client(std::string const &base_uri) {
 std::shared_ptr<Client>
 make_client(qb::io::uri const &uri) {
     return std::make_shared<Client>(uri);
+}
+
+void
+Client::in_flight_requests::hold(std::uint64_t const stream_id, std::unique_ptr<RequestContext> context) {
+    const auto [held, added] = _by_stream.emplace(stream_id, nullptr);
+    if (!added) {
+        return; // as the registry always took one in: a stream that holds a request keeps it
+    }
+    try {
+        _stream_of[context->request_id] = stream_id;
+    } catch (...) {
+        _by_stream.erase(held); // nothing is held on that stream, and the index says so
+        throw;
+    }
+    held->second = std::move(context);
+}
+
+std::unique_ptr<RequestContext>
+Client::in_flight_requests::release(iterator const it) noexcept {
+    auto context = std::move(it->second);
+    if (context) {
+        if (const auto indexed = _stream_of.find(context->request_id); indexed != _stream_of.end() && indexed->second == it->first) {
+            _stream_of.erase(indexed);
+        }
+    }
+    _by_stream.erase(it);
+    return context;
+}
+
+Client::in_flight_requests::map_type
+Client::in_flight_requests::release_all() noexcept {
+    // Both leave with their storage: emptied in place, the index kept every slot it grew to, read again at each close.
+    decltype(_stream_of) index;
+    index.swap(_stream_of);
+    map_type all;
+    all.swap(_by_stream);
+    return all;
+}
+
+Client::in_flight_requests::iterator
+Client::in_flight_requests::of_request(request_id const id) {
+    const auto indexed = _stream_of.find(id);
+    if (indexed == _stream_of.end()) {
+        return _by_stream.end();
+    }
+    const auto it = _by_stream.find(indexed->second);
+    return it != _by_stream.end() && it->second && it->second->request_id == id ? it : _by_stream.end();
 }
 
 } // namespace qb::http3

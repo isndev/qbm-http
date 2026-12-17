@@ -502,6 +502,53 @@ struct ClientTestPeer {
     connect_attempts(Client const &client) {
         return client._connect_attempt;
     }
+    /// The registry of requests in flight grown to @p grown requests, then emptied: as if that many had been in flight
+    /// at once and every one was answered (Huly QB-1284).
+    static void
+    grow_then_empty(Client &client, std::size_t const grown) {
+        const std::uint64_t base = std::uint64_t{1} << 40; // ids and streams no request of the client's own has
+        for (std::size_t i = 0; i < grown; ++i) {
+            auto context        = std::make_unique<RequestContext>();
+            context->request_id = base + i;
+            context->stream_id  = base + 4 * i;
+            client._active_requests.hold(base + 4 * i, std::move(context));
+        }
+        for (std::size_t i = 0; i < grown; ++i) {
+            const auto held = client._active_requests.find(base + 4 * i);
+            ASSERT_TRUE(held != client._active_requests.end()) << "request " << i << " was not held";
+            static_cast<void>(client._active_requests.release(held));
+        }
+    }
+    /// The slots a walk of the registry reads, and the requests its index of ids holds.
+    static std::size_t
+    registry_slots(Client const &client) {
+        return client._active_requests.slots();
+    }
+    static std::size_t
+    indexed(Client const &client) {
+        return client._active_requests.indexed();
+    }
+    /// The entries of the registry the timeouts and the cancellations have read.
+    static std::uint64_t
+    timing_out_reads(Client const &client) {
+        return client._step_reads.timing_out;
+    }
+    static std::uint64_t
+    cancelling_reads(Client const &client) {
+        return client._step_reads.cancelling;
+    }
+    /// The timer of the request @p id fires, as the loop fires it.
+    static void
+    timer_fires(Client &client, request_id const id) {
+        client.request_timed_out(id);
+    }
+    /// As if the request in flight @p id had been pushed @p ago earlier.
+    static void
+    pushed_earlier(Client &client, request_id const id, std::chrono::seconds const ago) {
+        const auto held = client._active_requests.of_request(id);
+        ASSERT_TRUE(held != client._active_requests.end()) << "request " << id << " is not in flight";
+        held->second->created_at -= ago;
+    }
 };
 } // namespace qb::http3
 
@@ -2105,5 +2152,66 @@ TEST_F(Http3ClientFailure, AServersStopBeforeItsAnswerFailsNothing) {
     EXPECT_EQ(outcome.status, 200) << outcome.text();
     EXPECT_FALSE(outcome.failure) << outcome.text();
     client->disconnect();
+    server->close();
+}
+
+// A request's cancellation and its timeout look the request up by its id (Huly QB-1284): one entry of the registry of
+// requests in flight is read, whatever the registry grew to. Each walked it, and a walk reads every slot the registry
+// ever grew to. Here it grew to 10000 requests and holds three; the timer's firing is called as the loop calls it, a
+// timer that is not due included -- the loop's timer may wake before the request's deadline.
+TEST_F(Http3ClientFailure, ACancellationAndATimeoutReadOneRequestWhateverTheRegistryGrewTo) {
+    using peer  = qb::http3::ClientTestPeer;
+    auto server = http3_client_failure_test::server_on(port);
+    ASSERT_TRUE(server);
+    Outcome cancelled, timed_out, held; // before the client
+    auto    client = http3_client_failure_test::client_of(port);
+    peer::grow_then_empty(*client, 10000);
+    ASSERT_GE(peer::registry_slots(*client), 10000u) << "the case proves nothing: the registry did not grow";
+    ASSERT_EQ(peer::in_flight(*client), 0u);
+    ASSERT_EQ(peer::indexed(*client), 0u) << "the index kept a request that left the registry";
+    const auto push = [&](Outcome &outcome) {
+        return client->push_request_with_id(qb::http::Request{qb::io::uri(http3_client_failure_test::origin(port) + "/hold")},
+                                            [&outcome](qb::http::Response response) { outcome.take(std::move(response)); });
+    };
+    const auto cancelled_id = push(cancelled);
+    const auto timed_out_id = push(timed_out);
+    const auto held_id      = push(held);
+    ASSERT_NE(cancelled_id, 0u);
+    ASSERT_NE(timed_out_id, 0u);
+    ASSERT_NE(held_id, 0u);
+    ASSERT_TRUE(pump([&] { return peer::in_flight(*client) == 3; })) << "the case proves nothing: the requests never left the queue";
+    EXPECT_EQ(peer::indexed(*client), 3u);
+
+    auto before = peer::timing_out_reads(*client);
+    peer::timer_fires(*client, held_id); // not due: armed again for what is left, nothing answered
+    peer::timer_fires(*client, held_id);
+    EXPECT_EQ(peer::timing_out_reads(*client) - before, 2u) << "a timer's firing read more than its request";
+    EXPECT_EQ(held.count, 0) << held.text();
+
+    before = peer::cancelling_reads(*client);
+    EXPECT_TRUE(client->cancel_request(cancelled_id));
+    EXPECT_EQ(peer::cancelling_reads(*client) - before, 1u) << "a cancellation read more than its request";
+    EXPECT_TRUE(pump([&] { return cancelled.count > 0; }));
+    EXPECT_EQ(cancelled.status, 499) << cancelled.text();
+    EXPECT_EQ(cancelled.failure, client_errc::cancelled) << cancelled.text();
+    EXPECT_FALSE(client->cancel_request(cancelled_id)) << "a request was cancelled twice";
+    EXPECT_EQ(peer::cancelling_reads(*client) - before, 2u);
+
+    peer::pushed_earlier(*client, timed_out_id, 10s); // its deadline of 5 s has passed
+    before = peer::timing_out_reads(*client);
+    peer::timer_fires(*client, timed_out_id);
+    EXPECT_EQ(peer::timing_out_reads(*client) - before, 1u) << "a timeout read more than its request";
+    EXPECT_TRUE(pump([&] { return timed_out.count > 0; }));
+    EXPECT_EQ(timed_out.status, 408) << timed_out.text();
+    EXPECT_EQ(timed_out.failure, client_errc::timeout) << timed_out.text();
+    EXPECT_EQ(held.count, 0) << "the request that was neither cancelled nor due was answered: " << held.text();
+    EXPECT_EQ(peer::in_flight(*client), 1u);
+    EXPECT_EQ(peer::indexed(*client), 1u) << "the index kept a request that was answered";
+
+    client->disconnect();
+    EXPECT_TRUE(pump([&] { return held.count > 0; }));
+    EXPECT_EQ(held.status, 503) << held.text();
+    EXPECT_EQ(peer::in_flight(*client), 0u);
+    EXPECT_EQ(peer::indexed(*client), 0u) << "the index kept a request the disconnect answered";
     server->close();
 }

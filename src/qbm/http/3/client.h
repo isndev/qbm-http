@@ -251,9 +251,76 @@ private:
     /// defers it (pay_owed_end()); with none it is kept.
     std::shared_ptr<Client> _release_owed;
 
-    std::unique_ptr<h3_connection>                                         _h3;
+    std::unique_ptr<h3_connection> _h3;
+    /**
+     * @brief The requests in flight, by their stream, with the stream of each by its request id (Huly QB-1284): the two
+     *        changed together by each member and by nothing else. A request enters through hold() and leaves through
+     *        release() or release_all(): the map's own insert and erase are not reachable from the client.
+     * @details A request's own timer and cancel_request() name a request by its id: it is looked up, one entry read. A
+     *          walk of the map reads every slot it ever grew to, whatever it holds now. The map's keys, insertions and
+     *          erasures are what they were, and so is its walk order -- the order a close and a GOAWAY answer in.
+     */
+    class in_flight_requests {
+    public:
+        using map_type       = qb::unordered_map<std::uint64_t, std::unique_ptr<RequestContext>>;
+        using iterator       = map_type::iterator;
+        using const_iterator = map_type::const_iterator;
+
+        [[nodiscard]] iterator
+        begin() noexcept {
+            return _by_stream.begin();
+        }
+        [[nodiscard]] iterator
+        end() noexcept {
+            return _by_stream.end();
+        }
+        [[nodiscard]] const_iterator
+        begin() const noexcept {
+            return _by_stream.begin();
+        }
+        [[nodiscard]] const_iterator
+        end() const noexcept {
+            return _by_stream.end();
+        }
+        [[nodiscard]] iterator
+        find(std::uint64_t const stream_id) {
+            return _by_stream.find(stream_id);
+        }
+        [[nodiscard]] std::size_t
+        size() const noexcept {
+            return _by_stream.size();
+        }
+        [[nodiscard]] bool
+        empty() const noexcept {
+            return _by_stream.empty();
+        }
+        /// The slots a walk of the map reads: every one it ever grew to.
+        [[nodiscard]] std::size_t
+        slots() const noexcept {
+            return _by_stream.bucket_count();
+        }
+        /// @p context in flight on @p stream_id, unless a request is held there already. Nothing is held when an
+        /// allocation fails.
+        void hold(std::uint64_t stream_id, std::unique_ptr<RequestContext> context);
+        /// The request at @p it, out of the registry and of the index; @return it.
+        [[nodiscard]] std::unique_ptr<RequestContext> release(iterator it) noexcept;
+        /// Every request, out: the map as it was, for what answers them in its order; the index is empty.
+        [[nodiscard]] map_type release_all() noexcept;
+        /// The request in flight whose id is @p id; end() with none.
+        [[nodiscard]] iterator of_request(request_id id);
+        /// The requests indexed: as many as requests in flight.
+        [[nodiscard]] std::size_t
+        indexed() const noexcept {
+            return _stream_of.size();
+        }
+
+    private:
+        map_type                                          _by_stream;
+        qb::unordered_flat_map<request_id, std::uint64_t> _stream_of; ///< never walked by a step that concerns one request
+    };
+
     std::deque<std::unique_ptr<RequestContext>>                            _pending_requests;
-    qb::unordered_map<std::uint64_t, std::unique_ptr<RequestContext>>      _active_requests;
+    in_flight_requests                                                     _active_requests;
     qb::unordered_map<std::uint64_t, std::unique_ptr<BatchRequestContext>> _active_batches;
     std::uint64_t                                                          _next_request_id = 1;
     std::uint64_t                                                          _next_batch_id   = 1;
@@ -271,6 +338,13 @@ private:
     std::uint64_t _total_requests      = 0;
     std::uint64_t _successful_requests = 0;
     std::uint64_t _failed_requests     = 0;
+    /// The entries of the requests in flight two steps read, counted for the suite's door (ClientTestPeer, Huly QB-1284):
+    /// a request's timeout and its cancellation, each looking one request up by its id.
+    struct step_reads {
+        std::uint64_t timing_out = 0;
+        std::uint64_t cancelling = 0;
+    };
+    step_reads _step_reads;
 
 public:
     /**
