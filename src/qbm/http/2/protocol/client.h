@@ -219,6 +219,11 @@ private:
         size() const noexcept {
             return _map.size();
         }
+        /// The slots a walk of the map reads: every one it ever grew to, whatever it holds now.
+        [[nodiscard]] std::size_t
+        slots() const noexcept {
+            return _map.bucket_count();
+        }
         template <typename... Args>
         auto
         emplace(Args &&...args) {
@@ -247,6 +252,12 @@ private:
         bool     _left = false;
     };
     stream_map _client_streams;
+    /// Whether a stream may hold request data it could not send (Huly QB-1284). Set where a stream is left holding some
+    /// -- the one function that sends a body, however it ends --, lowered by the one walk that finds none: while it is
+    /// down no stream holds data, and a WINDOW_UPDATE of the connection reads none of them.
+    bool _a_stream_may_hold_data = false;
+    /// The slots of the stream map the connection's WINDOW_UPDATEs read, counted for the suite's door (ProtocolTestPeer).
+    std::uint64_t _window_update_slots_read = 0;
 
     /// Called by the framer once a frame step is applied whole (Http2Protocol::onMessage()), whatever way it ended: a
     /// stream that left the map meanwhile is told to the persistent client, once (Http2StreamLeftEvent, Huly QB-1284). A
@@ -411,6 +422,7 @@ public:
         _continuation_frame_count    = 0;
         _reset_streams.clear();
         _headers_on_closed_streams = 0;
+        _a_stream_may_hold_data    = false; // no stream is left: none holds data
 
         // Reset our settings and derived values
         this->initialize_our_settings_map();
@@ -1296,12 +1308,20 @@ public:
             // iterator into the map mid-loop — erase() unlinks the pointed-to node, so that
             // iterator (not the others) dies. Mirrors the
             // server's connection-WINDOW_UPDATE flush.
+            // No stream is read while none may hold data: the server sets how often this frame comes, and the walk reads
+            // every slot the map ever grew to. With one that may, the walk and its order -- the map's -- are what they
+            // were; a walk that finds none lowers the note (Huly QB-1284).
+            if (!_a_stream_may_hold_data) {
+                return;
+            }
+            _window_update_slots_read += _client_streams.slots();
             std::vector<uint32_t> pending_ids;
             pending_ids.reserve(_client_streams.size());
             for (auto &pair : _client_streams) {
                 if (pair.second.has_pending_data_to_send)
                     pending_ids.push_back(pair.first);
             }
+            _a_stream_may_hold_data = !pending_ids.empty();
             for (uint32_t pending_id : pending_ids) {
                 auto it = _client_streams.find(pending_id);
                 if (it == _client_streams.end())
@@ -2153,6 +2173,15 @@ private:
 
     bool
     _send_request_body_data_internal(Http2ClientStream &active_stream) noexcept {
+        // However this ends, a stream it leaves holding data is noted for the connection's WINDOW_UPDATE: this function
+        // alone leaves one so (send_request() sets the flag and comes here at once), Huly QB-1284.
+        const struct noted_on_return {
+            bool                    &may_hold_data;
+            Http2ClientStream const &stream;
+            ~noted_on_return() {
+                may_hold_data = may_hold_data || stream.has_pending_data_to_send;
+            }
+        } noted{_a_stream_may_hold_data, active_stream};
         // Check if there is actually a body to send from the stored original request
         if (!active_stream.has_pending_data_to_send || active_stream.original_request_to_send.body().empty()) {
             active_stream.has_pending_data_to_send = false;
