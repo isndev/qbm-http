@@ -11,7 +11,8 @@
  * the context's own preparation of it -- left the request with nothing that would ever complete it: it is cancelled
  * there, answered 503 (found by this sweep).
  *
- * This binary replaces the global operator new with one that can be told to fail the N-th allocation of the thread that
+ * This binary replaces the global allocation functions -- every form, qb's qb_test_global_allocation.h -- with ones
+ * that can be told to fail the N-th allocation of the thread that
  * arms it, once. The server's handler arms it around `begin_stream()` alone, on the server's own thread, for each N in
  * turn until `begin_stream()` makes no N-th allocation: every allocation of the head fails once. For each, the raw
  * HTTP/2 client on the test thread must be answered -- the response whole when the request was not cancelled, never
@@ -37,6 +38,7 @@
 #include "../../shared/http2_raw_client.h"
 #include "../../shared/loopback_server.h"
 #include "../../shared/ssl_test_resource.h"
+#include "qb_test_global_allocation.h" // qb's tests/shared: the twenty global allocation forms, replaced
 
 #include <qbm/http/http.h>
 
@@ -63,69 +65,23 @@ disarm() noexcept {
     return t_fired;
 }
 
-void *
-allocate(std::size_t const size) {
+/// Whether the allocation this thread is about to make is made: false for the armed one.
+bool
+admits() noexcept {
     if (t_fail_in != 0 && --t_fail_in == 0) {
         t_fired = true;
-        throw std::bad_alloc{};
+        return false;
     }
-    if (void *const memory = std::malloc(size == 0 ? 1 : size))
-        return memory;
-    throw std::bad_alloc{};
+    return true;
 }
 
 } // namespace http2_head_alloc_failure_test
 
-// The replaceable allocation functions of the whole program, the nothrow forms included, all over malloc and free (the
-// pairing qbm/http/tests/unit/http1/http1-parse-alloc-failure.cpp gives its reasons for). The aligned forms keep the
-// runtime's own pair.
-void *
-operator new(std::size_t size) {
-    return http2_head_alloc_failure_test::allocate(size);
-}
-void *
-operator new[](std::size_t size) {
-    return http2_head_alloc_failure_test::allocate(size);
-}
-void *
-operator new(std::size_t size, std::nothrow_t const &) noexcept {
-    try {
-        return http2_head_alloc_failure_test::allocate(size);
-    } catch (...) {
-        return nullptr;
-    }
-}
-void *
-operator new[](std::size_t size, std::nothrow_t const &) noexcept {
-    try {
-        return http2_head_alloc_failure_test::allocate(size);
-    } catch (...) {
-        return nullptr;
-    }
-}
-void
-operator delete(void *memory, std::nothrow_t const &) noexcept {
-    std::free(memory);
-}
-void
-operator delete[](void *memory, std::nothrow_t const &) noexcept {
-    std::free(memory);
-}
-void
-operator delete(void *memory) noexcept {
-    std::free(memory);
-}
-void
-operator delete[](void *memory) noexcept {
-    std::free(memory);
-}
-void
-operator delete(void *memory, std::size_t) noexcept {
-    std::free(memory);
-}
-void
-operator delete[](void *memory, std::size_t) noexcept {
-    std::free(memory);
+// Every allocation of the whole program, whichever of the twenty forms makes it -- the aligned ones included -- is shown
+// to admits() first (qb_test_global_allocation.h, in qb's tests/shared).
+bool
+qb::test::global_allocation::admit(std::size_t) noexcept {
+    return http2_head_alloc_failure_test::admits();
 }
 
 namespace http2_head_alloc_failure_test {

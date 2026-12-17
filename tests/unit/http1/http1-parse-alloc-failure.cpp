@@ -8,7 +8,8 @@
  * terminated the process (Huly QB-1186). The callbacks are noexcept now, and the ones that allocate
  * refuse the message instead: 503 for an allocation failure.
  *
- * This binary replaces the global operator new with one that can be told to fail its N-th allocation from now, once,
+ * This binary replaces the global allocation functions -- every form, qb's qb_test_global_allocation.h -- with ones
+ * that can be told to fail its N-th allocation from now, once,
  * and feeds a request (then a response) piece by piece. For each piece, every one of its allocations is made to fail
  * in turn, on a fresh parser fed the pieces before it normally: the parse must end with an error and the 503 refusal,
  * never with an exception, and every swept piece must allocate at least once, or the sweep proves nothing there.
@@ -36,6 +37,8 @@
 #include <qb/system/allocator/pipe.h>
 
 #include <qbm/http/1.1/protocol/base.h>
+
+#include "qb_test_global_allocation.h" // qb's tests/shared: the twenty global allocation forms, replaced
 #include <qbm/http/1.1/protocol/server.h>
 #include <qbm/http/http.h>
 
@@ -59,69 +62,23 @@ disarm() noexcept {
     return g_fired;
 }
 
-void *
-allocate(std::size_t const size) {
+/// Whether the allocation the program is about to make is made: false for the armed one.
+bool
+admits() noexcept {
     if (g_fail_in != 0 && --g_fail_in == 0) {
         g_fired = true;
-        throw std::bad_alloc{};
+        return false;
     }
-    if (void *const memory = std::malloc(size == 0 ? 1 : size))
-        return memory;
-    throw std::bad_alloc{};
+    return true;
 }
 
 } // namespace http1_parse_alloc_failure_test
 
-// The replaceable allocation functions of the whole program, the nothrow forms included, all over malloc and free: a
-// form left to the runtime pairs with one replaced here -- std::get_temporary_buffer() takes the nothrow new, gives
-// back with the sized delete, and AddressSanitizer reports the mix. The aligned forms keep the runtime's own pair.
-void *
-operator new(std::size_t size) {
-    return http1_parse_alloc_failure_test::allocate(size);
-}
-void *
-operator new[](std::size_t size) {
-    return http1_parse_alloc_failure_test::allocate(size);
-}
-void *
-operator new(std::size_t size, std::nothrow_t const &) noexcept {
-    try {
-        return http1_parse_alloc_failure_test::allocate(size);
-    } catch (...) {
-        return nullptr;
-    }
-}
-void *
-operator new[](std::size_t size, std::nothrow_t const &) noexcept {
-    try {
-        return http1_parse_alloc_failure_test::allocate(size);
-    } catch (...) {
-        return nullptr;
-    }
-}
-void
-operator delete(void *memory, std::nothrow_t const &) noexcept {
-    std::free(memory);
-}
-void
-operator delete[](void *memory, std::nothrow_t const &) noexcept {
-    std::free(memory);
-}
-void
-operator delete(void *memory) noexcept {
-    std::free(memory);
-}
-void
-operator delete[](void *memory) noexcept {
-    std::free(memory);
-}
-void
-operator delete(void *memory, std::size_t) noexcept {
-    std::free(memory);
-}
-void
-operator delete[](void *memory, std::size_t) noexcept {
-    std::free(memory);
+// Every allocation of the whole program, whichever of the twenty forms makes it -- the aligned ones included -- is shown
+// to admits() first (qb_test_global_allocation.h, in qb's tests/shared).
+bool
+qb::test::global_allocation::admit(std::size_t) noexcept {
+    return http1_parse_alloc_failure_test::admits();
 }
 
 namespace http1_parse_alloc_failure_test {
