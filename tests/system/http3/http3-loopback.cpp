@@ -6677,6 +6677,83 @@ TEST_F(Http3LoopbackTest, ADrainEndsAtTheCloseOfItsLastStreamWhenThatCloseIsPark
     }
 }
 
+// A program's POST_RESPONSE_SEND hook that ends its own connection -- `close_connection()` -- or the server's service at
+// once -- `drain(0)` --, reached each way the hook is reached: a response answered whole whose last byte drains on a
+// later turn, under a transport event (`on_http3_stream_output_drained()`, the context held by its session alone); a
+// streamed response's end (`finish_streamed_response_sent()`, the hook deferred to the tail of the turn on a reference
+// of its own). The context whose hook runs is alive until the hook has returned (the hook reads it after the close:
+// ASan names a use after it was freed), and so is the session under it; the request's client hears its answer or its
+// connection's end, once.
+TEST_F(Http3LoopbackTest, APostResponseSendHookThatEndsItsOwnConnectionRunsToItsEndOnALiveContext) {
+    enum class Way { whole, streamed };
+    enum class Ending { close, drain_now };
+    for (Way const way : {Way::whole, Way::streamed}) {
+        for (Ending const ending : {Ending::close, Ending::drain_now}) {
+            SCOPED_TRACE(std::string(way == Way::whole ? "a response answered whole" : "a streamed response's end") + ", the hook "
+                         + (ending == Ending::close ? "closes its connection" : "drains the server at once"));
+            const auto  port   = next_port();
+            auto        server = qb::http3::make_server();
+            auto *const srv    = server.get();
+            int         hooked = 0, sessions_alive_after = 0;
+            std::string read_after;
+            auto        hook = [srv, ending, &hooked, &sessions_alive_after, &read_after](qb::http::Context<qb::http3::DefaultSession> &ctx,
+                                                                                          qb::http::HookPoint                           point) {
+                if (point != qb::http::HookPoint::POST_RESPONSE_SEND)
+                    return;
+                ++hooked;
+                ASSERT_NE(ctx.session(), nullptr) << "the hook runs with no session";
+                const auto connection = ctx.session()->connection_id(); // the hook keeps no reference of its own across the close
+                if (ending == Ending::close)
+                    srv->close_connection(connection, NGHTTP3_H3_NO_ERROR, "ended by its POST_RESPONSE_SEND hook");
+                else
+                    (void) srv->drain(0s);
+                read_after =
+                    std::to_string(ctx.response().status().code()) + " " + std::string(ctx.request().uri().path()); // the context, after
+                sessions_alive_after += ctx.session() != nullptr ? 1 : 0;
+            };
+            std::shared_ptr<qb::http::Context<qb::http3::DefaultSession>> held;
+            server->router().get("/whole", [&hook](auto ctx) {
+                ctx->add_lifecycle_hook(hook);
+                ctx->text(std::string(512 * 1024, 'w')); // past the first flight: its last byte drains on a later turn
+            });
+            server->router().get("/streamed", [&held, &hook](auto ctx) {
+                ctx->add_lifecycle_hook(hook);
+                held = ctx;
+            });
+            server->router().compile();
+            ASSERT_TRUE(server->listen(qb::io::uri(https_origin(port)), cert_path(), key_path()));
+
+            auto client = qb::http3::make_client(https_origin(port));
+            client->set_verify_peer(false);
+            client->set_auto_reconnect(false);
+            client->set_request_timeout(10s);
+            int answers = 0;
+            ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri(way == Way::whole ? "/whole" : "/streamed")},
+                                             [&answers](qb::http::Response) { ++answers; }));
+            if (way == Way::streamed) {
+                ASSERT_TRUE(pump([&] { return held != nullptr; }));
+                auto answer = std::move(held);
+                qb::io::async::callback([answer] {
+                    answer->response().status() = qb::http::status::OK;
+                    auto stream                 = answer->begin_stream();
+                    (void) stream->write("streamed, then ended");
+                    stream->end();
+                });
+            }
+            ASSERT_TRUE(pump([&] { return hooked > 0 && answers > 0; }, 8s)) << "hooked " << hooked << ", answers " << answers;
+            std::cout << "[hook ends its connection] " << (way == Way::whole ? "whole" : "streamed") << ", "
+                      << (ending == Ending::close ? "close" : "drain(0)") << ": hooked " << hooked << ", the context read after: \""
+                      << read_after << "\", its session still there after: " << sessions_alive_after << std::endl;
+            EXPECT_EQ(hooked, 1);
+            EXPECT_EQ(read_after, way == Way::whole ? "200 /whole" : "200 /streamed");
+            EXPECT_EQ(answers, 1);
+            EXPECT_EQ(sessions_alive_after, 1) << "the session went from under the hook that ended its connection";
+            client->disconnect();
+            server->close();
+        }
+    }
+}
+
 // A request still unanswered at the deadline is abandoned: the connection is closed and the drain reports
 // `deadline`, not before it.
 TEST_F(Http3LoopbackTest, DrainDeadlineClosesTheConnectionsStillOpen) {

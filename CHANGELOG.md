@@ -1117,6 +1117,16 @@ All notable changes to the qbm-http module are documented here. The format is ba
   telling the second after the first; `http3-connection-direct` holds the count against a walk of the streams' states
   on every path (opened, a close told, a close refused, a reset, a read error with streams open, a move).
 
+- **A streamed HTTP/3 response's `POST_RESPONSE_SEND` hook runs with its session held until it has returned (Huly
+  QB-1284).** The hook of a streamed response's end -- or of a HEAD's head -- runs at the tail of its turn, on a
+  reference to its context the deferred call owns (Huly QB-86). No call of the server's endpoint is on the stack
+  there: a close the hook asks -- of its own connection, or `drain(0)` -- was dispatched inside it, the server let the
+  session go, and the hook read its context's session gone. The deferred call holds the session too, now. A response
+  answered whole runs its hook where its last byte drains, under a transport event or one of the endpoint's calls: a
+  close it asks is dispatched once that returns, and the context and the session stay there, as before. The system
+  test `http3-loopback` holds both ways, the hook ending its connection or draining the server at once, under
+  ASan+UBSan.
+
 - **The HTTP/3 server's steps run once a connection read that connection's own entries (Huly QB-1284).** A
   connection's close read every session of the server to find its own, 3.3.0 included: the sessions are now held by
   connection, and a close reads its own alone. Whether a connection is already closing -- asked at each close and by

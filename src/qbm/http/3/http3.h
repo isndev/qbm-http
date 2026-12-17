@@ -339,12 +339,18 @@ public:
 
     /// After a streamed end or a HEAD's head left under `_stream_ending`: when the FIN was already drained, the hook
     /// runs at the tail of this turn -- after `ResponseStream::end()` (or `begin_stream()`, for a HEAD) completed the
-    /// context -- on a reference the deferred call owns, so the context outlives the session's release of it.
+    /// context -- on references the deferred call owns: the context, which outlives the session's release of it, and
+    /// the session. No call of the server's endpoint is on the stack there, so a close the hook asks -- of its own
+    /// connection, or the drain's -- is dispatched inside it and lets the session go from the server (Huly QB-1284).
     void
     finish_streamed_response_sent() {
         if (_response_sent && _context) {
-            auto ctx = std::move(_context);
-            qb::io::async::defer([ctx] { ctx->execute_hook(qb::http::HookPoint::POST_RESPONSE_SEND); });
+            auto ctx     = std::move(_context);
+            auto session = ctx->session();
+            qb::io::async::defer([ctx, session] {
+                ctx->execute_hook(qb::http::HookPoint::POST_RESPONSE_SEND);
+                static_cast<void>(session); // held until the hook has returned
+            });
         }
     }
 
