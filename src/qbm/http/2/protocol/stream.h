@@ -296,6 +296,11 @@ struct Http2ClientStream : public Http2StreamBase {
     /// Trailer fields handed to send_request_trailers() while the body still waited for
     /// flow-control credit: they leave after its last DATA frame and carry END_STREAM.
     std::optional<std::vector<qb::protocol::hpack::HeaderField>> queued_trailer_fields;
+    /// The client protocol lists the streams that hold request data they could not send, in the order each began to hold
+    /// it (its stream map, Huly QB-1284): this stream's neighbours there. Written by that map alone, where the stream
+    /// lives -- a node of the map, which never moves --; both null in a stream that is not listed.
+    Http2ClientStream *holds_data_before = nullptr;
+    Http2ClientStream *holds_data_after  = nullptr;
 
     std::vector<qb::protocol::hpack::HeaderField> synthetic_request_headers; ///< For PUSH_PROMISE validation/info by app
     bool                                          request_sent = false;      ///< Initial HEADERS frame for the request

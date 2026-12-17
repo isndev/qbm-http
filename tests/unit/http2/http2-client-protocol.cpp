@@ -21,6 +21,7 @@
  * @ingroup Http
  */
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -34,6 +35,8 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -283,19 +286,30 @@ struct qb::protocol::http2::ProtocolTestPeer<qb::protocol::http2::ClientHttp2Pro
         protocol._peer_max_concurrent_streams = limit;
     }
 
-    /// The slots a walk of the stream map reads, and those the connection's WINDOW_UPDATEs have read (Huly QB-1284).
+    /// The slots a walk of the stream map reads (Huly QB-1284).
     static std::size_t
     stream_map_slots(qb::protocol::http2::ClientHttp2Protocol<Http2ClientFakeIO> const &protocol) {
         return protocol._client_streams.slots();
     }
+    /// What the connection's WINDOW_UPDATEs have read: the streams listed as holding data when a frame came, and those
+    /// of them the frame asked to send.
     static std::uint64_t
-    window_update_slots_read(qb::protocol::http2::ClientHttp2Protocol<Http2ClientFakeIO> const &protocol) {
-        return protocol._window_update_slots_read;
+    window_update_streams_listed(qb::protocol::http2::ClientHttp2Protocol<Http2ClientFakeIO> const &protocol) {
+        return protocol._window_update_reads.listed;
+    }
+    static std::uint64_t
+    window_update_streams_asked(qb::protocol::http2::ClientHttp2Protocol<Http2ClientFakeIO> const &protocol) {
+        return protocol._window_update_reads.asked;
     }
 
-    /// The streams that hold request data they could not send, in the order a walk of the stream map reads them.
+    /// The streams that hold request data they could not send, in the order each began to hold it: the protocol's list.
     static std::vector<uint32_t>
-    streams_holding_data_in_walk_order(qb::protocol::http2::ClientHttp2Protocol<Http2ClientFakeIO> &protocol) {
+    streams_holding_data(qb::protocol::http2::ClientHttp2Protocol<Http2ClientFakeIO> const &protocol) {
+        return protocol._client_streams.holding_data();
+    }
+    /// The same streams by each stream's own flag, in the order a walk of the stream map reads them.
+    static std::vector<uint32_t>
+    streams_flagged_in_walk_order(qb::protocol::http2::ClientHttp2Protocol<Http2ClientFakeIO> &protocol) {
         std::vector<uint32_t> streams;
         for (auto &entry : protocol._client_streams) {
             if (entry.second.has_pending_data_to_send)
@@ -303,7 +317,29 @@ struct qb::protocol::http2::ProtocolTestPeer<qb::protocol::http2::ClientHttp2Pro
         }
         return streams;
     }
+
+    // A stream that leaves the map makes no iterator of its erasure: made one, it reads the map's slots up to the next
+    // stream, at each stream's end.
+    using stream_map = decltype(std::declval<qb::protocol::http2::ClientHttp2Protocol<Http2ClientFakeIO> &>()._client_streams);
+    static_assert(!std::is_same_v<decltype(std::declval<stream_map &>().forget(std::declval<typename stream_map::iterator>())),
+                                  typename stream_map::iterator>,
+                  "forget() makes an iterator of each erasure");
 };
+
+namespace {
+// Whether the protocol's list of the streams holding data names the streams whose own flag says so, each once.
+[[nodiscard]] ::testing::AssertionResult
+the_list_says_what_the_flags_say(qb::protocol::http2::ClientHttp2Protocol<Http2ClientFakeIO> &protocol) {
+    using peer   = qb::protocol::http2::ProtocolTestPeer<qb::protocol::http2::ClientHttp2Protocol<Http2ClientFakeIO>>;
+    auto listed  = peer::streams_holding_data(protocol);
+    auto flagged = peer::streams_flagged_in_walk_order(protocol);
+    std::sort(listed.begin(), listed.end());
+    std::sort(flagged.begin(), flagged.end());
+    if (listed == flagged)
+        return ::testing::AssertionSuccess();
+    return ::testing::AssertionFailure() << listed.size() << " stream(s) listed, " << flagged.size() << " flagged";
+}
+} // namespace
 
 // The stream map holds the streams not closed, and its size is what at_peer_stream_limit() reads before it walks (Huly
 // QB-1284): one, 99 and 100 streams open under a limit of 100 -- the server's limit reached at 100 alone --, and every
@@ -1796,13 +1832,16 @@ TEST(HTTP2ClientProtocol, AConnectionWindowUpdateReadsNoStreamWhileNoneHoldsData
     for (int i = 0; i < 100; ++i)
         client.on(make_window_update_frame(0, 1000));
     ASSERT_TRUE(client.ok());
-    EXPECT_EQ(peer::window_update_slots_read(client), 0u) << "no stream holds data: a WINDOW_UPDATE of the connection read the stream map";
+    EXPECT_EQ(peer::window_update_streams_listed(client), 0u) << "no stream holds data: a WINDOW_UPDATE of the connection read one";
+    EXPECT_EQ(peer::window_update_streams_asked(client), 0u);
 }
 
-// The streams the connection's window stopped go on in the order a walk of the stream map reads them -- the order they
-// always went on in --, whether one WINDOW_UPDATE gives the whole credit or two share it: forty requests of 4000 bytes
-// under a connection window of 65535, then a credit of 10000, then the rest.
-TEST(HTTP2ClientProtocol, StreamsTheConnectionWindowStoppedGoOnInTheStreamMapsOrder) {
+// The streams that hold request data they could not send are served in the order each began to hold it -- first to
+// wait, first served: the order they were sent in --, whether one WINDOW_UPDATE of the connection gives the whole credit
+// or several share it, and a stream a credit served in part keeps its place for the next (Huly QB-1284): forty requests
+// of 4000 bytes under a connection window of 65535, then credits of 10000 and 5000, then the rest. A walk of the stream
+// map reads them in another order: the case checks that it does.
+TEST(HTTP2ClientProtocol, StreamsHoldingDataAreServedInTheOrderEachBeganToHoldIt) {
     using peer = h2::ProtocolTestPeer<h2::ClientHttp2Protocol<Http2ClientFakeIO>>;
     Http2ClientFakeIO                          io;
     h2::ClientHttp2Protocol<Http2ClientFakeIO> client(io);
@@ -1814,83 +1853,153 @@ TEST(HTTP2ClientProtocol, StreamsTheConnectionWindowStoppedGoOnInTheStreamMapsOr
         request.body()   = std::string(4000, 'u');
         ASSERT_TRUE(client.send_request(std::move(request), open)) << "request " << open;
     }
-    const auto stopped = peer::streams_holding_data_in_walk_order(client);
-    ASSERT_EQ(stopped.size(), 24u) << "sixteen bodies and 1535 bytes of a seventeenth fit the window";
+    std::vector<uint32_t> waiting; // sixteen bodies and 1535 bytes of a seventeenth fit the window
+    for (std::uint32_t open = 17; open <= 40; ++open)
+        waiting.push_back(2 * open - 1);
+    ASSERT_EQ(peer::streams_holding_data(client), waiting);
+    ASSERT_NE(peer::streams_flagged_in_walk_order(client), waiting)
+        << "the case proves nothing: a walk of the stream map reads them in the order they began to hold data";
     const std::size_t after_block = io.output.size();
+    const auto        from        = [&](std::size_t const first) {
+        return std::vector<uint32_t>(waiting.begin() + static_cast<std::ptrdiff_t>(first), waiting.end());
+    };
 
-    client.on(make_window_update_frame(0, 10000)); // two streams whole, and half of a third
+    client.on(make_window_update_frame(0, 10000)); // the rest of the first (2465), the second whole, 3535 of the third
     ASSERT_TRUE(client.ok());
-    EXPECT_EQ(peer::streams_holding_data_in_walk_order(client).size(), 22u);
+    EXPECT_EQ(peer::streams_holding_data(client), from(2)) << "the third, served in part, is the first that waits";
+    EXPECT_EQ(sum_data_payload_for_stream(io.output, waiting[2], before), 3535u);
+    client.on(make_window_update_frame(0, 5000)); // the rest of the third (465), the fourth whole, 535 of the fifth
+    ASSERT_TRUE(client.ok());
+    EXPECT_EQ(peer::streams_holding_data(client), from(4));
+    EXPECT_EQ(sum_data_payload_for_stream(io.output, waiting[4], before), 535u);
+    EXPECT_EQ(sum_data_payload_for_stream(io.output, waiting[5], before), 0u) << "a stream was served before one that waited before it";
+    EXPECT_TRUE(the_list_says_what_the_flags_say(client));
     client.on(make_window_update_frame(0, 200000));
     ASSERT_TRUE(client.ok());
 
-    EXPECT_EQ(data_streams_in_order(io.output, after_block), stopped);
+    EXPECT_EQ(data_streams_in_order(io.output, after_block), waiting);
     for (std::uint32_t open = 1; open <= 40; ++open)
         EXPECT_EQ(sum_data_payload_for_stream(io.output, 2 * open - 1, before), 4000u) << "stream " << 2 * open - 1;
-    EXPECT_TRUE(peer::streams_holding_data_in_walk_order(client).empty());
+    EXPECT_TRUE(peer::streams_holding_data(client).empty());
+    EXPECT_TRUE(peer::streams_flagged_in_walk_order(client).empty());
 }
 
-// What the connection's WINDOW_UPDATEs read with a stream that holds data, and after it (Huly QB-1284): the stream map,
-// once for each frame while a stream holds data; once more when the last has sent everything -- the walk that finds
-// none --; then nothing, until a stream is left holding data again. A reset leaves no stream, and nothing to read.
-TEST(HTTP2ClientProtocol, AConnectionWindowUpdateReadsTheStreamMapOnlyWhileAStreamMayHoldData) {
+// What a WINDOW_UPDATE of the connection reads (Huly QB-1284): the streams that hold data, as many as there are --
+// whatever the stream map grew to --, asked in turn until the connection's window is spent; none once none holds data.
+// A stream its own window holds back is asked at each such frame. A stream that ends under the frame that serves it
+// leaves the map there, and those that wait behind it are served by the same frame. A reset leaves no stream listed.
+TEST(HTTP2ClientProtocol, AConnectionWindowUpdateReadsTheStreamsThatHoldDataUntilItsWindowIsSpent) {
     using peer = h2::ProtocolTestPeer<h2::ClientHttp2Protocol<Http2ClientFakeIO>>;
     Http2ClientFakeIO                          io;
     h2::ClientHttp2Protocol<Http2ClientFakeIO> client(io);
-    const std::size_t                          before = io.output.size();
-    const auto                                 upload = [&](std::uint32_t const app_id, std::size_t const bytes) {
+    peer::set_peer_stream_limit(client, 5000);
+    for (std::uint32_t open = 1; open <= 5000; ++open) { // the map grows to 5000 streams, each answered
+        qb::http::Request request;
+        request.method() = qb::http::method::GET;
+        request.uri()    = qb::io::uri("https://example.test/held");
+        ASSERT_TRUE(client.send_request(std::move(request), open)) << "request " << open;
+    }
+    for (std::uint32_t i = 0; i < 5000; ++i) {
+        client.on(make_headers_frame(1 + 2 * i, h2::FLAG_END_HEADERS, {{":status", "200"}}));
+        client.on(make_data_frame(1 + 2 * i, h2::FLAG_END_STREAM, "ok"));
+    }
+    ASSERT_TRUE(client.ok());
+    ASSERT_EQ(peer::stream_map_size(client), 0u);
+    ASSERT_GE(peer::stream_map_slots(client), 5000u) << "the case proves nothing: the stream map did not grow";
+
+    const std::size_t before  = io.output.size();
+    std::uint32_t     next_id = 10001; // the stream the next request is sent on
+    const auto        upload  = [&](std::size_t const bytes) {
         qb::http::Request request;
         request.method() = qb::http::method::POST;
         request.uri()    = qb::io::uri("https://example.test/upload");
         request.body()   = std::string(bytes, 'u');
-        return client.send_request(std::move(request), app_id);
+        EXPECT_TRUE(client.send_request(std::move(request), next_id));
+        return std::exchange(next_id, next_id + 2);
     };
-    std::uint64_t expected = 0;
-    const auto    read     = [&] {
-        return peer::window_update_slots_read(client);
+    const auto sent = [&](std::uint32_t const stream) {
+        return sum_data_payload_for_stream(io.output, stream, before);
+    };
+    std::uint64_t listed = 0, asked = 0; // what the frames are expected to have read
+    const auto    read = [&] {
+        return std::pair{peer::window_update_streams_listed(client), peer::window_update_streams_asked(client)};
     };
 
-    for (std::uint32_t app_id = 1; app_id <= 3; ++app_id)
-        ASSERT_TRUE(upload(app_id, 30000)); // 90000 bytes under a connection window of 65535: the third stream holds data
-    ASSERT_EQ(peer::streams_holding_data_in_walk_order(client).size(), 1u);
-    EXPECT_EQ(read(), 0u);
-
-    expected += peer::stream_map_slots(client);
+    // One stream holds data: 90000 bytes in three requests under a connection window of 65535.
+    (void) upload(30000);
+    (void) upload(30000);
+    const auto third = upload(30000);
+    ASSERT_EQ(peer::streams_holding_data(client), (std::vector<uint32_t>{third}));
+    EXPECT_EQ(read(), (std::pair{listed, asked})) << "no WINDOW_UPDATE came yet";
     client.on(make_window_update_frame(0, 100000)); // the stream sends everything
-    EXPECT_EQ(sum_data_payload_for_stream(io.output, 5, before), 30000u);
-    EXPECT_EQ(read(), expected) << "a stream held data: the stream map is walked once";
-
-    expected += peer::stream_map_slots(client);
-    client.on(make_window_update_frame(0, 1)); // the walk that finds none
-    EXPECT_EQ(read(), expected);
+    EXPECT_EQ(sent(third), 30000u);
+    EXPECT_EQ(read(), (std::pair{listed += 1, asked += 1})) << "one stream held data: one is read, and asked";
     for (int i = 0; i < 50; ++i)
         client.on(make_window_update_frame(0, 1));
-    EXPECT_EQ(read(), expected) << "no stream holds data any more: a WINDOW_UPDATE of the connection read the stream map";
+    EXPECT_EQ(read(), (std::pair{listed, asked})) << "no stream holds data any more: a WINDOW_UPDATE of the connection read one";
 
-    // A stream its OWN window stops: 70000 bytes under a stream window of 65535. The connection's WINDOW_UPDATE walks,
-    // and sends nothing more; the stream's own WINDOW_UPDATE sends the rest; one walk finds none, and that is the last.
-    ASSERT_TRUE(upload(4, 70000));
-    ASSERT_EQ(peer::streams_holding_data_in_walk_order(client), (std::vector<uint32_t>{7u}));
-    expected += peer::stream_map_slots(client);
-    client.on(make_window_update_frame(0, 1));
-    EXPECT_EQ(read(), expected);
-    EXPECT_EQ(sum_data_payload_for_stream(io.output, 7, before), 65535u);
-    client.on(make_window_update_frame(7, 20000));
-    EXPECT_EQ(sum_data_payload_for_stream(io.output, 7, before), 70000u);
-    expected += peer::stream_map_slots(client);
-    client.on(make_window_update_frame(0, 1));
-    for (int i = 0; i < 50; ++i)
-        client.on(make_window_update_frame(0, 1));
-    EXPECT_EQ(read(), expected);
-    ASSERT_TRUE(client.ok());
-
-    // A stream holds data when the connection is reset: no stream is left, and the next connection's frames read none.
-    ASSERT_TRUE(upload(5, 70000));
-    ASSERT_EQ(peer::streams_holding_data_in_walk_order(client).size(), 1u);
-    client.reset();
+    // A stream its OWN window stops: 70000 bytes under a stream window of 65535. Each WINDOW_UPDATE of the connection
+    // asks it, and it sends nothing more; its own WINDOW_UPDATE sends the rest, and the frames read nothing again.
+    const auto own = upload(70000);
+    ASSERT_EQ(peer::streams_holding_data(client), (std::vector<uint32_t>{own}));
     for (int i = 0; i < 10; ++i)
         client.on(make_window_update_frame(0, 1));
-    EXPECT_EQ(read(), expected) << "a reset left no stream: a WINDOW_UPDATE of the connection read the stream map";
+    EXPECT_EQ(read(), (std::pair{listed += 10, asked += 10})) << "a stream held back by its own window is asked at each frame";
+    EXPECT_EQ(sent(own), 65535u);
+    client.on(make_window_update_frame(own, 20000));
+    EXPECT_EQ(sent(own), 70000u);
+    for (int i = 0; i < 10; ++i)
+        client.on(make_window_update_frame(0, 1));
+    EXPECT_EQ(read(), (std::pair{listed, asked}));
+    ASSERT_TRUE(client.ok());
+
+    // Four streams wait for the connection's window, 5605 bytes wide now: five requests of 4000 bytes send 4000 and
+    // 1605. A credit of 3000 serves the first that waits (2395) and 605 bytes of the second: two are asked, of four.
+    const auto                         whole = upload(4000);
+    const std::array<std::uint32_t, 4> waits{upload(4000), upload(4000), upload(4000), upload(4000)};
+    EXPECT_EQ(sent(whole), 4000u);
+    ASSERT_EQ(sent(waits[0]), 1605u) << "the connection's window is not what the case counts on";
+    ASSERT_EQ(peer::streams_holding_data(client), (std::vector<uint32_t>(waits.begin(), waits.end())));
+    client.on(make_window_update_frame(0, 3000));
+    EXPECT_EQ(read(), (std::pair{listed += 4, asked += 2})) << "four hold data; the window is spent at the second";
+    EXPECT_EQ(sent(waits[0]), 4000u);
+    EXPECT_EQ(sent(waits[1]), 605u);
+    EXPECT_EQ(sent(waits[2]), 0u);
+    ASSERT_EQ(peer::streams_holding_data(client), (std::vector<uint32_t>{waits[1], waits[2], waits[3]}));
+    client.on(make_window_update_frame(0, 1));
+    EXPECT_EQ(read(), (std::pair{listed += 3, asked += 1}));
+    EXPECT_EQ(sent(waits[1]), 606u);
+    EXPECT_TRUE(the_list_says_what_the_flags_say(client));
+
+    // The first that waits is answered before its request ends: the frame that lets it send the rest ends the stream,
+    // which leaves the map under that frame; the two behind it are served by the same frame.
+    client.on(make_headers_frame(waits[1], h2::FLAG_END_HEADERS | h2::FLAG_END_STREAM, {{":status", "200"}}));
+    ASSERT_TRUE(client.ok());
+    ASSERT_EQ(peer::streams_holding_data(client).size(), 3u);
+    const auto open_before = peer::stream_map_size(client);
+    client.on(make_window_update_frame(0, 100000));
+    ASSERT_TRUE(client.ok());
+    EXPECT_EQ(read(), (std::pair{listed += 3, asked += 3}));
+    EXPECT_EQ(peer::stream_map_size(client), open_before - 1) << "the stream answered early did not leave at its request's end";
+    EXPECT_EQ(sent(waits[1]), 4000u);
+    EXPECT_EQ(sent(waits[2]), 4000u);
+    EXPECT_EQ(sent(waits[3]), 4000u);
+    EXPECT_TRUE(peer::streams_holding_data(client).empty());
+    EXPECT_TRUE(the_list_says_what_the_flags_say(client));
+
+    // A stream holds data when the connection is reset: no stream is left listed, the next connection's frames read
+    // none, and a stream of that connection that holds data is the one listed.
+    (void) upload(70000);
+    ASSERT_EQ(peer::streams_holding_data(client).size(), 1u);
+    client.reset();
+    EXPECT_TRUE(peer::streams_holding_data(client).empty());
+    for (int i = 0; i < 10; ++i)
+        client.on(make_window_update_frame(0, 1));
+    EXPECT_EQ(read(), (std::pair{listed, asked})) << "a reset left no stream: a WINDOW_UPDATE of the connection read one";
+    next_id          = 1;
+    const auto again = upload(70000);
+    EXPECT_EQ(peer::streams_holding_data(client), (std::vector<uint32_t>{again}));
+    EXPECT_TRUE(the_list_says_what_the_flags_say(client));
 }
 
 // ===========================================================================

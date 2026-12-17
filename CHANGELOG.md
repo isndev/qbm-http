@@ -413,15 +413,21 @@ All notable changes to the qbm-http module are documented here. The format is ba
   registry that grew to 10000 requests, two requests whose keys are each other's streams not taken for one another,
   and the two-connection case in both orders.
 
-- **A WINDOW_UPDATE of the connection reads no stream of the HTTP/2 client while none holds request data it could
-  not send (Huly QB-1284).** The client's protocol notes when a request's body is left waiting for a window, and
-  lowers the note at the first WINDOW_UPDATE of the connection whose walk of the stream map finds no such stream:
-  while the note is down the frame raises the connection's window and reads nothing more. With a stream that waits,
-  nothing changes: each such frame walks the stream map, and the streams go on in the map's order, the order they
-  always went on in. Proven by `qbm-http-test-unit-http2-client-protocol`: a hundred frames read no stream on a map
-  that grew to 5000 streams and holds one; forty streams the connection's window stopped go on in the map's order
-  under one credit or two; the map is walked once for each frame while a stream waits, once more to find none, then
-  not at all, a reset included.
+- **Requests of the HTTP/2 client whose bodies wait for the connection's window send first to wait, first served, and
+  a WINDOW_UPDATE of the connection reads the streams that hold data (Huly QB-1284).** The client's protocol lists the
+  streams that hold request data they could not send, in the order each began to hold it. A WINDOW_UPDATE of the
+  connection asks them in that order -- the body that has waited longest sends its DATA first -- and stops when the
+  connection's window is spent: the frame reads as many streams as hold data, none while none does, and no slot of
+  the stream map, whatever the map grew to. A stream leaves the list when its body is sent and when it leaves the
+  map; one its own window holds back keeps its place and is asked at each such frame. In 3.3.0 the streams sent in
+  the order a walk of the stream map read them, a hash table's, which no program could state: a body could wait
+  behind those of requests sent after it. Proven by `qbm-http-test-unit-http2-client-protocol`: a hundred frames
+  read no stream on a map that grew to 5000 streams and holds one; of forty requests of 4000 bytes, the twenty-four
+  the connection's window stopped go out in the order they began to wait in, which is not the map's, under three
+  credits, the one a credit served in part first at the next; on the grown map one waiting stream is one stream read, a stream its own window holds
+  back is asked at each of ten frames, four that wait and a credit for two are four read and two asked, a stream
+  answered before its request ends leaves the map under the frame that serves it and the two behind it are served,
+  and a reset leaves none listed.
 
 - **The HTTP/3 client finds the request it cancels or times out by its id (Huly QB-1284).** The requests in flight
   are held by their stream; `cancel_request(id)` and a request's own timer name a request by its id. The client

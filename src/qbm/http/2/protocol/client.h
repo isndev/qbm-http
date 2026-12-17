@@ -180,6 +180,12 @@ private:
      *          answer, an upload finishing, a trailer block leaving, the client's own reset -- left with nothing told, and
      *          a request that waited for its slot sat to its deadline. A pushed stream that completes stays half-closed
      *          (remote): unreachable, the client advertising SETTINGS_ENABLE_PUSH = 0.
+     *          The map also lists the streams that hold request data they could not send, in the order each began to
+     *          hold it -- first to wait, first served, nginx's list of the streams that wait for the connection's window
+     *          --, through the streams themselves: a WINDOW_UPDATE of the connection reads that list, as many streams
+     *          as hold data, and no slot of the map, whose walk reads every one it ever grew to. A stream enters and
+     *          leaves the list in note_data_held() -- called where the one function that sends a body returns --, and
+     *          leaves it in forget(): nothing else writes it.
      */
     class stream_map {
     public:
@@ -229,10 +235,14 @@ private:
         emplace(Args &&...args) {
             return _map.emplace(std::forward<Args>(args)...);
         }
-        /// The one way out of the map: erases the stream and notes that one left; @return the next stream.
-        iterator
+        /// The one way out of the map: the stream leaves the list of those holding data, is erased, and is noted to have
+        /// left. @return the map's own answer to an erasure, which becomes the next stream where it is asked for --
+        /// forget_all() alone asks: made an iterator, it reads the map's slots up to the next stream.
+        auto
         forget(iterator const it) {
             _left = true;
+            if (listed(it->second))
+                unlist(it->second);
             return _map.erase(it);
         }
         /// Every stream, through forget().
@@ -246,18 +256,67 @@ private:
         take_left() noexcept {
             return std::exchange(_left, false);
         }
+        /// Notes whether @p stream, one of the map's, holds request data it could not send: one that begins to is listed
+        /// after every stream that began before it, one that holds none any more leaves the list, and one asked again
+        /// that still holds some keeps its place.
+        void
+        note_data_held(Http2ClientStream &stream) noexcept {
+            if (listed(stream) == stream.has_pending_data_to_send)
+                return;
+            if (!stream.has_pending_data_to_send) {
+                unlist(stream);
+                return;
+            }
+            stream.holds_data_before = _last_holding_data;
+            if (_last_holding_data)
+                _last_holding_data->holds_data_after = &stream;
+            else
+                _first_holding_data = &stream;
+            _last_holding_data = &stream;
+            ++_holding_data;
+        }
+        /// Whether no stream holds request data it could not send.
+        [[nodiscard]] bool
+        none_holds_data() const noexcept {
+            return _first_holding_data == nullptr;
+        }
+        /// The numbers of the streams that hold request data they could not send, in the order each began to hold it.
+        [[nodiscard]] std::vector<uint32_t>
+        holding_data() const {
+            std::vector<uint32_t> numbers;
+            numbers.reserve(_holding_data);
+            for (auto const *stream = _first_holding_data; stream; stream = stream->holds_data_after)
+                numbers.push_back(stream->id);
+            return numbers;
+        }
 
     private:
-        map_type _map;
-        bool     _left = false;
+        [[nodiscard]] bool
+        listed(Http2ClientStream const &stream) const noexcept {
+            return stream.holds_data_before || _first_holding_data == &stream;
+        }
+        void
+        unlist(Http2ClientStream &stream) noexcept {
+            (stream.holds_data_before ? stream.holds_data_before->holds_data_after : _first_holding_data) = stream.holds_data_after;
+            (stream.holds_data_after ? stream.holds_data_after->holds_data_before : _last_holding_data)   = stream.holds_data_before;
+            stream.holds_data_before = stream.holds_data_after = nullptr;
+            --_holding_data;
+        }
+
+        map_type           _map;
+        bool               _left               = false;
+        Http2ClientStream *_first_holding_data = nullptr; ///< the first that began to hold data, of those that still do
+        Http2ClientStream *_last_holding_data  = nullptr; ///< the last that began to
+        std::size_t        _holding_data       = 0;       ///< how many do
     };
     stream_map _client_streams;
-    /// Whether a stream may hold request data it could not send (Huly QB-1284). Set where a stream is left holding some
-    /// -- the one function that sends a body, however it ends --, lowered by the one walk that finds none: while it is
-    /// down no stream holds data, and a WINDOW_UPDATE of the connection reads none of them.
-    bool _a_stream_may_hold_data = false;
-    /// The slots of the stream map the connection's WINDOW_UPDATEs read, counted for the suite's door (ProtocolTestPeer).
-    std::uint64_t _window_update_slots_read = 0;
+    /// What the connection's WINDOW_UPDATEs read, counted for the suite's door (ProtocolTestPeer, Huly QB-1284): the
+    /// streams listed as holding data when a frame came, and those of them the frame asked to send.
+    struct window_update_reads {
+        std::uint64_t listed = 0;
+        std::uint64_t asked  = 0;
+    };
+    window_update_reads _window_update_reads;
 
     /// Called by the framer once a frame step is applied whole (Http2Protocol::onMessage()), whatever way it ended: a
     /// stream that left the map meanwhile is told to the persistent client, once (Http2StreamLeftEvent, Huly QB-1284). A
@@ -422,7 +481,6 @@ public:
         _continuation_frame_count    = 0;
         _reset_streams.clear();
         _headers_on_closed_streams = 0;
-        _a_stream_may_hold_data    = false; // no stream is left: none holds data
 
         // Reset our settings and derived values
         this->initialize_our_settings_map();
@@ -1302,31 +1360,28 @@ public:
             _connection_send_window += wu_event.payload.window_size_increment;
             // LOG_DEBUG_PA("ClientHttp2Protocol", "[HTTP/2 Client] Connection send window updated to " << _connection_send_window);
 
-            // Try to send pending data on any stream that might have been blocked.
-            // Snapshot candidate stream ids first: try_send_pending_data_for_stream may flush a
-            // stream to CLOSED and erase it from _client_streams, which would invalidate a live
-            // iterator into the map mid-loop — erase() unlinks the pointed-to node, so that
-            // iterator (not the others) dies. Mirrors the
-            // server's connection-WINDOW_UPDATE flush.
-            // No stream is read while none may hold data: the server sets how often this frame comes, and the walk reads
-            // every slot the map ever grew to. With one that may, the walk and its order -- the map's -- are what they
-            // were; a walk that finds none lowers the note (Huly QB-1284).
-            if (!_a_stream_may_hold_data) {
+            // The streams that hold request data they could not send are asked to send it in the order each began to
+            // hold it -- first to wait, first served --, read from the stream map's list of them: as many streams as hold
+            // data, and no slot of the map, whose walk reads every one it ever grew to, at a frame the server sends as
+            // often as it likes. A stream its OWN window holds back stays listed and is asked at each of these frames:
+            // whether it may send now is what the frame asks, and one list says who waits. Their numbers are taken first
+            // and each is looked up before it is asked: a send may end the stream it serves, which leaves the map then,
+            // and nothing of the list is held across one; a number whose stream left meanwhile is skipped. The asking
+            // stops when the connection's window is spent: a stream asked then sends nothing (Huly QB-1284).
+            if (_client_streams.none_holds_data()) {
                 return;
             }
-            _window_update_slots_read += _client_streams.slots();
-            std::vector<uint32_t> pending_ids;
-            pending_ids.reserve(_client_streams.size());
-            for (auto &pair : _client_streams) {
-                if (pair.second.has_pending_data_to_send)
-                    pending_ids.push_back(pair.first);
-            }
-            _a_stream_may_hold_data = !pending_ids.empty();
-            for (uint32_t pending_id : pending_ids) {
-                auto it = _client_streams.find(pending_id);
+            const auto holding_data = _client_streams.holding_data();
+            _window_update_reads.listed += holding_data.size();
+            for (const uint32_t holding_id : holding_data) {
+                if (_connection_send_window <= 0) {
+                    break;
+                }
+                auto it = _client_streams.find(holding_id);
                 if (it == _client_streams.end())
-                    continue; // erased by an earlier flush in this loop
+                    continue; // it left the map under an earlier send of this loop
                 if (it->second.has_pending_data_to_send) {
+                    ++_window_update_reads.asked;
                     try_send_pending_data_for_stream(it->first, it->second);
                     if (!this->_connection_active)
                         break;
@@ -2173,15 +2228,16 @@ private:
 
     bool
     _send_request_body_data_internal(Http2ClientStream &active_stream) noexcept {
-        // However this ends, a stream it leaves holding data is noted for the connection's WINDOW_UPDATE: this function
-        // alone leaves one so (send_request() sets the flag and comes here at once), Huly QB-1284.
+        // However this ends, the stream map is told whether the stream holds data it could not send -- listed for the
+        // connection's WINDOW_UPDATE from then on, or out of that list. This function alone leaves a stream holding
+        // data, or holding none any more (send_request() sets the flag and comes here at once), Huly QB-1284.
         const struct noted_on_return {
-            bool                    &may_hold_data;
-            Http2ClientStream const &stream;
+            stream_map        &streams;
+            Http2ClientStream &stream;
             ~noted_on_return() {
-                may_hold_data = may_hold_data || stream.has_pending_data_to_send;
+                streams.note_data_held(stream);
             }
-        } noted{_a_stream_may_hold_data, active_stream};
+        } noted{_client_streams, active_stream};
         // Check if there is actually a body to send from the stored original request
         if (!active_stream.has_pending_data_to_send || active_stream.original_request_to_send.body().empty()) {
             active_stream.has_pending_data_to_send = false;
