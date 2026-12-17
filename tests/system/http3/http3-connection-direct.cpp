@@ -1524,10 +1524,17 @@ struct qb::protocol::http3::ConnectionTestPeer<qb::protocol::http3::connection<O
     has_state(qb::protocol::http3::connection<Owner> const &conn, std::uint64_t stream_id) noexcept {
         return conn._streams.find(stream_id) != conn._streams.end();
     }
-    /// Whether nghttp3 still holds @p stream_id with the connection's user data on it (set when a response is submitted).
+    /// The data the connection hands nghttp3 with @p stream_id when a response is submitted: the stream's state.
+    static void *
+    stream_data(qb::protocol::http3::connection<Owner> const &conn, std::uint64_t stream_id) noexcept {
+        const auto it = conn._streams.find(stream_id);
+        return it == conn._streams.end() ? nullptr : it->second.get();
+    }
+    /// Whether nghttp3 still holds @p stream_id: handed back the @p data it holds there (stream_data(), kept by the case --
+    /// no nghttp3 before 1.16 reads it back), nghttp3 takes it unchanged, and refuses a stream it no longer holds.
     static bool
-    library_holds(qb::protocol::http3::connection<Owner> const &conn, std::uint64_t stream_id) noexcept {
-        return nghttp3_conn_get_stream_user_data(conn._conn, static_cast<int64_t>(stream_id)) != nullptr;
+    library_holds(qb::protocol::http3::connection<Owner> const &conn, std::uint64_t stream_id, void *data) noexcept {
+        return nghttp3_conn_set_stream_user_data(conn._conn, static_cast<int64_t>(stream_id), data) == 0;
     }
 };
 
@@ -1710,7 +1717,9 @@ TEST(Http3ConnectionDirect, TwoClosesToldUnderOneCallAreBothSettledAndTheOwnerAs
     response.status() = qb::http::status::OK;
     response.body()   = "answered";
     ASSERT_TRUE(server.submit_response(0, response));
-    ASSERT_TRUE(Peer::library_holds(server, 0)) << "the case proves nothing: nghttp3 holds no answered stream to close";
+    void *const answered = Peer::stream_data(server, 0); // what nghttp3 holds with the stream, kept to hand back
+    ASSERT_NE(answered, nullptr);
+    ASSERT_TRUE(Peer::library_holds(server, 0, answered)) << "the case proves nothing: nghttp3 holds no answered stream to close";
 
     /// What the owner reads at an ask: the closes told so far, whether nghttp3 still holds the stream it closes, whether
     /// a state of the two streams is still there.
@@ -1725,7 +1734,8 @@ TEST(Http3ConnectionDirect, TwoClosesToldUnderOneCallAreBothSettledAndTheOwnerAs
         told_with_state.emplace_back(stream, Peer::has_state(server, stream));
     };
     server_owner.at_ask = [&] {
-        asks.push_back({server_owner.told.size(), Peer::library_holds(server, 0), Peer::has_state(server, 0) || Peer::has_state(server, 4)});
+        asks.push_back(
+            {server_owner.told.size(), Peer::library_holds(server, 0, answered), Peer::has_state(server, 0) || Peer::has_state(server, 4)});
     };
 
     Peer::tell_close(server, 4, NGHTTP3_H3_REQUEST_CANCELLED); // told under the call below, first
