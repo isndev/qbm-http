@@ -804,31 +804,55 @@ TEST(Http2ClientStepReads, AFiringReadsTheRequestThatIsDueAndTheFirstThatIsNot) 
     qb::io::async::listener::current.clear();
 }
 
-// Several requests in flight due at one firing are all answered at it, in the order a walk of the registry reads them
-// -- the order they always were --, then the queue's due ones in the queue's order; what is not due stays.
-TEST(Http2ClientStepReads, SeveralRequestsDueAtOneFiringAreAnsweredInTheRegistrysOrder) {
+// Several requests in flight due at one firing are all answered at it, oldest first -- the order of their pushes,
+// whatever the order they were held in and the numbers they were sent under; two pushed at one instant, a batch's, in
+// the order they were held in --, then the queue's due ones in the queue's order; what is not due stays. The firing
+// reads the due ones and the first that is not, whatever the registry grew to: it walked the registry, and answered
+// in the order of that walk.
+TEST(Http2ClientStepReads, SeveralRequestsDueAtOneFiringAreAnsweredOldestFirst) {
     using namespace http2_client_validation_test;
     qb::io::async::init();
     Heard heard;
     auto  client = qb::http2::make_client("https://localhost:1");
     client->set_request_timeout(60s);
+    grow_then_answer_all_but_one(*client, heard, 10000, 20s); // the one left, sent under 10000, is not due
+    ASSERT_GE(peer::registry_slots(*client), 10000u) << "the case proves nothing: the registry did not grow";
+    heard.answers.clear();
     const auto now = std::chrono::steady_clock::now();
-    for (std::uint32_t i = 0; i < 37; ++i) // due: sent under keys that are neither in the sending's order nor in a row
-        peer::hold(*client, 1000 + (i * 7919u) % 4001u, 2 * i + 1, now - 120s + std::chrono::seconds(i), heard.by(1000 + (i * 7919u) % 4001u));
-    peer::hold(*client, 7, 101, now - 20s, heard.by(7)); // not due
-    peer::queue(*client, now - 62s, heard.by(0));        // due
-    peer::queue(*client, now - 61s, heard.by(0));        // due
-    peer::queue(*client, now - 5s, heard.by(0));         // not due
-    auto expected = peer::keys_in_walk_order(*client);
-    expected.erase(std::remove(expected.begin(), expected.end(), 7u), expected.end());
-    ASSERT_EQ(expected.size(), 37u);
+    // The number the i-th is sent under: neither in a row nor in an order.
+    const auto key_of = [](std::uint32_t const i) {
+        return 20000u + (i * 7919u) % 4001u;
+    };
+    // Due, the i-th pushed 120 - i seconds ago, held in another order: 0, 11, 22, 33, 7, 18, ...
+    for (std::uint32_t held = 0; held < 37; ++held) {
+        const std::uint32_t i = (held * 11u) % 37u;
+        peer::hold(*client, key_of(i), 2 * i + 1, now - 120s + std::chrono::seconds(i), heard.by(key_of(i)));
+    }
+    // Due, pushed at one instant after those: a batch's two requests, sent under 15 then under 12.
+    peer::hold(*client, 15, 201, now - 70s, heard.by(15));
+    peer::hold(*client, 12, 203, now - 70s, heard.by(12));
+    peer::queue(*client, now - 62s, heard.by(0)); // due
+    peer::queue(*client, now - 61s, heard.by(0)); // due
+    peer::queue(*client, now - 5s, heard.by(0));  // not due
+    std::vector<std::uint32_t> expected;
+    for (std::uint32_t i = 0; i < 37; ++i)
+        expected.push_back(key_of(i));
+    expected.push_back(15);
+    expected.push_back(12);
+    auto walked = peer::keys_in_walk_order(*client);
+    walked.erase(std::remove(walked.begin(), walked.end(), 10000u), walked.end());
+    ASSERT_EQ(walked.size(), expected.size());
+    ASSERT_NE(walked, expected) << "the case proves nothing: a walk of the registry reads them oldest first";
 
+    const auto before = peer::firing_reads(*client);
     peer::fire(*client);
-    ASSERT_EQ(heard.answers.size(), 39u);
+    EXPECT_EQ(peer::firing_reads(*client) - before, 39u + 1u + 2u + 1u)
+        << "the 39 in flight that are due and the first that is not, the queue's two that are due and its first that is not";
+    ASSERT_EQ(heard.answers.size(), 41u);
     for (std::size_t i = 0; i < expected.size(); ++i)
         EXPECT_EQ(heard.answers[i], (std::pair<std::uint32_t, int>{expected[i], 408})) << "answer " << i;
-    EXPECT_EQ(heard.answers[37], (std::pair<std::uint32_t, int>{0u, 408}));
-    EXPECT_EQ(heard.answers[38], (std::pair<std::uint32_t, int>{0u, 408}));
+    EXPECT_EQ(heard.answers[39], (std::pair<std::uint32_t, int>{0u, 408}));
+    EXPECT_EQ(heard.answers[40], (std::pair<std::uint32_t, int>{0u, 408}));
     EXPECT_EQ(client->get_active_request_count(), 1u) << "the request that was not due";
     EXPECT_EQ(peer::queued(*client), 1u);
     EXPECT_EQ(peer::indexed(*client), 1u);

@@ -243,8 +243,8 @@ private:
      *          one timer for its head. The queue is sent from its front, so a request sent is the latest pushed of those
      *          in flight and hold() reads none to place it; one sent after a later-pushed one -- a callback under a send
      *          that sends another first -- is placed by its instant, the requests pushed after it read. A request that
-     *          fails on its stream is found by that stream. The map's keys, insertions and erasures are what they were:
-     *          its walk order -- the order a close, a GOAWAY and a timeout of several requests answer in -- is unchanged.
+     *          fails on its stream is found by that stream. The map's keys, insertions and erasures are what they were: its
+     *          walk order -- the order a close and a GOAWAY answer in -- is unchanged. A timeout answers from the order.
      */
     class in_flight_requests {
     public:
@@ -387,8 +387,8 @@ private:
     enum class from : bool { the_client, the_loop }; ///< Who gives an answer: the client by itself, or the loop that brings it
 
     /// What three steps read, counted for the suite's door (ClientTestPeer, Huly QB-1284): arming the timeout and a
-    /// firing of it, the requests whose instant they read -- and the registry's slots, when a firing walks them --; a
-    /// request failing on its stream, the entries looked up for it.
+    /// firing of it, the requests whose instant they read -- a firing, those that are due and the first that is not --;
+    /// a request failing on its stream, the entries looked up for it.
     struct step_reads {
         std::uint64_t arming  = 0;
         std::uint64_t firing  = 0;

@@ -1389,26 +1389,17 @@ Client::check_request_timeouts() {
     // callback is the program's: it may disconnect, connect again and run the loop until connected, and a new connection
     // numbers its streams from 1 again. Taken by stream number, what the pass still held then named the new connection's
     // requests, which were answered 408 and reset in their place (Huly QB-1246).
-    // The requests in flight are kept in the order they come due (in_flight_requests): none is due when the oldest is
-    // not, and the oldest alone when the one due after it is not -- two requests read, never the registry. With several
-    // due at one firing the registry is walked as it always was, and they are answered in its order (Huly QB-1284).
+    // The requests in flight are kept in the order they come due (in_flight_requests): the due ones are its first, read
+    // with the first that is not -- never the registry, whose walk reads every slot it ever grew to. Requests that time
+    // out together are answered in that order, oldest first: the order of their pushes, and for the requests of one
+    // batch, which share an instant, the order they were sent in (Huly QB-1284).
     std::vector<uint32_t> timed_out_requests;
-    if (const auto *const oldest = _active_requests.oldest()) {
+    for (const auto *in_flight = _active_requests.oldest(); in_flight; in_flight = in_flight->due_after) {
         ++_step_reads.firing;
-        if (due(*oldest)) {
-            const auto *const after = oldest->due_after;
-            _step_reads.firing += after ? 1 : 0;
-            if (!after || !due(*after)) {
-                timed_out_requests.push_back(oldest->sent_as);
-            } else {
-                _step_reads.firing += _active_requests.slots();
-                for (const auto &entry : _active_requests) {
-                    if (entry.second && due(*entry.second)) {
-                        timed_out_requests.push_back(entry.first);
-                    }
-                }
-            }
+        if (!due(*in_flight)) {
+            break;
         }
+        timed_out_requests.push_back(in_flight->sent_as);
     }
     // The queue's requests that timed out, set aside before any 408 below runs a callback: one that pushes while
     // connected runs a pass, which sent them too -- a request that had timed out already, on a stream of its own, reset

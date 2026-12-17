@@ -387,18 +387,22 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Changed
 
-- **The HTTP/2 client arms its request timeout from two requests, and a firing reads the requests that are due
-  (Huly QB-1284).** The client keeps the requests in flight in the order they come due -- one timeout a client, a
-  request's deadline counted from its push --, beside the registry that holds them. Arming the timer, which follows
-  each answer, each failure and each push, reads the oldest request in flight and the queue's first. A firing reads
-  the oldest in flight and the one due after it, then the queue's requests up to the first that is not due. When
-  several requests in flight are due at one firing the registry is walked and they are answered in its order, as
-  before. Nothing a program sees changes: each request's deadline, its 408 and `client_errc::timeout`, the order of
-  the answers. Proven by `qbm-http-test-unit-http2-client-validation` (`Http2ClientStepReads`, through the test seam
-  `qb::http2::ClientTestPeer`): on a registry that grew to 10000 requests and holds one, an arming reads one
-  request, two with 500 queued, and a firing three; the timer is armed for the oldest request's deadline whichever
-  request is answered, a request held after a later-pushed one included; several due at one firing are answered in
-  the registry's order.
+- **Requests of the HTTP/2 client that time out together are answered oldest first; the client arms its request
+  timeout from two requests, and a firing reads the requests that are due (Huly QB-1284).** The client keeps the
+  requests in flight in the order they come due -- one timeout a client, a request's deadline counted from its push
+  --, beside the registry that holds them. Arming the timer, which follows each answer, each failure and each push,
+  reads the oldest request in flight and the queue's first. A firing reads the requests in flight that are due and
+  the first that is not, then the queue's requests up to the first that is not due: the registry is not walked.
+  What a program sees: several requests in flight that time out at one firing hear their 408 in the order they were
+  pushed in, oldest first -- the requests of one batch, which share an instant, in the order they were sent in --,
+  then the queue's, in the queue's order. In 3.3.0 the requests in flight heard it in the order a walk of the
+  registry read them, a hash table's, which no program could state. Each request's deadline, its 408 and
+  `client_errc::timeout` are what they were. Proven by `qbm-http-test-unit-http2-client-validation`
+  (`Http2ClientStepReads`, through the test seam `qb::http2::ClientTestPeer`): on a registry that grew to 10000
+  requests and holds one, an arming reads one request, two with 500 queued, and a firing three; the timer is armed
+  for the oldest request's deadline whichever request is answered, a request held after a later-pushed one
+  included; with 39 requests in flight due at one firing, held in another order than they were pushed in, the
+  firing reads those, the first that is not due, and three of the queue, and answers them oldest first.
 
 - **A request of the HTTP/2 client that fails on its stream is found by that stream (Huly QB-1284).** The registry
   of requests in flight is keyed by the number a request is sent under; a stream's reset, a timeout and a request
