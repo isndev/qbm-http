@@ -387,6 +387,46 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Changed
 
+- **The HTTP/2 client arms its request timeout from two requests, and a firing reads the requests that are due
+  (Huly QB-1284).** The client keeps the requests in flight in the order they come due -- one timeout a client, a
+  request's deadline counted from its push --, beside the registry that holds them. Arming the timer, which follows
+  each answer, each failure and each push, reads the oldest request in flight and the queue's first. A firing reads
+  the oldest in flight and the one due after it, then the queue's requests up to the first that is not due. When
+  several requests in flight are due at one firing the registry is walked and they are answered in its order, as
+  before. Nothing a program sees changes: each request's deadline, its 408 and `client_errc::timeout`, the order of
+  the answers. Proven by `qbm-http-test-unit-http2-client-validation` (`Http2ClientStepReads`, through the test seam
+  `qb::http2::ClientTestPeer`): on a registry that grew to 10000 requests and holds one, an arming reads one
+  request, two with 500 queued, and a firing three; the timer is armed for the oldest request's deadline whichever
+  request is answered, a request held after a later-pushed one included; several due at one firing are answered in
+  the registry's order.
+
+- **A request of the HTTP/2 client that fails on its stream is found by that stream (Huly QB-1284).** The registry
+  of requests in flight is keyed by the number a request is sent under; a stream's reset, a timeout and a request
+  taken back name its stream. The client keeps the stream of each request in flight in an index changed with the
+  registry: the request is looked up, one entry read. Two requests held on streams of one number -- two
+  connections', each numbering its streams from 1 -- are found as before: the one sent under that number if it is
+  on that stream, else the first a walk of the registry reads. Proven by the same suite: one entry read on a
+  registry that grew to 10000 requests, two requests whose keys are each other's streams not taken for one another,
+  and the two-connection case in both orders.
+
+- **A WINDOW_UPDATE of the connection reads no stream of the HTTP/2 client while none holds request data it could
+  not send (Huly QB-1284).** The client's protocol notes when a request's body is left waiting for a window, and
+  lowers the note at the first WINDOW_UPDATE of the connection whose walk of the stream map finds no such stream:
+  while the note is down the frame raises the connection's window and reads nothing more. With a stream that waits,
+  nothing changes: each such frame walks the stream map, and the streams go on in the map's order, the order they
+  always went on in. Proven by `qbm-http-test-unit-http2-client-protocol`: a hundred frames read no stream on a map
+  that grew to 5000 streams and holds one; forty streams the connection's window stopped go on in the map's order
+  under one credit or two; the map is walked once for each frame while a stream waits, once more to find none, then
+  not at all, a reset included.
+
+- **The HTTP/3 client finds the request it cancels or times out by its id (Huly QB-1284).** The requests in flight
+  are held by their stream; `cancel_request(id)` and a request's own timer name a request by its id. The client
+  keeps the stream of each id in an index changed with the registry, and both look the request up, one entry read.
+  Nothing a program sees changes. Proven by `qbm-http-test-system-http3-client-failure`: on a registry that grew to
+  10000 requests and holds three, a cancellation, a second cancellation of the same request, a timer that is not due
+  and one that is each read one entry, and the index holds as many requests as are in flight, after a disconnect
+  included.
+
 - **An HTTP/3 request the client stops is cancelled when the stop arrives; a server's early answer to an upload is
   read whole (Huly QB-1284).** A client that stops reading a response sends STOP_SENDING on its request stream. In
   3.3.0 the server heard nothing of it until the stream closed -- once the reset QUIC answers with was acknowledged
