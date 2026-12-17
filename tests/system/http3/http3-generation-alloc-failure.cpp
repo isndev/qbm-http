@@ -11,7 +11,8 @@
  * left to end it. They now come first: one that fails leaves the generation whole and the end owed, paid by the next
  * end -- the start a listen() makes after a close -- or by a connection's lookup, should one come without a start.
  *
- * This binary replaces the global operator new with one that fails the n-th allocation of the thread that arms it,
+ * This binary replaces the global allocation functions -- every form, qb's qb_test_global_allocation.h -- with ones
+ * that fail the n-th allocation of the thread that arms it,
  * once; a server derived for the cases arms it around the generation's end alone -- its backend_replaced() hook, and
  * its dispatch of connection 0's close told alone (the peers' closes dropped, the loop's kill planted on the endpoint's
  * watcher as qb-io's own tests plant it). For the first allocation and for the second, under each caller: the
@@ -55,6 +56,7 @@
 
 #include "../../shared/loopback_server.h"
 #include "../../shared/ssl_test_resource.h"
+#include "qb_test_global_allocation.h" // qb's tests/shared: the twenty global allocation forms, replaced
 #include "qb_test_private_member.h"
 
 using namespace std::chrono_literals;
@@ -79,15 +81,14 @@ disarm() noexcept {
     return t_fired;
 }
 
-inline void *
-allocate(std::size_t const size) {
+/// Whether the allocation this thread is about to make is made: false for the armed one.
+inline bool
+admits() noexcept {
     if (t_fail_in != 0 && --t_fail_in == 0) {
         t_fired = true;
-        throw std::bad_alloc{};
+        return false;
     }
-    if (void *const memory = std::malloc(size == 0 ? 1 : size))
-        return memory;
-    throw std::bad_alloc{};
+    return true;
 }
 
 } // namespace http3_generation_alloc_failure_test
@@ -473,56 +474,11 @@ a_new_client_is_served(GenServer &server, std::uint16_t const port, std::uint64_
 
 } // namespace http3_generation_alloc_failure_test
 
-// The replaceable allocation functions of the whole program, the nothrow forms included, all over malloc and free (the
-// pairing qbm/http/tests/unit/http1/http1-parse-alloc-failure.cpp gives its reasons for). The aligned forms keep the
-// runtime's own pair.
-void *
-operator new(std::size_t size) {
-    return http3_generation_alloc_failure_test::allocate(size);
-}
-void *
-operator new[](std::size_t size) {
-    return http3_generation_alloc_failure_test::allocate(size);
-}
-void *
-operator new(std::size_t size, std::nothrow_t const &) noexcept {
-    try {
-        return http3_generation_alloc_failure_test::allocate(size);
-    } catch (...) {
-        return nullptr;
-    }
-}
-void *
-operator new[](std::size_t size, std::nothrow_t const &) noexcept {
-    try {
-        return http3_generation_alloc_failure_test::allocate(size);
-    } catch (...) {
-        return nullptr;
-    }
-}
-void
-operator delete(void *memory, std::nothrow_t const &) noexcept {
-    std::free(memory);
-}
-void
-operator delete[](void *memory, std::nothrow_t const &) noexcept {
-    std::free(memory);
-}
-void
-operator delete(void *memory) noexcept {
-    std::free(memory);
-}
-void
-operator delete[](void *memory) noexcept {
-    std::free(memory);
-}
-void
-operator delete(void *memory, std::size_t) noexcept {
-    std::free(memory);
-}
-void
-operator delete[](void *memory, std::size_t) noexcept {
-    std::free(memory);
+// Every allocation of the whole program, whichever of the twenty forms makes it -- the aligned ones included -- is shown
+// to admits() first (qb_test_global_allocation.h, in qb's tests/shared).
+bool
+qb::test::global_allocation::admit(std::size_t) noexcept {
+    return http3_generation_alloc_failure_test::admits();
 }
 
 using http3_generation_alloc_failure_test::Outcome;

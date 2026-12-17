@@ -22,11 +22,11 @@
  * with the module's other allocation-failure binaries under the same CMake gate: every Release build, and ASan and
  * TSan on Apple (shared sanitizer runtimes); NOT under clang's Thread-, Memory- or DataFlowSanitizer off Apple nor its
  * LeakSanitizer alone, whose static runtimes define every new/delete form strong -- there the registration names it,
- * and the cases do not run. The replaced forms are the eight non-aligned ones (plain, array, nothrow, sized), each
- * pair over the header; the aligned forms keep the runtime's own pair. Every module of the program must take its
- * blocks from these: true where the executable's definitions replace the runtime's for the whole program (ELF, Mach-O)
- * and where qb and the module link statically into it (the default); a block a DLL's own operator new handed out and
- * the executable freed would not carry the header.
+ * and the cases do not run. All twenty forms are replaced: the ten non-aligned ones (plain, array, nothrow, sized),
+ * each pair over the header, and the ten aligned ones over the C library's aligned allocation. Every module of the
+ * program must take its blocks from these: true where the executable's definitions replace the runtime's for the whole
+ * program (ELF, Mach-O) and where qb and the module link statically into it (the default); a block a DLL's own
+ * operator new handed out and the executable freed would not carry the header.
  *
  * @author qb - C++ Actor Framework
  * @copyright Copyright (c) 2011-2026 qb - isndev (cpp.actor)
@@ -46,6 +46,9 @@
 #include <utility>
 
 #include <gtest/gtest.h>
+#if defined(_WIN32)
+#include <malloc.h> // _aligned_malloc(), _aligned_free()
+#endif
 
 #include "../../shared/loopback_server.h"
 #include "../../shared/ssl_test_resource.h"
@@ -112,6 +115,32 @@ void
 unpark() noexcept {
     t_named = nullptr;
     std::free(std::exchange(t_parked, nullptr));
+}
+
+/// An over-aligned block: the C library's aligned allocation, with no header -- no block a case parks is over-aligned.
+void *
+allocate_aligned(std::size_t const size, std::align_val_t const alignment) {
+    const auto align = static_cast<std::size_t>(alignment);
+#if defined(_WIN32)
+    void *const block = _aligned_malloc(size == 0 ? 1 : size, align);
+#else
+    void *block = nullptr;
+    if (::posix_memalign(&block, align < sizeof(void *) ? sizeof(void *) : align, size == 0 ? 1 : size) != 0)
+        block = nullptr;
+#endif
+    if (block == nullptr)
+        throw std::bad_alloc{};
+    return block;
+}
+
+/// An over-aligned block, given back to the allocation that made it.
+void
+release_aligned(void *const memory) noexcept {
+#if defined(_WIN32)
+    _aligned_free(memory);
+#else
+    std::free(memory);
+#endif
 }
 
 class Server;
@@ -218,9 +247,9 @@ FallbackSession::FallbackSession(FallbackServer &server)
 
 } // namespace http2_protocol_identity_test
 
-// The replaceable allocation functions of the whole program, the nothrow and sized forms included, each over the header
-// above -- the sized forms ignore the size they are given: the header has it, whichever form frees the block. The
-// aligned forms keep the runtime's own pair: what an aligned new hands out is freed by the aligned delete, never by these.
+// The replaceable allocation functions of the whole program, all twenty. The ten non-aligned ones, the nothrow and sized
+// forms included, each over the header above -- the sized forms ignore the size they are given: the header has it,
+// whichever form frees the block. The aligned ones below take and give back their own blocks.
 void *
 operator new(std::size_t size) {
     return http2_protocol_identity_test::allocate(size);
@@ -268,6 +297,56 @@ operator delete(void *memory, std::nothrow_t const &) noexcept {
 void
 operator delete[](void *memory, std::nothrow_t const &) noexcept {
     http2_protocol_identity_test::release(memory);
+}
+// The aligned forms, each over the C library's aligned allocation: a form left to a sanitizer's runtime would hand out
+// blocks the replaced ones give back, or the reverse (qb's tests/shared/qb_test_global_allocation.h gives the reasons).
+void *
+operator new(std::size_t size, std::align_val_t alignment) {
+    return http2_protocol_identity_test::allocate_aligned(size, alignment);
+}
+void *
+operator new[](std::size_t size, std::align_val_t alignment) {
+    return http2_protocol_identity_test::allocate_aligned(size, alignment);
+}
+void *
+operator new(std::size_t size, std::align_val_t alignment, std::nothrow_t const &) noexcept {
+    try {
+        return http2_protocol_identity_test::allocate_aligned(size, alignment);
+    } catch (...) {
+        return nullptr;
+    }
+}
+void *
+operator new[](std::size_t size, std::align_val_t alignment, std::nothrow_t const &) noexcept {
+    try {
+        return http2_protocol_identity_test::allocate_aligned(size, alignment);
+    } catch (...) {
+        return nullptr;
+    }
+}
+void
+operator delete(void *memory, std::align_val_t) noexcept {
+    http2_protocol_identity_test::release_aligned(memory);
+}
+void
+operator delete[](void *memory, std::align_val_t) noexcept {
+    http2_protocol_identity_test::release_aligned(memory);
+}
+void
+operator delete(void *memory, std::size_t, std::align_val_t) noexcept {
+    http2_protocol_identity_test::release_aligned(memory);
+}
+void
+operator delete[](void *memory, std::size_t, std::align_val_t) noexcept {
+    http2_protocol_identity_test::release_aligned(memory);
+}
+void
+operator delete(void *memory, std::align_val_t, std::nothrow_t const &) noexcept {
+    http2_protocol_identity_test::release_aligned(memory);
+}
+void
+operator delete[](void *memory, std::align_val_t, std::nothrow_t const &) noexcept {
+    http2_protocol_identity_test::release_aligned(memory);
 }
 
 // A protocol installed later is not the one the session negotiated, even at the address of the one that was cleared:
