@@ -2247,8 +2247,8 @@ struct ServerTestPeer {
             return std::nullopt;
         return server._noticed_connections.next_due();
     }
-    /// Whether every connection of the server has its final GOAWAY sent and acknowledged by the peer -- all a
-    /// shutdown waits for besides its request streams --; false with no connection.
+    /// Whether every connection's final GOAWAY was asked of its engine (the shutdown set) and the stream carrying it
+    /// acknowledged whole by the peer -- what a shutdown waits for besides its request streams --; false with none.
     template <typename Derived, typename Session>
     static bool
     final_goaways_acknowledged(internal::server<Derived, Session> const &server) {
@@ -6661,9 +6661,9 @@ TEST_F(Http3LoopbackTest, ADrainEndsAtTheCloseOfItsLastStreamWhenThatCloseIsPark
             ended   = std::chrono::steady_clock::now();
             ++reports;
         }));
-        // The final GOAWAY sent and acknowledged before the close: only the held request keeps the drain.
+        // The final GOAWAY asked and its stream acknowledged before the close: only the held request keeps the drain.
         ASSERT_TRUE(pump([&] { return qb::http3::ServerTestPeer::final_goaways_acknowledged(*server); }, 10s))
-            << "the case proves nothing: the final GOAWAY was not sent and acknowledged before the close";
+            << "the case proves nothing: the final GOAWAY was not asked, or not acknowledged, before the close";
         ASSERT_EQ(reports, 0) << "the case proves nothing: the drain ended with its request in flight";
 
         int         hooked = 0;
@@ -7229,7 +7229,7 @@ TEST_F(Http3LoopbackTest, GracefulShutdownSendsTheNoticeThenTheFinalGoawayARound
     std::cout << "[shutdown] after graceful_shutdown() was called: the notice handed " << since_asked(backend->goaways_sent[0].at)
               << " us, the final GOAWAY due " << since_asked(*due) << " us, handed " << since_asked(backend->goaways_sent[1].at) << " us"
               << std::endl;
-    EXPECT_GE(*due - asked, 1ms) << "the final GOAWAY was due sooner than the notice delay after the notice";
+    EXPECT_GE(*due - asked, 1ms) << "the final GOAWAY was due sooner than the notice delay after the call";
     EXPECT_GE(backend->goaways_sent[1].at, *due) << "the server handed its final GOAWAY before the instant it was due";
 
     server->close();
@@ -9901,9 +9901,9 @@ TEST_F(Http3HalfResetTest, ADrainEndsWhenItsLastStreamClosesInTheDrainOfThatStre
             ended   = std::chrono::steady_clock::now();
             ++reports;
         }));
-        // The final GOAWAY sent and acknowledged before the close: only the streamed request keeps the drain.
+        // The final GOAWAY asked and its stream acknowledged before the close: only the streamed request keeps the drain.
         ASSERT_TRUE(pump([&] { return qb::http3::ServerTestPeer::final_goaways_acknowledged(server); }, 10s))
-            << "the case proves nothing: the final GOAWAY was not sent and acknowledged before the close";
+            << "the case proves nothing: the final GOAWAY was not asked, or not acknowledged, before the close";
         ASSERT_EQ(reports, 0) << "the case proves nothing: the drain ended with its request in flight";
 
         int  in_the_call = -1;
@@ -10025,9 +10025,9 @@ protected:
                 return out;
         } else
             server.graceful_shutdown();
-        // The final GOAWAY sent and acknowledged before the close: only the held request keeps the shutdown.
+        // The final GOAWAY asked and its stream acknowledged before the close: only the held request keeps the shutdown.
         if (!pump([&] { return qb::http3::ServerTestPeer::final_goaways_acknowledged(server); }, 10s)) {
-            ADD_FAILURE() << "the case proves nothing: the final GOAWAY was not sent and acknowledged before the close";
+            ADD_FAILURE() << "the case proves nothing: the final GOAWAY was not asked, or not acknowledged, before the close";
             return out;
         }
         if (reports != 0 || client->closes != 0) {
@@ -10211,9 +10211,9 @@ TEST_F(Http3HalfResetTest, ADrainEndsWhenAPeersUnidirectionalStreamsRefusedClose
         ended   = std::chrono::steady_clock::now();
         ++reports;
     }));
-    // The final GOAWAY sent and acknowledged before the close: only the held request keeps the drain.
+    // The final GOAWAY asked and its stream acknowledged before the close: only the held request keeps the drain.
     ASSERT_TRUE(pump([&] { return qb::http3::ServerTestPeer::final_goaways_acknowledged(server); }, 10s))
-        << "the case proves nothing: the final GOAWAY was not sent and acknowledged before the close";
+        << "the case proves nothing: the final GOAWAY was not asked, or not acknowledged, before the close";
     ASSERT_EQ(reports, 0) << "the case proves nothing: the drain ended with its request in flight";
 
     int  first = -1, released = -1;
