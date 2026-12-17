@@ -1381,16 +1381,15 @@ public:
     /**
      * @brief Protocol callback: a stream has been closed -- told once nghttp3 has returned, the stream's state still kept.
      *
-     * Flushes any pending response-sent bookkeeping and erases the session. It asks nothing of a graceful shutdown: the
-     * stream's state is still there, and on_http3_stream_released() follows once it is gone (Huly QB-1284).
+     * Erases the stream's session, if one is left: the server's own close of a stream (dispatch(stream_closed)) erases it
+     * before it closes the stream in the connection. It asks nothing of a graceful shutdown: the stream's state is still
+     * there, and on_http3_stream_released() follows once it is gone (Huly QB-1284).
      *
      * @param connection_id Owning QUIC connection.
      * @param stream_id     Closed stream.
      */
     void
     on_http3_stream_closed(std::uint64_t connection_id, std::uint64_t stream_id, std::uint64_t) {
-        if (auto const *session = find_session(connection_id, stream_id))
-            (*session)->mark_response_sent();
         erase_session(connection_id, stream_id);
     }
 

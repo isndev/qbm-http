@@ -1101,9 +1101,9 @@ All notable changes to the qbm-http module are documented here. The format is ba
   still open (the engine's `has_open_request_stream()`), bounded by the drain's deadline as before, and ends at the
   close of the last of them, whoever tells that close -- the transport at once, or a close the engine parked under one
   of its calls and replays as that call unwinds -- and however the call under which it is told ends, by a return or by
-  an exception. The engine tells the server a stream's close (`on_http3_stream_closed()`, which marks the response
-  sent and erases the session, and asks nothing), erases the stream's state and asks the server whether a shutdown can
-  end (`on_http3_stream_released()`, a new protocol callback) once nghttp3 has returned from the call that closed the
+  an exception. The engine tells the server a stream's close (`on_http3_stream_closed()`, which erases the stream's
+  session if one is left, and asks nothing), erases the stream's state and asks the server whether a shutdown can end
+  (`on_http3_stream_released()`, a new protocol callback) once nghttp3 has returned from the call that closed the
   stream; nothing of the server runs inside that call. The ask reads one number: the connection counts its open
   request streams where a stream's state enters and leaves it -- the ask read every session the server held, 3.3.0
   included, at each stream's close and at each response's last byte of a connection that shuts down; it is no longer
