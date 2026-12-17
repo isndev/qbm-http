@@ -1475,13 +1475,16 @@ All notable changes to the qbm-http module are documented here. The format is ba
   its FIN and cancelled, a complete response). A send the transport refuses -- it throws, nothing of it taken -- after
   another vector of the same batch went no longer leaves those bytes uncounted: `drain()` tells nghttp3 what went
   before the refusal goes on (a GET's HEADERS left again behind its refused FIN, read as a trailer section;
-  on the QPACK encoder's stream an instruction read twice). `drain(0)` runs the deadline's
+  on the QPACK encoder's stream an instruction read twice), and tells the owner each stream whose FIN left earlier
+  in that drain -- told nothing, then or later, nghttp3 offering no FIN twice, such a response never ran its
+  `POST_RESPONSE_SEND` hook (3.3.0 has the same lines, read). `drain(0)` runs the deadline's
   own steps at once, what a handler under them throws logged there as from the deadline's timer; with a later
   deadline, what a handler under a notice's send throws goes on from `drain()`. A `static_assert` holds both owners --
   the client and the server -- to the endpoint's `call_scope`, so the drain cannot fall back to no scope unnoticed.
   Witnesses in `qbm-http-test-system-http3-connection-direct`
   (`WhatAHandlerUnderASendThrowsGoesOnOnceTheBytesAreCounted`, red when `drain()` opens no scope: the exception left
-  before the count) and `qbm-http-test-system-http3-loopback`
+  before the count; `AStreamWhoseFinLeftBeforeASendTheTransportRefusesInTheSameDrainIsToldDrained`, red before:
+  that stream was never told) and `qbm-http-test-system-http3-loopback`
   (`TheCloseOfAFailedTransportIsAskedOnceWhateverGoesOnFromIt`;
   `ADrainDeadlineWhoseCloseHookThrowsClosesTheConnectionAndReports`, which ended the process before; and one for each
   of the two other steps, whose call -- a final GOAWAY's send, a streamed response's reset -- delivers a close the

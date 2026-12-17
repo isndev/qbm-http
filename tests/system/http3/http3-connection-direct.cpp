@@ -3709,4 +3709,75 @@ TEST(Http3ConnectionDirect, ASendTheTransportRefusesLeavesWhatWentBeforeItCounte
     EXPECT_FALSE(server_owner.close.has_value()) << "the peer ended the connection";
 }
 
+namespace {
+
+/// A server owner whose transport refuses, once asked, the next send on one stream: it throws, taking nothing (Huly
+/// QB-1283). It counts the FINs it took, per stream.
+struct RefusingServerOwner : ServerOwner {
+    static constexpr std::uint64_t kNoStream = ~std::uint64_t{0};
+
+    std::uint64_t                        refuse_next_send_on = kNoStream;
+    std::map<std::uint64_t, std::size_t> fins_taken;
+
+    void
+    send_http3_stream_data(std::uint64_t connection_id, std::uint64_t stream_id, std::string_view data, bool fin) {
+        if (stream_id == refuse_next_send_on) {
+            refuse_next_send_on = kNoStream;
+            throw std::runtime_error("the transport refused the send");
+        }
+        ServerOwner::send_http3_stream_data(connection_id, stream_id, data, fin);
+        fins_taken[stream_id] += fin ? 1 : 0;
+    }
+    [[nodiscard]] std::size_t
+    told_drained(std::uint64_t stream_id) const {
+        return static_cast<std::size_t>(std::count(drained.begin(), drained.end(), stream_id));
+    }
+};
+
+} // namespace
+
+/**
+ * @test A stream whose FIN left before a send the transport refuses, in the same drain, is told drained
+ * @brief Huly QB-1283: drain() hands nghttp3's frames out stream after stream and tells the owner, at its end, each
+ *        stream whose FIN left -- on_http3_stream_output_drained(), where the server marks the response sent and runs
+ *        its POST_RESPONSE_SEND hook. A send the transport refuses throws, nothing of it taken, and went on before that
+ *        end: a stream whose FIN had left earlier in the drain was told nothing, then or later, nghttp3 offering no FIN
+ *        twice. Two requests are answered: the first answer's first send is refused, so it waits in nghttp3; the second
+ *        answer's drain hands the first whole, its FIN with it, and is refused on the second's stream. The first is
+ *        told drained once, before the refusal goes on; the second once a drain hands it whole.
+ */
+TEST(Http3ConnectionDirect, AStreamWhoseFinLeftBeforeASendTheTransportRefusesInTheSameDrainIsToldDrained) {
+    using Server = connection<RefusingServerOwner>;
+    ClientOwner         client_owner;
+    RefusingServerOwner server_owner;
+    ClientConnection    client{client_owner, 1, ClientConnection::role::client};
+    Server              server{server_owner, 1, Server::role::server};
+    ASSERT_TRUE(client.bind_local_streams());
+    ASSERT_TRUE(server.bind_local_streams());
+    pump(client_owner, client, server_owner, server);
+    for (std::uint64_t const id : {0u, 4u})
+        ASSERT_TRUE(client.submit_request(id, qb::http::Request{qb::http::method::GET, qb::io::uri("https://example.test/drained")}));
+    pump(client_owner, client, server_owner, server);
+    ASSERT_EQ(server_owner.requests.size(), 2u);
+    qb::http::Response response;
+    response.status() = qb::http::status::OK;
+    response.body()   = "answered";
+
+    server_owner.refuse_next_send_on = 0;
+    EXPECT_THROW(static_cast<void>(server.submit_response(0, response)), std::runtime_error) << "the refusal was lost";
+    ASSERT_EQ(server_owner.fins_taken[0], 0u) << "the case proves nothing: the first answer left in its own drain";
+    server_owner.refuse_next_send_on = 4;
+    EXPECT_THROW(static_cast<void>(server.submit_response(4, response)), std::runtime_error) << "the refusal was lost";
+    ASSERT_EQ(server_owner.fins_taken[0], 1u) << "the case proves nothing: the first answer did not leave in the second's drain";
+    ASSERT_EQ(server_owner.fins_taken[4], 0u) << "the case proves nothing: the second answer's send was not refused";
+    EXPECT_EQ(server_owner.told_drained(0), 1u) << "a stream whose FIN left before the refusal was not told drained";
+    EXPECT_EQ(server_owner.told_drained(4), 0u);
+
+    server.drain(); // what nghttp3 still holds: the second answer, refused
+    EXPECT_EQ(server_owner.fins_taken[4], 1u) << "the refused answer was not handed out again";
+    EXPECT_EQ(server_owner.told_drained(4), 1u);
+    EXPECT_EQ(server_owner.told_drained(0), 1u) << "the first stream was told drained again, or never";
+    EXPECT_FALSE(server_owner.close.has_value()) << server_owner.close->second;
+}
+
 #endif // QBM_HTTP_HAS_HTTP3

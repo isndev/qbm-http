@@ -2470,9 +2470,12 @@ private:
                 // it handed over is counted, never written again -- a request's head read twice (the second as a
                 // trailer section), an instruction of the encoder's stream read twice. What it
                 // refused, and the FIN with it, nghttp3 offers again; nothing counted keeps the whole batch to be
-                // offered again.
+                // offered again. A stream whose FIN left earlier in this drain is told drained before the refusal goes
+                // on: nghttp3 offers no FIN twice, and no later drain would tell it (the server's POST_RESPONSE_SEND hook
+                // never ran). What a told owner throws goes on in its place, as from the drain's end.
                 if (*alive && accepted > 0)
                     went(stream_id, accepted);
+                notify_drained();
                 throw;
             }
             went(stream_id, accepted);
