@@ -413,6 +413,19 @@ All notable changes to the qbm-http module are documented here. The format is ba
   registry that grew to 10000 requests, two requests whose keys are each other's streams not taken for one another,
   and the two-connection case in both orders.
 
+- **A push of the HTTP/2 client taken back reads what it queued, and nothing pushed before it (Huly QB-1284).** A
+  push an exception leaves takes back its request, or its batch. What it queued is last in line, and behind it
+  waits only what its own callbacks pushed after it. Every request pushed is numbered, a member of a batch included,
+  and the queue is in the order of the numbers; a batch names the numbers of its queued members. The queue is read
+  from its last request to the first that was pushed before this push's, and the requests in flight -- kept in the
+  order of their pushes -- from the last pushed to the first that was pushed earlier: the registry is not walked. A
+  pass that ran for no push takes nothing back and reads nothing. What is taken back, and what its callbacks hear,
+  is unchanged; the streams of a batch's members in flight are reset in the order of their pushes, the latest
+  first. Proven by `qbm-http-test-unit-http2-client-validation`: with five hundred requests waiting and a registry
+  that grew to 10000, the last in line taken back reads one request of the queue and one in flight, a request with
+  three pushed after it reads those and itself, a batch of four its members and their two neighbours, and of three
+  requests in flight the last pushed is found at once; a request taken back hears nothing when its answer comes.
+
 - **Requests of the HTTP/2 client whose bodies wait for the connection's window send first to wait, first served, and
   a WINDOW_UPDATE of the connection reads the streams that hold data (Huly QB-1284).** The client's protocol lists the
   streams that hold request data they could not send, in the order each began to hold it. A WINDOW_UPDATE of the

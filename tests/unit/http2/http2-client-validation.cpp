@@ -147,6 +147,70 @@ struct ClientTestPeer {
     queued(Client const &client) {
         return client._pending_requests.size();
     }
+    /// The number the next request pushed is given, and the numbers of the requests that wait, the queue's first first.
+    static std::uint64_t
+    next_number(Client const &client) {
+        return client._next_request_id;
+    }
+    static std::vector<std::uint64_t>
+    waiting_numbers(Client const &client) {
+        std::vector<std::uint64_t> numbers;
+        for (auto const &context : client._pending_requests)
+            numbers.push_back(context->id);
+        return numbers;
+    }
+    /// A request in flight as hold() holds one, with the number its push gave it. @return that number.
+    static std::uint64_t
+    hold_numbered(Client &client, std::uint32_t const key, std::uint32_t const stream_id, instant const pushed_at, ResponseCallback callback) {
+        auto context        = std::make_unique<RequestContext>();
+        context->callback   = std::move(callback);
+        context->created_at = pushed_at;
+        context->stream_id  = stream_id;
+        context->id         = client._next_request_id++;
+        const auto number   = context->id;
+        client._active_requests.hold(key, std::move(context));
+        return number;
+    }
+    /// A batch of @p members members in the queue, as push_requests() leaves one: pushed at @p pushed_at. @return its id.
+    static std::uint64_t
+    queue_batch(Client &client, instant const pushed_at, std::size_t const members, BatchResponseCallback callback) {
+        auto batch        = std::make_unique<BatchRequestContext>();
+        batch->callback   = std::move(callback);
+        batch->created_at = pushed_at;
+        batch->responses.resize(members);
+        batch->first_member = batch->members_end = client._next_request_id;
+        const auto batch_id                      = client._next_batch_id++;
+        for (std::size_t i = 0; i < members; ++i) {
+            auto context         = std::make_unique<RequestContext>();
+            context->created_at  = pushed_at;
+            context->batch_id    = batch_id;
+            context->batch_index = i;
+            context->id          = client._next_request_id++;
+            batch->members_end   = client._next_request_id;
+            client._pending_requests.push_back(std::move(context));
+        }
+        client._active_batches[batch_id] = std::move(batch);
+        return batch_id;
+    }
+    /// The batch pushed last.
+    static std::uint64_t
+    last_batch(Client const &client) {
+        return client._next_batch_id - 1;
+    }
+    /// The request @p number pushed at @p pushed_at, or the batch @p batch, taken back as the push an exception leaves
+    /// takes it back; and what the taking back read, of the requests that wait and of those in flight.
+    static void
+    taken_back(Client &client, std::uint64_t const number, std::uint64_t const batch, instant const pushed_at = {}) {
+        client.withdraw(number, batch, pushed_at);
+    }
+    static std::uint64_t
+    taking_back_waiting_reads(Client const &client) {
+        return client._step_reads.taking_back_waiting;
+    }
+    static std::uint64_t
+    taking_back_in_flight_reads(Client const &client) {
+        return client._step_reads.taking_back_in_flight;
+    }
     /// What the client's timer is armed for; zero when it is not armed.
     static qb::duration
     armed_for(Client const &client) {
@@ -937,6 +1001,125 @@ TEST(Http2ClientStepReads, TwoRequestsOnStreamsOfOneNumberAreFoundAsTheyAlwaysWe
         EXPECT_EQ(client->get_active_request_count(), 0u);
         EXPECT_EQ(peer::indexed(*client), 0u);
     }
+    client.reset();
+    qb::io::async::listener::current.clear();
+}
+
+// A push taken back -- the request, or the batch, an exception leaves its push with -- reads what that push queued, last
+// in line, and what was pushed after it: nothing that waited before it, and of the requests in flight those pushed no
+// earlier, whatever the queue holds and the registry grew to (Huly QB-1284). The steps run through the suite's door
+// with no connection: a request in flight that is taken back then stays in the registry, with a callback that hears
+// nothing.
+TEST(Http2ClientStepReads, APushTakenBackReadsWhatItQueuedAndNothingPushedBeforeIt) {
+    using namespace http2_client_validation_test;
+    qb::io::async::init();
+    Heard heard;
+    bool  batch_heard = false; // before the client
+    auto  client      = qb::http2::make_client("https://localhost:1");
+    client->set_auto_reconnect(false);
+    grow_then_answer_all_but_one(*client, heard, 10000, 30s); // one in flight, pushed thirty seconds ago
+    ASSERT_GE(peer::registry_slots(*client), 10000u) << "the case proves nothing: the registry did not grow";
+    const auto start = std::chrono::steady_clock::now();
+    peer::hold(*client, 10001, 20001, start - 20s, heard.by(10001)); // and one pushed twenty seconds ago: two before every push below
+    const auto at = [start](int const i) {
+        return start + std::chrono::microseconds(i);
+    };
+    std::vector<std::uint64_t> numbers;
+    for (int i = 0; i < 500; ++i) {
+        numbers.push_back(peer::next_number(*client));
+        peer::queue(*client, at(i), heard.by(0));
+    }
+    ASSERT_EQ(peer::waiting_numbers(*client), numbers);
+    std::uint64_t waiting = 0, in_flight = 0;
+    const auto    read_from_here = [&] {
+        waiting   = peer::taking_back_waiting_reads(*client);
+        in_flight = peer::taking_back_in_flight_reads(*client);
+    };
+    const auto waiting_read = [&] {
+        return peer::taking_back_waiting_reads(*client) - waiting;
+    };
+    const auto in_flight_read = [&] {
+        return peer::taking_back_in_flight_reads(*client) - in_flight;
+    };
+
+    // The last in line: it is read, and of those in flight the one pushed before it, which ends the reading.
+    read_from_here();
+    peer::taken_back(*client, numbers[499], 0, at(499));
+    EXPECT_EQ(waiting_read(), 1u) << "the taking back of the last in line read the queue";
+    EXPECT_EQ(in_flight_read(), 1u);
+    numbers.pop_back();
+    EXPECT_EQ(peer::waiting_numbers(*client), numbers);
+
+    // Taken back again, it waits no more: the last in line, pushed before it, ends the reading.
+    read_from_here();
+    peer::taken_back(*client, numbers.back() + 1, 0, at(499));
+    EXPECT_EQ(waiting_read(), 1u);
+    EXPECT_EQ(peer::waiting_numbers(*client), numbers);
+
+    // With three requests pushed after it -- by its own callbacks --: those three and the request.
+    read_from_here();
+    peer::taken_back(*client, numbers[495], 0, at(495));
+    EXPECT_EQ(waiting_read(), 4u) << "the request and the three pushed after it";
+    numbers.erase(numbers.begin() + 495);
+    EXPECT_EQ(peer::waiting_numbers(*client), numbers);
+
+    // A batch of four, and one request pushed after it: the request, the four members, and the one before them.
+    const auto batch = peer::queue_batch(*client, at(1000), 4, [&batch_heard](std::vector<qb::http::Response>) { batch_heard = true; });
+    numbers.push_back(peer::next_number(*client));
+    peer::queue(*client, at(1001), heard.by(0));
+    ASSERT_EQ(peer::queued(*client), numbers.size() + 4);
+    read_from_here();
+    peer::taken_back(*client, 0, batch);
+    EXPECT_EQ(waiting_read(), 6u) << "the request pushed after the batch, its four members, the request before them";
+    EXPECT_EQ(in_flight_read(), 1u);
+    EXPECT_EQ(peer::waiting_numbers(*client), numbers);
+
+    // A batch pushed by the client's own call, with no connection: its members are numbered, and found by their numbers.
+    {
+        std::vector<qb::http::Request> requests;
+        for (int i = 0; i < 3; ++i)
+            requests.emplace_back(qb::io::uri("https://localhost:1/member"));
+        ASSERT_TRUE(client->push_requests(std::move(requests), [&batch_heard](std::vector<qb::http::Response>) { batch_heard = true; }));
+        ASSERT_EQ(peer::queued(*client), numbers.size() + 3) << "the case proves nothing: the members do not wait";
+        read_from_here();
+        peer::taken_back(*client, 0, peer::last_batch(*client));
+        EXPECT_EQ(waiting_read(), 4u) << "the three members and the request before them";
+        EXPECT_EQ(peer::waiting_numbers(*client), numbers) << "a member of a batch taken back still waits";
+    }
+
+    // No push named: nothing is read.
+    read_from_here();
+    peer::taken_back(*client, 0, 0);
+    EXPECT_EQ(waiting_read(), 0u);
+    EXPECT_EQ(in_flight_read(), 0u);
+
+    // In flight: three requests pushed one after the other. The last pushed is found at once; a request that is not
+    // in flight is looked for among those pushed no earlier than it; the first of the three is found behind the two
+    // pushed after it. The registry is not walked.
+    const auto first  = peer::hold_numbered(*client, 20001, 40001, at(2000), heard.by(20001));
+    const auto second = peer::hold_numbered(*client, 20002, 40003, at(2001), heard.by(20002));
+    const auto third  = peer::hold_numbered(*client, 20003, 40005, at(2002), heard.by(20003));
+    static_cast<void>(second);
+    read_from_here();
+    peer::taken_back(*client, third, 0, at(2002));
+    EXPECT_EQ(in_flight_read(), 1u) << "the taking back of the request pushed last read others in flight";
+    EXPECT_EQ(waiting_read(), 1u) << "the last in line, pushed before it";
+    read_from_here();
+    peer::taken_back(*client, peer::next_number(*client) + 7, 0, at(2001)); // a number no request has
+    EXPECT_EQ(in_flight_read(), 3u) << "the two pushed no earlier, and the one before them that ends the reading";
+    read_from_here();
+    peer::taken_back(*client, first, 0, at(2000));
+    EXPECT_EQ(in_flight_read(), 3u) << "the two pushed after it, and the request";
+    EXPECT_EQ(peer::waiting_numbers(*client), numbers);
+
+    // Their answers: a request taken back hears nothing, the one between them hears its own.
+    const auto answers_before = heard.answers.size();
+    peer::answer(*client, 20001);
+    peer::answer(*client, 20002);
+    peer::answer(*client, 20003);
+    ASSERT_EQ(heard.answers.size(), answers_before + 1) << "a request taken back was answered";
+    EXPECT_EQ(heard.answers.back().first, 20002u);
+    EXPECT_FALSE(batch_heard) << "a batch taken back was heard";
     client.reset();
     qb::io::async::listener::current.clear();
 }

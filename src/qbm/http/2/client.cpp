@@ -701,6 +701,7 @@ Client::push_request(qb::http::Request request, ResponseCallback callback) {
     context->id         = _next_request_id++;
     const auto pushed   = context->id;
 
+    const auto pushed_at = context->created_at; // what takes this push back reads the requests in flight back to it
     LOG_HTTP_DEBUG_PA(_client_id, "Queuing request: " << context->request.method() << " " << context->request.uri().path());
 
     // Queue the request
@@ -715,7 +716,7 @@ Client::push_request(qb::http::Request request, ResponseCallback callback) {
     // a callback under the pass may have dropped the last reference. Taken back here, after the pass, the request was
     // looked up in a client that such a callback had just destroyed.
     if (is_connected()) {
-        process_pending_requests(from::the_client, pushed);
+        process_pending_requests(from::the_client, pushed, 0, pushed_at);
         return true;
     }
     if (!_is_connecting && !_reconnect_scheduled && !_in_failure_pass) {
@@ -724,7 +725,7 @@ Client::push_request(qb::http::Request request, ResponseCallback callback) {
         try {
             connect(nullptr);
         } catch (...) {
-            withdraw(pushed, 0); // no callback of this client runs under a connect() that starts an attempt: the client is alive
+            withdraw(pushed, 0, pushed_at); // no callback of this client runs under a connect() that starts an attempt: it is alive
             throw;
         }
     }
@@ -788,6 +789,7 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
     for (auto &slot : batch_context->responses) {
         slot.status() = 0;
     }
+    batch_context->first_member = batch_context->members_end = _next_request_id; // the numbers its queued members are given: none yet
 
     uint64_t batch_id     = _next_batch_id++;
     bool     admitted_all = true;
@@ -824,6 +826,10 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
         context->batch_id    = batch_id; // a member: its answer is recorded in the batch (give())
         context->batch_index = i;
 
+        // Its members' numbers follow one another: nothing else is pushed meanwhile.
+        context->id                = _next_request_id++;
+        batch_context->members_end = _next_request_id;
+
         _pending_requests.push_back(std::move(context));
         arm_request_timeout();
     }
@@ -856,15 +862,44 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
 }
 
 void
-Client::withdraw(std::uint64_t request_id, std::uint64_t batch_id) noexcept {
-    // Out of the queue: an exception leaves a push before the pass has reached what that push queued, last in line. A
-    // member the pass has sent stays in flight; its answer finds no batch, and is dropped (batch_member_answered()).
-    for (auto queued = _pending_requests.begin(); queued != _pending_requests.end();) {
-        if (*queued && ((request_id != 0 && (*queued)->id == request_id) || (batch_id != 0 && (*queued)->batch_id == batch_id))) {
+Client::withdraw(std::uint64_t request_id, std::uint64_t batch_id, std::chrono::steady_clock::time_point pushed_at) noexcept {
+    if (request_id == 0 && batch_id == 0) {
+        return; // the pass ran for no push: nothing is taken back
+    }
+    // What this push queued, by its numbers: the request's own, or those the batch names for its queued members -- a
+    // batch that is gone has no member left, queued or in flight (each was answered, or left with it).
+    std::uint64_t lowest  = request_id;
+    std::uint64_t numbers = request_id != 0 ? request_id + 1 : 0; // one past the last
+    if (batch_id != 0) {
+        if (const auto batch = _active_batches.find(batch_id); batch != _active_batches.end() && batch->second) {
+            lowest    = batch->second->first_member;
+            numbers   = batch->second->members_end;
+            pushed_at = batch->second->created_at;
+        }
+    }
+    const auto of_this_push = [lowest, numbers](RequestContext const &context) noexcept {
+        return context.id >= lowest && context.id < numbers;
+    };
+    // Out of the queue: an exception leaves a push before the pass has reached what that push queued, last in line --
+    // behind it waits only what its own callbacks pushed after it. The queue is in the order of the requests' numbers:
+    // it is read from its last request to the first that was pushed before this push's, and nothing that waited before
+    // is read (Huly QB-1284). A member the pass has sent stays in flight; its answer finds no batch, and is dropped
+    // (batch_member_answered()).
+    for (auto queued = _pending_requests.end(); lowest != numbers && queued != _pending_requests.begin();) {
+        --queued;
+        if (!*queued) {
+            continue;
+        }
+        ++_step_reads.taking_back_waiting;
+        if ((*queued)->id < lowest) {
+            break;
+        }
+        if (of_this_push(**queued)) {
             ++_failed_requests;
-            queued = _pending_requests.erase(queued);
-        } else {
-            ++queued;
+            queued = _pending_requests.erase(queued); // the request after it: the next read is the one before it
+            if (request_id != 0) {
+                break; // a number names one request
+            }
         }
     }
     if (batch_id != 0) {
@@ -879,17 +914,25 @@ Client::withdraw(std::uint64_t request_id, std::uint64_t batch_id) noexcept {
     // The reset tells the protocol's handler nothing: told, on(Http2StreamErrorEvent) would run a pass under the call
     // of the program this serves, which runs its own. Left in flight, it was answered after its push had thrown, and
     // held its stream until the server answered (Huly QB-1246).
+    // The requests in flight are kept in the order of their pushes (in_flight_requests): read from the last pushed to
+    // the first that was pushed before this push, and the registry is not walked (Huly QB-1284).
     std::vector<std::uint32_t> sent; // their streams, taken first: each reset changes the registry
-    for (auto &[key, context] : _active_requests) {
-        (void) key;
-        if (context && ((request_id != 0 && context->id == request_id) || (batch_id != 0 && context->batch_id == batch_id))) {
-            if (context->batch_id == 0) {
-                context->callback = &dropped;
+    for (auto *held = lowest != numbers ? _active_requests.last_pushed() : nullptr; held != nullptr; held = held->due_before) {
+        ++_step_reads.taking_back_in_flight;
+        if (held->created_at < pushed_at) {
+            break;
+        }
+        if (of_this_push(*held)) {
+            if (held->batch_id == 0) {
+                held->callback = &dropped;
             }
             try {
-                sent.push_back(context->stream_id);
+                sent.push_back(held->stream_id);
             } catch (...) {
                 // no room to name it (an allocation): it stays in flight, and its answer is dropped
+            }
+            if (request_id != 0) {
+                break; // a number names one request
             }
         }
     }
@@ -968,7 +1011,8 @@ Client::start_connection() {
 }
 
 void
-Client::process_pending_requests(from who, std::uint64_t own_request, std::uint64_t own_batch) {
+Client::process_pending_requests(from who, std::uint64_t own_request, std::uint64_t own_batch,
+                                 std::chrono::steady_clock::time_point own_instant) {
     auto owner = weak_from_this().lock();
     try {
         send_pending(who);
@@ -977,7 +1021,7 @@ Client::process_pending_requests(from who, std::uint64_t own_request, std::uint6
         // leaving that call, and is its one outcome. The push did it after the pass, on a client that a callback under
         // the pass -- one that drops the last reference, then throws -- had destroyed as the pass let go of it (Huly
         // QB-1246).
-        withdraw(own_request, own_batch);
+        withdraw(own_request, own_batch, own_instant);
         // The others the pass carried go on: it runs again, to its end, whatever one more callback throws, and the
         // first exception goes on to the call once that is done -- the form of disconnect(). Thrown on at once, it
         // left the request behind the one whose callback threw unsent until the next push (Huly QB-1246).

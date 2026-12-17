@@ -123,8 +123,8 @@ struct RequestContext {
     /// has no callback: its answer is recorded in its batch, whose callback is what the program hears.
     std::uint64_t batch_id    = 0;
     std::size_t   batch_index = 0;
-    /// Its number among the requests pushed alone on this client; 0 for a member of a batch. What a push names when an
-    /// exception leaves it and it takes its request back.
+    /// Its number among the requests pushed on this client, a member of a batch included: the queue of those that wait
+    /// is in the order of these numbers. What a push names when an exception leaves it and it takes its request back.
     std::uint64_t id = 0;
     /// In flight: the number it was sent under -- its key in the client's registry --, and its neighbours in the order
     /// the requests in flight come due, the one due before it and the one due after (Client::in_flight_requests).
@@ -144,6 +144,10 @@ struct BatchRequestContext {
     qb::unordered_map<uint32_t, size_t>   stream_to_index; // stream_id -> request index
     size_t                                completed_count = 0;
     bool                                  all_completed   = false;
+    /// The numbers its queued members were given (RequestContext::id), one after the other: from @c first_member up
+    /// to, not including, @c members_end. What takes a batch back finds its members by them.
+    std::uint64_t first_member = 0;
+    std::uint64_t members_end  = 0;
 };
 
 /**
@@ -297,6 +301,11 @@ private:
         oldest() const noexcept {
             return _oldest;
         }
+        /// The request in flight that was pushed last, the last due; null with none.
+        [[nodiscard]] RequestContext *
+        last_pushed() noexcept {
+            return _newest;
+        }
         /// The request in flight on @p stream_id; end() with none. One entry is read, counted in @p reads. Were two
         /// requests ever held on streams of one number -- two connections' -- the registry is searched as it always was,
         /// its slots counted: the request under that number if it is on that stream, else the first a walk reads.
@@ -386,13 +395,16 @@ private:
     struct CallbackScope;                            ///< Counts one callback while it runs
     enum class from : bool { the_client, the_loop }; ///< Who gives an answer: the client by itself, or the loop that brings it
 
-    /// What three steps read, counted for the suite's door (ClientTestPeer, Huly QB-1284): arming the timeout and a
+    /// What four steps read, counted for the suite's door (ClientTestPeer, Huly QB-1284): arming the timeout and a
     /// firing of it, the requests whose instant they read -- a firing, those that are due and the first that is not --;
-    /// a request failing on its stream, the entries looked up for it.
+    /// a request failing on its stream, the entries looked up for it; a push taken back, the requests that wait and
+    /// those in flight it reads.
     struct step_reads {
-        std::uint64_t arming  = 0;
-        std::uint64_t firing  = 0;
-        std::uint64_t failing = 0;
+        std::uint64_t arming                = 0;
+        std::uint64_t firing                = 0;
+        std::uint64_t failing               = 0;
+        std::uint64_t taking_back_waiting   = 0;
+        std::uint64_t taking_back_in_flight = 0;
     };
     step_reads _step_reads;
 
@@ -754,7 +766,9 @@ private:
     /// @p own_request / @p own_batch name what that call is itself pushing, 0 for none: taken back, under the pass's own
     /// hold on the client, when an exception leaves the pass -- the callback of a request refused there, under a call of
     /// the program. The pass then runs again for the others, and the first exception goes on once that is done.
-    void process_pending_requests(from who = from::the_loop, std::uint64_t own_request = 0, std::uint64_t own_batch = 0);
+    /// @p own_instant is the instant @p own_request was pushed at; a batch carries its own.
+    void process_pending_requests(from who = from::the_loop, std::uint64_t own_request = 0, std::uint64_t own_batch = 0,
+                                  std::chrono::steady_clock::time_point own_instant = {});
     /// The pass itself (process_pending_requests() holds the client around it). With @p a_throw_is_kept, the pass that
     /// runs again: what the callback of a request refused here throws is dropped, and the pass goes on.
     void send_pending(from who, bool a_throw_is_kept = false);
@@ -817,8 +831,11 @@ private:
                        std::error_code const &never_written);
     /// Takes back, unanswered, what a call of the program pushed and an exception is leaving that call with: the request
     /// @p request_id, or every member of the batch @p batch_id and the batch with its callback -- queued, in flight (its
-    /// answer is dropped when it comes) or answered already with that answer still owed. Never throws.
-    void withdraw(std::uint64_t request_id, std::uint64_t batch_id) noexcept;
+    /// answer is dropped when it comes) or answered already with that answer still owed. Never throws. @p pushed_at is
+    /// the instant @p request_id was pushed at (a batch carries its own). What that push queued is last in line and
+    /// last in flight: the queue is read from its last request and the requests in flight from the last pushed, each
+    /// to the first that was pushed before this push's, and nothing older is read.
+    void withdraw(std::uint64_t request_id, std::uint64_t batch_id, std::chrono::steady_clock::time_point pushed_at = {}) noexcept;
     /// Whether an answer @p who gives is given now, or kept for the client's turn (the rule above `_owed`).
     [[nodiscard]] bool given_now(from who) const noexcept;
     /// Calls @p fn, a callback of the program, now: counted while it runs. What @p fn throws goes on to the caller.
