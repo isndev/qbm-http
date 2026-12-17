@@ -32,6 +32,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -610,6 +611,9 @@ struct ClientTestPeer {
         ASSERT_TRUE(held != client._active_requests.end()) << "request " << id << " is not in flight";
         held->second->created_at -= ago;
     }
+    /// The client's queue of requests and its registry of the requests in flight (Huly QB-1284).
+    using waiting_requests_type   = decltype(Client::_pending_requests);
+    using in_flight_requests_type = decltype(Client::_active_requests);
 };
 } // namespace qb::http3
 
@@ -2514,4 +2518,22 @@ TEST_F(Http3ClientFailure, ABatchTakenBackIsFoundByItsMembersIdsWhereverTheyAre)
     EXPECT_EQ(peer::queued(*client), 0u);
     EXPECT_FALSE(heard) << "a batch taken back was heard at the disconnect";
     server->close();
+}
+
+// The client's queue and its registry are its own, where it made them: the queue and its requests are linked to one
+// another by address, and the registry's map and index change together by its members alone -- neither is copied nor
+// moved (Huly QB-1284); each is made by its default constructor.
+TEST(Http3ClientRequestHolders, AreNeitherCopiedNorMoved) {
+    using waiting   = qb::http3::ClientTestPeer::waiting_requests_type;
+    using in_flight = qb::http3::ClientTestPeer::in_flight_requests_type;
+    EXPECT_TRUE(std::is_default_constructible_v<waiting>) << "the queue";
+    EXPECT_FALSE(std::is_copy_constructible_v<waiting>) << "the queue is copied";
+    EXPECT_FALSE(std::is_copy_assignable_v<waiting>) << "the queue is copied";
+    EXPECT_FALSE(std::is_move_constructible_v<waiting>) << "the queue is moved";
+    EXPECT_FALSE(std::is_move_assignable_v<waiting>) << "the queue is moved";
+    EXPECT_TRUE(std::is_default_constructible_v<in_flight>) << "the registry";
+    EXPECT_FALSE(std::is_copy_constructible_v<in_flight>) << "the registry is copied";
+    EXPECT_FALSE(std::is_copy_assignable_v<in_flight>) << "the registry is copied";
+    EXPECT_FALSE(std::is_move_constructible_v<in_flight>) << "the registry is moved";
+    EXPECT_FALSE(std::is_move_assignable_v<in_flight>) << "the registry is moved";
 }

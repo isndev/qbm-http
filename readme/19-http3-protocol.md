@@ -188,7 +188,7 @@ client->push_request(std::move(request), [](qb::http::Response res) {
 The awaiter overloads integrate with the module's coroutine layer (`#include <qbm/http/http.h>` already pulls in `coro.h`):
 
 ```cpp
-// src: qbm/http/src/qbm/http/3/client.h:464,522,547
+// src: qbm/http/src/qbm/http/3/client.h:478,536,561
 qb::http::async::awaiter<ConnectResult>            connect();
 qb::http::async::awaiter<qb::http::Response>       push_request(qb::http::Request request);
 qb::http::async::awaiter<std::vector<qb::http::Response>>
@@ -220,14 +220,14 @@ client->push_requests(std::move(requests), [](std::vector<qb::http::Response> re
 });
 ```
 
-The members are admitted one by one, in order, exactly as `push_request` admits a single request: an invalid member completes with its `400`, and a member that would take the queued + active count past `set_max_pending_requests` completes with a `503` — both at their index, before any state is allocated for them. The callback runs once with every result, at once when no member was admitted. `push_requests` returns `false` as soon as the cap refused a member — as `push_request` answers a refused request, and as the HTTP/1.1 and HTTP/2 batches do — and `true` otherwise. <!-- src: qbm/http/src/qbm/http/3/client.cpp:1035-1046, qbm/http/src/qbm/http/3/client.h:523-541 -->
+The members are admitted one by one, in order, exactly as `push_request` admits a single request: an invalid member completes with its `400`, and a member that would take the queued + active count past `set_max_pending_requests` completes with a `503` — both at their index, before any state is allocated for them. The callback runs once with every result, at once when no member was admitted. `push_requests` returns `false` as soon as the cap refused a member — as `push_request` answers a refused request, and as the HTTP/1.1 and HTTP/2 batches do — and `true` otherwise. <!-- src: qbm/http/src/qbm/http/3/client.cpp:1035-1046, qbm/http/src/qbm/http/3/client.h:537-555 -->
 
 ### Cancellation
 
 Queue a request with an id and cancel it while pending or active:
 
 ```cpp
-// src: qbm/http/src/qbm/http/3/client.h:509,516
+// src: qbm/http/src/qbm/http/3/client.h:523,530
 auto id = client->push_request_with_id(request, callback);
 client->cancel_request(id, "cancelled by application");
 ```

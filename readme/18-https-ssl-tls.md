@@ -289,7 +289,7 @@ client->connect([client](bool ok, const std::string &err) {
 
 `qb::http2::Client` is HTTPS-only — `make_client` requires an `https://` base URI and the client offers **only** `{"h2"}` in ALPN, failing the connection if the server does not negotiate `h2`. It defaults `verify_peer` to `true`; call `set_verify_peer(false)` before `connect()` for trusted self-signed servers.
 
-<!-- src: qbm/http/src/qbm/http/2/client.h:344, 596-599 -->
+<!-- src: qbm/http/src/qbm/http/2/client.h:351, 603-606 -->
 ```cpp
 #include <qbm/http/http.h>
 
