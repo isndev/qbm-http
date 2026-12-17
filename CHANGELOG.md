@@ -422,9 +422,19 @@ All notable changes to the qbm-http module are documented here. The format is ba
   pass that ran for no push takes nothing back and reads nothing. What is taken back, and what its callbacks hear,
   is unchanged; the streams of a batch's members in flight are reset in the order of their pushes, the latest
   first. Proven by `qbm-http-test-unit-http2-client-validation`: with five hundred requests waiting and a registry
-  that grew to 10000, the last in line taken back reads one request of the queue and one in flight, a request with
+  that grew to 10000, the last in line taken back reads one request of the queue and none in flight, a request with
   three pushed after it reads those and itself, a batch of four its members and their two neighbours, and of three
   requests in flight the last pushed is found at once; a request taken back hears nothing when its answer comes.
+
+- **A push of an HTTP/2 or HTTP/3 client taken back reads the answers owed only when one may be owed to it (Huly
+  QB-1284).** An answer the client cannot give at once is kept for the client's turn; a push an exception leaves
+  marks the answer owed to its request, or to its batch, never to be heard. An answer is owed only to what was
+  answered: a request found waiting or in flight was not, and a batch still registered was not told. The answers
+  owed are read for a request found nowhere or a batch registered no more, and a request found waiting is looked
+  for in flight no further. Proven by `qbm-http-test-system-http3-client-failure` and
+  `qbm-http-test-unit-http2-client-validation`: with fifty-two answers owed, a request that waits -- and, in the
+  HTTP/2 suite, one in flight -- is taken back with none read; a request found nowhere and a batch that was told
+  each read them, and their two answers are never heard while the other fifty are.
 
 - **Requests of the HTTP/2 client whose bodies wait for the connection's window send first to wait, first served, and
   a WINDOW_UPDATE of the connection reads the streams that hold data (Huly QB-1284).** The client's protocol lists the

@@ -211,6 +211,20 @@ struct ClientTestPeer {
     taking_back_in_flight_reads(Client const &client) {
         return client._step_reads.taking_back_in_flight;
     }
+    static std::uint64_t
+    taking_back_owed_reads(Client const &client) {
+        return client._step_reads.taking_back_owed;
+    }
+    /// An answer owed to the request @p number or to the batch @p batch, as the client keeps one for its turn; and
+    /// that turn.
+    static void
+    owe(Client &client, std::function<void()> answer, std::uint64_t const number, std::uint64_t const batch = 0) {
+        client.owe(std::move(answer), number, batch);
+    }
+    static void
+    turn(Client &client) {
+        client.run_turn();
+    }
     /// What the client's timer is armed for; zero when it is not armed.
     static qb::duration
     armed_for(Client const &client) {
@@ -1015,7 +1029,8 @@ TEST(Http2ClientStepReads, APushTakenBackReadsWhatItQueuedAndNothingPushedBefore
     qb::io::async::init();
     Heard heard;
     bool  batch_heard = false; // before the client
-    auto  client      = qb::http2::make_client("https://localhost:1");
+    int   owed_heard = 0, taken_back_heard = 0;
+    auto  client = qb::http2::make_client("https://localhost:1");
     client->set_auto_reconnect(false);
     grow_then_answer_all_but_one(*client, heard, 10000, 30s); // one in flight, pushed thirty seconds ago
     ASSERT_GE(peer::registry_slots(*client), 10000u) << "the case proves nothing: the registry did not grow";
@@ -1046,7 +1061,7 @@ TEST(Http2ClientStepReads, APushTakenBackReadsWhatItQueuedAndNothingPushedBefore
     read_from_here();
     peer::taken_back(*client, numbers[499], 0, at(499));
     EXPECT_EQ(waiting_read(), 1u) << "the taking back of the last in line read the queue";
-    EXPECT_EQ(in_flight_read(), 1u);
+    EXPECT_EQ(in_flight_read(), 0u) << "a request found waiting was looked for in flight";
     numbers.pop_back();
     EXPECT_EQ(peer::waiting_numbers(*client), numbers);
 
@@ -1099,7 +1114,6 @@ TEST(Http2ClientStepReads, APushTakenBackReadsWhatItQueuedAndNothingPushedBefore
     const auto first  = peer::hold_numbered(*client, 20001, 40001, at(2000), heard.by(20001));
     const auto second = peer::hold_numbered(*client, 20002, 40003, at(2001), heard.by(20002));
     const auto third  = peer::hold_numbered(*client, 20003, 40005, at(2002), heard.by(20003));
-    static_cast<void>(second);
     read_from_here();
     peer::taken_back(*client, third, 0, at(2002));
     EXPECT_EQ(in_flight_read(), 1u) << "the taking back of the request pushed last read others in flight";
@@ -1112,13 +1126,38 @@ TEST(Http2ClientStepReads, APushTakenBackReadsWhatItQueuedAndNothingPushedBefore
     EXPECT_EQ(in_flight_read(), 3u) << "the two pushed after it, and the request";
     EXPECT_EQ(peer::waiting_numbers(*client), numbers);
 
-    // Their answers: a request taken back hears nothing, the one between them hears its own.
+    // The answers owed: a push taken back reads none when its request is found, waiting or in flight -- it was not
+    // answered --, and reads them for a request found nowhere, whose answer is then never heard.
+    {
+        const auto answered = peer::next_number(*client) + 100; // the number of no request that waits or is in flight
+        for (int i = 0; i < 50; ++i)
+            peer::owe(*client, [&owed_heard] { ++owed_heard; }, 0);
+        peer::owe(*client, [&taken_back_heard] { ++taken_back_heard; }, answered);
+        const auto told = peer::last_batch(*client) + 7; // a batch that is registered no more: it was told
+        peer::owe(*client, [&taken_back_heard] { ++taken_back_heard; }, 0, told);
+        auto before = peer::taking_back_owed_reads(*client);
+        peer::taken_back(*client, numbers.back(), 0, at(1001)); // the last in line
+        numbers.pop_back();
+        EXPECT_EQ(peer::waiting_numbers(*client), numbers);
+        peer::taken_back(*client, second, 0, at(2001)); // in flight
+        EXPECT_EQ(peer::taking_back_owed_reads(*client) - before, 0u) << "the taking back of a request that was found read the answers owed";
+        before = peer::taking_back_owed_reads(*client);
+        peer::taken_back(*client, answered, 0, at(5000));
+        EXPECT_EQ(peer::taking_back_owed_reads(*client) - before, 52u);
+        before = peer::taking_back_owed_reads(*client);
+        peer::taken_back(*client, 0, told);
+        EXPECT_EQ(peer::taking_back_owed_reads(*client) - before, 52u);
+        peer::turn(*client);
+        EXPECT_EQ(owed_heard, 50);
+        EXPECT_EQ(taken_back_heard, 0) << "the answer owed to a request or to a batch taken back was heard";
+    }
+
+    // Their answers: a request taken back hears nothing.
     const auto answers_before = heard.answers.size();
     peer::answer(*client, 20001);
     peer::answer(*client, 20002);
     peer::answer(*client, 20003);
-    ASSERT_EQ(heard.answers.size(), answers_before + 1) << "a request taken back was answered";
-    EXPECT_EQ(heard.answers.back().first, 20002u);
+    EXPECT_EQ(heard.answers.size(), answers_before) << "a request taken back was answered";
     EXPECT_FALSE(batch_heard) << "a batch taken back was heard";
     client.reset();
     qb::io::async::listener::current.clear();

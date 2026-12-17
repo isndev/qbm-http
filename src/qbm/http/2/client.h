@@ -397,14 +397,15 @@ private:
 
     /// What four steps read, counted for the suite's door (ClientTestPeer, Huly QB-1284): arming the timeout and a
     /// firing of it, the requests whose instant they read -- a firing, those that are due and the first that is not --;
-    /// a request failing on its stream, the entries looked up for it; a push taken back, the requests that wait and
-    /// those in flight it reads.
+    /// a request failing on its stream, the entries looked up for it; a push taken back, the requests that wait, those
+    /// in flight and the answers owed it reads.
     struct step_reads {
         std::uint64_t arming                = 0;
         std::uint64_t firing                = 0;
         std::uint64_t failing               = 0;
         std::uint64_t taking_back_waiting   = 0;
         std::uint64_t taking_back_in_flight = 0;
+        std::uint64_t taking_back_owed      = 0;
     };
     step_reads _step_reads;
 

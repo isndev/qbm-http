@@ -386,12 +386,13 @@ private:
     std::uint64_t _failed_requests     = 0;
     /// The entries of the requests in flight three steps read, counted for the suite's door (ClientTestPeer, Huly
     /// QB-1284): a request's timeout, its cancellation and the taking back of a push, each looking a request up by its
-    /// id. And the requests that wait which those steps read.
+    /// id. And the requests that wait which those steps read, and the answers owed which a push taken back reads.
     struct step_reads {
         std::uint64_t timing_out  = 0;
         std::uint64_t cancelling  = 0;
         std::uint64_t taking_back = 0;
         std::uint64_t waiting     = 0;
+        std::uint64_t owed        = 0;
     };
     step_reads _step_reads;
 

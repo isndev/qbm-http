@@ -1097,28 +1097,33 @@ Client::time_pending() noexcept {
 
 void
 Client::withdraw(std::uint64_t request_id, std::uint64_t batch_id) noexcept {
+    if (request_id == 0 && batch_id == 0) {
+        return; // the pass ran for no push: nothing is taken back
+    }
     // Out of the queue, and the batch with its callback. The request is found by its id, the members of a batch by
     // theirs, which the batch names: no request that waits beside them is read, and none in flight (Huly QB-1284). A
     // member already in flight needs nothing here: its answer finds no batch, and is dropped (batch_member_answered()).
     std::uint64_t first_member = 0;
     std::uint64_t members_end  = 0;
+    bool          batch_told   = batch_id != 0; // a batch no longer registered was answered: that answer may be owed
     if (batch_id != 0) {
         if (const auto batch = _active_batches.find(batch_id); batch != _active_batches.end() && batch->second) {
             first_member = batch->second->first_member;
             members_end  = batch->second->members_end;
+            batch_told   = false;
         }
     }
     const auto leaves_the_queue = [this](std::uint64_t const id) noexcept {
         if (auto *const waits = _pending_requests.of(id, _step_reads.waiting)) {
             ++_failed_requests;
             (void) _pending_requests.take(*waits); // its timer goes with it
+            return true;
         }
+        return false;
     };
-    if (request_id != 0) {
-        leaves_the_queue(request_id);
-    }
+    const bool waited = request_id != 0 && leaves_the_queue(request_id); // a request is in one place: looked up no further
     for (auto member = first_member; member != members_end; ++member) {
-        leaves_the_queue(member);
+        (void) leaves_the_queue(member);
     }
     if (batch_id != 0) {
         _active_batches.erase(batch_id); // with its callback, unheard
@@ -1136,7 +1141,7 @@ Client::withdraw(std::uint64_t request_id, std::uint64_t batch_id) noexcept {
         ++_step_reads.taking_back;
         const auto held = _active_requests.of_request(id); // looked up, one entry read: the registry is not walked
         if (held == _active_requests.end() || !held->second) {
-            return;
+            return false;
         }
         if (held->second->batch_id == 0) {
             held->second->callback = &dropped;
@@ -1146,12 +1151,11 @@ Client::withdraw(std::uint64_t request_id, std::uint64_t batch_id) noexcept {
         } catch (...) {
             // no room to name it (an allocation): it stays in flight, and its answer is dropped
         }
+        return true;
     };
-    if (request_id != 0) {
-        given_up_in_flight(request_id);
-    }
+    const bool in_flight = request_id != 0 && !waited && given_up_in_flight(request_id);
     for (auto member = first_member; member != members_end; ++member) {
-        given_up_in_flight(member);
+        (void) given_up_in_flight(member);
     }
     for (const auto stream : submitted) {
         if (!_h3 || !is_connected() || _deferred_close) {
@@ -1170,7 +1174,13 @@ Client::withdraw(std::uint64_t request_id, std::uint64_t batch_id) noexcept {
             qb::http::detail::contained("HTTP/3", [] { throw; }, "request stream's reset");
         }
     }
+    // An answer is owed only to what was answered: a request found waiting or in flight was not, and a batch still
+    // registered was not told. The answers owed are read for a request found nowhere, or a batch that was told.
+    if (!batch_told && (request_id == 0 || waited || in_flight)) {
+        return;
+    }
     for (auto &kept : _owed) {
+        ++_step_reads.owed;
         if ((request_id != 0 && kept.request == request_id) || (batch_id != 0 && kept.batch == batch_id)) {
             kept.answer = &unheard; // its place is kept: a turn counts what it hears
         }

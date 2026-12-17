@@ -562,6 +562,16 @@ struct ClientTestPeer {
     last_batch(Client const &client) {
         return client._next_batch_id - 1;
     }
+    /// An answer owed to the request @p id or to the batch @p batch, as the client keeps one for its turn; and the
+    /// answers owed that the pushes taken back have read.
+    static void
+    owe(Client &client, std::function<void()> answer, request_id const id, std::uint64_t const batch = 0) {
+        client.owe(std::move(answer), id, batch);
+    }
+    static std::uint64_t
+    owed_reads(Client const &client) {
+        return client._step_reads.owed;
+    }
     /// The ids of the requests that wait, the first to be sent first; and read from the last pushed.
     static std::vector<request_id>
     waiting_order(Client const &client) {
@@ -2286,6 +2296,7 @@ TEST_F(Http3ClientFailure, AStepAboutOneRequestThatWaitsReadsThatRequestWhatever
     ASSERT_TRUE(server);
     Outcome              held;
     std::vector<Outcome> outcomes(waiting); // before the client
+    int                  owed_heard = 0, taken_back_heard = 0;
     auto                 client = http3_client_failure_test::client_of(port);
     client->set_max_concurrent_streams(1); // every request but the first waits
     peer::grow_then_empty(*client, 10000);
@@ -2367,9 +2378,34 @@ TEST_F(Http3ClientFailure, AStepAboutOneRequestThatWaitsReadsThatRequestWhatever
         const auto        lookups = peer::taking_back_reads(*client);
         peer::taken_back(*client, ids[place], 0);
         EXPECT_EQ(peer::waiting_reads(*client) - before, 1u) << "the taking back of a request that waits read others";
-        EXPECT_EQ(peer::taking_back_reads(*client) - lookups, 1u) << "the taking back of one request read the registry";
+        EXPECT_EQ(peer::taking_back_reads(*client) - lookups, 0u) << "a request found waiting was looked up in flight";
         gone.push_back(place);
         in_order("after a push taken back");
+    }
+
+    // The answers owed: a push taken back reads none when its request is found, waiting or in flight -- it was not
+    // answered --, and reads them for a request found nowhere, whose answer is then never heard.
+    {
+        const auto answered = peer::last_batch(*client) + 1000000; // the id of no request that waits or is in flight
+        for (int i = 0; i < 50; ++i)
+            peer::owe(*client, [&owed_heard] { ++owed_heard; }, 0);
+        peer::owe(*client, [&taken_back_heard] { ++taken_back_heard; }, answered);
+        const auto told = peer::last_batch(*client) + 7; // a batch that is registered no more: it was told
+        peer::owe(*client, [&taken_back_heard] { ++taken_back_heard; }, 0, told);
+        const std::size_t place  = waiting / 5;
+        auto              before = peer::owed_reads(*client);
+        peer::taken_back(*client, ids[place], 0);
+        EXPECT_EQ(peer::owed_reads(*client) - before, 0u) << "the taking back of a request that waits read the answers owed";
+        gone.push_back(place);
+        in_order("after a push taken back with answers owed");
+        before = peer::owed_reads(*client);
+        peer::taken_back(*client, answered, 0);
+        EXPECT_EQ(peer::owed_reads(*client) - before, 52u);
+        before = peer::owed_reads(*client);
+        peer::taken_back(*client, 0, told);
+        EXPECT_EQ(peer::owed_reads(*client) - before, 52u);
+        ASSERT_TRUE(pump([&] { return owed_heard == 50; })) << "the answers owed were never heard";
+        EXPECT_EQ(taken_back_heard, 0) << "the answer owed to a request or to a batch taken back was heard";
     }
 
     // A batch whose members wait, taken back: its members are read, by their ids, and nothing of what waits beside them.
@@ -2417,7 +2453,7 @@ TEST_F(Http3ClientFailure, AStepAboutOneRequestThatWaitsReadsThatRequestWhatever
     expected.emplace_back("last");
     EXPECT_EQ(served, expected) << "the requests that waited were not sent in the order they were pushed";
     for (std::size_t i = 0; i < waiting; ++i) {
-        if (i == 2 * waiting / 3) {
+        if (i == 2 * waiting / 3 || i == waiting / 5) {
             EXPECT_EQ(outcomes[i].count, 0) << "a request taken back was answered: " << outcomes[i].text();
         } else {
             EXPECT_EQ(outcomes[i].count, 1) << "request " << i << ": " << outcomes[i].text();

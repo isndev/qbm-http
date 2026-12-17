@@ -868,13 +868,16 @@ Client::withdraw(std::uint64_t request_id, std::uint64_t batch_id, std::chrono::
     }
     // What this push queued, by its numbers: the request's own, or those the batch names for its queued members -- a
     // batch that is gone has no member left, queued or in flight (each was answered, or left with it).
-    std::uint64_t lowest  = request_id;
-    std::uint64_t numbers = request_id != 0 ? request_id + 1 : 0; // one past the last
+    std::uint64_t lowest     = request_id;
+    std::uint64_t numbers    = request_id != 0 ? request_id + 1 : 0; // one past the last
+    bool          batch_told = batch_id != 0;                        // a batch no longer registered was answered: that answer may be owed
+    bool          found      = false; // the request, waiting or in flight: it is in one place, and was not answered
     if (batch_id != 0) {
         if (const auto batch = _active_batches.find(batch_id); batch != _active_batches.end() && batch->second) {
-            lowest    = batch->second->first_member;
-            numbers   = batch->second->members_end;
-            pushed_at = batch->second->created_at;
+            lowest     = batch->second->first_member;
+            numbers    = batch->second->members_end;
+            pushed_at  = batch->second->created_at;
+            batch_told = false;
         }
     }
     const auto of_this_push = [lowest, numbers](RequestContext const &context) noexcept {
@@ -898,6 +901,7 @@ Client::withdraw(std::uint64_t request_id, std::uint64_t batch_id, std::chrono::
             ++_failed_requests;
             queued = _pending_requests.erase(queued); // the request after it: the next read is the one before it
             if (request_id != 0) {
+                found = true;
                 break; // a number names one request
             }
         }
@@ -917,7 +921,7 @@ Client::withdraw(std::uint64_t request_id, std::uint64_t batch_id, std::chrono::
     // The requests in flight are kept in the order of their pushes (in_flight_requests): read from the last pushed to
     // the first that was pushed before this push, and the registry is not walked (Huly QB-1284).
     std::vector<std::uint32_t> sent; // their streams, taken first: each reset changes the registry
-    for (auto *held = lowest != numbers ? _active_requests.last_pushed() : nullptr; held != nullptr; held = held->due_before) {
+    for (auto *held = lowest != numbers && !found ? _active_requests.last_pushed() : nullptr; held != nullptr; held = held->due_before) {
         ++_step_reads.taking_back_in_flight;
         if (held->created_at < pushed_at) {
             break;
@@ -932,6 +936,7 @@ Client::withdraw(std::uint64_t request_id, std::uint64_t batch_id, std::chrono::
                 // no room to name it (an allocation): it stays in flight, and its answer is dropped
             }
             if (request_id != 0) {
+                found = true;
                 break; // a number names one request
             }
         }
@@ -947,7 +952,13 @@ Client::withdraw(std::uint64_t request_id, std::uint64_t batch_id, std::chrono::
                                 qb::http::status::BAD_GATEWAY, qb::http::client_errc::cancelled);
         }
     }
+    // An answer is owed only to what was answered: a request found waiting or in flight was not, and a batch still
+    // registered was not told. The answers owed are read for a request found nowhere, or a batch that was told.
+    if (!batch_told && (request_id == 0 || found)) {
+        return;
+    }
     for (auto &kept : _owed) {
+        ++_step_reads.taking_back_owed;
         if ((request_id != 0 && kept.request == request_id) || (batch_id != 0 && kept.batch == batch_id)) {
             kept.answer = &unheard; // its place is kept: a turn counts what it hears
         }
