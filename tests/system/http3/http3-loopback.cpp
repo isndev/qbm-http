@@ -6631,8 +6631,9 @@ template struct qb::io::test::private_member_door<http3_loopback_parked_close_te
 // application's POST_RESPONSE_SEND hook runs there, and a stop or a reset of its stream the hook asks is told by the
 // transport at once, with the engine's call on the stack: the engine parks that close and replays it as the call
 // unwinds (asserted from inside the hook). The shutdown waits for the stream's state, which the replay removes after
-// telling the server; the server asks again once the engine's call has returned (send_response()), and the drain
-// reports `drained` at once, the close carrying the graceful shutdown's words -- not at its deadline.
+// telling the server; the engine then asks the server whether the shutdown can end (on_http3_stream_released()), once
+// nghttp3 has returned, and the drain reports `drained` at once, the close carrying the graceful shutdown's words -- not
+// at its deadline.
 TEST_F(Http3LoopbackTest, ADrainEndsAtTheCloseOfItsLastStreamWhenThatCloseIsParkedUnderTheEngine) {
     for (bool const resets : {false, true}) {
         SCOPED_TRACE(resets ? "the hook resets the stream" : "the hook stops the stream's reading");

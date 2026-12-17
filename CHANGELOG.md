@@ -1104,20 +1104,19 @@ All notable changes to the qbm-http module are documented here. The format is ba
   an exception. The engine tells the server a stream's close (`on_http3_stream_closed()`, which erases the stream's
   session if one is left, and asks nothing), erases the stream's state and asks the server whether a shutdown can end
   (`on_http3_stream_released()`, a new protocol callback) once nghttp3 has returned from the call that closed the
-  stream; nothing of the server runs inside that call. The ask reads one number: the connection counts its open
-  request streams where a stream's state enters and leaves it -- the ask read every session the server held, 3.3.0
-  included, at each stream's close and at each response's last byte of a connection that shuts down; it is no longer
-  made at a response's last byte, the stream being open then. The system test `http3-loopback` holds it: the upload is
+  stream; nothing of the server runs inside that call. The ask reads one number -- the connection counts its open
+  request streams where a stream's state enters and leaves it -- and is made at each close the engine settles, not at
+  a response's last byte, the stream being open then. The system test `http3-loopback` holds it: the upload is
   answered 200, whole; a drain whose last stream's close is parked under the engine -- by a reset in its head's or a
   piece's drain, or by a stop or a reset its `POST_RESPONSE_SEND` hook asks -- reports `drained` at once, the close
   carrying "HTTP/3 graceful shutdown"; so do a drain and a `graceful_shutdown()` whose last stream's close comes in
   the drain of a response, a streamed head, piece or end in which the server's `on(connection_closed)` throws, a drain
-  whose own close is told to a hook that throws (the exception goes on once, from the call), and a drain whose last
-  request stream closes in one drain with a peer's unidirectional stream of a type HTTP/3 does not know, the backend
-  telling the second after the first and nghttp3 refusing it; `http3-connection-direct` holds the count against a walk
-  of the streams' states on every path (opened, a close told, a close refused, a reset, a read error with streams
-  open, a move), and two closes told under one call: both told to the server, which is asked once, when that call has
-  returned.
+  whose own close is told to a hook that throws (the exception goes on once, out of a streamed piece's `write()`; for
+  a response, the context's own completion contains it), and a drain whose last request stream closes in one drain
+  with a peer's unidirectional stream of a type HTTP/3 does not know, the backend telling the second after the first
+  and nghttp3 refusing it; `http3-connection-direct` holds the count against a walk of the streams' states on every
+  path (opened, a close told, a close refused, a reset, a read error with streams open, a move), and two closes told
+  under one call: both told to the server, which is asked once, when that call has returned.
 
 - **A streamed HTTP/3 response's `POST_RESPONSE_SEND` hook runs with its session held until it has returned (Huly
   QB-1284).** The hook of a streamed response's end -- or of a HEAD's head -- runs at the tail of its turn, on a
@@ -1129,21 +1128,18 @@ All notable changes to the qbm-http module are documented here. The format is ba
   test `http3-loopback` holds both ways, the hook ending its connection or draining the server at once, under
   ASan+UBSan.
 
-- **The HTTP/3 server's steps run once a connection read that connection's own entries (Huly QB-1284).** A
-  connection's close read every session of the server to find its own, 3.3.0 included: the sessions are now held by
-  connection, and a close reads its own alone. Whether a connection is already closing -- asked at each close and by
-  the graceful shutdown's steps -- read the list of the connections closed in the dispatch under way from its start:
-  the connection's engine holds that mark now (`closing()`, `mark_closing()`), one read a question, and a reap reads
-  the connections closed in its dispatch alone, each listed once, whatever an earlier dispatch closed. A firing of the
-  graceful shutdown's notice timer read every connection waiting for its final GOAWAY twice, 3.3.0 included -- to find
-  those due, then the next instant --: the waiting connections are kept in the order of the instants they are due at,
-  and a firing reads those due at it and the next one, a notice and a removal the entries of one connection. The
-  connections that get their final GOAWAY at a firing are the same; they get it in the order of their instants. The
-  system test `http3-generation` holds each count, read by the server and taken through its test door: a connection's
-  close reads its four sessions whatever the other connections hold (12, then 96) and takes its entry out of the map,
-  connections closing in one dispatch read one mark each to know they are closing (8, then 64) and a close told twice
-  lists its connection once, a firing reads the same entries with one connection due among 8 and among 64 waiting, and
-  a connection's close takes it out of the notice.
+- **The HTTP/3 server's steps run once a connection read that connection's own entries (Huly QB-1284).** The sessions
+  are held by connection, and a connection's close reads its own alone. Whether a connection is already closing --
+  asked at each close and by the graceful shutdown's steps -- is a mark its engine holds (`closing()`,
+  `mark_closing()`), one read a question, and a reap reads the connections closed in its dispatch alone, each listed
+  once, whatever an earlier dispatch closed. The connections waiting for their final GOAWAY are kept in the order of
+  the instants they are due at: a firing of the graceful shutdown's notice timer reads those due at it and the next
+  one, a notice and a removal the entries of one connection. The connections that get their final GOAWAY at a firing
+  are the same; they get it in the order of their instants. The system test `http3-generation` holds each count, read
+  by the server and taken through its test door: a connection's close reads its four sessions whatever the other
+  connections hold (12, then 96) and takes its entry out of the map, connections closing in one dispatch read one mark
+  each to know they are closing (8, then 64) and a close told twice lists its connection once, a firing reads the same
+  entries with one connection due among 8 and among 64 waiting, and a connection's close takes it out of the notice.
 
 - **An HTTP/3 client whose QUIC backend is replaced under its connection ends that connection (Huly QB-1284).**
   `set_backend()` on a live endpoint ends the connection the old backend carried with no close told, and the client
