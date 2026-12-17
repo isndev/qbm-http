@@ -1231,17 +1231,19 @@ All notable changes to the qbm-http module are documented here. The format is ba
   ASan+UBSan.
 
 - **The HTTP/3 server's steps run once a connection read that connection's own entries (Huly QB-1284).** The sessions
-  are held by connection, and a connection's close reads its own alone. Whether a connection is already closing --
-  asked at each close and by the graceful shutdown's steps -- is a mark its engine holds (`closing()`,
-  `mark_closing()`), one read a question, and a reap reads the connections closed in its dispatch alone, each listed
-  once, whatever an earlier dispatch closed. The connections waiting for their final GOAWAY are kept in the order of
-  the instants they are due at: a firing of the graceful shutdown's notice timer reads those due at it and the next
-  one, a notice and a removal the entries of one connection. The connections that get their final GOAWAY at a firing
-  are the same; they get it in the order of their instants. The system test `http3-generation` holds each count, read
-  by the server and taken through its test door: a connection's close reads its four sessions whatever the other
-  connections hold (12, then 96) and takes its entry out of the map, connections closing in one dispatch read one mark
-  each to know they are closing (8, then 64) and a close told twice lists its connection once, a firing reads the same
-  entries with one connection due among 8 and among 64 waiting, and a connection's close takes it out of the notice.
+  are held by connection, and a connection's close reads its own alone. Whether a connection is already closing -- asked
+  at each close and by the graceful shutdown's steps -- is a mark its engine holds (`closing()`, `mark_closing()`), one
+  read a question, and a reap reads the connections closed in its dispatch alone, each listed once, whatever an earlier
+  dispatch closed, and destroys the engine it listed, by its mark: under the listed id the map may hold a new
+  generation's engine by then, which it keeps. The connections waiting for their final GOAWAY are kept in the order of
+  the instants they are due at: a firing of the graceful shutdown's notice timer reads those due at it and the next one,
+  a notice and a removal the entries of one connection. The connections that get their final GOAWAY at a firing are the
+  same; they get it in the order of their instants. The system test `http3-generation` holds each count, read by the
+  server and taken through its test door: a connection's close reads its four sessions whatever the other connections
+  hold (12, then 96) and takes its entry out of the map, connections closing in one dispatch read one mark each to know
+  they are closing (8, then 64) and a close told twice lists its connection once, a firing reads the same entries with
+  one connection due among 8 and among 64 waiting, a connection's close takes it out of the notice, and a new
+  generation's engine under a listed id outlives the reap.
 
 - **An HTTP/3 client whose QUIC backend is replaced under its connection ends that connection (Huly QB-1284).**
   `set_backend()` on a live endpoint ends the connection the old backend carried with no close told, and the client
