@@ -714,8 +714,8 @@ private:
     void close_failed_transport(std::string_view reason) noexcept;
     /// Fail every pending/active request and batch with @p error.
     [[nodiscard]] std::exception_ptr fail_all_requests(std::string const &error, std::error_code const &in_flight, from who = from::the_loop);
-    /// The destructor's, when no pass could answer them -- an allocation failed: every request and batch out of the
-    /// client's tables, then destroyed, unheard, while the client is whole.
+    /// The destructor's last step, after the close: what no pass could answer -- an allocation failed -- out of the
+    /// client's tables, then destroyed, unheard, while the client is whole. With nothing left, three empty tables swapped.
     void let_go_of_unanswered_requests() noexcept;
     void complete_disconnect(
         from who = from::the_loop); ///< The close itself, no read or submission on the stack: starts, at its end, a connect() queued meanwhile
