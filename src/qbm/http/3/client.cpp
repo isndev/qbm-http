@@ -110,16 +110,21 @@ Client::~Client() {
         ++_owed_heard;
         qb::http::detail::contained("HTTP/3", [&] { call_now(answer); });
     }
+    bool passed = false;
     try {
         (void) fail_all_requests("HTTP/3 client destroyed",
                                  qb::http::client_errc::connection_closed); // what a callback throws is logged where it is thrown: notify()
+        passed = true;
     } catch (...) {
-        // An allocation the pass makes for itself failed: nothing leaves a destructor. The close below still runs.
+        // An allocation the pass makes for itself failed: nothing leaves a destructor. The close below still runs, and its
+        // own pass answers what this one left.
     }
     // No close is half done here: its mark is set only with a read or a submission of this client on the stack --
     // disconnect() and a lost connection defer to them --, the outermost of them completes or clears it on every way
     // out, an exception included, and each holds this client until then. disconnect() below is the full close.
     qb::http::detail::contained("HTTP/3", [&] { disconnect(); }, "destructor's close"); // every connect() still waiting hears it
+    if (!passed)
+        let_go_of_unanswered_requests(); // what neither pass could answer: out of the tables, the client still whole
 }
 
 /// One callback of this client on the stack, however it is left.
@@ -1635,6 +1640,30 @@ Client::fail_all_requests(std::string const &error, std::error_code const &in_fl
         });
     }
     return callback_error;
+}
+
+void
+Client::let_go_of_unanswered_requests() noexcept {
+    // Every table leaves the client first, whole: each swapped with an empty one, which allocates nothing. Then each
+    // request is destroyed out of the table it left in, one at a time: what its callback holds may reach the client,
+    // which is whole, its tables empty, and no request is destroyed inside a table. Left in them, the requests were
+    // destroyed by the client's members after the destructor's body: inside the client's tables, the client going.
+    in_flight_requests::map_type                                           active = _active_requests.release_all();
+    waiting_requests                                                       pending;
+    qb::unordered_map<std::uint64_t, std::unique_ptr<BatchRequestContext>> batches;
+    pending.swap(_pending_requests);
+    batches.swap(_active_batches);
+    for (auto &[stream_id, ctx] : active) {
+        (void) stream_id;
+        const auto request = std::move(ctx); // destroyed here, out of the table
+    }
+    while (auto *const first = pending.first()) {
+        const auto request = pending.take(*first); // destroyed here, out of the table
+    }
+    for (auto &[id, owned] : batches) {
+        (void) id;
+        const auto batch = std::move(owned); // destroyed here, out of the table
+    }
 }
 
 void

@@ -714,7 +714,10 @@ private:
     void close_failed_transport(std::string_view reason) noexcept;
     /// Fail every pending/active request and batch with @p error.
     [[nodiscard]] std::exception_ptr fail_all_requests(std::string const &error, std::error_code const &in_flight, from who = from::the_loop);
-    void                             complete_disconnect(
+    /// The destructor's, when no pass could answer them -- an allocation failed: every request and batch out of the
+    /// client's tables, then destroyed, unheard, while the client is whole.
+    void let_go_of_unanswered_requests() noexcept;
+    void complete_disconnect(
         from who = from::the_loop); ///< The close itself, no read or submission on the stack: starts, at its end, a connect() queued meanwhile
     /// Fail the active request on @p stream_id with @p status and @p error.
     void fail_request(std::uint64_t stream_id, std::string const &error, qb::http::status status, std::error_code const &failure,
