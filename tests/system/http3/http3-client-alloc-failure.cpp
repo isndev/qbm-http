@@ -79,6 +79,19 @@ struct ClientTestPeer {
         Client::EventLifetime guard{client};
         body();
     }
+    /// The client's tables of requests: those that wait to be sent, those in flight, the batches.
+    static std::size_t
+    queued(Client const &client) {
+        return client._pending_requests.size();
+    }
+    static std::size_t
+    in_flight(Client const &client) {
+        return client._active_requests.size();
+    }
+    static std::size_t
+    batches(Client const &client) {
+        return client._active_batches.size();
+    }
 };
 } // namespace qb::http3
 
@@ -150,6 +163,29 @@ struct Answer {
     text() const {
         return std::to_string(count) + " answer(s), status " + std::to_string(status) + ", body \"" + body + "\", failure "
                + (failure ? std::string(failure.category().name()) + ":" + std::to_string(failure.value()) : std::string("none"));
+    }
+};
+
+/// What the callback of a request holds, read where it is destroyed: the client's table the request was in -- @p read --,
+/// how many requests it held then.
+struct HeldByACallback {
+    struct Seen {
+        int         destroyed = 0;
+        std::size_t held      = 0; ///< what the table read at the destruction
+    };
+    qb::http3::Client const *client                = nullptr;
+    std::size_t (*read)(qb::http3::Client const &) = nullptr;
+    Seen *seen                                     = nullptr;
+
+    HeldByACallback(qb::http3::Client const &owner, std::size_t (*table)(qb::http3::Client const &), Seen &into) noexcept
+        : client(&owner)
+        , read(table)
+        , seen(&into) {}
+    HeldByACallback(HeldByACallback const &)            = delete;
+    HeldByACallback &operator=(HeldByACallback const &) = delete;
+    ~HeldByACallback() {
+        ++seen->destroyed;
+        seen->held = read(*client);
     }
 };
 
@@ -334,6 +370,64 @@ struct Planted {
     }
 };
 
+/// A client with a request in flight that the server holds, a request and a batch of two queued behind it -- the client
+/// sends one request at a time --, each callback holding a HeldByACallback. `why` says what was not reached.
+struct ThreeTables {
+    qb::http3::Server<>                                                        server;
+    std::vector<std::shared_ptr<qb::http::Context<qb::http3::DefaultSession>>> held;
+    std::uint16_t                                                              port = qb::http::test::ephemeral_udp_port();
+    std::shared_ptr<qb::http3::Client>                                         client;
+    Answer                                                                     in_flight, queued;
+    std::vector<qb::http::Response>                                            batch;
+    int                                                                        batch_heard = 0;
+    HeldByACallback::Seen                                                      in_flight_seen, queued_seen, batch_seen;
+    std::string                                                                why;
+
+    bool
+    plant() {
+        server.router().get("/held", [this](auto ctx) { held.push_back(std::move(ctx)); });
+        server.router().compile();
+        if (!server.listen(qb::io::uri(origin(port)), qb::http::test::ssl_cert_path(), qb::http::test::ssl_key_path()))
+            return (why = "the server did not listen"), false;
+        client = std::make_shared<qb::http3::Client>(origin(port));
+        client->set_verify_peer(false);
+        client->set_auto_reconnect(false);
+        client->set_request_timeout(qb::duration::zero());
+        client->set_max_concurrent_streams(1);
+        const auto request = [this] {
+            return qb::http::Request{qb::io::uri(origin(port) + "/held")};
+        };
+        auto first = std::make_shared<HeldByACallback>(*client, &qb::http3::ClientTestPeer::in_flight, in_flight_seen);
+        if (!client->push_request(request(), [this, first](qb::http::Response response) { in_flight.take(std::move(response)); }))
+            return (why = "the first request was refused"), false;
+        if (!pump([&] { return held.size() == 1 && qb::http3::ClientTestPeer::in_flight(*client) == 1; }))
+            return (why = "the first request never reached the server"), false;
+        auto second = std::make_shared<HeldByACallback>(*client, &qb::http3::ClientTestPeer::queued, queued_seen);
+        if (!client->push_request(request(), [this, second](qb::http::Response response) { queued.take(std::move(response)); }))
+            return (why = "the second request was refused"), false;
+        auto                           third = std::make_shared<HeldByACallback>(*client, &qb::http3::ClientTestPeer::batches, batch_seen);
+        std::vector<qb::http::Request> members;
+        members.push_back(request());
+        members.push_back(request());
+        if (!client->push_requests(std::move(members), [this, third](std::vector<qb::http::Response> answers) {
+                batch = std::move(answers);
+                ++batch_heard;
+            }))
+            return (why = "the batch was refused"), false;
+        static_cast<void>(pump([] { return false; }, 50ms));
+        if (held.size() != 1 || qb::http3::ClientTestPeer::in_flight(*client) != 1 || qb::http3::ClientTestPeer::queued(*client) != 3
+            || qb::http3::ClientTestPeer::batches(*client) != 1)
+            return (why = "not one request in flight, three queued and one batch"), false;
+        return true;
+    }
+    ~ThreeTables() {
+        client.reset();
+        held.clear();
+        server.close();
+        static_cast<void>(pump([] { return false; }, 50ms));
+    }
+};
+
 } // namespace http3_client_alloc_failure_test
 
 // Every allocation of the whole program, whichever of the twenty forms makes it -- the aligned ones included -- is shown
@@ -485,6 +579,58 @@ TEST_F(Http3ClientAllocFailure, TheDestructionTellsTheRequestInFlight) {
     std::cout << "[owed end] the destruction: in flight " << planted.in_flight.text() << std::endl;
     EXPECT_EQ(planted.in_flight.count, 1);
     EXPECT_EQ(planted.in_flight.status, 503) << planted.in_flight.text();
+}
+
+// The destructor answers every request of the client: its pass, then the close's -- each allocates for itself, its
+// reason first. When neither can (the next two allocations fail: the two passes' reasons), no response can be made and
+// nothing is heard; what was left in the client's tables was destroyed with them, after the destructor's body, each
+// callback's destructor -- what it holds may reach the client -- run inside the table it was in, the client's members
+// going. The requests leave the tables first, which stay whole and empty, and are destroyed while the client is whole:
+// at each callback's destruction, the table its request was in -- in flight, queued, the batches -- holds none.
+TEST_F(Http3ClientAllocFailure, ADestructionWhosePassesCannotAllocateDestroysItsRequestsOutOfTheClientsTables) {
+    using namespace http3_client_alloc_failure_test;
+    ThreeTables tables;
+    ASSERT_TRUE(tables.plant()) << tables.why;
+    arm(2);
+    tables.client.reset();
+    const bool both  = t_fail_in == 0;
+    const bool fired = disarm();
+    std::cout << "[destruction] the two passes' allocations failed " << (both && fired) << "; heard: in flight " << tables.in_flight.count
+              << ", queued " << tables.queued.count << ", batch " << tables.batch_heard << "; destroyed with its table holding: in flight "
+              << tables.in_flight_seen.destroyed << "/" << tables.in_flight_seen.held << ", queued " << tables.queued_seen.destroyed << "/"
+              << tables.queued_seen.held << ", batch " << tables.batch_seen.destroyed << "/" << tables.batch_seen.held << std::endl;
+    ASSERT_TRUE(both && fired) << "the case proves nothing: the destruction did not reach two allocations";
+    ASSERT_EQ(tables.in_flight.count + tables.queued.count + tables.batch_heard, 0)
+        << "the case proves nothing: a pass answered (the allocations that failed were others)";
+    EXPECT_EQ(tables.in_flight_seen.destroyed, 1);
+    EXPECT_EQ(tables.queued_seen.destroyed, 1);
+    EXPECT_EQ(tables.batch_seen.destroyed, 1);
+    EXPECT_EQ(tables.in_flight_seen.held, 0u) << "the request in flight was destroyed inside the client's table of them";
+    EXPECT_EQ(tables.queued_seen.held, 0u) << "the queued request was destroyed inside the client's queue";
+    EXPECT_EQ(tables.batch_seen.held, 0u) << "the batch was destroyed inside the client's table of batches";
+}
+
+// When the destructor's pass alone cannot allocate (the next allocation fails: its reason), the close's pass answers
+// every request, once: in flight `connection_closed`, queued -- the batch's members too -- `unavailable`. Nothing is
+// destroyed unheard.
+TEST_F(Http3ClientAllocFailure, ADestructionWhoseFirstPassCannotAllocateIsAnsweredByItsClose) {
+    using namespace http3_client_alloc_failure_test;
+    ThreeTables tables;
+    ASSERT_TRUE(tables.plant()) << tables.why;
+    arm(1);
+    tables.client.reset();
+    ASSERT_TRUE(disarm()) << "the case proves nothing: the destruction made no allocation";
+    std::cout << "[destruction] the first pass's allocation failed; heard: in flight " << tables.in_flight.text() << "; queued "
+              << tables.queued.text() << "; batch " << tables.batch_heard << " (" << tables.batch.size() << " answers)" << std::endl;
+    EXPECT_EQ(tables.in_flight.count, 1);
+    EXPECT_EQ(tables.in_flight.failure, client_errc::connection_closed) << tables.in_flight.text();
+    EXPECT_EQ(tables.queued.count, 1);
+    EXPECT_EQ(tables.queued.failure, client_errc::unavailable) << tables.queued.text();
+    ASSERT_EQ(tables.batch_heard, 1);
+    ASSERT_EQ(tables.batch.size(), 2u);
+    for (auto const &answer : tables.batch)
+        EXPECT_EQ(answer.failure, client_errc::unavailable);
+    EXPECT_EQ(tables.in_flight_seen.destroyed + tables.queued_seen.destroyed + tables.batch_seen.destroyed, 3);
 }
 
 // The scheduling fails a second time in a row, at a push: the request is answered `unavailable` at once, never queued
