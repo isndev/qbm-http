@@ -110,11 +110,9 @@ Client::~Client() {
         ++_owed_heard;
         qb::http::detail::contained("HTTP/3", [&] { call_now(answer); });
     }
-    bool passed = false;
     try {
         (void) fail_all_requests("HTTP/3 client destroyed",
                                  qb::http::client_errc::connection_closed); // what a callback throws is logged where it is thrown: notify()
-        passed = true;
     } catch (...) {
         // An allocation the pass makes for itself failed: nothing leaves a destructor. The close below still runs, and its
         // own pass answers what this one left.
@@ -123,8 +121,7 @@ Client::~Client() {
     // disconnect() and a lost connection defer to them --, the outermost of them completes or clears it on every way
     // out, an exception included, and each holds this client until then. disconnect() below is the full close.
     qb::http::detail::contained("HTTP/3", [&] { disconnect(); }, "destructor's close"); // every connect() still waiting hears it
-    if (!passed)
-        let_go_of_unanswered_requests(); // what neither pass could answer: out of the tables, the client still whole
+    let_go_of_unanswered_requests(); // what no pass could answer: out of the tables, the client still whole
 }
 
 /// One callback of this client on the stack, however it is left.
