@@ -1272,15 +1272,17 @@ All notable changes to the qbm-http module are documented here. The format is ba
 - **An HTTP/3 client whose destruction cannot answer its requests -- an allocation fails -- destroys them while it is
   whole (Huly QB-1284).** The destructor answers every request, in flight or queued, a batch's members with their batch:
   its own pass, then the close's, each allocating for itself, its reason first. When neither could, no answer could be
-  made, and what was left stayed in the client's tables: destroyed with them after the destructor's body, each
-  request's callback inside the table it was in -- the queue of the requests that wait among them, a flat table --, the
-  client's members going, and what such a callback holds may reach the client. 3.3.0 has the same path (read). What is
-  left once the close has run now leaves the tables first, each table swapped whole for an empty one, which allocates
-  nothing, and is destroyed one request at a time out of them, unheard, while the client is whole and its tables
-  empty. A destruction whose own pass alone fails is answered by the close's, as before, each request once. The system test
-  `http3-client-alloc-failure` holds both: with the two passes' allocations failing, the callback of a request in
-  flight, of one queued and of a batch is each destroyed once, the client's table it was in empty; with the first
-  alone failing, each is answered once -- in flight `connection_closed`, queued and the batch's members `unavailable`.
+  made, and what was left stayed in the client's tables: destroyed with them after the destructor's body, each request's
+  callback inside the table it was in -- the queue of the requests that wait among them, a flat table --, the client's
+  members going, and what such a callback holds may reach the client. 3.3.0 has the same path (read). What is left once
+  the close has run now leaves the tables first, each table swapped whole for an empty one, which allocates nothing, and
+  is destroyed one request at a time out of them, unheard, while the client is whole and its tables empty. A destruction
+  whose own pass alone fails is answered by the close's, as before, each request once. The system test
+  `http3-client-alloc-failure` holds it: with the two passes' allocations failing, the callback of a request in flight,
+  of one queued and of a batch is each destroyed once, the client's table it was in empty; with the first alone failing,
+  each is answered once -- in flight `connection_closed`, queued and the batch's members `unavailable`; and what such a
+  callback held, destroyed under that exit, asks the client for a request, a batch of two and a `connect()`: each
+  answered inside its call, `unavailable`, the `connect()` refused, nothing entering the tables.
 
 - **An HTTP/3 server ends a generation of connections with the endpoint that ends it (Huly QB-1284).** A QUIC endpoint
   ends its connections three ways: each connection's own close; its listener's own close, connection 0, which ends

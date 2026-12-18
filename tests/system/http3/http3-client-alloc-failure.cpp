@@ -428,6 +428,50 @@ struct ThreeTables {
     }
 };
 
+/// What the callback of a request holds, whose destruction asks the client for more: a request, a batch of two and a
+/// connect(), each read as its call returns -- what it returned, what was heard by then -- and the client's tables after
+/// the three.
+struct AsksWhenDestroyed {
+    struct Seen {
+        int                             destroyed = 0;
+        bool                            pushed = false, batch_pushed = false, connected = true;
+        int                             heard_in_push = -1, batch_heard_in_push = -1, told = 0;
+        Answer                          answer;
+        int                             batch_heard = 0;
+        std::vector<qb::http::Response> batch;
+        std::size_t                     queued = 99, in_flight = 99, batches = 99;
+    };
+    qb::http3::Client *client = nullptr;
+    std::string        base;
+    Seen              *seen = nullptr;
+
+    AsksWhenDestroyed(qb::http3::Client &owner, std::string origin_of_the_client, Seen &into)
+        : client(&owner)
+        , base(std::move(origin_of_the_client))
+        , seen(&into) {}
+    AsksWhenDestroyed(AsksWhenDestroyed const &)            = delete;
+    AsksWhenDestroyed &operator=(AsksWhenDestroyed const &) = delete;
+    ~AsksWhenDestroyed() {
+        auto *const s = seen;
+        ++s->destroyed;
+        s->pushed        = client->push_request(qb::http::Request{qb::io::uri(base + "/held")},
+                                                [s](qb::http::Response response) { s->answer.take(std::move(response)); });
+        s->heard_in_push = s->answer.count;
+        std::vector<qb::http::Request> members;
+        members.emplace_back(qb::io::uri(base + "/held"));
+        members.emplace_back(qb::io::uri(base + "/held"));
+        s->batch_pushed        = client->push_requests(std::move(members), [s](std::vector<qb::http::Response> answers) {
+            s->batch = std::move(answers);
+            ++s->batch_heard;
+        });
+        s->batch_heard_in_push = s->batch_heard;
+        s->connected           = client->connect([s](bool, std::string const &) { ++s->told; });
+        s->queued              = qb::http3::ClientTestPeer::queued(*client);
+        s->in_flight           = qb::http3::ClientTestPeer::in_flight(*client);
+        s->batches             = qb::http3::ClientTestPeer::batches(*client);
+    }
+};
+
 } // namespace http3_client_alloc_failure_test
 
 // Every allocation of the whole program, whichever of the twenty forms makes it -- the aligned ones included -- is shown
@@ -631,6 +675,51 @@ TEST_F(Http3ClientAllocFailure, ADestructionWhoseFirstPassCannotAllocateIsAnswer
     for (auto const &answer : tables.batch)
         EXPECT_EQ(answer.failure, client_errc::unavailable);
     EXPECT_EQ(tables.in_flight_seen.destroyed + tables.queued_seen.destroyed + tables.batch_seen.destroyed, 3);
+}
+
+// What a request's callback holds is destroyed under that exit, and its destructor asks the client for more -- a request,
+// a batch of two, a connect(): a client being destroyed answers each inside its call, 503 `unavailable` -- the batch's
+// two members alike --, and refuses the connect() by its return value, its callback never called; nothing enters the
+// tables the exit has emptied, where it would be destroyed with the client's members.
+TEST_F(Http3ClientAllocFailure, WhatADestructorAsksUnderTheDestructionsExitIsAnsweredInsideItsCallNeverQueued) {
+    using namespace http3_client_alloc_failure_test;
+    ThreeTables tables;
+    ASSERT_TRUE(tables.plant()) << tables.why;
+    AsksWhenDestroyed::Seen seen;
+    auto                    asks = std::make_shared<AsksWhenDestroyed>(*tables.client, origin(tables.port), seen);
+    ASSERT_TRUE(tables.client->push_request(qb::http::Request{qb::io::uri(origin(tables.port) + "/held")}, [asks](qb::http::Response) {}));
+    asks.reset(); // the request's callback holds it alone
+    ASSERT_EQ(qb::http3::ClientTestPeer::queued(*tables.client), 4u) << "the case proves nothing: the fourth request is not queued";
+    arm(2);
+    tables.client.reset();
+    const bool both  = t_fail_in == 0;
+    const bool fired = disarm();
+    std::cout << "[destruction] under the exit: the push returned " << seen.pushed << ", heard " << seen.heard_in_push << " inside it ("
+              << seen.answer.text() << "); the batch returned " << seen.batch_pushed << ", heard " << seen.batch_heard_in_push << " inside it ("
+              << seen.batch.size() << " answers); connect() returned " << seen.connected << ", told " << seen.told
+              << "; the tables then: queued " << seen.queued << ", in flight " << seen.in_flight << ", batches " << seen.batches << std::endl;
+    ASSERT_TRUE(both && fired) << "the case proves nothing: the destruction did not reach two allocations";
+    ASSERT_EQ(tables.in_flight.count + tables.queued.count + tables.batch_heard, 0)
+        << "the case proves nothing: a pass answered (the allocations that failed were others)";
+    ASSERT_EQ(seen.destroyed, 1) << "the case proves nothing: the object was not destroyed under the exit";
+    EXPECT_TRUE(seen.pushed);
+    EXPECT_EQ(seen.heard_in_push, 1) << "the request was not answered inside its push";
+    EXPECT_EQ(seen.answer.count, 1);
+    EXPECT_EQ(seen.answer.status, 503) << seen.answer.text();
+    EXPECT_EQ(seen.answer.failure, client_errc::unavailable) << seen.answer.text();
+    EXPECT_TRUE(seen.batch_pushed);
+    EXPECT_EQ(seen.batch_heard_in_push, 1) << "the batch was not answered inside its push";
+    EXPECT_EQ(seen.batch_heard, 1);
+    ASSERT_EQ(seen.batch.size(), 2u);
+    for (auto const &answer : seen.batch) {
+        EXPECT_EQ(answer.status().code(), 503);
+        EXPECT_EQ(answer.failure, client_errc::unavailable);
+    }
+    EXPECT_FALSE(seen.connected) << "connect() was accepted from under the destruction";
+    EXPECT_EQ(seen.told, 0) << "the callback of a refused connect() was called";
+    EXPECT_EQ(seen.queued, 0u) << "a request asked under the exit entered the client's queue";
+    EXPECT_EQ(seen.in_flight, 0u);
+    EXPECT_EQ(seen.batches, 0u) << "a batch asked under the exit entered the client's table of batches";
 }
 
 // The scheduling fails a second time in a row, at a push: the request is answered `unavailable` at once, never queued
