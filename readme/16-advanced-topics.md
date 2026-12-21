@@ -159,7 +159,7 @@ The session also normalizes the outgoing `Connection` header for you: it adds `C
 
 <!-- src: qbm/http/src/qbm/http/1.1/http.h:249-264,689-707,1111-1152,1191-1212,1229-1233,1243-1257; qbm/http/src/qbm/http/ws/ws.h:510-563,660-674; qbm/http/src/qbm/http/1.1/protocol/server.h:90-92; qbm/http/src/qbm/http/types.h:942-953 -->
 
-**HEAD requests.** The session strips the response body for a `HEAD` request while preserving `Content-Length` — the body's size becomes it unless the response already declares `Content-Length` or `Transfer-Encoding` — so a `HEAD` reply reports the size the corresponding `GET` would return without sending the bytes (`qbm/http/src/qbm/http/1.1/http.h:266-274`). It serializes the reply as `qb::http::MessageHead{response}`: the header section only, so a chunked `HEAD` reply carries `Transfer-Encoding: chunked` and no last-chunk (`:277-280`).
+**HEAD requests.** The session strips the response body for a `HEAD` request while preserving `Content-Length` — the body's size becomes it unless the response already declares `Content-Length` or `Transfer-Encoding` — so a `HEAD` reply reports the size the corresponding `GET` would return without sending the bytes (`qbm/http/src/qbm/http/1.1/http.h:266-274`). It serializes the reply as `qb::http::MessageHead{response}`: the header section only, so a chunked `HEAD` reply carries `Transfer-Encoding: chunked` and no last-chunk (`:298-301`).
 
 ## Protocol upgrade: HTTP to WebSocket
 

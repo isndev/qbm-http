@@ -82,11 +82,11 @@ There is **no user-visible `SSL_CTX_free`**: copies share one `SSL_CTX`, which i
 
 The older raw-pointer factories `qb::io::ssl::create_server_context(method, cert, key)` and `create_client_context(method)` still exist and still take an explicit `TLS_server_method()` / `TLS_client_method()`, but they are the **escape hatch**, not the common path — `listen` uses `Context`, and `listener::init` documents the `Context` overload as preferred.
 
-<!-- src: qb/src/qb/io/tcp/ssl/socket.h:84,96; qb/src/qb/io/tcp/ssl/listener.h:101-103 -->
+<!-- src: qb/src/qb/io/tcp/ssl/socket.h:85,97; qb/src/qb/io/tcp/ssl/listener.h:104-106 -->
 
 The caller owns the returned raw `SSL_CTX`. Handing one to `listener::init(SSL_CTX*)` **transfers** that single reference into the listener's `qb::io::ssl::Context` (through `Context::adopt`, which takes no extra reference), so you must not `SSL_CTX_free` it afterwards. It is not a `unique_ptr`: the listener member is a value-semantic, reference-counted `Context` shared with every accepted connection, and the `SSL_CTX` is freed exactly once, when the last copy of the context and the last `SSL` minted from it are gone.
 
-<!-- src: qb/src/qb/io/tcp/ssl/listener.h:45,95-105,116; qb/src/qb/io/tcp/ssl/listener.cpp:37-42; qb/src/qb/io/tcp/ssl/context.h:180-188 -->
+<!-- src: qb/src/qb/io/tcp/ssl/listener.h:49,98-108,119; qb/src/qb/io/tcp/ssl/listener.cpp:37-42; qb/src/qb/io/tcp/ssl/context.h:180-188 -->
 
 ## Serving HTTPS over HTTP/1.1
 
@@ -157,7 +157,7 @@ The SSL-off build takes the `#else` arm, which discards `cert_file`/`key_file` a
 
 The convenience `listen(uri, cert, key)` covers the common case. For cipher policy, a minimum TLS version or mTLS, build a fresh `qb::io::ssl::Context` and pass it to `listen(uri, context)`. The server pins the ALPN list its protocol supports; all other configuration and callbacks remain. The fluent context setters return `Context&` and become no-ops after a configuration error, so one `ok()` check covers the chain:
 
-<!-- src: qb/src/qb/io/tcp/ssl/context.h:63,73,157,178,205-208,211-212,214,253,255; qb/src/qb/io/tcp/ssl/listener.h:116 -->
+<!-- src: qb/src/qb/io/tcp/ssl/context.h:63,73,157,178,205-208,211-212,214,253,255; qb/src/qb/io/tcp/ssl/listener.h:119 -->
 ```cpp
 #include <qbm/http/http.h>
 #include <qb/io/tcp/ssl/context.h>
@@ -206,7 +206,7 @@ For SNI, configure every child context with `{"http/1.1"}` for HTTPS or `{"h2", 
 
 **The raw `SSL_CTX` path still exists as an escape hatch.** `qb::io::ssl::create_server_context` plus the free helpers (`set_cipher_list`, `set_ciphersuites_tls13`, `set_tls_protocol_versions`, `configure_mtls_server_context`) all take an `SSL_CTX*`, and `listener::init(SSL_CTX*)` adopts it — but its own documentation says to prefer the `Context` overload, and ALPN on that path needs the separate `set_supported_alpn_protocols` member because `adopt()` treats a bare context as client-role. Reach for it only for an OpenSSL feature `Context` does not expose. The listener mirrors the free helpers as members once a context is installed — `set_cipher_list`, `set_ciphersuites_tls13`, `configure_mtls`, `set_supported_alpn_protocols` — and adds OCSP stapling, SNI host selection, and session caching; see `qb/src/qb/io/tcp/ssl/socket.h` and `qb/src/qb/io/tcp/ssl/listener.h`.
 
-<!-- src: qb/src/qb/io/tcp/ssl/socket.h:96,124,133,143,155; qb/src/qb/io/tcp/ssl/listener.h:101-103,105,204,211,227,310; qb/src/qb/io/tcp/ssl/context.h:184-186 -->
+<!-- src: qb/src/qb/io/tcp/ssl/socket.h:97,125,134,144,156; qb/src/qb/io/tcp/ssl/listener.h:104-106,108,207,214,230,313; qb/src/qb/io/tcp/ssl/context.h:184-186 -->
 
 The same secure HTTP/1.1 transport carries secure WebSocket (`wss://`): the connection upgrades over TLS exactly as plaintext WebSocket upgrades over TCP. See [WebSocket](./20-websocket.md).
 
@@ -314,7 +314,7 @@ Client-side certificate verification is **secure by default** across every clien
 - Disable verification (`verify_peer=false` / `set_verify_peer(false)`) **only** for endpoints you trust and control, typically self-signed development servers. It turns off both chain and hostname checks and exposes the connection to interception.
 - For private PKI, prefer adding your CA to the trust store over disabling verification. At the qb-io level you can load CAs into a client `SSL_CTX` with `qb::io::ssl::load_ca_certificates(ctx, path)` or `load_ca_directory(ctx, dir)`, set SNI/ALPN on the socket (`set_sni_hostname`, `set_alpn_protocols`), and present a client certificate (`configure_client_certificate`) for mTLS.
 
-<!-- src: qb/src/qb/io/tcp/ssl/socket.h:105,115,165,1086,1098 -->
+<!-- src: qb/src/qb/io/tcp/ssl/socket.h:106,116,166,1153,1165 -->
 
 ## How a TLS connection ends
 
@@ -328,7 +328,7 @@ Since qb 3.4 a TLS connection that qb ends -- a response with `Connection: close
 - **`listen` returning `false` usually means the cert/key failed to load.** A bad path, wrong permissions, or a key that does not match the certificate all surface as a `false` return and a context-creation log line — check the result and verify your PEM files.
 - **`verify_peer=false` is a footgun, not a default.** It disables chain *and* hostname verification. Reserve it for trusted self-signed endpoints; never ship it pointed at the public internet.
 - **`set_verify_peer` must be set before connecting.** On both `http1::Client` and `http2::Client` it is captured when the secure connection opens; changing it after `connect()` has no effect on the live connection.
-- **The raw `SSL_CTX` you pass to `transport().init(...)` is adopted by the listener.** Do not `SSL_CTX_free` it yourself: `init(SSL_CTX*)` transfers your single reference into the listener's `qb::io::ssl::Context` (no up-ref), and that reference-counted context frees it. It is not a `unique_ptr` — the context is copied by reference count into every accepted connection. Prefer `init(qb::io::ssl::Context)`, where there is no raw handle to reason about. <!-- src: qb/src/qb/io/tcp/ssl/listener.cpp:37-42; qb/src/qb/io/tcp/ssl/listener.h:45,101-103,116 -->
+- **The raw `SSL_CTX` you pass to `transport().init(...)` is adopted by the listener.** Do not `SSL_CTX_free` it yourself: `init(SSL_CTX*)` transfers your single reference into the listener's `qb::io::ssl::Context` (no up-ref), and that reference-counted context frees it. It is not a `unique_ptr` — the context is copied by reference count into every accepted connection. Prefer `init(qb::io::ssl::Context)`, where there is no raw handle to reason about. <!-- src: qb/src/qb/io/tcp/ssl/listener.cpp:37-42; qb/src/qb/io/tcp/ssl/listener.h:49,104-106,119 -->
 
 ## See also
 
