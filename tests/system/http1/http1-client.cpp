@@ -5760,3 +5760,79 @@ TEST(Http1ClientTest, AValueArrivesWithoutTheWhitespaceAtItsEdges) {
     EXPECT_EQ(fields, "x-edge=[v] x-blank=[] x-inside=[a \t b]");
     client->disconnect();
 }
+
+// ===========================================================================
+// A one-shot verb's callback that throws (Huly QB-1284).
+//
+// The session of `qb::http::GET(request, callback)` and its siblings calls the callback once, from the loop: with the
+// response, with 504 at its timeout, with 503 when the connection cannot be made, with 400 when the request cannot be
+// sent, with 502 when it is disposed before a response. What the callback throws is contained where it is called, as
+// the HTTP/1.1 client contains every user callback (`qbm/http/detail/client_callback.h`): nothing leaves the loop, the
+// callback has run once, and the session goes on to its end -- it releases its connection and destroys itself, which
+// a case reads at the end of the callback's closure. Thrown at the response, the exception reached a `noexcept`
+// function of the protocol; thrown at another end, it left the session before the line that ends it.
+// ===========================================================================
+
+namespace http1_one_shot_throw_test {
+struct Seen {
+    int calls  = 0;
+    int status = 0;
+};
+
+/// A GET to @p url whose callback throws when it is called: it runs once, with @p status; nothing leaves the loop; the
+/// session is destroyed -- the closure of its callback ends, and the token it holds has no owner left but the case.
+inline void
+thrown_from_the_callback(std::string const &url, std::chrono::milliseconds const timeout, int const status) {
+    const auto seen  = std::make_shared<Seen>();
+    const auto token = std::make_shared<int>(0);
+    try {
+        qb::http::GET(
+            qb::http::Request{{url}},
+            [seen, token](qb::http::async::Reply &&reply) {
+                ++seen->calls;
+                seen->status = static_cast<int>(reply.response.status().code());
+                throw std::runtime_error("the callback throws");
+            },
+            timeout);
+        ASSERT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return seen->calls > 0; }, std::chrono::seconds(10)))
+            << "the callback never ran";
+        EXPECT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return token.use_count() == 1; }, std::chrono::seconds(5)))
+            << "the session did not end: its callback is still held";
+        drain_client_callbacks();
+    } catch (std::exception const &e) {
+        ADD_FAILURE() << "what the callback threw left the loop: " << e.what();
+    }
+    EXPECT_EQ(seen->calls, 1);
+    EXPECT_EQ(seen->status, status);
+    EXPECT_EQ(token.use_count(), 1);
+}
+} // namespace http1_one_shot_throw_test
+
+TEST(Http1ClientTest, OneShotContainsACallbackThatThrowsAtItsResponse) {
+    qb::io::async::init();
+    LoopbackHttp1Server server;
+    http1_one_shot_throw_test::thrown_from_the_callback(server.url("/ping"), std::chrono::seconds(5), 200);
+}
+
+TEST(Http1ClientTest, OneShotContainsACallbackThatThrowsAtItsTimeout) {
+    qb::io::async::init();
+    LoopbackHttp1Server server;
+    http1_one_shot_throw_test::thrown_from_the_callback(server.url("/never"), std::chrono::milliseconds(200), 504);
+}
+
+TEST(Http1ClientTest, OneShotContainsACallbackThatThrowsAtARefusedConnection) {
+    qb::io::async::init();
+    http1_one_shot_throw_test::thrown_from_the_callback("http://127.0.0.1:1/ping", std::chrono::seconds(10), 503); // nothing listens
+}
+
+TEST(Http1ClientTest, OneShotContainsACallbackThatThrowsAtARequestItCannotSend) {
+    qb::io::async::init();
+    LoopbackHttp1Server server;
+    http1_one_shot_throw_test::thrown_from_the_callback(server.url("/q?a=1 b"), std::chrono::seconds(5), 400);
+}
+
+TEST(Http1ClientTest, OneShotContainsACallbackThatThrowsAtADisposalBeforeItsResponse) {
+    qb::io::async::init();
+    LoopbackHttp1Server server;
+    http1_one_shot_throw_test::thrown_from_the_callback(server.url("/garbage"), std::chrono::seconds(10), 502);
+}
