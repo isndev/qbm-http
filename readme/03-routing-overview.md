@@ -133,7 +133,7 @@ After `compile()`, the task objects (`IAsyncTask`, middleware, route handlers) a
 On a server the router is already wired to the session handler — you only declare routes and compile. This is the HTTP/1.1 path; the HTTP/2 and HTTP/3 servers expose the same `router()` facade (both SSL-gated, and HTTP/3 additionally `QBM_HTTP_HAS_HTTP3`-gated).
 
 ```cpp
-// src: qbm/http/src/qbm/http/1.1/http.h:18-26 (server->router() pattern)
+// src: qbm/http/src/qbm/http/1.1/http.h:18-25 (server->router() pattern)
 #include <qbm/http/http.h>
 
 auto server = qb::http::make_server(); // std::unique_ptr<Server<DefaultSession>>
