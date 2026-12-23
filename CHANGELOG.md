@@ -882,8 +882,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
   renaming the old one away first: a rename over it is refused on Windows while it is read). A
   `PRE_RESPONSE_SEND` hook that leaves a head a stream cannot carry gets the body read whole, under the cap, and over
   it the 413 a buffered server gives; one that answers a status without a body leaves the file unread -- it used to be
-  read, and the serializer then refused the 304 it carried. HTTP/2 and HTTP/3 read every body whole, under
-  `max_file_size`, as before: their sessions offer no streaming hooks yet. No `sendfile()`: it would bypass the
+  read, and the serializer then refused the 304 it carried. HTTP/2 and HTTP/3 stream such a body too, as DATA
+  frames within the stream's windows (Huly QB-86, above). No `sendfile()`: it would bypass the
   session's output buffer, cannot serve TLS, and qb-io's transports do not offer it. The whole-read path's seek and
   read failures answer their 500 without the length and range they no longer describe (the serializer refused the
   pair, and the connection dropped with no answer). Small files take the path they always took: an A/B against the base (three byte-identical copies a side, seeded order, a drained host) puts loopback GETs of a 16 B to 1 MiB file and the middleware benchmark's GET, HEAD, range and `304` cells within 2 % of the base, inside the spread between identical copies, and serves a 4 MiB file, now streamed, 20 % faster. Proven by
@@ -2868,7 +2868,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   Green on that image with both majors: 20 runs of 20 in Release and under ThreadSanitizer. The server is unchanged.
 
 - **A streamed response's trailer section is held to the client's `SETTINGS_MAX_HEADER_LIST_SIZE`, as a buffered
-  response's is (Huly QB-86 with Huly QB-1240, a composition fix).** QB-1240 holds the trailer
+  response's is (Huly QB-86 with Huly QB-1240).** QB-1240 holds the trailer
   section `send_response()` sends to the bound RFC 9113 §6.5.2 counts -- judged before it is encoded, and again when it
   leaves, by the bound then in force -- and QB-86's streaming on HTTP/2, written without that bound, encoded the
   trailer section of a streamed response (`end()` with `trailers()`) past it. `end_streamed_response()` now refuses a
