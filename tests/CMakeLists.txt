@@ -29,8 +29,8 @@
 #   - all system/* loopback tests: REQUIRES live (bind a loopback port).
 # http3 stays behind QBM_HTTP_HAS_HTTP3.
 #
-# NOTE: 16 legacy monoliths remain registered FLAT in the "SPLIT-PENDING" block below; the split
-# waves dissolve each into its tiered targets and remove it here. Keeps the build green meanwhile.
+# Every test registered here carries a tier, unit or system: the qhttp_test() calls below, and the
+# entries registered by hand beside them (qb_add_test, add_test, a build contract, the symbol census).
 # -----------------------------------------------------------------------------
 
 # qhttp_test(<tier> <name> <relpath> [REQUIRES...] [DEFINES...] [LABELS extra...]) helper.
@@ -331,12 +331,12 @@ qhttp_test(system ws-coro-handshake-negative system/ws/ws-coro-handshake-negativ
 qhttp_test(system ws-client-hardening      system/ws/ws-client-hardening.cpp      REQUIRES ssl live EXTRA_LABELS ws)
 
 # =============================================================================
-# SPLIT-PENDING — legacy monoliths still flat; dissolved + removed by the split waves.
-# Registered transitionally with the REQUIRES they currently need to BUILD (SSL-on).
+# GATED BY THE BUILD — the HTTP/3 entries, registered only with QBM_HTTP_HAS_HTTP3, then the binaries that
+# replace the global allocation functions, registered only where no sanitizer runtime defines them strong.
 # =============================================================================
 
 # =============================================================================
-# HTTP/3 — gated on QBM_HTTP_HAS_HTTP3 (ngtcp2). Still a SPLIT-PENDING monolith.
+# HTTP/3 — gated on QBM_HTTP_HAS_HTTP3 (ngtcp2): one unit entry, then the system entries.
 # =============================================================================
 if(QBM_HTTP_HAS_HTTP3)
     qhttp_test(unit   http3-validation unit/http3/http3-validation.cpp EXTRA_LABELS http3)
@@ -385,7 +385,7 @@ else ()
 endif ()
 
 # SSL resources are copied by qb_setup_test_resources() (qb/CMakeLists.txt); tests find them in CWD.
-qb_status_message("Configured qbm-http tests (tiered backbone: unit/system + 16 split-pending monoliths)")
+qb_status_message("Configured qbm-http tests (tiers: unit, system)")
 
 
 # -----------------------------------------------------------------------------
