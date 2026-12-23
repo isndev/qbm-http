@@ -10513,7 +10513,7 @@ TEST_F(Http3LoopbackTest, AGracefulShutdownWhoseNoticeDeliversAThrowingCloseHook
 namespace http3_hook_lifetime_test {
 
 using http3_abort_close_hook_test::CloseInjectingBackend;
-using Session = qb::http3::DefaultSession;
+class Session;
 using Server  = qb::http3::Server<Session>;
 using Context = qb::http::Context<Session>;
 using Point   = qb::http::HookPoint;
@@ -10528,12 +10528,31 @@ enum class Acts { when_told, as_its_context_ends };
 
 /// What a case reads of its hook. Declared before the server: the hook's closure refers to it.
 struct Watch {
-    std::string   calls;          ///< every call the hook heard, by point, in order
-    int           acted = 0;      ///< the calls it acted at: one
-    std::string   read;           ///< what it read after it acted
-    std::uint64_t connection = 0; ///< its request's connection and stream, read by its handler
-    std::uint64_t stream     = 0;
-    int           answered   = 0; ///< the outcomes its request's client heard
+    std::string   calls;                            ///< every call the hook heard, by point, in order
+    int           acted = 0;                        ///< the calls it acted at: one
+    std::string   read;                             ///< what it read after it acted
+    std::uint64_t connection                   = 0; ///< its request's connection and stream, read by its handler
+    std::uint64_t stream                       = 0;
+    int           answered                     = 0;     ///< the outcomes its request's client heard
+    int           running                      = 0;     ///< the calls of the hook on the stack
+    bool          session_ended_under_its_hook = false; ///< its session was destroyed while its hook ran
+};
+
+/// The session of every case below. It tells its case when it ends: a session destroyed while its request's hook runs
+/// under one of its own functions is read by that function after the hook -- which AddressSanitizer does not name
+/// while a context still refers to the session, the storage of both being one.
+class Session : public qb::http3::use<Session>::session<Server> {
+public:
+    using Base = qb::http3::use<Session>::session<Server>;
+
+    explicit Session(Server &server)
+        : Base(server) {}
+    ~Session() {
+        if (watch != nullptr && watch->running > 0)
+            watch->session_ended_under_its_hook = true;
+    }
+
+    Watch *watch = nullptr; ///< the case that watches the request of this session, once its handler ran
 };
 
 [[nodiscard]] char const *
@@ -10581,6 +10600,16 @@ watching(Server *server, Watch &watch, Point at, Does does, After after) {
     return [server, &watch, at, does, after](Context &ctx, Point point) {
         Watch      &seen = watch; // read from the closure before the hook acts: what it reads after is what its case says
         const After then = after;
+        const struct Running {
+            int &count;
+            explicit Running(int &running) noexcept
+                : count(running) {
+                ++count;
+            }
+            ~Running() {
+                --count;
+            }
+        } running(seen.running);
         seen.calls += tag(point);
         if (point != at || seen.acted++ != 0)
             return;
@@ -10617,6 +10646,7 @@ watch_from(Context &ctx, Watch &watch, std::function<void(Context &, Point)> hoo
     const auto session = ctx.session();
     watch.connection   = session->connection_id();
     watch.stream       = session->id();
+    session->watch     = &watch;
     ctx.add_lifecycle_hook(std::move(hook));
 }
 
@@ -10755,7 +10785,7 @@ protected:
         Watch                    watch;
         int                      answered_other = 0;
         std::shared_ptr<Context> held, other;
-        auto                     server  = qb::http3::make_server();
+        auto                     server  = qb::http3::make_server<http3_hook_lifetime_test::Session>();
         auto *const              srv     = server.get();
         auto                     backend = std::make_unique<CloseInjectingBackend>();
         auto *const              probe   = backend.get();
@@ -10800,6 +10830,9 @@ protected:
                   << ", the hook " << name(does) << (acts == Acts::when_told ? "" : " as its context ends") << ": calls \"" << watch.calls
                   << "\", acted " << watch.acted << ", read \"" << watch.read << "\"" << std::endl;
         EXPECT_EQ(watch.acted, 1) << "the hook did not run under the other request's answer";
+        if (acts == Acts::when_told) { // as its context ends, the session's function reads nothing more of the session
+            EXPECT_FALSE(watch.session_ended_under_its_hook) << "the session ended under the hook its own function runs";
+        }
         EXPECT_EQ(watch.read, after == After::reads_its_context ? "/watched" : after == After::reads_its_closure ? "its closure" : "");
         EXPECT_EQ(watch.calls, "handled;send;sent;complete;") << "a point was told twice, or never";
 
@@ -10822,7 +10855,7 @@ protected:
         Watch                    watch;
         int                      routed = 0;
         std::shared_ptr<Context> held;
-        auto                     server = qb::http3::make_server();
+        auto                     server = qb::http3::make_server<http3_hook_lifetime_test::Session>();
         auto *const              srv    = server.get();
         CloseInjectingBackend   *probe  = nullptr;
         if (ends == Ends::its_stop_is_heard || ends == Ends::its_stream_is_reset) {
@@ -10882,6 +10915,7 @@ protected:
                   << (acts == Acts::when_told ? "" : " as its context ends") << (holds == Holds::the_program_too ? ", held by the program" : "")
                   << ": calls \"" << watch.calls << "\", acted " << watch.acted << ", read \"" << watch.read << "\"" << std::endl;
         EXPECT_EQ(watch.acted, 1) << "the hook did not act";
+        EXPECT_FALSE(watch.session_ended_under_its_hook) << "the session ended under the hook its own function runs";
         EXPECT_EQ(watch.read, "/watched");
         EXPECT_EQ(watch.calls, calls_of_a_cancelled_request(ends, does, acts)) << "a point was told twice, or never";
 
@@ -10896,7 +10930,7 @@ protected:
     static void
     attached_under_its_hook(Attached attached, Does does, Acts acts) {
         Watch       watch;
-        auto        server = qb::http3::make_server();
+        auto        server = qb::http3::make_server<http3_hook_lifetime_test::Session>();
         auto *const srv    = server.get();
         const Point at     = acts == Acts::as_its_context_ends               ? Point::REQUEST_COMPLETE
                              : attached == Attached::answered_by_its_handler ? Point::POST_RESPONSE_SEND
@@ -10923,6 +10957,7 @@ protected:
                   << name(does) << (acts == Acts::when_told ? "" : " as its context ends") << ": calls \"" << watch.calls << "\", acted "
                   << watch.acted << ", read \"" << watch.read << "\"" << std::endl;
         EXPECT_EQ(watch.acted, 1) << "the hook did not act";
+        EXPECT_FALSE(watch.session_ended_under_its_hook) << "the session ended under the hook its own function runs";
         EXPECT_EQ(watch.read, "/watched");
         EXPECT_EQ(watch.calls, expected) << "a point was told twice, or never";
 
