@@ -1391,8 +1391,9 @@ namespace closure_end_test {
 
 /// The HTTP/1.1 kit: a server and a persistent client over plain TCP.
 struct Http1 {
-    using session_type                                 = qb::http::DefaultSession;
-    static constexpr int told_of_an_answer_that_closes = 200; ///< the response itself: the field ends its connection
+    using session_type                                  = qb::http::DefaultSession;
+    static constexpr int  told_of_an_answer_that_closes = 200;  ///< the response itself: the field ends its connection
+    static constexpr bool carries_one_request_at_a_time = true; ///< the next request is sent once the one before is answered
 
     std::unique_ptr<qb::http::Server<>> server = qb::http::make_server();
     std::uint16_t                       port   = qb::http::test::ephemeral_port();
@@ -1421,6 +1422,25 @@ struct Http1 {
 INSTANTIATE_TYPED_TEST_SUITE_P(Http1, ClosureEnd, Http1);
 
 } // namespace closure_end_test
+
+// A request refused where it is sent, behind an answer the client keeps for its turn (closure_end.h): its refusal is kept
+// for that turn too, and the client is under the read of the first response when it moves the callback into the kept
+// answer. A closure held by value and kept in place may be copied by that move: what each of its ends does, it does on
+// a client that is whole.
+TEST(Http1ClientFailure, RefusedBehindAKeptAnswerTheEndsOfAClosureHeldByValueDisconnect) {
+    closure_end_test::refused_behind_a_kept_answer<closure_end_test::Http1>(closure_end_test::Does::disconnects,
+                                                                            closure_end_test::Kept::in_place);
+}
+TEST(Http1ClientFailure, RefusedBehindAKeptAnswerTheEndOfAClosureHeldByValueAndKeptApartDisconnects) {
+    closure_end_test::refused_behind_a_kept_answer<closure_end_test::Http1>(closure_end_test::Does::disconnects, closure_end_test::Kept::apart);
+}
+TEST(Http1ClientFailure, RefusedBehindAKeptAnswerTheEndsOfAClosureHeldByValuePush) {
+    closure_end_test::refused_behind_a_kept_answer<closure_end_test::Http1>(closure_end_test::Does::pushes, closure_end_test::Kept::in_place);
+}
+TEST(Http1ClientFailure, RefusedBehindAKeptAnswerTheEndsOfAClosureHeldByValueDropTheLastReference) {
+    closure_end_test::refused_behind_a_kept_answer<closure_end_test::Http1>(closure_end_test::Does::drops_the_last_reference,
+                                                                            closure_end_test::Kept::in_place);
+}
 
 // A 101 the request did not offer fails that request under the read of the 101 (502, `client_errc::protocol`): the
 // closure of its callback ends there, and may disconnect the client.
