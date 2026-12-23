@@ -1281,6 +1281,17 @@ All notable changes to the qbm-http module are documented here. The format is ba
   and the HTTP/3 suite three: among them a request accepted, whose push ends copies of such a closure. Fourteen of
   the HTTP/1.1 cases fail on the client as it was with libc++, thirteen with libstdc++.
 
+- **An HTTP/2 push reads a live client when the closure of its callback lets go of the last reference to it (Huly
+  QB-1284).** `push_request()` copied its callback into the request it queues. A standard library that keeps a small
+  closure inside the callback object makes that copy through a temporary, and ends the temporary inside the push: an
+  object the closure holds by value ended there, before the callback was called, and one whose destructor lets go of
+  the last reference to the client destroyed the client under its own push, which went on reading it
+  (AddressSanitizer: heap-use-after-free, with libc++; 3.3.0 has the same line, read). The push now moves the callback
+  into its request, as the HTTP/1.1 and HTTP/3 clients do, and `push_requests()` moves its own: that copy is no longer
+  made. The system test `http2-client-failure` holds it with three cases (`Http2ClosureEndAtAPush`), an accepted push
+  whose ends of such a closure disconnect, push, or let go of the last reference: the last fails on the client as it
+  was.
+
 - **A one-shot verb contains what its callback throws (Huly QB-1284).** `qb::http::GET(request, callback)` and its
   siblings call their callback once, from the loop: with the response, or with the failure their session makes at
   its timeout, at a connection it cannot make, at a request it cannot send, at its disposal before a response. No
