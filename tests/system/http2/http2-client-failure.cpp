@@ -1919,3 +1919,15 @@ struct Http2 {
 INSTANTIATE_TYPED_TEST_SUITE_P(Http2, ClosureEnd, Http2);
 
 } // namespace closure_end_test
+
+// A request the client accepts: what its push ends of the copies of a closure held by value, as it keeps the callback in
+// its request, does what a callback may do (closure_end.h).
+TEST(Http2ClosureEndAtAPush, AnAcceptedPushWhoseEndsOfAClosureHeldByValueDisconnect) {
+    closure_end_test::accepted_with_its_push_armed<closure_end_test::Http2>(closure_end_test::Does::disconnects);
+}
+TEST(Http2ClosureEndAtAPush, AnAcceptedPushWhoseEndsOfAClosureHeldByValuePush) {
+    closure_end_test::accepted_with_its_push_armed<closure_end_test::Http2>(closure_end_test::Does::pushes);
+}
+TEST(Http2ClosureEndAtAPush, AnAcceptedPushWhoseEndsOfAClosureHeldByValueDropTheLastReference) {
+    closure_end_test::accepted_with_its_push_armed<closure_end_test::Http2>(closure_end_test::Does::drops_the_last_reference);
+}
