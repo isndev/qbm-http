@@ -5806,6 +5806,47 @@ thrown_from_the_callback(std::string const &url, std::chrono::milliseconds const
     EXPECT_EQ(seen->status, status);
     EXPECT_EQ(token.use_count(), 1);
 }
+
+/// A GET to @p url whose callback starts another one-shot, to @p next, and then throws if @p throws: each of the two
+/// callbacks runs once, nothing leaves the loop, and both sessions are destroyed.
+inline void
+another_started_from_the_callback(std::string const &url, std::string const &next, std::chrono::milliseconds const timeout, int const status,
+                                  bool const throws) {
+    const auto first  = std::make_shared<Seen>();
+    const auto second = std::make_shared<Seen>();
+    const auto token  = std::make_shared<int>(0);
+    try {
+        qb::http::GET(
+            qb::http::Request{{url}},
+            [first, second, token, next, throws](qb::http::async::Reply &&reply) {
+                ++first->calls;
+                first->status = static_cast<int>(reply.response.status().code());
+                qb::http::GET(
+                    qb::http::Request{{next}},
+                    [second, token](qb::http::async::Reply &&answer) {
+                        ++second->calls;
+                        second->status = static_cast<int>(answer.response.status().code());
+                    },
+                    std::chrono::seconds(5));
+                if (throws)
+                    throw std::runtime_error("the callback throws");
+            },
+            timeout);
+        ASSERT_TRUE(
+            ServerThread<Http1ClientTestServer>::pump_until([&] { return first->calls > 0 && second->calls > 0; }, std::chrono::seconds(10)))
+            << "a callback never ran";
+        EXPECT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return token.use_count() == 1; }, std::chrono::seconds(5)))
+            << "a session did not end: its callback is still held";
+        drain_client_callbacks();
+    } catch (std::exception const &e) {
+        ADD_FAILURE() << "what the callback threw left the loop: " << e.what();
+    }
+    EXPECT_EQ(first->calls, 1);
+    EXPECT_EQ(first->status, status);
+    EXPECT_EQ(second->calls, 1);
+    EXPECT_EQ(second->status, 200);
+    EXPECT_EQ(token.use_count(), 1);
+}
 } // namespace http1_one_shot_throw_test
 
 TEST(Http1ClientTest, OneShotContainsACallbackThatThrowsAtItsResponse) {
@@ -5835,4 +5876,20 @@ TEST(Http1ClientTest, OneShotContainsACallbackThatThrowsAtADisposalBeforeItsResp
     qb::io::async::init();
     LoopbackHttp1Server server;
     http1_one_shot_throw_test::thrown_from_the_callback(server.url("/garbage"), std::chrono::seconds(10), 502);
+}
+
+TEST(Http1ClientTest, OneShotCallbackStartsAnotherOneShotAtItsResponseAndAtItsTimeout) {
+    qb::io::async::init();
+    LoopbackHttp1Server server;
+    http1_one_shot_throw_test::another_started_from_the_callback(server.url("/ping"), server.url("/ping"), std::chrono::seconds(5), 200, false);
+    http1_one_shot_throw_test::another_started_from_the_callback(server.url("/never"), server.url("/ping"), std::chrono::milliseconds(200), 504,
+                                                                 false);
+}
+
+TEST(Http1ClientTest, OneShotContainsACallbackThatStartsAnotherOneShotAndThrows) {
+    qb::io::async::init();
+    LoopbackHttp1Server server;
+    http1_one_shot_throw_test::another_started_from_the_callback(server.url("/ping"), server.url("/ping"), std::chrono::seconds(5), 200, true);
+    http1_one_shot_throw_test::another_started_from_the_callback(server.url("/never"), server.url("/ping"), std::chrono::milliseconds(200), 504,
+                                                                 true);
 }
