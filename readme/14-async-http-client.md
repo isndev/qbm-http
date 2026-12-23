@@ -8,7 +8,7 @@ Make non-blocking outbound HTTP/1.1, HTTP/2, and HTTP/3 requests over the qb-io 
 
 The qbm-http client surface is non-blocking from the ground up. Every request is driven by the same per-thread qb-io reactor that powers the server side, so a single I/O thread can have hundreds of outbound calls in flight without one thread per request. There are three layers, from simplest to most capable:
 
-- **One-shot callback client** — the free functions `qb::http::GET`, `POST`, `PUT`, `DEL`, `HEAD`, `OPTIONS`, `PATCH`, and the generic `REQUEST`. Without redirect options, each heap-allocates a self-deleting session, performs a single HTTP/1.1 request, and delivers an `async::Reply` to your callback.
+- **One-shot callback client** — the free functions `qb::http::GET`, `POST`, `PUT`, `DEL`, `HEAD`, `OPTIONS`, `PATCH`, and the generic `REQUEST`. Without redirect options, each heap-allocates a self-deleting session, performs a single HTTP/1.1 request, and delivers an `async::Reply` to your callback, once. What that callback throws is contained where the session calls it and logged at WARN; the session then ends as it does after a callback that returns.
 - **One-shot coroutine client** — the same verb names, overloaded to return an awaiter you `co_await`. Driven from a coroutine, or run to completion with `qb::http::run_sync(...)`.
 - **Persistent client** — `qb::http1::Client`, `qb::http2::Client`, and `qb::http3::Client`. Long-lived, same-origin, connection-reusing clients with a request queue, batching, configurable connect/request timeouts, and automatic reconnection. HTTP/2 and HTTP/3 are only available through their persistent clients.
 

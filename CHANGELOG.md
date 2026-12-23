@@ -1281,6 +1281,20 @@ All notable changes to the qbm-http module are documented here. The format is ba
   and the HTTP/3 suite three: among them a request accepted, whose push ends copies of such a closure. Fourteen of
   the HTTP/1.1 cases fail on the client as it was with libc++, thirteen with libstdc++.
 
+- **A one-shot verb contains what its callback throws (Huly QB-1284).** `qb::http::GET(request, callback)` and its
+  siblings call their callback once, from the loop: with the response, or with the failure their session makes at
+  its timeout, at a connection it cannot make, at a request it cannot send, at its disposal before a response. No
+  caller of the program is under that call to hear what the callback throws. Thrown at the response, the exception
+  reached a `noexcept` function of the protocol and ended the process (`std::terminate`; 3.3.0 does the same).
+  Thrown where the connection could not be made, or where the request could not be sent, it left the session before
+  the line that ends it: the session stayed for the life of its loop, with its callback, and with its connection
+  where it had one. The session now contains what the callback throws where it calls it, as the HTTP/1.1 client
+  contains every callback of the program (`qbm/http/detail/client_callback.h`): the exception is logged at WARN and
+  goes no further, the callback has run once, and the session releases its connection and ends. A callback that
+  does not throw sees no difference. `qbm-http-test-system-http1-client` holds it at the five ends
+  (`OneShotContainsACallbackThatThrowsAt...`), and for a callback that starts another one-shot, with a throw after
+  it and without: four of the seven cases fail on the session as it was, two by the end of the process.
+
 - **The HTTP/3 server's steps run once a connection read that connection's own entries (Huly QB-1284).** The sessions
   are held by connection, and a connection's close reads its own alone. Whether a connection is already closing -- asked
   at each close and by the graceful shutdown's steps -- is a mark its engine holds (`closing()`, `mark_closing()`), one
