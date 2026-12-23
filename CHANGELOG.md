@@ -1605,8 +1605,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
   `on(event::extracted)` resets -- a response's `POST_RESPONSE_SEND`, a disconnection, a disconnection during a
   streamed response, an extraction run again from the hook --, which destroyed a context the session alone owned (a
   handler that kept nothing of it; a streamed response, whose producer holds the stream, not the context) under its
-  own call. Each session now detaches a context from its table before it calls it -- one at a time on a disconnection
-  or an extraction, no iterator held across the call, as the reclamation of completed contexts does -- and holds it
+  own call. Each session now detaches a context from its table before it calls it -- on a disconnection or an
+  extraction the HTTP/2 table leaves the session whole and is walked once, out of a hook's reach -- and holds it
   across the call, and an HTTP/1.1-fallback request whose predecessor's hook took the session is not routed by the
   session that gave its connection away. The edits keep every line of both headers where it was. Found by the
   fail-wait battery (CI run 46542346469: the disconnection's walk under
