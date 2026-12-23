@@ -341,7 +341,7 @@ public:
 // block at the top of the file. Hoisting them does compile (measured: only
 // ./context.h is new, and context.h does not include router.h, so there is no
 // cycle) -- it was not done because it would forfeit that byte-identical proof
-// for no functional gain. See dev/analysis/TEMPLATE-LINKAGE-AUDIT-3.0.md.
+// for no functional gain.
 // ---------------------------------------------------------------------------
 
 #include "./context.h"     // Required for Context definition

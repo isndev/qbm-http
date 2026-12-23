@@ -13,7 +13,7 @@
  * on. The transport itself is plain HTTP loopback — the assertion surface is the
  * verifier's accept/reject decision, observable in the response status/body.
  *
- * Differences from the legacy monolith (per the restructure spec, §7):
+ * Differences from the legacy monolith:
  *   - DROP the misleading `integration-` prefix (loopback, not daemon).
  *   - RETIRE the `mid_server_side_assertions` / `mid_expected_server_assertions`
  *     magic-sum invariant; the handler instead stamps what it observed (subject,

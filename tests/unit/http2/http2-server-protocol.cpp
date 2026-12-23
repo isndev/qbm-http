@@ -10572,7 +10572,7 @@ TEST(HTTP2ServerProtocol, WhatTheSocketTookOfAStreamBeforeItWroteAgainIsItsProgr
 }
 
 // A response that waits for the connection's window -- its own is open -- waits on what its neighbours share, and for
-// its turn: it progresses with the connection's DATA (found reading the Mac's own sweep against this one). Five
+// its turn: it progresses with the connection's DATA, any stream's (waits_on_the_connection()). Five
 // downloads behind a connection window the peer reopens a frame at a time, every 20 s: each stream is served every
 // 100 s, and judged on its own frames alone it was reset 30 s after its last turn, as a response its peer did not take
 // -- on a connection whose peer takes everything it is sent.

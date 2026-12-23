@@ -12,7 +12,7 @@
  *
  * plus the active-request timeout path and callback/coroutine interop.
  *
- * Differences from the legacy file (per the restructure spec):
+ * Differences from the legacy file:
  *   - The cert-missing `GTEST_SKIP` is replaced by a HARD resource prerequisite:
  *     `certs_available()` (from shared/ssl_test_resource.h) is asserted in
  *     SetUp, so a secure build that lost its certificates FAILS loudly instead

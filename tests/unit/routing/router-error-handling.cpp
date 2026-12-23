@@ -336,7 +336,7 @@ TEST_F(RouterErrorHandlingTest, InvalidJsonResponseReachesDefault500InsteadOfTer
         << "the prefix serialized before the error must not reach the response";
 }
 
-// NEW (spec §2): an error chain with MULTIPLE successful handlers — each runs, in
+// An error chain with MULTIPLE successful handlers — each of them runs, in
 // order, and a header set by an earlier CONTINUE chain task survives to the final
 // response. Locks the chain-ordering contract beyond the legacy length-1 chains.
 TEST_F(RouterErrorHandlingTest, ErrorChainWithMultipleSuccessfulHandlersRunsAllInOrder) {
@@ -693,7 +693,7 @@ TEST_F(RouterErrorHandlingTest, FatalErrorInMainErrorChainIsStillFatal) {
     EXPECT_TRUE(_session->_last_error_handler_name.empty());
 }
 
-// --- 405 path through the error machinery (NEW, spec §2) -----------------------
+// --- 405: a method mismatch is answered outside the error chain ----------------
 
 // A request whose path matches but whose METHOD does not yields 405 with an Allow
 // header; the error chain is NOT involved (405 is a dedicated special handler, not
@@ -720,7 +720,7 @@ TEST_F(RouterErrorHandlingTest, MethodMismatchYields405NotErrorChain) {
     EXPECT_EQ(allow.find("DELETE"), std::string::npos) << "Allow must not list the rejected method. Allow: " << allow;
 }
 
-// --- complete() after a SYNCHRONOUS error chain is idempotent (spec §2) ---------
+// --- complete() after a SYNCHRONOUS error chain is idempotent ------------------
 
 // First, the clean idempotency case the framework DOES guarantee: when the error
 // chain finalizes SYNCHRONOUSLY (no executor), control only returns to the buggy
@@ -757,7 +757,7 @@ TEST_F(RouterErrorHandlingTest, CompleteAfterSynchronousErrorChainIsIdempotent) 
     EXPECT_EQ(_session->_last_error_handler_name, "ErrorChainHandler");
 }
 
-// --- complete() after an ASYNC error chain: first-to-finalize wins (spec §2) ----
+// --- complete() after an ASYNC error chain: first-to-finalize wins -------------
 
 // The subtler, truthful contract. When the error chain handler is ASYNCHRONOUS
 // (deferred onto the executor), complete(ERROR) only *reseats* the task chain to

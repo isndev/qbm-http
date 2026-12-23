@@ -598,7 +598,7 @@ TEST(RateLimitMiddlewareTypeSafety, MismatchedExtractorSessionTypeFallsBackToDef
 }
 
 // ---------------------------------------------------------------------------
-// Concurrency / data-race probe (NEW — spec §2 "ADD concurrency/data-race case").
+// Concurrency / data-race probe: one middleware instance and one router a thread.
 //
 // The middleware documents a strict mono-thread-per-listener model: its client
 // map is intentionally lock-free and MUST be driven from a single thread per

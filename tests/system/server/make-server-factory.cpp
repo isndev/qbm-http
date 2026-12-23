@@ -10,7 +10,7 @@
  *   - `qb::http::ssl::make_server()`   -> HTTPS                (REQUIRES ssl)
  *   - `qb::http2::make_server()`       -> HTTP/2 over TLS+ALPN (REQUIRES ssl)
  *
- * Differences from the legacy file (per the restructure spec, §2/§7):
+ * Differences from the legacy file:
  *   - DROP the misleading `integration-` prefix (loopback, not daemon).
  *   - UN-GATE the plaintext HTTP/1.1 fixture: it has no SSL dependency and must
  *     build/run on `QB_HAS_SSL=OFF`. Only the https/h2 fixtures stay behind

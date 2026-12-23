@@ -6,7 +6,7 @@
  * cases drive `qb::http2::Client` (callback surface) against a REAL in-process
  * HTTP/2-over-TLS server reached over the loopback interface with ALPN `h2`.
  *
- * Differences from the legacy file (per the restructure spec, §7):
+ * Differences from the legacy file:
  *   - DROP the misleading `integration-` prefix: this is a loopback system test,
  *     not a daemon/integration test.
  *   - The cert-missing `GTEST_SKIP` (+ per-test `IsSkipped()` re-guards) is

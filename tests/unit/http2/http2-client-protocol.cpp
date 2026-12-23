@@ -3187,8 +3187,8 @@ TEST(HTTP2ClientProtocol, RoundTripPostWithBodyThroughPeerServer) {
 // pair (the same machinery the client uses across requests on a connection). As
 // custom headers accumulate they are inserted into the dynamic table; lowering
 // the table size limit forces eviction, yet every header set still round-trips
-// byte-exactly through a matching Decoder. Concrete eviction assertion replaces
-// the dossier's flagged cout-only / tautology HPACK checks.
+// byte-exactly through a matching Decoder. The eviction itself is asserted: both
+// tables end within the limit, and the encoder never holds all twenty entries.
 // ===========================================================================
 TEST(HTTP2ClientProtocol, HpackDynamicTableEvictsButStillRoundTrips) {
     qb::protocol::hpack::Encoder encoder;

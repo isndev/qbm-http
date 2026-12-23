@@ -7,7 +7,7 @@
  * one middleware end-to-end through the router pipeline. The JWT/Auth cases
  * (which need OpenSSL crypto) live in the sibling `middleware-auth-jwt-system.cpp`.
  *
- * Differences from the legacy monolith (per the restructure spec, §7):
+ * Differences from the legacy monolith:
  *   - DROP the misleading `integration-` prefix (loopback, not daemon).
  *   - RETIRE the `mid_server_side_assertions` / `mid_expected_server_assertions`
  *     magic-sum invariant (a TearDown count that only re-asserted the test's own
