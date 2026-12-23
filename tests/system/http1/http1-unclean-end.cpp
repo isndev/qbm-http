@@ -1897,7 +1897,7 @@ TEST_P(CloseDelimitedTls, FailsTheBodyAnEndWithoutCloseNotifyCut) {
 // The cut's 502 is the client's alone: the connection its peer ended is closed as before -- a FIN, never a reset, and no
 // close_notify that would call the cut stream whole. The linger of zero the clients set for a cut is not read for a
 // connection its peer ended (qb-io's end_transport()). What the TLS stream carries before the FIN is OpenSSL's own: the
-// fatal alert its read writes when it meets the unexpected EOF (measured: "decode error", 9dcd22a and this fix alike).
+// fatal alert its read writes when it meets the unexpected EOF (measured: "decode error"), which the case prints.
 TEST_P(CloseDelimitedTls, FailsTheBodyAnEndWithoutCloseNotifyCutAndEndsItsSideWithAFin) {
     ASSERT_TRUE(qb::http::test::certs_available());
     qb::io::async::init();

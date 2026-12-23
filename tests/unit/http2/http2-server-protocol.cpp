@@ -6631,10 +6631,10 @@ provoke(Http2FakeIO &io, provocation how, uint32_t sid) {
 
 } // namespace qb1244_test
 
-// MadeYouReset (CVE-2025-8671): a client that makes the SERVER reset each request it dispatched -- DATA or HEADERS after
-// END_STREAM, a window overflow -- frees the concurrency slot as its own RST_STREAM would, and the application's work may
-// go on. Such a reset counts against the Rapid Reset ceiling as the client's RST_STREAM does (Huly QB-1244): no GOAWAY after
-// 400 such pairs on 3ab1024, GOAWAY(ENHANCE_YOUR_CALM) at the 101st now.
+// MadeYouReset (CVE-2025-8671): a reset the server sends on a request it dispatched, for a frame of the client's -- DATA
+// or HEADERS after END_STREAM, a window overflow --, counts against the Rapid Reset ceiling as the client's own
+// RST_STREAM does (Huly QB-1244). A request, then such a frame, 400 pairs at most, for each of the three frames: one
+// GOAWAY(ENHANCE_YOUR_CALM), at the 101st pair (MAX_RAPID_RESETS + 1), and the request of every pair was dispatched.
 TEST(HTTP2ServerProtocol, AResetTheClientProvokesCountsAgainstTheRapidResetCeiling) {
     using qb1244_test::provocation;
     for (const auto how : {provocation::data_after_end_stream, provocation::headers_after_end_stream, provocation::window_overflow}) {
