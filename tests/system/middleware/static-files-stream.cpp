@@ -39,8 +39,8 @@
  *     stream and connection released; one that keeps taking bytes under the deadline finishes 16 MiB though bytes
  *     wait the whole way; one pace against two floors, with and without the deadline, cuts under the floor and spares
  *     over it; zero reaches the stream as zero, and a stream's own deadline replaces an armed one at once.
- * HTTP/2 and HTTP/3 stream since QB-86's second lot: their cases are in the http2-response-stream, http3-loopback and
- * http3-response-stream suites.
+ * HTTP/2 and HTTP/3 stream too (Huly QB-86): their cases are in the http2-client-server, http2-response-stream,
+ * http3-loopback and http3-response-stream suites.
  *
  * @author qb - C++ Actor Framework
  * @copyright Copyright (c) 2011-2026 qb - isndev (cpp.actor)
@@ -1536,7 +1536,7 @@ TEST_F(StaticFilesStreamTest, ARangeIsNeverCodedAndAClientThatAcceptsNoCodingGet
     EXPECT_TRUE(range.response.body == text_large.substr(0, last + 1));
     ASSERT_TRUE(wait_for([] { return record_of("range").has_value(); }));
     EXPECT_TRUE(record_of("range")->streaming) << "the range was streamed, and still not coded";
-    // A small range, read whole: not coded either -- the whole-body path refused a 206 from this lot on (it did not).
+    // A small range, read whole: not coded either -- the whole-body path refuses a 206 since 3.4 (3.3.0 coded it).
     const auto small_range =
         exchange(server->port(), request("/static/large.txt", "small-range", "Accept-Encoding: gzip\r\nRange: bytes=0-2047\r\n"));
     EXPECT_EQ(small_range.response.status, 206) << small_range.response.head;

@@ -1705,7 +1705,7 @@ TEST(Http1UncleanEnd, QbIoTellsATlsCloseNotifyThenAResetAsACleanEnd) {
 }
 #endif
 
-// The rows of what qb-io tells for a TLS failure (Huly QB-1284, its lot's table): the module's own check that it reads
+// The rows of what qb-io tells for a TLS failure (Huly QB-1284): the module's own check that it reads
 // the event right. A fatal alert of the peer's session, then a FIN -- TLS 1.3 and 1.2 --; octets that are no record of
 // the session, then a FIN; a FIN with no close_notify read under `SSL_OP_IGNORE_UNEXPECTED_EOF`, which OpenSSL then
 // reports as a clean end. A failed handshake fails the connector itself here; its row is the server's (below).

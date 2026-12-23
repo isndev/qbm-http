@@ -318,7 +318,7 @@ private:
     /// The HTTP/2 protocol while the io still runs it, else null: a hook may clear the protocols under a drain (the
     /// drain's POST hook, as its test does) and the io's own disconnect clears them too, leaving `_http2_protocol` a
     /// freed object -- a later write pass or end of stream must not read it (ASan under QB-86's `notify_streams(0)`,
-    /// found in QB-1212's lot).
+    /// found by QB-1212's sanitizer run).
     /// `_http2_protocol` is never lowered -- it also says the connection negotiated HTTP/2 --, so the object's own
     /// lifetime is read first: a protocol the application installs later at the address of the one it cleared is not it.
     /// Nor is the protocol live once the connection left the session: an extraction leaves it installed, and the

@@ -9,7 +9,7 @@
  * event the test builds, behind a fake io. The opt-out (`ignore_tls_truncation`) tolerates the truncation alone.
  * `cut_by()` names what cut a body the head of which was read, `cut_of()` its failure.
  *
- * Two rules of the same lot with no socket either: the reason a server session tells for the close that follows its
+ * Two rules of the same issue with no socket either: the reason a server session tells for the close that follows its
  * last response (`qb::http::detail::closing_reason()`), every arm -- the one only the loop's kill reaches included, which
  * the system test can run in a Release build on POSIX alone --, and the error codes of `Response::failure`
  * (`qb::http::client_errc`).

@@ -80,7 +80,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   session.
 
 - **A response body streams on HTTP/2 and HTTP/3 too, and `qb::http::sse` writes Server-Sent Events over the stream
-  on every protocol (Huly QB-86, second lot).** The HTTP/2 and HTTP/3 server sessions offer the `streaming_session`
+  on every protocol (Huly QB-86).** The HTTP/2 and HTTP/3 server sessions offer the `streaming_session`
   hooks: `Context::begin_stream()` sends the HEADERS (the header section) at once and each `write()` as DATA frames,
   `end()` as END_STREAM (FIN on HTTP/3), after the response's `trailers()` as a trailing header block when it has any
   by then; a head with neither `Content-Length` nor `Transfer-Encoding` is the new `stream_framing::end_of_stream`,
@@ -223,7 +223,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   buffered stream (the body leaves whole, compressed at its completion as before), on a HEAD's stream (a HEAD the
   static files answer whole describes the identity representation, as before; a HEAD a handler streams carries the
   coded head its GET would, and nothing to code), or under a length a hook kept. A range is never coded, on the
-  whole-body path either: a 206 read whole left compressed until this lot; that path weakens a strong `ETag`, drops
+  whole-body path either: a 206 read whole left compressed in 3.3.0; that path weakens a strong `ETag`, drops
   `Accept-Ranges` and lists `Accept-Encoding` in `Vary` once, as the stream's does. An event stream (`begin_sse()`) is
   coded like any streamed body, each event flushed as its own chunk, so a client inflates it event by event. The coder
   is made at the first piece: a HEAD's stream, or one buffered after all, never allocates it. A middleware's own filter, set from a
@@ -305,7 +305,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   and a server destroyed under a live stream releases it; a drain callback still registered when its stream dies is
   released without running. A response that cannot be streamed -- a status without a body, HTTP/1.0 without a length, a
   session without the hooks of the new `qb::http::streaming_session` concept (the HTTP/2 and HTTP/3 sessions offer them
-  since the second lot, below) -- gets a buffered stream with the same interface, sent whole at `end()` through the ordinary
+  too: their entry, above) -- gets a buffered stream with the same interface, sent whole at `end()` through the ordinary
   completion, its hooks included. Observers read a streamed response at its end: the head's status, even when it was
   cut short, and `Context::streamed_bytes()`, which `AccessLog` logs as its size.
   `qbm-http-test-system-response-stream` (42 cases, the two TLS ones over `ssl::DefaultSecureSession`) and
@@ -2870,7 +2870,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
 - **A streamed response's trailer section is held to the client's `SETTINGS_MAX_HEADER_LIST_SIZE`, as a buffered
   response's is (Huly QB-86 with Huly QB-1240, a composition fix).** QB-1240 holds the trailer
   section `send_response()` sends to the bound RFC 9113 §6.5.2 counts -- judged before it is encoded, and again when it
-  leaves, by the bound then in force -- and the second lot of QB-86, written on a tree without that bound, encoded the
+  leaves, by the bound then in force -- and QB-86's streaming on HTTP/2, written without that bound, encoded the
   trailer section of a streamed response (`end()` with `trailers()`) past it. `end_streamed_response()` now refuses a
   section past the bound in force at the end as it refuses a forbidden trailer field (the stream reset with
   `INTERNAL_ERROR`, the context cancelled), and `flush_streamed_response()` judges it again by the bound in force when
@@ -2890,13 +2890,13 @@ All notable changes to the qbm-http module are documented here. The format is ba
   real TLS connection, two streams whose producers wrote 24 KiB each and ended, under a cap lowered to 32 KiB, leave
   whole on one read of two `WINDOW_UPDATE`s; read as qb-io's default the cap would have let both flushes pass it. The
   session's write pass resumes the streams held back for the socket before it consults its producers, which ended
-  streams have left -- an order a mutant of the second lot survived on, for want of a way to lower the cap in a
+  streams have left -- an order a mutant of the HTTP/2 streaming survived on, for want of a way to lower the cap in a
   test, and which this case now holds. `end_streamed_response()` had no guard on a connection that failed: after a `GOAWAY` a producer's `end()`
   still sent its END_STREAM (or its trailer section); it is refused now, as `write()` was. `reset()` forgets that
   streams waited for the socket's room.
 
 - **An HTTP/2 session no longer reads its protocol after a hook cleared it (Huly QB-86, a residual found by QB-1212's
-  sanitizer run).** The second lot of QB-86 made the session's write pass and end of stream resume the streams held
+  sanitizer run).** QB-86's streaming on HTTP/2 made the session's write pass and end of stream resume the streams held
   back for the socket through its protocol pointer, which a drain's `POST_RESPONSE_SEND` hook calling
   `clear_protocols()` (the lifecycle suite does) or the io's own disconnect had freed: a heap use-after-free under
   ASan in `Http2ServerLifecycle.DrainPostCanClearTheActiveProtocolBeforeAnotherCandidate`. The session now reads the
