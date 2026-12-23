@@ -286,7 +286,7 @@ void
 Client::give(RequestContext &ctx, Make &&make, from who) noexcept {
     ctx.timer.reset(); // first: an answered request leaves nothing armed (Huly QB-1246)
     if (given_now(who)) [[likely]] {
-        call_now([&] { ctx.callback(std::forward<Make>(make)()); });
+        call_now([&] { std::exchange(ctx.callback, nullptr)(std::forward<Make>(make)()); }); // its closure ends inside the call
         return;
     }
     // Behind what is owed: the request ends here, its callback and its answer wait for the client's turn.
@@ -751,7 +751,7 @@ Client::owe(std::function<void()> answer) noexcept {
     try {
         _owed.push_back(std::move(answer));
     } catch (...) {
-        call_now(answer); // no room to keep it (an allocation): heard now, never lost
+        call_now([&] { std::exchange(answer, nullptr)(); }); // no room to keep it (an allocation): heard now, never lost
         return;
     }
     ask_turn();
@@ -779,7 +779,7 @@ Client::ask_turn() noexcept {
 void
 Client::answer_by_itself(std::function<void()> answer) {
     if (given_now(from::the_client)) {
-        call_now(answer);
+        call_now([&] { std::exchange(answer, nullptr)(); }); // ended inside the call: its closure's end is the program's code
         return;
     }
     // A callback of this client is on the stack, or an answer is owed before this one. Answered inside the call, a
@@ -811,7 +811,7 @@ Client::run_turn() noexcept {
         auto answer = std::move(_owed.front());
         _owed.pop_front();
         ++_owed_heard;
-        call_now(answer);
+        call_now([&] { std::exchange(answer, nullptr)(); }); // ended inside the call, where what its closure's end pushes is kept
     }
     if (!_owed.empty()) {
         ask_turn(); // asked already by the answer that was kept, unless that could not be (an allocation): asked again here
@@ -1096,14 +1096,12 @@ Client::fail_active_request(std::string const &error, qb::http::status status, s
     if (!_active_request) {
         return;
     }
-    auto callback = std::move(_active_request->callback);
-    _active_request.reset(); // the request has its answer: nothing of it stays while the refusal waits its turn
+    auto ctx = std::move(_active_request); // the request has its answer: none is active while its callback runs
     ++_failed_requests;
     // An answer the client gives by itself: a request that cannot be sent is refused inside the push that sent it, where
-    // its callback may push it back.
-    answer_by_itself([callback = std::move(callback), response = create_error_response(status, error, failure)]() mutable {
-        callback(std::move(response));
-    });
+    // its callback may push it back -- behind what is owed, on the client's turn. Given as every answer of a request is:
+    // its callback leaves the request for the call, and what its closure holds ends inside it.
+    give(*ctx, [&] { return create_error_response(status, error, failure); }, from::the_client);
 }
 
 void
