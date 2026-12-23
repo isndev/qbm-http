@@ -23,7 +23,6 @@
  * });
  * server->listen(qb::io::uri("http://localhost:8080"));
  * @endcode
- *
  * @author qb - C++ Actor Framework
  * @copyright Copyright (c) 2011-2026 qb - isndev (cpp.actor)
  * Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
@@ -43,6 +42,7 @@
 #include <type_traits>
 #include <utility>
 #include "../coro.h"
+#include "../detail/client_callback.h"
 #include "../detail/drain.h"
 #include "../detail/server_tls.h"
 #include "../logger.h"
@@ -1524,7 +1524,7 @@ private:
                 flag = false;
             }
         } const scope{_in_callback};
-        _func(Reply{std::move(_request), std::move(response)});
+        qb::http::detail::contained("HTTP/1.1", [&] { _func(Reply{std::move(_request), std::move(response)}); });
     }
 
     /**
