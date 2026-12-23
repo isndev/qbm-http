@@ -2580,3 +2580,15 @@ struct Http3 {
 INSTANTIATE_TYPED_TEST_SUITE_P(Http3, ClosureEnd, Http3);
 
 } // namespace closure_end_test
+
+// A request the client accepts: what its push ends of the copies of a closure held by value, as it keeps the callback in
+// its request, does what a callback may do (closure_end.h).
+TEST(Http3ClosureEndAtAPush, AnAcceptedPushWhoseEndsOfAClosureHeldByValueDisconnect) {
+    closure_end_test::accepted_with_its_push_armed<closure_end_test::Http3>(closure_end_test::Does::disconnects);
+}
+TEST(Http3ClosureEndAtAPush, AnAcceptedPushWhoseEndsOfAClosureHeldByValuePush) {
+    closure_end_test::accepted_with_its_push_armed<closure_end_test::Http3>(closure_end_test::Does::pushes);
+}
+TEST(Http3ClosureEndAtAPush, AnAcceptedPushWhoseEndsOfAClosureHeldByValueDropTheLastReference) {
+    closure_end_test::accepted_with_its_push_armed<closure_end_test::Http3>(closure_end_test::Does::drops_the_last_reference);
+}

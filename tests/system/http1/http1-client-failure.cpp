@@ -1442,6 +1442,18 @@ TEST(Http1ClientFailure, RefusedBehindAKeptAnswerTheEndsOfAClosureHeldByValueDro
                                                                             closure_end_test::Kept::in_place);
 }
 
+// A request the client accepts: what its push ends of the copies of a closure held by value, as it keeps the callback in
+// its request, does what a callback may do (closure_end.h).
+TEST(Http1ClientFailure, AnAcceptedPushWhoseEndsOfAClosureHeldByValueDisconnect) {
+    closure_end_test::accepted_with_its_push_armed<closure_end_test::Http1>(closure_end_test::Does::disconnects);
+}
+TEST(Http1ClientFailure, AnAcceptedPushWhoseEndsOfAClosureHeldByValuePush) {
+    closure_end_test::accepted_with_its_push_armed<closure_end_test::Http1>(closure_end_test::Does::pushes);
+}
+TEST(Http1ClientFailure, AnAcceptedPushWhoseEndsOfAClosureHeldByValueDropTheLastReference) {
+    closure_end_test::accepted_with_its_push_armed<closure_end_test::Http1>(closure_end_test::Does::drops_the_last_reference);
+}
+
 // A 101 the request did not offer fails that request under the read of the 101 (502, `client_errc::protocol`): the
 // closure of its callback ends there, and may disconnect the client.
 TEST(Http1ClientFailure, AtASwitchTheRequestDidNotOfferTheClosuresEndDisconnects) {

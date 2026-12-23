@@ -1277,8 +1277,9 @@ All notable changes to the qbm-http module are documented here. The format is ba
   a request refused behind another, each with a closure whose end does nothing, disconnects, connects, pushes,
   drops the last reference, or disconnects then pushes; then, with a closure that holds its object by value, kept
   inside the callback object or apart from it, a request answered, a connection lost, an answer that comes behind
-  one the client keeps for its turn, a request refused inside its push. The HTTP/1.1 suite adds six of its own.
-  Fourteen of the HTTP/1.1 cases fail on the client as it was.
+  one the client keeps for its turn, a request refused inside its push. The HTTP/1.1 suite adds nine of its own
+  and the HTTP/3 suite three: among them a request accepted, whose push ends copies of such a closure. Fourteen of
+  the HTTP/1.1 cases fail on the client as it was with libc++, thirteen with libstdc++.
 
 - **The HTTP/3 server's steps run once a connection read that connection's own entries (Huly QB-1284).** The sessions
   are held by connection, and a connection's close reads its own alone. Whether a connection is already closing -- asked
