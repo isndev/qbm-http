@@ -1265,13 +1265,20 @@ All notable changes to the qbm-http module are documented here. The format is ba
   its request for the call and destroys it inside the call, for every answer of a request -- a response, a failure
   the client makes, an answer kept for its turn: what the end of a closure asks of its client is what a callback
   asks. A `disconnect()` asked there lets the connection go at the end of the loop's turn, and a request refused
-  there is heard on the client's turn. A closure whose end does not call its client sees no difference. The HTTP/2
-  and HTTP/3 clients held this already. The system tests `http1-client-failure`, `http2-client-failure` and
-  `http3-client-failure` hold it with the same 19 cases each (`ClosureEnd`, `tests/shared/closure_end.h`), under
-  ASan+UBSan: a request answered, an answer that closes its connection, a connection lost, a timeout, the program's
-  own `disconnect()`, a request refused behind another, each with a closure whose end does nothing, disconnects,
-  connects, pushes, drops the last reference, or disconnects then pushes; the HTTP/1.1 suite adds two of its own.
-  Eight of the HTTP/1.1 cases fail on the client as it was.
+  there is heard on the client's turn. A closure may have more than one end: where a callback is moved, a standard
+  library that keeps a small closure inside the callback object copies it, and ends the one it moved from there or
+  later -- an object the closure holds by value then ends once a copy. The client makes its moves of a request's
+  callback inside a call as well: the answer of a request refused behind an answer already kept for the client's
+  turn was kept where the request ended, under the read of the response before it, and is now kept inside a call.
+  A closure whose end does not call its client sees no difference. The HTTP/2 and HTTP/3 clients pass the same
+  cases unchanged. The system tests `http1-client-failure`, `http2-client-failure` and `http3-client-failure` hold
+  it with the same 33 cases each (`ClosureEnd`, `tests/shared/closure_end.h`), under ASan+UBSan: a request
+  answered, an answer that closes its connection, a connection lost, a timeout, the program's own `disconnect()`,
+  a request refused behind another, each with a closure whose end does nothing, disconnects, connects, pushes,
+  drops the last reference, or disconnects then pushes; then, with a closure that holds its object by value, kept
+  inside the callback object or apart from it, a request answered, a connection lost, an answer that comes behind
+  one the client keeps for its turn, a request refused inside its push. The HTTP/1.1 suite adds six of its own.
+  Fourteen of the HTTP/1.1 cases fail on the client as it was.
 
 - **The HTTP/3 server's steps run once a connection read that connection's own entries (Huly QB-1284).** The sessions
   are held by connection, and a connection's close reads its own alone. Whether a connection is already closing -- asked

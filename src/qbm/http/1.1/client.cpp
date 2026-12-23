@@ -289,11 +289,11 @@ Client::give(RequestContext &ctx, Make &&make, from who) noexcept {
         call_now([&] { std::exchange(ctx.callback, nullptr)(std::forward<Make>(make)()); }); // its closure ends inside the call
         return;
     }
-    // Behind what is owed: the request ends here, its callback and its answer wait for the client's turn.
-    qb::http::detail::contained(
-        "HTTP/1.1",
-        [&] { owe([callback = std::move(ctx.callback), response = std::forward<Make>(make)()]() mutable { callback(std::move(response)); }); },
-        "answer kept for its turn");
+    // Behind what is owed: the request ends here, its callback and its answer wait for the client's turn. Kept inside a
+    // call: a copy of the closure that a move of the callback leaves behind ends here, and its end is the program's code.
+    call_now([&] {
+        owe([call = std::exchange(ctx.callback, nullptr), response = std::forward<Make>(make)()]() mutable { call(std::move(response)); });
+    });
 }
 
 Client::Client(std::string const &base_uri)
