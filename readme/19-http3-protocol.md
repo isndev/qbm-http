@@ -332,7 +332,7 @@ The connection's output pump, `drain()`, is one call of the QUIC endpoint that o
 <!-- src: qbm/http/src/qbm/http/3/protocol/connection.h:2338-2361 (drain, one call), :719-738 (the owner's call scope); qbm/http/src/qbm/http/3/client.cpp:948-955 (a reset that cannot be written, logged) -->
 
 If starting the QUIC connection fails, the connect timer expires, or the peer closes the connection, the client closes the old transport before reporting the failure. Old requests are retired before connection callbacks run, so work those callbacks queue belongs to a new attempt. On retry, qb-io refreshes the endpoint's internally owned native backend, binds its existing I/O watcher to the new UDP socket and starts it again.
-<!-- src: qbm/http/src/qbm/http/3/client.cpp:403-468,1522-1572,1692-1712,1942-1987; qb/src/qb/io/async/quic/endpoint.h:1621-1644,1831-1895 -->
+<!-- src: qbm/http/src/qbm/http/3/client.cpp:403-468,1522-1572,1692-1712,1942-1987; qb/src/qb/io/async/quic/endpoint.h:1620-1638,1831-1895 -->
 
 If you disconnect while a connection attempt is still pending, that attempt's connection callbacks receive one failure. Its timeout is tied to the attempt it was armed for; if you connect again with a longer timeout, the cancelled attempt's timer does not end the new handshake.
 <!-- src: qbm/http/src/qbm/http/3/client.cpp:403-437,581-777,1490-1552,1692-1712; qbm/http/tests/system/http3/http3-loopback.cpp:5144-5176 -->
