@@ -42,6 +42,7 @@
 #include <qbm/http/http.h>
 #include <qbm/http/redirect.h>
 
+#include "../../shared/closure_end.h"
 #include "../../shared/loopback_server.h"
 
 #if QB_HAS_SSL
@@ -1380,4 +1381,114 @@ TEST(Http1ClientFailure, AConnectFailureIsNamedByItsOwnErrorWhateverTheThreadsSl
     EXPECT_EQ(outcome->failure, qb::http::client_errc::unavailable) << outcome->text();
     EXPECT_NE(outcome->body.find(qb::http::test::refused_text()), std::string::npos) << "the refusal is not named: " << outcome->text();
     EXPECT_EQ(outcome->body.find(slot), std::string::npos) << "the text moved with the thread's slot: " << outcome->text();
+}
+
+// ------------------------------------------------------------------------------------ the end of a callback's closure
+// What the closure of a request's callback does as it ends (Huly QB-1284; tests/shared/closure_end.h): the HTTP/1.1
+// client destroys the callback of a request it answers under the read of the answer, or under the end of its
+// connection -- where a disconnect() made with no callback on the stack frees the connection that is dispatching.
+namespace closure_end_test {
+
+/// The HTTP/1.1 kit: a server and a persistent client over plain TCP.
+struct Http1 {
+    using session_type                                 = qb::http::DefaultSession;
+    static constexpr int told_of_an_answer_that_closes = 200; ///< the response itself: the field ends its connection
+
+    std::unique_ptr<qb::http::Server<>> server = qb::http::make_server();
+    std::uint16_t                       port   = qb::http::test::ephemeral_port();
+
+    [[nodiscard]] static bool
+    ready() {
+        return true;
+    }
+    [[nodiscard]] bool
+    listen() {
+        return server->listen(qb::io::uri("http://127.0.0.1:" + std::to_string(port)));
+    }
+    [[nodiscard]] std::shared_ptr<qb::http1::Client>
+    client() const {
+        return qb::http1::make_client("http://127.0.0.1:" + std::to_string(port));
+    }
+    /// The server ends the connection of @p ctx, its request in flight.
+    template <typename Ctx>
+    void
+    end(Ctx &ctx) {
+        if (auto session = ctx.session())
+            session->disconnect();
+    }
+};
+
+INSTANTIATE_TYPED_TEST_SUITE_P(Http1, ClosureEnd, Http1);
+
+} // namespace closure_end_test
+
+// A 101 the request did not offer fails that request under the read of the 101 (502, `client_errc::protocol`): the
+// closure of its callback ends there, and may disconnect the client.
+TEST(Http1ClientFailure, AtASwitchTheRequestDidNotOfferTheClosuresEndDisconnects) {
+    qb::io::async::init();
+    closure_end_test::Seen seen;
+    ScriptPeer             peer{false, 1, [](int, Conn &conn) {
+                        static_cast<void>(conn.read_request());
+                        static_cast<void>(conn.write("HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: foo\r\n\r\n"));
+                        static_cast<void>(conn.drain()); // until the client ends its connection
+                                }};
+    qb::http::Request      request{qb::io::uri{peer.url("/f")}};
+    auto                   client = qb::http1::make_client(peer.url());
+    client->set_request_timeout(30s);
+    auto held  = std::make_shared<closure_end_test::Held>(seen);
+    held->then = closure_end_test::deed(closure_end_test::Does::disconnects, client, seen, request);
+    ASSERT_TRUE(client->push_request(request, closure_end_test::watched(std::move(held), closure_end_test::Kept::in_place)));
+    ASSERT_TRUE(closure_end_test::pump([&seen] { return seen.answered == 1 && seen.ends == 1; }))
+        << "told " << seen.answered << ", closure ends " << seen.ends;
+    EXPECT_EQ(seen.status, 502);
+    closure_end_test::turns();
+    client.reset();
+    closure_end_test::turns();
+    EXPECT_EQ(seen.answered, 1);
+    EXPECT_EQ(seen.ends, 1);
+}
+
+// A request refused where it is pushed -- a client that is not connected, automatic reconnection off --, pushed back by
+// the end of its callback's closure, eight times over: each refusal is heard on a turn of the client, none from inside
+// the end of the closure before it -- as a callback that pushes its request back hears none from inside its own push.
+// The closures are kept apart from their callback objects: each ends where the client destroys its callback.
+TEST(Http1ClientFailure, ARefusalPushedBackFromTheClosuresEndIsHeardOnTheClientsTurn) {
+    qb::io::async::init();
+    struct Chain {
+        int                   heard              = 0;
+        int                   ending             = 0; ///< the ends of a closure on the stack
+        int                   heard_under_an_end = 0;
+        int                   left               = 8;
+        std::function<void()> push;
+    } chain;
+    struct Link {
+        Chain &chain;
+        ~Link() {
+            ++chain.ending;
+            if (chain.left > 0) {
+                --chain.left;
+                chain.push();
+            }
+            --chain.ending;
+        }
+    };
+    const qb::http::Request request{qb::io::uri{"http://127.0.0.1:9/f"}};
+    auto                    client = qb::http1::make_client("http://127.0.0.1:9");
+    client->set_auto_reconnect(false);
+    chain.push = [&chain, &request, raw = client.get()] {
+        auto link = std::shared_ptr<Link>(new Link{chain});
+        EXPECT_TRUE(raw->push_request(request, [link = std::move(link), apart = std::array<char, 96>{}](qb::http::Response response) {
+            EXPECT_EQ(response.status(), qb::http::status::SERVICE_UNAVAILABLE);
+            ++link->chain.heard;
+            link->chain.heard_under_an_end += link->chain.ending + apart[0];
+        }));
+    };
+    chain.push();
+    EXPECT_TRUE(closure_end_test::pump([&chain] { return chain.heard == 9; })) << "heard " << chain.heard << " of 9";
+    closure_end_test::turns();
+    EXPECT_EQ(chain.heard, 9);
+    EXPECT_EQ(chain.left, 0);
+    EXPECT_EQ(chain.heard_under_an_end, 0) << "a refusal was heard from inside the end of a closure";
+    client.reset();
+    closure_end_test::turns();
 }
