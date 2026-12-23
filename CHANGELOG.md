@@ -1630,8 +1630,11 @@ All notable changes to the qbm-http module are documented here. The format is ba
   `tests/system/http1/http1-extraction.cpp` (`Http1CancelReentry`): eight fail on the sessions as they were -- seven
   under AddressSanitizer, the streamed one by its context's `REQUEST_COMPLETE` running inside the hook (the stream's
   weak reference keeps the storage of the destroyed context, out of AddressSanitizer's sight) --, and each of the
-  nine fixed sites, reverted alone, fails its own case and no other. The fifth HTTP/1.1 case, a producer's
-  `abort()`, passed before: the stream holds its context across the session's call, and the case keeps that so.
+  nine fixed sites, reverted alone, fails one of them and no other case of its binary -- the two sites of the
+  replaced fallback request the same one. The fifth HTTP/1.1 case, a producer's `abort()`, passed before: the
+  stream holds its context across the session's call, and the case keeps that so. Two more cases of
+  `Http2CancelReentry` hold the HTTP/2 session's two handlers of a stream's reset, which detach their context the
+  same way: reverted alone, each fails its case.
 
 - **A WebSocket client delivers what it receives in the order it happened, whatever its "connected" callback does
   (Huly QB-1246).** A frame the server sends with its `101` reaches the client before it has been told it is
