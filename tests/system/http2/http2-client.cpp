@@ -9745,4 +9745,40 @@ TEST(Http2CancelReentry, AFallbackSessionExtractedByTheHookOfTheRequestASecondOn
     EXPECT_EQ(seen.routed.load(), 0) << "the session routed a request of the connection it had handed out";
     EXPECT_EQ(seen.cancelled.load(), 1);
 }
+
+namespace http2_cancel_reentry_test {
+/// Three requests held, the peer resets the first with `code`: its context's cancellation runs the hook, which extracts
+/// the session, and the extraction cancels the two others -- while the session is still in the call that cancels the
+/// first. A reset that carries NO_ERROR reaches the session as a peer's reset, any other code as a stream error.
+inline void
+extracted_under_a_peers_reset(std::uint32_t const code) {
+    ASSERT_TRUE(qb::http::test::certs_available());
+    constexpr int kHeld = 3;
+    Seen          seen;
+    const auto    thread = serve(seen, Under::cancellation);
+    ASSERT_TRUE(thread->ready());
+    Raw raw;
+    ASSERT_TRUE(raw.connect(thread->port()) && raw.read_until([&] { return raw.settings_acked; }, std::chrono::seconds(3)));
+    const auto first = raw.request("/hold");
+    ASSERT_NE(first, 0u);
+    for (int i = 1; i < kHeld; ++i)
+        ASSERT_NE(raw.request("/hold"), 0u);
+    ASSERT_TRUE(raw.read_until([&] { return seen.held.load() == kHeld; }, std::chrono::seconds(5)));
+    ASSERT_EQ(seen.cancelled.load(), 0);
+    ASSERT_TRUE(raw.rst_stream(first, code));
+    ASSERT_TRUE(Thread::pump_until([&] { return seen.cancelled.load() == kHeld && seen.handed.load() + seen.missed.load() == 1; }));
+    EXPECT_EQ(seen.handed.load(), 1) << "the hook did not extract the session it was cancelled under: the case proves nothing";
+    EXPECT_EQ(seen.missed.load(), 0);
+    expect_serving(*thread);
+    EXPECT_EQ(seen.cancelled.load(), kHeld) << "a context was cancelled twice";
+}
+} // namespace http2_cancel_reentry_test
+
+TEST(Http2CancelReentry, ASessionExtractedByAHookUnderAPeersStreamResetCancelsEachContextOnce) {
+    http2_cancel_reentry_test::extracted_under_a_peers_reset(0x0); // NO_ERROR: on_peer_stream_reset()
+}
+
+TEST(Http2CancelReentry, ASessionExtractedByAHookUnderAStreamErrorCancelsEachContextOnce) {
+    http2_cancel_reentry_test::extracted_under_a_peers_reset(0x8); // CANCEL: on(Http2StreamErrorEvent)
+}
 #endif // QB_HTTP2_CLIENT_CASES == 2
