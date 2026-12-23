@@ -476,8 +476,9 @@ answered_behind_a_kept_answer(Does const does, Kept const kept) {
 }
 
 /// A request the client refuses inside its push -- another origin than its own --, on a connected client: its answer is
-/// given inside that push, and the ends that push makes of the closure's copies are the client's, and armed. The copy
-/// the move may leave this case with ends unarmed.
+/// given inside that push, and the ends that push makes of the closure's copies are the client's, and armed. The case
+/// hands the push a copy of its callback -- nothing of the closure ends at the case's own call, whatever a move does in
+/// the standard library -- and ends its own unarmed.
 template <typename Kit>
 void
 refused_inside_its_push(Does const does, Kept const kept) {
@@ -502,12 +503,46 @@ refused_inside_its_push(Does const does, Kept const kept) {
     plan.then  = deed(does, client, seen, request);
     auto made  = std::make_unique<std::function<void(qb::http::Response)>>(watched(plan, kept));
     plan.armed = true;
-    static_cast<void>(client->push_request(elsewhere, std::move(*made)));
+    static_cast<void>(client->push_request(elsewhere, *made));
     plan.armed = false;
     made.reset();
     plan.armed = true;
     ASSERT_TRUE(pump([&] { return seen.answered == 1 && plan.acted >= 1; })) << "told " << seen.answered << ", ends " << plan.acted;
     EXPECT_EQ(seen.status, 400);
+    settled(does, plan, seen, client, kit);
+}
+
+/// A request the client accepts, on a connected client, whose push is armed: what that push itself ends of the closure's
+/// copies, as it keeps the callback in its request, acts -- inside the push or as it returns. The case hands a copy and
+/// ends its own unarmed, as above. Not a case of the typed suite: a client's file names it.
+template <typename Kit>
+void
+accepted_with_its_push_armed(Does const does) {
+    ASSERT_TRUE(Kit::ready());
+    qb::io::async::init();
+    Seen              seen;
+    Plan              plan(seen);
+    qb::http::Request request;
+    request.method() = qb::http::Method::GET;
+    request.uri()    = qb::io::uri("/ok");
+    Kit kit;
+    kit.server->router().get("/ok", [](auto ctx) { ctx->text("ok"); });
+    kit.server->router().compile();
+    ASSERT_TRUE(kit.listen());
+    auto client = kit.client();
+    client->set_request_timeout(30s);
+    ASSERT_TRUE(client->push_request(request, [&seen](qb::http::Response) { ++seen.first; }));
+    ASSERT_TRUE(pump([&seen] { return seen.first == 1; })) << "the client never had its connection";
+
+    plan.then  = deed(does, client, seen, request);
+    auto made  = std::make_unique<std::function<void(qb::http::Response)>>(watched(plan, Kept::in_place));
+    plan.armed = true;
+    static_cast<void>(client->push_request(request, *made));
+    std::cout << "[closure held by value] ends that acted inside the push or as it returned " << plan.acted << std::endl;
+    plan.armed = false;
+    made.reset();
+    plan.armed = true;
+    ASSERT_TRUE(pump([&] { return seen.answered == 1 && plan.acted >= 1; })) << "told " << seen.answered << ", ends " << plan.acted;
     settled(does, plan, seen, client, kit);
 }
 
