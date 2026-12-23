@@ -1155,7 +1155,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
     asked for it, then failed by the destructor's close with the same answer). `connect()` from such a callback returns
     `false`, calls nothing and starts nothing (it started a connection, or answered `false` inside the call). What a
     callback the destructor runs throws is logged (it was dropped without a word).
-  Witnesses, on the commit before these two entries (a65bf95) unless said: in `qbm-http-test-system-http3-loopback`, an
+  Witnesses, on the commit before these two entries unless said: in `qbm-http-test-system-http3-loopback`, an
   explicit `disconnect()` whose failure callback connects, a redial asked from a response callback that disconnected and
   one asked of a connection lost during its read (with and without a failure callback that throws), a `disconnect()`
   after the `connect()` in three shapes -- in the same callback after an explicit close, in the same callback after a
@@ -2151,7 +2151,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   waiting `connect()` whose transport the peer ends once its TLS handshake is complete, whose callback connects again.
   Every outcome a case's callbacks hear is kept: a wrong status between two right ones fails the case. 77 of the 457
   cases of those four binaries and of `qbm-http-test-system-http2-client` fail on the commit before these two entries
-  (a65bf95; AddressSanitizer, macOS arm64, Apple clang 21, the last two added in a Release build): 13 of them under a
+  (AddressSanitizer, macOS arm64, Apple clang 21, the last two added in a Release build): 13 of them under a
   watchdog that ends the process when a `run_sync()` does not return, 1 on qb-io's `io::start() from inside dispose()`
   assertion. 119 mutants in nine batteries, each on the code as it then stood: 90 caught where planted. 3 of the 21 that
   survived the first three are settled by the fourth: two, planted again, are caught by its witnesses; the third, a
@@ -3866,8 +3866,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
   path and each static segment of a route pattern so -- `/a|b` and `/a%7Cb` reach the route registered as either, the
   405 answer included, a capture's name is kept as written, `route_pattern()` reports the decoded spelling --, and the
   static files compare the prefix to strip so on both sides (the rest of a path was already decoded whole before it
-  named a file). `uri().path()` keeps what the client sent. The per-request cost, A/B against `2b2a55a` and qb
-  `a904abf6`, each side linked to its own libraries (3 copies of each binary, a seeded order, 8 rounds, a quiet host
+  named a file). `uri().path()` keeps what the client sent. The per-request cost, A/B against the module and qb before
+  the change, each side linked to its own libraries (3 copies of each binary, a seeded order, 8 rounds, a quiet host
   under the shared marker, macOS arm64): `BM_Http1Parse_WholeBuffer` corpus 0, 1 and 2 253.5 to 248.4 ns (-2.0 %, the
   gated cell), 1019.5 to 1012.0 and 335.5 to 335.3; `BM_Http2Server_BrowserGet` 3387.8 to 3415.4 (+0.8 %), with a `host`
   field 3512.9 to 3507.2 (-0.2 %); `BM_Route_*/routes:16` over two sessions, a static hit +0.4 % and +0.1 %, a parameter
@@ -3928,10 +3928,10 @@ All notable changes to the qbm-http module are documented here. The format is ba
   (`pending_write`, `eos`, `disconnected`), the servers' accept and disconnection gates, the WebSocket and HTTP/3 types
   (no handler behind a gate on a derived type). `qbm-http-test-system-http1-extraction` drives both session shapes on
   one loop and asserts the behaviour -- the context cancelled, the watcher stopped, the peer's next bytes reaching no
-  handler of the stale session: red at 819add3 and 2d695d2 for both, red for the session with its own `on()` with the
+  handler of the stale session: red before the change for both, red for the session with its own `on()` with the
   friend fix alone, green with both; `Http2Extraction` in `qbm-http-test-system-http2-client-server` extracts an HTTP/2 session
-  of that shape under a live stream: red at 12a8802 (the context not cancelled, the watcher still on), green with the
-  fallback.
+  of that shape under a live stream: red without `http2_extracted()` (the context not cancelled, the watcher still on),
+  green with it.
 
 - **qbm-http and Node's http_parser linked in one program each run their own parser, and no `llhttp` archive is
   installed any more (Huly QB-1139).** The llhttp fork's `http_` prefix keeps it from colliding with a system
