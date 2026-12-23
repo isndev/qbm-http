@@ -6704,12 +6704,12 @@ TEST_F(Http3LoopbackTest, ADrainEndsAtTheCloseOfItsLastStreamWhenThatCloseIsPark
 }
 
 // A program's POST_RESPONSE_SEND hook that ends its own connection -- `close_connection()` -- or the server's service at
-// once -- `drain(0)` --, reached each way the hook is reached: a response answered whole whose last byte drains on a
-// later turn, under a transport event (`on_http3_stream_output_drained()`, the context held by its session alone); a
-// streamed response's end (`finish_streamed_response_sent()`, the hook deferred to the tail of the turn on a reference
-// of its own). The context whose hook runs is alive until the hook has returned (the hook reads it after the close:
-// ASan names a use after it was freed), and so is the session under it; the request's client hears its answer or its
-// connection's end, once.
+// once -- `drain(0)` --, reached two of the ways the hook is reached: a response answered whole by its handler, handed
+// to the engine under it, the hook run once its request is routed (`attach_context()`, inside the read, the context and
+// its session held by that call); a streamed response's end (`finish_streamed_response_sent()`, the hook deferred to
+// the tail of the turn on a reference of its own). The context whose hook runs is alive until the hook has returned
+// (the hook reads it after the close: ASan names a use after it was freed), and so is the session under it; the
+// request's client hears its answer or its connection's end, once. The third way is `Http3HookToldSent`'s, below.
 TEST_F(Http3LoopbackTest, APostResponseSendHookThatEndsItsOwnConnectionRunsToItsEndOnALiveContext) {
     enum class Way { whole, streamed };
     enum class Ending { close, drain_now };
@@ -6740,7 +6740,7 @@ TEST_F(Http3LoopbackTest, APostResponseSendHookThatEndsItsOwnConnectionRunsToIts
             std::shared_ptr<qb::http::Context<qb::http3::DefaultSession>> held;
             server->router().get("/whole", [&hook](auto ctx) {
                 ctx->add_lifecycle_hook(hook);
-                ctx->text(std::string(512 * 1024, 'w')); // past the first flight: its last byte drains on a later turn
+                ctx->text(std::string(512 * 1024, 'w')); // handed to the engine under its handler: the hook runs once it is routed
             });
             server->router().get("/streamed", [&held, &hook](auto ctx) {
                 ctx->add_lifecycle_hook(hook);
@@ -9375,6 +9375,18 @@ public:
         _injected_first.push_back(std::move(closed)); // ahead of the drain's own: as the peer's reset precedes its close
     }
 
+    /// The peer's STOP_SENDING on `stream`, told at its receipt (Huly QB-1284), delivered by the next drain ahead of its
+    /// own events, on the connection of the last send.
+    void
+    inject_stop(std::uint64_t stream) {
+        qb::io::quic::backend_event stopped;
+        stopped.type          = qb::io::quic::backend_event::kind::peer_stop_sending;
+        stopped.connection_id = last_connection_id;
+        stopped.stream_id     = stream;
+        stopped.error_code    = 0x10c; // H3_REQUEST_CANCELLED
+        _injected_first.push_back(std::move(stopped));
+    }
+
     void
     configure(qb::io::quic::settings const &config) override {
         _native->configure(config);
@@ -10493,3 +10505,471 @@ TEST_F(Http3LoopbackTest, AGracefulShutdownWhoseNoticeDeliversAThrowingCloseHook
     };
     EXPECT_EXIT(in_the_child(), ::testing::ExitedWithCode(0), "threw=1 injected=1 closed=1");
 }
+
+// ------------------------------------------------------------------------------------------------ a hook's lifetime
+// What a context's hook does to its own server, from each place the HTTP/3 session runs a hook or a cancellation
+// (Huly QB-1284): the hook runs to its end on a live context, in a live closure, under a live session; it hears each
+// point once; its request's client hears one outcome. AddressSanitizer names a use after a free; the calls are counted.
+namespace http3_hook_lifetime_test {
+
+using http3_abort_close_hook_test::CloseInjectingBackend;
+using Session = qb::http3::DefaultSession;
+using Server  = qb::http3::Server<Session>;
+using Context = qb::http::Context<Session>;
+using Point   = qb::http::HookPoint;
+
+/// What the hook does to its server once it acts.
+enum class Does { reads, closes_its_connection, closes_the_server, replaces_the_backend, drains_at_once, cancels_and_answers_again };
+/// What the hook reads once it has done it: its context; what its closure captured; or nothing -- it returns, and
+/// what reads then is the module's own code.
+enum class After { reads_its_context, reads_its_closure, reads_nothing };
+/// The call at which the hook acts: the one its case watches, or the last it hears, as its context ends.
+enum class Acts { when_told, as_its_context_ends };
+
+/// What a case reads of its hook. Declared before the server: the hook's closure refers to it.
+struct Watch {
+    std::string   calls;          ///< every call the hook heard, by point, in order
+    int           acted = 0;      ///< the calls it acted at: one
+    std::string   read;           ///< what it read after it acted
+    std::uint64_t connection = 0; ///< its request's connection and stream, read by its handler
+    std::uint64_t stream     = 0;
+    int           answered   = 0; ///< the outcomes its request's client heard
+};
+
+[[nodiscard]] char const *
+tag(Point point) noexcept {
+    switch (point) {
+        case Point::PRE_ROUTING:
+            return "routing;";
+        case Point::PRE_HANDLER_EXECUTION:
+            return "handler;";
+        case Point::POST_HANDLER_EXECUTION:
+            return "handled;";
+        case Point::PRE_RESPONSE_SEND:
+            return "send;";
+        case Point::POST_RESPONSE_SEND:
+            return "sent;";
+        case Point::REQUEST_COMPLETE:
+            return "complete;";
+    }
+    return "?;";
+}
+
+[[nodiscard]] char const *
+name(Does does) noexcept {
+    switch (does) {
+        case Does::reads:
+            return "Reads";
+        case Does::closes_its_connection:
+            return "ClosesItsConnection";
+        case Does::closes_the_server:
+            return "ClosesTheServer";
+        case Does::replaces_the_backend:
+            return "ReplacesTheBackend";
+        case Does::drains_at_once:
+            return "DrainsTheServerAtOnce";
+        case Does::cancels_and_answers_again:
+            return "CancelsAndAnswersAgain";
+    }
+    return "?";
+}
+
+/// The hook of every case below: it counts each call and, at its first call at @p at, does @p does to its server and
+/// reads @p after. It keeps no reference to its context nor to its session: the module's own hold them, or nothing does.
+[[nodiscard]] std::function<void(Context &, Point)>
+watching(Server *server, Watch &watch, Point at, Does does, After after) {
+    return [server, &watch, at, does, after](Context &ctx, Point point) {
+        Watch      &seen = watch; // read from the closure before the hook acts: what it reads after is what its case says
+        const After then = after;
+        seen.calls += tag(point);
+        if (point != at || seen.acted++ != 0)
+            return;
+        switch (does) {
+            case Does::reads:
+                break;
+            case Does::closes_its_connection:
+                server->close_connection(seen.connection, NGHTTP3_H3_NO_ERROR, "closed by a hook of its request");
+                break;
+            case Does::closes_the_server:
+                server->close();
+                break;
+            case Does::replaces_the_backend:
+                server->set_backend(qb::io::quic::make_native_backend());
+                break;
+            case Does::drains_at_once:
+                (void) server->drain(0s);
+                break;
+            case Does::cancels_and_answers_again:
+                ctx.cancel("cancelled again by its hook");
+                ctx.text("answered again by its hook");
+                break;
+        }
+        if (then == After::reads_its_context)
+            seen.read = std::string(ctx.request().uri().path());
+        else if (then == After::reads_its_closure)
+            seen.read = after == then ? "its closure" : "another's";
+    };
+}
+
+/// The handler of a watched request: it reads where its request came from and registers the hook.
+void
+watch_from(Context &ctx, Watch &watch, std::function<void(Context &, Point)> hook) {
+    const auto session = ctx.session();
+    watch.connection   = session->connection_id();
+    watch.stream       = session->id();
+    ctx.add_lifecycle_hook(std::move(hook));
+}
+
+/// How the response of the watched request is told sent: its FIN leaves in the drain of another request's answer --
+/// the transport refused its own send --, and the server is told at that drain's end, or from the catch of a second
+/// refusal, the other answer's.
+enum class Told { at_the_drains_end, from_the_refusals_catch };
+
+/// How the watched request ends, each from a place the server cancels a session at: its client gives it up (real
+/// packets: its stream's close, or its STOP_SENDING where that is heard first); its client's STOP_SENDING told at its
+/// receipt (`dispatch(peer_stop_sending)`) and its client's reset of its half alone (`dispatch(stream_closed)`), both
+/// delivered by the server's backend; its client leaves, or the program closes its connection
+/// (`dispatch(connection_closed)`); the program replaces the backend (`end_generation()`).
+enum class Ends {
+    its_client_gives_it_up,
+    its_stop_is_heard,
+    its_stream_is_reset,
+    its_client_leaves,
+    its_connection_is_closed,
+    its_generation_ends
+};
+/// Who holds the context of the watched request: its session alone, or the program too (its handler kept it).
+enum class Holds { its_session_alone, the_program_too };
+
+/// What the hook hears of a request cancelled at @p ends when it does @p does at its cancellation: the response a
+/// cancelled request answers leaves, and is told sent, where its connection is still there.
+[[nodiscard]] std::string
+calls_of_a_cancelled_request(Ends ends, Does does, Acts acts) {
+    const bool gone_at_the_cancellation =
+        ends == Ends::its_client_leaves || ends == Ends::its_connection_is_closed || ends == Ends::its_generation_ends;
+    const bool gone_by_the_hook = acts == Acts::when_told && does == Does::replaces_the_backend;
+    return gone_at_the_cancellation || gone_by_the_hook ? "handled;send;complete;" : "handled;send;sent;complete;";
+}
+
+/// What attaching a context runs: the POST_RESPONSE_SEND hook of a response its handler answered whole, already handed
+/// to the transport; or the cancellation of a request whose generation ended under its handler.
+enum class Attached { answered_by_its_handler, cancelled_under_its_handler };
+
+using ToldCase      = std::tuple<Told, Does, After, Acts>;
+using CancelledCase = std::tuple<Ends, Does, Acts, Holds>;
+using AttachedCase  = std::tuple<Attached, Does, Acts>;
+
+[[nodiscard]] std::string
+told_name(::testing::TestParamInfo<ToldCase> const &info) {
+    const auto [told, does, after, acts] = info.param;
+    return std::string(told == Told::at_the_drains_end ? "AtTheDrainsEnd_" : "FromTheRefusalsCatch_") + name(does)
+           + (after == After::reads_its_context   ? "_ThenReadsItsContext"
+              : after == After::reads_its_closure ? "_ThenReadsItsClosure"
+                                                  : "_ThenReadsNothing")
+           + (acts == Acts::when_told ? "" : "_AsItsContextEnds");
+}
+
+[[nodiscard]] char const *
+name(Ends ends) noexcept {
+    switch (ends) {
+        case Ends::its_client_gives_it_up:
+            return "ItsClientGivesItUp";
+        case Ends::its_stop_is_heard:
+            return "ItsStopIsHeard";
+        case Ends::its_stream_is_reset:
+            return "ItsStreamIsReset";
+        case Ends::its_client_leaves:
+            return "ItsClientLeaves";
+        case Ends::its_connection_is_closed:
+            return "ItsConnectionIsClosed";
+        case Ends::its_generation_ends:
+            return "ItsGenerationEnds";
+    }
+    return "?";
+}
+
+[[nodiscard]] std::string
+cancelled_name(::testing::TestParamInfo<CancelledCase> const &info) {
+    const auto [ends, does, acts, holds] = info.param;
+    return std::string(name(ends)) + "_" + name(does) + (acts == Acts::when_told ? "" : "_AsItsContextEnds")
+           + (holds == Holds::its_session_alone ? "" : "_HeldByTheProgram");
+}
+
+[[nodiscard]] std::string
+attached_name(::testing::TestParamInfo<AttachedCase> const &info) {
+    const auto [attached, does, acts] = info.param;
+    return std::string(attached == Attached::answered_by_its_handler ? "AnsweredByItsHandler_" : "CancelledUnderItsHandler_") + name(does)
+           + (acts == Acts::when_told ? "" : "_AsItsContextEnds");
+}
+
+const auto kEveryDeed = ::testing::Values(Does::reads, Does::closes_its_connection, Does::closes_the_server, Does::replaces_the_backend,
+                                          Does::drains_at_once, Does::cancels_and_answers_again);
+
+/// The cases of a response told sent under another's answer: each way it is told, each deed, each reading after it;
+/// then each deed done as the context ends.
+const auto kTold = ::testing::Combine(::testing::Values(Told::at_the_drains_end, Told::from_the_refusals_catch), kEveryDeed,
+                                      ::testing::Values(After::reads_its_context, After::reads_its_closure, After::reads_nothing),
+                                      ::testing::Values(Acts::when_told));
+const auto kToldAtTheContextsEnd =
+    ::testing::Combine(::testing::Values(Told::at_the_drains_end, Told::from_the_refusals_catch), kEveryDeed,
+                       ::testing::Values(After::reads_its_context), ::testing::Values(Acts::as_its_context_ends));
+/// The cases of a cancelled request: each place the server cancels a session at, each deed; each deed done as the
+/// context ends, where its session is still in the server's map; and the contexts the program holds too.
+const auto kCancelled =
+    ::testing::Combine(::testing::Values(Ends::its_client_gives_it_up, Ends::its_stop_is_heard, Ends::its_stream_is_reset,
+                                         Ends::its_client_leaves, Ends::its_connection_is_closed, Ends::its_generation_ends),
+                       kEveryDeed, ::testing::Values(Acts::when_told), ::testing::Values(Holds::its_session_alone));
+const auto kCancelledAtTheContextsEnd =
+    ::testing::Combine(::testing::Values(Ends::its_stop_is_heard, Ends::its_stream_is_reset), kEveryDeed,
+                       ::testing::Values(Acts::as_its_context_ends), ::testing::Values(Holds::its_session_alone));
+const auto kCancelledHeldByTheProgram = ::testing::Combine(::testing::Values(Ends::its_stop_is_heard, Ends::its_stream_is_reset),
+                                                           ::testing::Values(Does::reads, Does::replaces_the_backend, Does::closes_the_server),
+                                                           ::testing::Values(Acts::when_told), ::testing::Values(Holds::the_program_too));
+/// The cases of an attached context: both things the attach runs, each deed, when told and as the context ends.
+const auto kAttached = ::testing::Combine(::testing::Values(Attached::answered_by_its_handler, Attached::cancelled_under_its_handler),
+                                          kEveryDeed, ::testing::Values(Acts::when_told, Acts::as_its_context_ends));
+
+} // namespace http3_hook_lifetime_test
+
+/// The loopback fixture, with a watched request ended each way the server's session runs a hook or a cancellation.
+class Http3HookLifetimeTest : public Http3LoopbackTest {
+protected:
+    using Server                = http3_hook_lifetime_test::Server;
+    using Context               = http3_hook_lifetime_test::Context;
+    using Point                 = http3_hook_lifetime_test::Point;
+    using Watch                 = http3_hook_lifetime_test::Watch;
+    using Does                  = http3_hook_lifetime_test::Does;
+    using After                 = http3_hook_lifetime_test::After;
+    using Acts                  = http3_hook_lifetime_test::Acts;
+    using Told                  = http3_hook_lifetime_test::Told;
+    using Ends                  = http3_hook_lifetime_test::Ends;
+    using Holds                 = http3_hook_lifetime_test::Holds;
+    using Attached              = http3_hook_lifetime_test::Attached;
+    using CloseInjectingBackend = http3_abort_close_hook_test::CloseInjectingBackend;
+
+    /// A request answered whole whose send the transport refuses, told sent under another request's answer: its
+    /// POST_RESPONSE_SEND hook runs there (`mark_response_sent()`), its context held by its session alone, its session by
+    /// the server's map alone, no call of the endpoint but the other answer's on the stack.
+    static void
+    told_sent_under_another_answer(Told told, Does does, After after, Acts acts) {
+        Watch                    watch;
+        int                      answered_other = 0;
+        std::shared_ptr<Context> held, other;
+        auto                     server  = qb::http3::make_server();
+        auto *const              srv     = server.get();
+        auto                     backend = std::make_unique<CloseInjectingBackend>();
+        auto *const              probe   = backend.get();
+        server->set_backend(std::move(backend));
+        const Point at = acts == Acts::when_told ? Point::POST_RESPONSE_SEND : Point::REQUEST_COMPLETE;
+        server->router().get("/watched", [&, at](auto ctx) {
+            watch_from(*ctx, watch, watching(srv, watch, at, does, after));
+            held = ctx;
+        });
+        server->router().get("/other", [&other](auto ctx) { other = ctx; });
+        server->router().compile();
+        const auto port = next_port();
+        ASSERT_TRUE(server->listen(qb::io::uri(https_origin(port)), cert_path(), key_path()));
+        auto client = qb::http3::make_client(https_origin(port));
+        client->set_verify_peer(false);
+        client->set_auto_reconnect(false);
+        client->set_request_timeout(30s); // past every bound below: a client that waits is the failure, not its timeout
+        ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri("/watched")}, [&watch](qb::http::Response) { ++watch.answered; }));
+        ASSERT_TRUE(
+            client->push_request(qb::http::Request{qb::io::uri("/other")}, [&answered_other](qb::http::Response) { ++answered_other; }));
+        ASSERT_TRUE(pump([&] { return held != nullptr && other != nullptr; }));
+
+        // The watched request is answered from the case's own turn -- no transport event under it --, and the transport
+        // refuses its send: its response waits whole in the engine, its handler's reference let go.
+        const auto other_stream    = other->session()->id();
+        probe->refuse_next_send_on = watch.stream;
+        std::exchange(held, nullptr)->text("watched, answered whole");
+        ASSERT_EQ(probe->refuse_next_send_on, CloseInjectingBackend::kNoStream) << "the case proves nothing: no send was refused";
+        ASSERT_EQ(watch.calls, "handled;send;") << "the case proves nothing: the response was told sent by its own answer";
+
+        // The other request's answer, from the case's own turn too: its drain hands the watched response, FIN included;
+        // its own send is refused where the case tells from the catch. The hook that replaces the backend destroys the
+        // one that refuses: its mark is not read after it.
+        if (told == Told::from_the_refusals_catch)
+            probe->refuse_next_send_on = other_stream;
+        std::exchange(other, nullptr)->text("the other, answered whole");
+        if (does != Does::replaces_the_backend) {
+            ASSERT_EQ(probe->refuse_next_send_on, CloseInjectingBackend::kNoStream)
+                << "the case proves nothing: the other answer's send was not refused";
+        }
+        std::cout << "[hook lifetime] told sent " << (told == Told::at_the_drains_end ? "at the drain's end" : "from the refusal's catch")
+                  << ", the hook " << name(does) << (acts == Acts::when_told ? "" : " as its context ends") << ": calls \"" << watch.calls
+                  << "\", acted " << watch.acted << ", read \"" << watch.read << "\"" << std::endl;
+        EXPECT_EQ(watch.acted, 1) << "the hook did not run under the other request's answer";
+        EXPECT_EQ(watch.read, after == After::reads_its_context ? "/watched" : after == After::reads_its_closure ? "its closure" : "");
+        EXPECT_EQ(watch.calls, "handled;send;sent;complete;") << "a point was told twice, or never";
+
+        // Both answers arrive where nothing was refused a second time and the hook ended nothing; elsewhere the
+        // client's own end tells what its connection's end, or nobody, told.
+        if (told == Told::at_the_drains_end && (does == Does::reads || does == Does::cancels_and_answers_again)) {
+            EXPECT_TRUE(pump([&] { return watch.answered == 1 && answered_other == 1; }));
+        }
+        client->disconnect();
+        server->close();
+        EXPECT_EQ(watch.answered, 1) << "the watched request's client heard " << watch.answered << " outcomes";
+        EXPECT_EQ(answered_other, 1) << "the other request's client heard " << answered_other << " outcomes";
+        EXPECT_EQ(watch.calls, "handled;send;sent;complete;");
+    }
+
+    /// A request in flight, cancelled by the server's session (`cancel_context()`): the cancellation runs the request's
+    /// hooks -- POST_HANDLER_EXECUTION first --, and the context ends there when its session held it alone.
+    static void
+    cancelled_under_its_hook(Ends ends, Does does, Acts acts, Holds holds) {
+        Watch                    watch;
+        int                      routed = 0;
+        std::shared_ptr<Context> held;
+        auto                     server = qb::http3::make_server();
+        auto *const              srv    = server.get();
+        CloseInjectingBackend   *probe  = nullptr;
+        if (ends == Ends::its_stop_is_heard || ends == Ends::its_stream_is_reset) {
+            auto backend = std::make_unique<CloseInjectingBackend>();
+            probe        = backend.get();
+            server->set_backend(std::move(backend));
+        }
+        const Point at = acts == Acts::when_told ? Point::POST_HANDLER_EXECUTION : Point::REQUEST_COMPLETE;
+        server->router().get("/watched", [&, at](auto ctx) {
+            ++routed;
+            watch_from(*ctx, watch, watching(srv, watch, at, does, After::reads_its_context));
+            if (holds == Holds::the_program_too)
+                held = ctx;
+        });
+        server->router().compile();
+        const auto port = next_port();
+        ASSERT_TRUE(server->listen(qb::io::uri(https_origin(port)), cert_path(), key_path()));
+        auto client = qb::http3::make_client(https_origin(port));
+        client->set_verify_peer(false);
+        client->set_auto_reconnect(false);
+        client->set_request_timeout(30s); // past every bound below: a client that waits is the failure, not its timeout
+        const auto id =
+            client->push_request_with_id(qb::http::Request{qb::io::uri("/watched")}, [&watch](qb::http::Response) { ++watch.answered; });
+        ASSERT_NE(id, 0u);
+        ASSERT_TRUE(pump([&] { return routed == 1; }));
+        ASSERT_EQ(watch.calls, "") << "the case proves nothing: the hook ran before the cancellation";
+
+        switch (ends) {
+            case Ends::its_client_gives_it_up:
+                ASSERT_TRUE(client->cancel_request(id));
+                break;
+            case Ends::its_stop_is_heard:
+                probe->inject_stop(watch.stream);
+                server->poll(); // delivered by a drain of the server's own, now
+                break;
+            case Ends::its_stream_is_reset:
+                probe->inject_half_reset(watch.stream);
+                server->poll(); // delivered by a drain of the server's own, now
+                break;
+            case Ends::its_client_leaves:
+                client->disconnect();
+                break;
+            case Ends::its_connection_is_closed: // from the case's own turn: the close is told inside the call
+                server->close_connection(watch.connection, NGHTTP3_H3_NO_ERROR, "closed by the case");
+                break;
+            case Ends::its_generation_ends: // from the case's own turn too
+                server->set_backend(qb::io::quic::make_native_backend());
+                break;
+        }
+        ASSERT_TRUE(pump([&] { return watch.calls.find("handled;") != std::string::npos; })) << "the request was never cancelled";
+        if (holds == Holds::the_program_too) {
+            ASSERT_NE(held, nullptr);
+            EXPECT_TRUE(held->is_cancelled());
+            held.reset(); // the program lets go: the context ends here
+        }
+        std::cout << "[hook lifetime] cancelled as " << name(ends) << ", the hook " << name(does)
+                  << (acts == Acts::when_told ? "" : " as its context ends") << (holds == Holds::the_program_too ? ", held by the program" : "")
+                  << ": calls \"" << watch.calls << "\", acted " << watch.acted << ", read \"" << watch.read << "\"" << std::endl;
+        EXPECT_EQ(watch.acted, 1) << "the hook did not act";
+        EXPECT_EQ(watch.read, "/watched");
+        EXPECT_EQ(watch.calls, calls_of_a_cancelled_request(ends, does, acts)) << "a point was told twice, or never";
+
+        client->disconnect(); // what nobody told its request, its own end tells
+        server->close();
+        EXPECT_EQ(watch.answered, 1) << "the request's client heard " << watch.answered << " outcomes";
+        EXPECT_EQ(watch.calls, calls_of_a_cancelled_request(ends, does, acts));
+    }
+
+    /// A context attached once its request was routed (`attach_context()`, under the read of the request): the hook runs
+    /// there on a context and a session the server's call holds.
+    static void
+    attached_under_its_hook(Attached attached, Does does, Acts acts) {
+        Watch       watch;
+        auto        server = qb::http3::make_server();
+        auto *const srv    = server.get();
+        const Point at     = acts == Acts::as_its_context_ends               ? Point::REQUEST_COMPLETE
+                             : attached == Attached::answered_by_its_handler ? Point::POST_RESPONSE_SEND
+                                                                             : Point::POST_HANDLER_EXECUTION;
+        server->router().get("/watched", [&, at](auto ctx) {
+            watch_from(*ctx, watch, watching(srv, watch, at, does, After::reads_its_context));
+            if (attached == Attached::answered_by_its_handler)
+                ctx->text("watched, answered whole by its handler");
+            else
+                srv->set_backend(qb::io::quic::make_native_backend()); // its generation ends under its handler, which answers nothing
+        });
+        server->router().compile();
+        const auto port = next_port();
+        ASSERT_TRUE(server->listen(qb::io::uri(https_origin(port)), cert_path(), key_path()));
+        auto client = qb::http3::make_client(https_origin(port));
+        client->set_verify_peer(false);
+        client->set_auto_reconnect(false);
+        client->set_request_timeout(30s);
+        ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri("/watched")}, [&watch](qb::http::Response) { ++watch.answered; }));
+        ASSERT_TRUE(pump([&] { return watch.calls.find("complete;") != std::string::npos; }))
+            << "the request never ended: calls \"" << watch.calls << "\"";
+        const std::string expected = attached == Attached::answered_by_its_handler ? "handled;send;sent;complete;" : "handled;send;complete;";
+        std::cout << "[hook lifetime] attached " << (attached == Attached::answered_by_its_handler ? "answered" : "cancelled") << ", the hook "
+                  << name(does) << (acts == Acts::when_told ? "" : " as its context ends") << ": calls \"" << watch.calls << "\", acted "
+                  << watch.acted << ", read \"" << watch.read << "\"" << std::endl;
+        EXPECT_EQ(watch.acted, 1) << "the hook did not act";
+        EXPECT_EQ(watch.read, "/watched");
+        EXPECT_EQ(watch.calls, expected) << "a point was told twice, or never";
+
+        if (attached == Attached::answered_by_its_handler && acts == Acts::when_told
+            && (does == Does::reads || does == Does::cancels_and_answers_again)) {
+            EXPECT_TRUE(pump([&] { return watch.answered == 1; }));
+        }
+        client->disconnect(); // what nobody told its request, its own end tells
+        server->close();
+        EXPECT_EQ(watch.answered, 1) << "the request's client heard " << watch.answered << " outcomes";
+        EXPECT_EQ(watch.calls, expected);
+    }
+};
+
+class Http3HookToldSent
+    : public Http3HookLifetimeTest
+    , public ::testing::WithParamInterface<http3_hook_lifetime_test::ToldCase> {};
+class Http3HookCancelled
+    : public Http3HookLifetimeTest
+    , public ::testing::WithParamInterface<http3_hook_lifetime_test::CancelledCase> {};
+class Http3HookAttached
+    : public Http3HookLifetimeTest
+    , public ::testing::WithParamInterface<http3_hook_lifetime_test::AttachedCase> {};
+
+// A response told sent under another request's answer: the hook of its request runs to its end on a live context.
+TEST_P(Http3HookToldSent, ItsHookRunsToItsEndOnALiveContextUnderALiveSession) {
+    const auto [told, does, after, acts] = GetParam();
+    told_sent_under_another_answer(told, does, after, acts);
+}
+INSTANTIATE_TEST_SUITE_P(Whole, Http3HookToldSent, http3_hook_lifetime_test::kTold, http3_hook_lifetime_test::told_name);
+INSTANTIATE_TEST_SUITE_P(AtTheContextsEnd, Http3HookToldSent, http3_hook_lifetime_test::kToldAtTheContextsEnd,
+                         http3_hook_lifetime_test::told_name);
+
+// A request the server cancels: the hook its cancellation runs goes to its end on a live context.
+TEST_P(Http3HookCancelled, ItsHookRunsToItsEndOnALiveContextUnderALiveSession) {
+    const auto [ends, does, acts, holds] = GetParam();
+    cancelled_under_its_hook(ends, does, acts, holds);
+}
+INSTANTIATE_TEST_SUITE_P(Whole, Http3HookCancelled, http3_hook_lifetime_test::kCancelled, http3_hook_lifetime_test::cancelled_name);
+INSTANTIATE_TEST_SUITE_P(AtTheContextsEnd, Http3HookCancelled, http3_hook_lifetime_test::kCancelledAtTheContextsEnd,
+                         http3_hook_lifetime_test::cancelled_name);
+INSTANTIATE_TEST_SUITE_P(HeldByTheProgram, Http3HookCancelled, http3_hook_lifetime_test::kCancelledHeldByTheProgram,
+                         http3_hook_lifetime_test::cancelled_name);
+
+// A context attached once its request was routed: the hook that call runs goes to its end on a live context.
+TEST_P(Http3HookAttached, ItsHookRunsToItsEndOnALiveContextUnderALiveSession) {
+    const auto [attached, does, acts] = GetParam();
+    attached_under_its_hook(attached, does, acts);
+}
+INSTANTIATE_TEST_SUITE_P(Whole, Http3HookAttached, http3_hook_lifetime_test::kAttached, http3_hook_lifetime_test::attached_name);
