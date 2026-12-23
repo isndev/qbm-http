@@ -1085,10 +1085,10 @@ public:
         connection_left();
         cancel_all_streams(); // the producers are told first: the cancellation of a context then resets nothing (Huly QB-86)
         while (!_contexts.empty()) {
-            const auto context = std::move(_contexts.begin()->second); // one at a time, detached before it is cancelled: a
-            _contexts.erase(_contexts.begin()); // hook it runs may extract the session again and empty this table (Huly QB-1246)
-            if (context)
-                context->cancel("Session extracted");
+            auto contexts = std::exchange(_contexts, {});                                   // out of the session first: a hook a
+            for (auto it = contexts.begin(); it != contexts.end(); it = contexts.erase(it)) // cancellation runs may extract the
+                if (it->second)                                                             // session again, and finds its table
+                    it->second->cancel("Session extracted");                                // empty (Huly QB-1246); one walk
         }
     }
 
@@ -1103,8 +1103,8 @@ public:
         on(qb::io::async::event::extracted{});
     }
 
-    /// The connection ended: every stream's producer is told, then every context is cancelled -- one at a time, detached
-    /// first, as on(extracted) does: a hook its cancellation runs may extract the session (Huly QB-1246).
+    /// The connection ended: every stream's producer is told, then every context is cancelled -- the table out of the
+    /// session first, as on(extracted) does: a hook its cancellation runs may extract the session (Huly QB-1246).
     void
     on(qb::io::async::event::disconnected &&e) {
         if (e.error_code) {
@@ -1124,10 +1124,10 @@ public:
         connection_left();
         cancel_all_streams(); // the producers are told first (Huly QB-86)
         while (!_contexts.empty()) {
-            const auto context = std::move(_contexts.begin()->second);
-            _contexts.erase(_contexts.begin());
-            if (context)
-                context->cancel("Session disconnected");
+            auto contexts = std::exchange(_contexts, {});
+            for (auto it = contexts.begin(); it != contexts.end(); it = contexts.erase(it))
+                if (it->second)
+                    it->second->cancel("Session disconnected");
         }
     }
 

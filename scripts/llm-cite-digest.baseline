@@ -336,7 +336,7 @@ llm/qbm-http.llm.api.md	src/qbm/http/2/client.cpp:810-821	273a93c400d4	// Each m
 llm/qbm-http.llm.api.md	src/qbm/http/2/client.h:186-186	b5d9130b44cc	class Client
 llm/qbm-http.llm.api.md	src/qbm/http/2/client.h:677-702	cfed3799f7ec	enable_auto_reconnect(RetryPolicy policy = RetryPolicy{}) noexcept {
 llm/qbm-http.llm.api.md	src/qbm/http/2/client.h:93-93	99ed1922a069	using RetryPolicy = qb::http::RetryPolicy;
-llm/qbm-http.llm.api.md	src/qbm/http/2/http2.h:1047-1096	0fbf8eca9d4e	on(qb::io::async::event::pending_write &&event) {
+llm/qbm-http.llm.api.md	src/qbm/http/2/http2.h:1047-1096	35cdd2f735b5	on(qb::io::async::event::pending_write &&event) {
 llm/qbm-http.llm.api.md	src/qbm/http/2/http2.h:235-290	38f0353698e1	reclaim_completed_stream_contexts() noexcept {
 llm/qbm-http.llm.api.md	src/qbm/http/2/http2.h:327-332	1d0440e38c2b	[[nodiscard]] Http2Protocol *
 llm/qbm-http.llm.api.md	src/qbm/http/2/http2.h:442-455	bd3446824804	// A neutral peer reset is a lifecycle notification, not a stream error.
@@ -534,10 +534,10 @@ llm/qbm-http.llm.md	src/qbm/http/2/client.cpp:1926-1944	47312d8d7b6e	Client::on(
 llm/qbm-http.llm.md	src/qbm/http/2/client.cpp:384-400	05791f4f34ef	Client::batch_member_answered(std::uint64_t batch_id, std::size_t ind...
 llm/qbm-http.llm.md	src/qbm/http/2/client.cpp:496-600	bbfbcf7141f7	Client::close_connection(const std::string &error_message, from who, ...
 llm/qbm-http.llm.md	src/qbm/http/2/client.h:677-702	cfed3799f7ec	enable_auto_reconnect(RetryPolicy policy = RetryPolicy{}) noexcept {
-llm/qbm-http.llm.md	src/qbm/http/2/http2.h:1047-1096	0fbf8eca9d4e	on(qb::io::async::event::pending_write &&event) {
+llm/qbm-http.llm.md	src/qbm/http/2/http2.h:1047-1096	35cdd2f735b5	on(qb::io::async::event::pending_write &&event) {
 llm/qbm-http.llm.md	src/qbm/http/2/http2.h:1068-1072	79096bd68330	const auto it = _contexts.find(constants::HTTP11_STREAM_ID);
-llm/qbm-http.llm.md	src/qbm/http/2/http2.h:1082-1093	698bb3ba455a	on(qb::io::async::event::extracted &&) {
-llm/qbm-http.llm.md	src/qbm/http/2/http2.h:1109-1132	d8529f563cf1	on(qb::io::async::event::disconnected &&e) {
+llm/qbm-http.llm.md	src/qbm/http/2/http2.h:1082-1093	123a373d89c4	on(qb::io::async::event::extracted &&) {
+llm/qbm-http.llm.md	src/qbm/http/2/http2.h:1109-1132	966b9e8e0f1b	on(qb::io::async::event::disconnected &&e) {
 llm/qbm-http.llm.md	src/qbm/http/2/http2.h:1151-1161	74c2d5298ecc	on(const qb::protocol::http2::Http2StreamErrorEvent &event) {
 llm/qbm-http.llm.md	src/qbm/http/2/http2.h:1169-1196	2a399bcaba8d	on(const qb::protocol::http2::Http2GoAwayEvent &event) {
 llm/qbm-http.llm.md	src/qbm/http/2/http2.h:1173-1173	8155c8e5595c	const bool graceful_again = !event.sent && event.error_code == qb::pr...
