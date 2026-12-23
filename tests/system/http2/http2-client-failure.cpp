@@ -43,6 +43,7 @@
 #include <qb/io/tcp/ssl/socket.h>
 #include <qbm/http/http.h>
 
+#include "../../shared/closure_end.h"
 #include "../../shared/loopback_server.h"
 #include "../../shared/ssl_test_resource.h"
 
@@ -1876,3 +1877,44 @@ TEST_F(Http2ClientFailure, ARequestPastTheServersHeaderListSizeFailsUnavailableN
     EXPECT_EQ(outcome.failure, client_errc::unavailable) << outcome.text();
     EXPECT_EQ(outcome.body, "Failed to send HTTP/2 request") << outcome.text();
 }
+
+// ------------------------------------------------------------------------------------ the end of a callback's closure
+// What the closure of a request's callback does as it ends (Huly QB-1284; tests/shared/closure_end.h): the HTTP/2
+// client holds every case.
+namespace closure_end_test {
+
+/// The HTTP/2 kit: a server and a client over TLS.
+struct Http2 {
+    using session_type                                 = qb::http2::DefaultSession;
+    static constexpr int told_of_an_answer_that_closes = 502; ///< a field no HTTP/2 response carries (RFC 9113 section 8.2.2)
+
+    std::unique_ptr<qb::http2::Server<>> server = qb::http2::make_server();
+    std::uint16_t                        port   = qb::http::test::ephemeral_port();
+
+    [[nodiscard]] static bool
+    ready() {
+        return qb::http::test::certs_available();
+    }
+    [[nodiscard]] bool
+    listen() {
+        return server->listen(qb::io::uri("https://127.0.0.1:" + std::to_string(port)), qb::http::test::ssl_cert_path(),
+                              qb::http::test::ssl_key_path());
+    }
+    [[nodiscard]] std::shared_ptr<qb::http2::Client>
+    client() const {
+        auto made = qb::http2::make_client("https://127.0.0.1:" + std::to_string(port));
+        made->set_verify_peer(false);
+        return made;
+    }
+    /// The server ends the connection of @p ctx, its request in flight.
+    template <typename Ctx>
+    void
+    end(Ctx &ctx) {
+        if (auto session = ctx.session())
+            session->disconnect();
+    }
+};
+
+INSTANTIATE_TYPED_TEST_SUITE_P(Http2, ClosureEnd, Http2);
+
+} // namespace closure_end_test

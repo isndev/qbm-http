@@ -42,6 +42,7 @@
 #include <qb/io/tcp/socket.h>
 #include <qbm/http/http.h>
 
+#include "../../shared/closure_end.h"
 #include "../../shared/loopback_server.h"
 #include "../../shared/quic_held_backend.h"
 #include "../../shared/ssl_test_resource.h"
@@ -2537,3 +2538,44 @@ TEST(Http3ClientRequestHolders, AreNeitherCopiedNorMoved) {
     EXPECT_FALSE(std::is_move_constructible_v<in_flight>) << "the registry is moved";
     EXPECT_FALSE(std::is_move_assignable_v<in_flight>) << "the registry is moved";
 }
+
+// ------------------------------------------------------------------------------------ the end of a callback's closure
+// What the closure of a request's callback does as it ends (Huly QB-1284; tests/shared/closure_end.h): the HTTP/3
+// client holds every case.
+namespace closure_end_test {
+
+/// The HTTP/3 kit: a server and a client over QUIC.
+struct Http3 {
+    using session_type                                 = qb::http3::DefaultSession;
+    static constexpr int told_of_an_answer_that_closes = 502; ///< a field no HTTP/3 response carries (RFC 9114 section 4.2)
+
+    std::unique_ptr<qb::http3::Server<>> server = qb::http3::make_server();
+    std::uint16_t                        port   = qb::http::test::ephemeral_udp_port();
+
+    [[nodiscard]] static bool
+    ready() {
+        return qb::http::test::certs_available();
+    }
+    [[nodiscard]] bool
+    listen() {
+        return server->listen(qb::io::uri("https://127.0.0.1:" + std::to_string(port)), qb::http::test::ssl_cert_path(),
+                              qb::http::test::ssl_key_path());
+    }
+    [[nodiscard]] std::shared_ptr<qb::http3::Client>
+    client() const {
+        auto made = qb::http3::make_client("https://127.0.0.1:" + std::to_string(port));
+        made->set_verify_peer(false);
+        return made;
+    }
+    /// The server ends the connection of @p ctx, its request in flight.
+    template <typename Ctx>
+    void
+    end(Ctx &ctx) {
+        if (auto session = ctx.session())
+            server->close_connection(session->connection_id(), NGHTTP3_H3_NO_ERROR, "the server ends the connection");
+    }
+};
+
+INSTANTIATE_TYPED_TEST_SUITE_P(Http3, ClosureEnd, Http3);
+
+} // namespace closure_end_test
