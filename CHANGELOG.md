@@ -1226,10 +1226,32 @@ All notable changes to the qbm-http module are documented here. The format is ba
   reference to its context the deferred call owns (Huly QB-86). No call of the server's endpoint is on the stack
   there: a close the hook asks -- of its own connection, or `drain(0)` -- was dispatched inside it, the server let the
   session go, and the hook read its context's session gone. The deferred call holds the session too, now. A response
-  answered whole runs its hook where its last byte drains, under a transport event or one of the endpoint's calls: a
-  close it asks is dispatched once that returns, and the context and the session stay there, as before. The system
-  test `http3-loopback` holds both ways, the hook ending its connection or draining the server at once, under
-  ASan+UBSan.
+  its handler answered whole runs its hook once its request is routed, under the read: a close it asks is dispatched
+  once that returns, and the context and the session stay there, as before; one told sent later is the next entry's.
+  The system test `http3-loopback` holds both ways, the hook ending its connection or draining the server at once,
+  under ASan+UBSan.
+
+- **An HTTP/3 `POST_RESPONSE_SEND` hook that ends its own connection runs to its end on a live context (Huly
+  QB-1284).** A response answered whole after its handler returned is told sent where its last byte is handed to the
+  transport. Under its own answer, the caller of that answer holds the context and the router the session. Under
+  another request's answer -- the transport refused its own send, and the other answer's drain hands both --, no call
+  of the server's endpoint is on the stack, the session ran the hook through the one reference to its context, its
+  own, and the server called the session through the one reference to it, its table's. A close the hook asks from
+  there -- of its own connection, of the listener, `drain(0)`, a replaced backend -- is dispatched inside the hook:
+  the server let the session go, the session its context, and the hook went on in a closure and on a context that
+  were freed, as did the lines that read them after it (AddressSanitizer: heap-use-after-free; 3.3.0 has the same
+  lines, read). The session now holds its context across the hook, and the server the session across the call. A
+  request the server cancels holds its context the same way across the hooks its cancellation runs: one of them that
+  replaces the backend ends its own generation, which cancels the request again, and goes on on a context that
+  stays. No hook is called more or fewer times, nor in another order: `POST_HANDLER_EXECUTION`, `PRE_RESPONSE_SEND`,
+  `POST_RESPONSE_SEND` and `REQUEST_COMPLETE` on a request cancelled with its connection still there, and the
+  request's client hears one outcome. The system test `http3-loopback` holds it, 144 cases under ASan+UBSan
+  (`Http3HookToldSent`, `Http3HookCancelled`, `Http3HookAttached`): a response told sent under its own answer, at the
+  end of another answer's drain and from the catch of a send that drain was refused; a request cancelled each way
+  the server cancels one; a context attached once its request is routed. The hook reads, closes its connection,
+  closes the server, replaces the backend, drains the server at once or cancels and answers again, then reads its
+  context, its closure or nothing, and a session type of the test tells whether it ended under the hook. 27 of them
+  fail on the sessions as they were, and each of the three references, taken away alone, fails its own cases.
 
 - **The HTTP/3 server's steps run once a connection read that connection's own entries (Huly QB-1284).** The sessions
   are held by connection, and a connection's close reads its own alone. Whether a connection is already closing -- asked
