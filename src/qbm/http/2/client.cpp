@@ -696,7 +696,7 @@ Client::push_request(qb::http::Request request, ResponseCallback callback) {
     // Create request context
     auto context        = std::make_unique<RequestContext>();
     context->request    = std::move(request);
-    context->callback   = callback;
+    context->callback   = std::move(callback);
     context->created_at = std::chrono::steady_clock::now();
     context->id         = _next_request_id++;
     const auto pushed   = context->id;
@@ -779,7 +779,7 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
     // Create batch context
     auto batch_context        = std::make_unique<BatchRequestContext>();
     batch_context->requests   = std::move(requests);
-    batch_context->callback   = callback;
+    batch_context->callback   = std::move(callback);
     batch_context->created_at = std::chrono::steady_clock::now();
     batch_context->responses.resize(batch_context->requests.size());
     // A slot not answered yet holds status 0, which no response carries (a received :status is
