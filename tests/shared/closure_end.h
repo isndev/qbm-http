@@ -10,6 +10,10 @@
  * the client refuses where it sends it -- to a callback whose closure does one of these as it ends, and reads what the
  * program hears: every callback once. AddressSanitizer names a client that was not whole where the closure ended.
  *
+ * A closure holds what does this through a share of one object (`Held`: one end, with the last copy of the closure) or by
+ * value (`Acts`: one end a copy). A standard library may copy a closure it keeps in place where a callback is moved, so
+ * that one callback has several ends, some before its call: each of them is the program's code as well.
+ *
  * A suite gives a kit -- its server, its client, how its server ends a connection with a request in flight, the status
  * its client tells of a response that carries `Connection: close` -- and instantiates `ClosureEnd` with it.
  *
@@ -21,6 +25,7 @@
 #include <array>
 #include <chrono>
 #include <functional>
+#include <iostream>
 #include <memory>
 #include <string>
 #include <thread>
@@ -70,6 +75,7 @@ struct Seen {
     int first    = 0; ///< the calls of the callback of the request before it, where a case has one
     int second   = 0; ///< the calls of the callback of a request its closure's end pushed
     int connects = 0; ///< the calls of the callback of a connect() its closure's end asked
+    int kept     = 0; ///< the calls of the callback of an empty batch the first request's callback pushes: an answer kept for a turn
 };
 
 /// What the closure of the watched callback holds. Its end is the program's code.
@@ -85,6 +91,46 @@ struct Held {
         ++seen.ends;
         if (then)
             then();
+    }
+};
+
+/// What every copy of an object held by value does as it ends, once the case has armed it.
+struct Plan {
+    Seen                 &seen;
+    std::function<void()> then;
+    bool                  armed  = false; ///< set by the case: what ends while it makes the callback does nothing
+    int                   acted  = 0;     ///< the ends that ran `then`
+    int                   before = 0;     ///< those of them that came before the callback was called
+
+    explicit Plan(Seen &seen_by_the_case) noexcept
+        : seen(seen_by_the_case) {}
+    Plan(Plan const &)            = delete;
+    Plan &operator=(Plan const &) = delete;
+};
+
+/// What the closure of the watched callback holds BY VALUE, one pointer wide: every copy of the closure has its own, and
+/// each one ends by itself. A standard library may copy a closure it keeps in place where the client moves the callback,
+/// and end the one it copied from there or later: one callback, several ends, each of them the program's code.
+class Acts {
+    Plan *_plan;
+
+public:
+    explicit Acts(Plan &plan) noexcept
+        : _plan(&plan) {}
+    Acts(Acts const &) noexcept   = default;
+    Acts &operator=(Acts const &) = delete;
+    ~Acts() {
+        ++_plan->seen.ends;
+        if (!_plan->armed)
+            return;
+        ++_plan->acted;
+        if (_plan->seen.answered == 0)
+            ++_plan->before;
+        _plan->then();
+    }
+    [[nodiscard]] Seen &
+    seen() const noexcept {
+        return _plan->seen;
     }
 };
 
@@ -113,6 +159,49 @@ watched(std::shared_ptr<Held> held, Kept const kept) {
         ++held->seen.answered;
         held->seen.status = static_cast<int>(response.status()) + apart[0];
     };
+}
+
+/// The watched callback whose closure holds its object by value: kept in place it is one pointer wide, and the same
+/// closure kept apart is the control -- no library copies it, it ends once.
+[[nodiscard]] inline std::function<void(qb::http::Response)>
+watched(Plan &plan, Kept const kept) {
+    if (kept == Kept::in_place) {
+        return [acts = Acts{plan}](qb::http::Response response) {
+            ++acts.seen().answered;
+            acts.seen().status = static_cast<int>(response.status());
+        };
+    }
+    return [acts = Acts{plan}, apart = std::array<char, 96>{}](qb::http::Response response) {
+        ++acts.seen().answered;
+        acts.seen().status = static_cast<int>(response.status()) + apart[0];
+    };
+}
+
+/// What a case with a closure held by value reads once its answer is heard: every push an end made is answered, and no
+/// copy of the closure is left to end with the client -- each ended where the client called the callback, or kept it.
+/// Its line tells how many ends the standard library gave the closure, and how many of them before the call.
+template <typename Kit, typename Client>
+void
+settled(Does const does, Plan &plan, Seen &seen, std::shared_ptr<Client> &client, Kit &kit) {
+    if (does == Does::pushes) {
+        EXPECT_TRUE(pump([&] { return seen.second == plan.acted; })) << seen.second << " answers to " << plan.acted << " pushes";
+    }
+    if (does == Does::drops_the_last_reference) {
+        EXPECT_EQ(client, nullptr);
+    }
+    turns();
+    std::cout << "[closure held by value] ends that acted " << plan.acted << ", before the call " << plan.before << ", kept answers heard "
+              << seen.kept << std::endl;
+    const int ended = seen.ends;
+    const int acted = plan.acted;
+    plan.armed      = false; // what ends from here ends with the client: counted, and it does nothing
+    client.reset();
+    turns();
+    kit.server.reset();
+    turns();
+    EXPECT_EQ(seen.answered, 1);
+    EXPECT_EQ(seen.ends, ended) << "a copy of the closure was left in the client after its answer";
+    EXPECT_EQ(seen.second, does == Does::pushes ? acted : 0);
 }
 
 /// What @p does does to @p client -- the program's reference -- from the end of a closure.
@@ -277,6 +366,189 @@ refused_behind_another(Does const does) {
     EXPECT_EQ(seen.ends, 1);
 }
 
+/// A request answered by its server, to a callback whose closure holds its object by value: every end of every copy
+/// does @p does.
+template <typename Kit>
+void
+answered_by_value(Does const does, Kept const kept) {
+    ASSERT_TRUE(Kit::ready());
+    qb::io::async::init();
+    Seen              seen;
+    Plan              plan(seen);
+    qb::http::Request request;
+    request.method() = qb::http::Method::GET;
+    request.uri()    = qb::io::uri("/ok");
+    Kit kit;
+    kit.server->router().get("/ok", [](auto ctx) { ctx->text("ok"); });
+    kit.server->router().compile();
+    ASSERT_TRUE(kit.listen());
+    auto client = kit.client();
+    client->set_request_timeout(30s);
+
+    plan.then = deed(does, client, seen, request);
+    ASSERT_TRUE(client->push_request(request, watched(plan, kept)));
+    plan.armed = true;
+    ASSERT_TRUE(pump([&] { return seen.answered == 1 && plan.acted >= 1; })) << "answered " << seen.answered << ", ends " << plan.acted;
+    EXPECT_EQ(seen.status, 200);
+    settled(does, plan, seen, client, kit);
+}
+
+/// A request in flight whose connection is lost, to a callback whose closure holds its object by value.
+template <typename Kit>
+void
+lost_by_value(Does const does, Kept const kept) {
+    ASSERT_TRUE(Kit::ready());
+    qb::io::async::init();
+    Seen                                                                        seen;
+    Plan                                                                        plan(seen);
+    std::vector<std::shared_ptr<qb::http::Context<typename Kit::session_type>>> in_flight;
+    qb::http::Request                                                           request;
+    request.method() = qb::http::Method::GET;
+    request.uri()    = qb::io::uri("/hold");
+    Kit kit;
+    kit.server->router().get("/hold", [&in_flight](auto ctx) { in_flight.push_back(std::move(ctx)); });
+    kit.server->router().compile();
+    ASSERT_TRUE(kit.listen());
+    auto client = kit.client();
+    client->set_request_timeout(30s);
+
+    plan.then = deed(does, client, seen, request);
+    ASSERT_TRUE(client->push_request(request, watched(plan, kept)));
+    plan.armed = true;
+    ASSERT_TRUE(pump([&in_flight] { return in_flight.size() == 1; })) << "the request never reached the server";
+    ASSERT_EQ(seen.answered, 0);
+    kit.end(*in_flight.front());
+    ASSERT_TRUE(pump([&] { return seen.answered == 1 && plan.acted >= 1; })) << "told " << seen.answered << ", ends " << plan.acted;
+    EXPECT_NE(seen.status, 200);
+    in_flight.clear();
+    settled(does, plan, seen, client, kit);
+}
+
+/// Two requests whose answers come together where the connection carries several: the callback of the first pushes an
+/// empty batch -- an answer the client keeps for its turn --, and the answer of the second, read behind it, is kept for
+/// that turn too. On a connection that carries one request at a time the second is sent once the first is answered. The
+/// closure of the second's callback holds its object by value.
+template <typename Kit>
+void
+answered_behind_a_kept_answer(Does const does, Kept const kept) {
+    ASSERT_TRUE(Kit::ready());
+    qb::io::async::init();
+    Seen                                                           seen;
+    Plan                                                           plan(seen);
+    std::shared_ptr<qb::http::Context<typename Kit::session_type>> first_in_flight;
+    qb::http::Request                                              request;
+    request.method()         = qb::http::Method::GET;
+    request.uri()            = qb::io::uri("/first");
+    qb::http::Request second = request;
+    second.uri()             = qb::io::uri("/second");
+    qb::http::Request again  = request; // what an end pushes
+    again.uri()              = qb::io::uri("/ok");
+    Kit kit;
+    kit.server->router().get("/first", [&first_in_flight](auto ctx) {
+        if (Kit::carries_one_request_at_a_time)
+            ctx->text("first");
+        else
+            first_in_flight = std::move(ctx);
+    });
+    kit.server->router().get("/second", [&first_in_flight](auto ctx) {
+        if (auto first = std::exchange(first_in_flight, nullptr))
+            first->text("first");
+        ctx->text("second");
+    });
+    kit.server->router().get("/ok", [](auto ctx) { ctx->text("ok"); });
+    kit.server->router().compile();
+    ASSERT_TRUE(kit.listen());
+    auto        client = kit.client();
+    auto *const raw    = client.get();
+    client->set_request_timeout(30s);
+
+    plan.then = deed(does, client, seen, again);
+    ASSERT_TRUE(client->push_request(request, [&seen, raw](qb::http::Response) {
+        ++seen.first;
+        static_cast<void>(raw->push_requests({}, [&seen](std::vector<qb::http::Response>) { ++seen.kept; }));
+    }));
+    ASSERT_TRUE(client->push_request(second, watched(plan, kept)));
+    plan.armed = true;
+    ASSERT_TRUE(pump([&] { return seen.first == 1 && seen.kept == 1 && seen.answered == 1 && plan.acted >= 1; }))
+        << "the first answered " << seen.first << ", its batch " << seen.kept << ", the second " << seen.answered << ", ends " << plan.acted;
+    EXPECT_EQ(seen.status, 200);
+    settled(does, plan, seen, client, kit);
+}
+
+/// A request the client refuses inside its push -- another origin than its own --, on a connected client: its answer is
+/// given inside that push, and the ends that push makes of the closure's copies are the client's, and armed. The copy
+/// the move may leave this case with ends unarmed.
+template <typename Kit>
+void
+refused_inside_its_push(Does const does, Kept const kept) {
+    ASSERT_TRUE(Kit::ready());
+    qb::io::async::init();
+    Seen              seen;
+    Plan              plan(seen);
+    qb::http::Request request;
+    request.method()            = qb::http::Method::GET;
+    request.uri()               = qb::io::uri("/ok");
+    qb::http::Request elsewhere = request;
+    elsewhere.uri()             = qb::io::uri("http://127.0.0.1:1/ok");
+    Kit kit;
+    kit.server->router().get("/ok", [](auto ctx) { ctx->text("ok"); });
+    kit.server->router().compile();
+    ASSERT_TRUE(kit.listen());
+    auto client = kit.client();
+    client->set_request_timeout(30s);
+    ASSERT_TRUE(client->push_request(request, [&seen](qb::http::Response) { ++seen.first; }));
+    ASSERT_TRUE(pump([&seen] { return seen.first == 1; })) << "the client never had its connection";
+
+    plan.then  = deed(does, client, seen, request);
+    auto made  = std::make_unique<std::function<void(qb::http::Response)>>(watched(plan, kept));
+    plan.armed = true;
+    static_cast<void>(client->push_request(elsewhere, std::move(*made)));
+    plan.armed = false;
+    made.reset();
+    plan.armed = true;
+    ASSERT_TRUE(pump([&] { return seen.answered == 1 && plan.acted >= 1; })) << "told " << seen.answered << ", ends " << plan.acted;
+    EXPECT_EQ(seen.status, 400);
+    settled(does, plan, seen, client, kit);
+}
+
+/// On a connection that carries one request at a time: a request the client refuses where it sends it -- a field it
+/// cannot write --, behind a request whose callback pushes an empty batch, an answer the client keeps for its turn. The
+/// refused one is sent under the answer of the first, once that callback has returned: its refusal comes behind the kept
+/// answer, and is kept for the client's turn too. Its callback's closure holds its object by value.
+template <typename Kit>
+void
+refused_behind_a_kept_answer(Does const does, Kept const kept) {
+    ASSERT_TRUE(Kit::ready());
+    qb::io::async::init();
+    Seen              seen;
+    Plan              plan(seen);
+    qb::http::Request request;
+    request.method()             = qb::http::Method::GET;
+    request.uri()                = qb::io::uri("/ok");
+    qb::http::Request unwritable = request;
+    unwritable.set_header("X-Broken", "a\r\nb: c");
+    Kit kit;
+    kit.server->router().get("/ok", [](auto ctx) { ctx->text("ok"); });
+    kit.server->router().compile();
+    ASSERT_TRUE(kit.listen());
+    auto        client = kit.client();
+    auto *const raw    = client.get();
+    client->set_request_timeout(30s);
+
+    plan.then = deed(does, client, seen, request);
+    ASSERT_TRUE(client->push_request(request, [&seen, raw](qb::http::Response) {
+        ++seen.first;
+        static_cast<void>(raw->push_requests({}, [&seen](std::vector<qb::http::Response>) { ++seen.kept; }));
+    }));
+    static_cast<void>(client->push_request(unwritable, watched(plan, kept)));
+    plan.armed = true;
+    ASSERT_TRUE(pump([&] { return seen.first == 1 && seen.kept == 1 && seen.answered == 1 && plan.acted >= 1; }))
+        << "the first answered " << seen.first << ", its batch " << seen.kept << ", the refused one told " << seen.answered << ", ends "
+        << plan.acted;
+    EXPECT_NE(seen.status, 200);
+    settled(does, plan, seen, client, kit);
+}
+
 template <typename Kit>
 class ClosureEnd : public ::testing::Test {};
 TYPED_TEST_SUITE_P(ClosureEnd);
@@ -338,16 +610,64 @@ TYPED_TEST_P(ClosureEnd, AtARefusalBehindAnotherRequestTheClosuresEndDisconnects
 TYPED_TEST_P(ClosureEnd, AtARefusalBehindAnotherRequestTheClosuresEndDropsTheLastReference) {
     refused_behind_another<TypeParam>(Does::drops_the_last_reference);
 }
+TYPED_TEST_P(ClosureEnd, TheEndsOfAClosureHeldByValueDisconnect) {
+    answered_by_value<TypeParam>(Does::disconnects, Kept::in_place);
+}
+TYPED_TEST_P(ClosureEnd, TheEndOfAClosureHeldByValueAndKeptApartDisconnects) {
+    answered_by_value<TypeParam>(Does::disconnects, Kept::apart);
+}
+TYPED_TEST_P(ClosureEnd, TheEndsOfAClosureHeldByValuePush) {
+    answered_by_value<TypeParam>(Does::pushes, Kept::in_place);
+}
+TYPED_TEST_P(ClosureEnd, TheEndsOfAClosureHeldByValueDropTheLastReference) {
+    answered_by_value<TypeParam>(Does::drops_the_last_reference, Kept::in_place);
+}
+TYPED_TEST_P(ClosureEnd, AtALostConnectionTheEndsOfAClosureHeldByValueDisconnect) {
+    lost_by_value<TypeParam>(Does::disconnects, Kept::in_place);
+}
+TYPED_TEST_P(ClosureEnd, AtALostConnectionTheEndsOfAClosureHeldByValueDropTheLastReference) {
+    lost_by_value<TypeParam>(Does::drops_the_last_reference, Kept::in_place);
+}
+TYPED_TEST_P(ClosureEnd, AnsweredBehindAKeptAnswerTheEndsOfAClosureHeldByValueDisconnect) {
+    answered_behind_a_kept_answer<TypeParam>(Does::disconnects, Kept::in_place);
+}
+TYPED_TEST_P(ClosureEnd, AnsweredBehindAKeptAnswerTheEndOfAClosureHeldByValueAndKeptApartDisconnects) {
+    answered_behind_a_kept_answer<TypeParam>(Does::disconnects, Kept::apart);
+}
+TYPED_TEST_P(ClosureEnd, AnsweredBehindAKeptAnswerTheEndsOfAClosureHeldByValuePush) {
+    answered_behind_a_kept_answer<TypeParam>(Does::pushes, Kept::in_place);
+}
+TYPED_TEST_P(ClosureEnd, AnsweredBehindAKeptAnswerTheEndsOfAClosureHeldByValueDropTheLastReference) {
+    answered_behind_a_kept_answer<TypeParam>(Does::drops_the_last_reference, Kept::in_place);
+}
+TYPED_TEST_P(ClosureEnd, RefusedInsideItsPushTheEndsOfAClosureHeldByValueDisconnect) {
+    refused_inside_its_push<TypeParam>(Does::disconnects, Kept::in_place);
+}
+TYPED_TEST_P(ClosureEnd, RefusedInsideItsPushTheEndOfAClosureHeldByValueAndKeptApartDisconnects) {
+    refused_inside_its_push<TypeParam>(Does::disconnects, Kept::apart);
+}
+TYPED_TEST_P(ClosureEnd, RefusedInsideItsPushTheEndsOfAClosureHeldByValuePush) {
+    refused_inside_its_push<TypeParam>(Does::pushes, Kept::in_place);
+}
+TYPED_TEST_P(ClosureEnd, RefusedInsideItsPushTheEndsOfAClosureHeldByValueDropTheLastReference) {
+    refused_inside_its_push<TypeParam>(Does::drops_the_last_reference, Kept::in_place);
+}
 
-REGISTER_TYPED_TEST_SUITE_P(ClosureEnd, ControlTheClosuresEndDoesNothing, TheClosuresEndDisconnects, TheEndOfAClosureKeptApartDisconnects,
-                            TheClosuresEndConnects, TheClosuresEndPushes, TheClosuresEndDropsTheLastReference,
-                            TheClosuresEndDisconnectsThenPushes, TheClosuresEndDisconnectsAfterAnAnswerThatClosesItsConnection,
-                            ControlAtALostConnectionTheClosuresEndDoesNothing, AtALostConnectionTheClosuresEndDisconnects,
-                            AtALostConnectionTheClosuresEndDropsTheLastReference, ControlAtATimeoutTheClosuresEndDoesNothing,
-                            AtATimeoutTheClosuresEndDisconnects, AtATimeoutTheClosuresEndDropsTheLastReference,
-                            AtTheProgramsDisconnectTheClosuresEndDisconnects, AtTheProgramsDisconnectTheClosuresEndDropsTheLastReference,
-                            ControlAtARefusalBehindAnotherRequestTheClosuresEndDoesNothing,
-                            AtARefusalBehindAnotherRequestTheClosuresEndDisconnects,
-                            AtARefusalBehindAnotherRequestTheClosuresEndDropsTheLastReference);
+REGISTER_TYPED_TEST_SUITE_P(
+    ClosureEnd, ControlTheClosuresEndDoesNothing, TheClosuresEndDisconnects, TheEndOfAClosureKeptApartDisconnects, TheClosuresEndConnects,
+    TheClosuresEndPushes, TheClosuresEndDropsTheLastReference, TheClosuresEndDisconnectsThenPushes,
+    TheClosuresEndDisconnectsAfterAnAnswerThatClosesItsConnection, ControlAtALostConnectionTheClosuresEndDoesNothing,
+    AtALostConnectionTheClosuresEndDisconnects, AtALostConnectionTheClosuresEndDropsTheLastReference,
+    ControlAtATimeoutTheClosuresEndDoesNothing, AtATimeoutTheClosuresEndDisconnects, AtATimeoutTheClosuresEndDropsTheLastReference,
+    AtTheProgramsDisconnectTheClosuresEndDisconnects, AtTheProgramsDisconnectTheClosuresEndDropsTheLastReference,
+    ControlAtARefusalBehindAnotherRequestTheClosuresEndDoesNothing, AtARefusalBehindAnotherRequestTheClosuresEndDisconnects,
+    AtARefusalBehindAnotherRequestTheClosuresEndDropsTheLastReference, TheEndsOfAClosureHeldByValueDisconnect,
+    TheEndOfAClosureHeldByValueAndKeptApartDisconnects, TheEndsOfAClosureHeldByValuePush, TheEndsOfAClosureHeldByValueDropTheLastReference,
+    AtALostConnectionTheEndsOfAClosureHeldByValueDisconnect, AtALostConnectionTheEndsOfAClosureHeldByValueDropTheLastReference,
+    AnsweredBehindAKeptAnswerTheEndsOfAClosureHeldByValueDisconnect,
+    AnsweredBehindAKeptAnswerTheEndOfAClosureHeldByValueAndKeptApartDisconnects, AnsweredBehindAKeptAnswerTheEndsOfAClosureHeldByValuePush,
+    AnsweredBehindAKeptAnswerTheEndsOfAClosureHeldByValueDropTheLastReference, RefusedInsideItsPushTheEndsOfAClosureHeldByValueDisconnect,
+    RefusedInsideItsPushTheEndOfAClosureHeldByValueAndKeptApartDisconnects, RefusedInsideItsPushTheEndsOfAClosureHeldByValuePush,
+    RefusedInsideItsPushTheEndsOfAClosureHeldByValueDropTheLastReference);
 
 } // namespace closure_end_test

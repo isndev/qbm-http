@@ -2546,8 +2546,9 @@ namespace closure_end_test {
 
 /// The HTTP/3 kit: a server and a client over QUIC.
 struct Http3 {
-    using session_type                                 = qb::http3::DefaultSession;
-    static constexpr int told_of_an_answer_that_closes = 502; ///< a field no HTTP/3 response carries (RFC 9114 section 4.2)
+    using session_type                                  = qb::http3::DefaultSession;
+    static constexpr int  told_of_an_answer_that_closes = 502;   ///< a field no HTTP/3 response carries (RFC 9114 section 4.2)
+    static constexpr bool carries_one_request_at_a_time = false; ///< several requests are in flight at once
 
     std::unique_ptr<qb::http3::Server<>> server = qb::http3::make_server();
     std::uint16_t                        port   = qb::http::test::ephemeral_udp_port();
