@@ -10650,10 +10650,24 @@ watch_from(Context &ctx, Watch &watch, std::function<void(Context &, Point)> hoo
     ctx.add_lifecycle_hook(std::move(hook));
 }
 
-/// How the response of the watched request is told sent: its FIN leaves in the drain of another request's answer --
-/// the transport refused its own send --, and the server is told at that drain's end, or from the catch of a second
-/// refusal, the other answer's.
-enum class Told { at_the_drains_end, from_the_refusals_catch };
+/// How the response of the watched request is told sent: under its own answer, made after its handler returned, on a
+/// context the caller of that answer holds; or its FIN leaves in the drain of another request's answer -- the
+/// transport refused its own send --, and the server is told at that drain's end, or from the catch of a second
+/// refusal, the other answer's, on a context its session alone holds.
+enum class Told { under_its_own_answer, at_the_drains_end, from_the_refusals_catch };
+
+[[nodiscard]] char const *
+name(Told told) noexcept {
+    switch (told) {
+        case Told::under_its_own_answer:
+            return "UnderItsOwnAnswer";
+        case Told::at_the_drains_end:
+            return "AtTheDrainsEnd";
+        case Told::from_the_refusals_catch:
+            return "FromTheRefusalsCatch";
+    }
+    return "?";
+}
 
 /// How the watched request ends, each from a place the server cancels a session at: its client gives it up (real
 /// packets: its stream's close, or its STOP_SENDING where that is heard first); its client's STOP_SENDING told at its
@@ -10692,7 +10706,7 @@ using AttachedCase  = std::tuple<Attached, Does, Acts>;
 [[nodiscard]] std::string
 told_name(::testing::TestParamInfo<ToldCase> const &info) {
     const auto [told, does, after, acts] = info.param;
-    return std::string(told == Told::at_the_drains_end ? "AtTheDrainsEnd_" : "FromTheRefusalsCatch_") + name(does)
+    return std::string(name(told)) + "_" + name(does)
            + (after == After::reads_its_context   ? "_ThenReadsItsContext"
               : after == After::reads_its_closure ? "_ThenReadsItsClosure"
                                                   : "_ThenReadsNothing")
@@ -10737,8 +10751,8 @@ const auto kEveryDeed = ::testing::Values(Does::reads, Does::closes_its_connecti
 
 /// The cases of a response told sent under another's answer: each way it is told, each deed, each reading after it;
 /// then each deed done as the context ends.
-const auto kTold = ::testing::Combine(::testing::Values(Told::at_the_drains_end, Told::from_the_refusals_catch), kEveryDeed,
-                                      ::testing::Values(After::reads_its_context, After::reads_its_closure, After::reads_nothing),
+const auto kTold = ::testing::Combine(::testing::Values(Told::under_its_own_answer, Told::at_the_drains_end, Told::from_the_refusals_catch),
+                                      kEveryDeed, ::testing::Values(After::reads_its_context, After::reads_its_closure, After::reads_nothing),
                                       ::testing::Values(Acts::when_told));
 const auto kToldAtTheContextsEnd =
     ::testing::Combine(::testing::Values(Told::at_the_drains_end, Told::from_the_refusals_catch), kEveryDeed,
@@ -10808,28 +10822,32 @@ protected:
             client->push_request(qb::http::Request{qb::io::uri("/other")}, [&answered_other](qb::http::Response) { ++answered_other; }));
         ASSERT_TRUE(pump([&] { return held != nullptr && other != nullptr; }));
 
-        // The watched request is answered from the case's own turn -- no transport event under it --, and the transport
-        // refuses its send: its response waits whole in the engine, its handler's reference let go.
-        const auto other_stream    = other->session()->id();
-        probe->refuse_next_send_on = watch.stream;
+        // The watched request is answered from the case's own turn -- no transport event under it. Told under its own
+        // answer: its response leaves in that drain, and its hook runs there. Told under another's: the transport
+        // refuses its send, and its response waits whole in the engine, its handler's reference let go.
+        const auto other_stream = other->session()->id();
+        if (told != Told::under_its_own_answer)
+            probe->refuse_next_send_on = watch.stream;
         std::exchange(held, nullptr)->text("watched, answered whole");
-        ASSERT_EQ(probe->refuse_next_send_on, CloseInjectingBackend::kNoStream) << "the case proves nothing: no send was refused";
-        ASSERT_EQ(watch.calls, "handled;send;") << "the case proves nothing: the response was told sent by its own answer";
+        if (told != Told::under_its_own_answer) {
+            ASSERT_EQ(probe->refuse_next_send_on, CloseInjectingBackend::kNoStream) << "the case proves nothing: no send was refused";
+            ASSERT_EQ(watch.calls, "handled;send;") << "the case proves nothing: the response was told sent by its own answer";
 
-        // The other request's answer, from the case's own turn too: its drain hands the watched response, FIN included;
-        // its own send is refused where the case tells from the catch. The hook that replaces the backend destroys the
-        // one that refuses: its mark is not read after it.
-        if (told == Told::from_the_refusals_catch)
-            probe->refuse_next_send_on = other_stream;
-        std::exchange(other, nullptr)->text("the other, answered whole");
-        if (does != Does::replaces_the_backend) {
-            ASSERT_EQ(probe->refuse_next_send_on, CloseInjectingBackend::kNoStream)
-                << "the case proves nothing: the other answer's send was not refused";
+            // The other request's answer, from the case's own turn too: its drain hands the watched response, FIN
+            // included; its own send is refused where the case tells from the catch. The hook that replaces the
+            // backend destroys the one that refuses: its mark is not read after it.
+            if (told == Told::from_the_refusals_catch)
+                probe->refuse_next_send_on = other_stream;
+            std::exchange(other, nullptr)->text("the other, answered whole");
+            if (does != Does::replaces_the_backend) {
+                ASSERT_EQ(probe->refuse_next_send_on, CloseInjectingBackend::kNoStream)
+                    << "the case proves nothing: the other answer's send was not refused";
+            }
         }
-        std::cout << "[hook lifetime] told sent " << (told == Told::at_the_drains_end ? "at the drain's end" : "from the refusal's catch")
-                  << ", the hook " << name(does) << (acts == Acts::when_told ? "" : " as its context ends") << ": calls \"" << watch.calls
-                  << "\", acted " << watch.acted << ", read \"" << watch.read << "\"" << std::endl;
-        EXPECT_EQ(watch.acted, 1) << "the hook did not run under the other request's answer";
+        std::cout << "[hook lifetime] told sent " << name(told) << ", the hook " << name(does)
+                  << (acts == Acts::when_told ? "" : " as its context ends") << ": calls \"" << watch.calls << "\", acted " << watch.acted
+                  << ", read \"" << watch.read << "\"" << std::endl;
+        EXPECT_EQ(watch.acted, 1) << "the hook did not run under the answer its case names";
         if (acts == Acts::when_told) { // as its context ends, the session's function reads nothing more of the session
             EXPECT_FALSE(watch.session_ended_under_its_hook) << "the session ended under the hook its own function runs";
         }
@@ -10838,7 +10856,11 @@ protected:
 
         // Both answers arrive where nothing was refused a second time and the hook ended nothing; elsewhere the
         // client's own end tells what its connection's end, or nobody, told.
-        if (told == Told::at_the_drains_end && (does == Does::reads || does == Does::cancels_and_answers_again)) {
+        const bool ended_nothing = does == Does::reads || does == Does::cancels_and_answers_again;
+        if (other != nullptr && ended_nothing)
+            std::exchange(other, nullptr)->text("the other, answered whole");
+        other.reset(); // cancelled with its connection where the hook ended it: its handler's reference goes unanswered
+        if (told != Told::from_the_refusals_catch && ended_nothing) {
             EXPECT_TRUE(pump([&] { return watch.answered == 1 && answered_other == 1; }));
         }
         client->disconnect();
