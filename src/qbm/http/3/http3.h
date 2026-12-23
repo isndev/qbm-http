@@ -308,8 +308,8 @@ public:
     cancel_context(std::string const &reason) noexcept {
         _stream_gone = true;  // the QUIC stream, or its connection, is gone: nothing to write or reset on it
         cancel_live_stream(); // the producer first: the cancellation of the context then resets nothing (Huly QB-86)
-        if (_context) {
-            _context->cancel(reason);
+        if (const auto context = _context) {
+            context->cancel(reason); // on a reference of its own: a hook the cancellation runs may end what holds its context
             _context.reset();
         } else {
             _cancelled_while_routed = true; // no context yet: its request is being routed (attach_context())
@@ -331,8 +331,8 @@ public:
         if (_stream_ending) {
             return; // finish_streamed_response_sent() runs the hook once the stream completed its context
         }
-        if (_context) {
-            _context->execute_hook(qb::http::HookPoint::POST_RESPONSE_SEND);
+        if (const auto context = _context) { // a reference of its own: the hook may end what holds its context
+            context->execute_hook(qb::http::HookPoint::POST_RESPONSE_SEND);
             _context.reset();
         }
     }
@@ -1419,8 +1419,8 @@ public:
      */
     void
     on_http3_stream_output_drained(std::uint64_t connection_id, std::uint64_t stream_id) {
-        if (auto const *session = find_session(connection_id, stream_id))
-            (*session)->mark_response_sent();
+        if (auto const *found = find_session(connection_id, stream_id))
+            std::shared_ptr<SessionType>{*found}->mark_response_sent(); // on a reference of its own: the call runs the program's hook
     }
 
     /**
