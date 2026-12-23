@@ -6358,7 +6358,7 @@ struct TempRoot {
 } // namespace
 
 TEST_F(Http3LoopbackTest, StaticFilesStreamABodyOverTheStreamThresholdAndMaxFileSizeNoLongerBoundsIt) {
-    static_assert(qb::http::streaming_session<qb::http3::DefaultSession>, "the HTTP/3 session streams since Huly QB-86's train-6 lot");
+    static_assert(qb::http::streaming_session<qb::http3::DefaultSession>, "the HTTP/3 session must offer ResponseStream's hooks (Huly QB-86)");
     const TempRoot temp("qbm-h3-static-");
     const auto    &root = temp.path;
     ASSERT_TRUE(std::filesystem::is_directory(root));

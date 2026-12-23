@@ -2630,7 +2630,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   next write fails. A response failed for any other reason still closes after its peer. Witness:
   `qbm-http-test-system-http1-client` (`ABodyPastTheClientsLimitFailsWithAnErrorThatNamesIt`: nothing left on the
   loop after each refusal -- a declared, a chunked and a 100 MiB body, and the one-shot verb -- and one closing socket
-  after a response failed for a length that is no number, the control). On the composed train the case hung before
+  after a response failed for a length that is no number, the control). The case hung before
   the fix, its server thread in a write nobody read; its server now writes without blocking, so a regression fails in
   a quarter of a second. Mutants, the unmutated tree green before and after: the persistent client keeping its
   linger (three expectations fail), the one-shot session keeping its own (one) -- 2 planted, 2 caught.
@@ -3454,7 +3454,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   of a two-line GET (`qbm-http-bench-http1-parser`, `BM_Http1Parse_WholeBuffer/corpus:0` against the previous release's
   parser with the same bench code on both sides, 3 physical copies a side in a seeded order, +20 % with a 1.2 % A/A
   band; the uri's parse itself was 6 instructions cheaper). Read in place, the same request executes 767 fewer
-  instructions (5 126 -> 4 359; 4 076 before the train, the rest QB-1186's check) and the cell reads 265 / 329 / 272
+  instructions (5 126 -> 4 359; 4 076 before 3.4, the rest QB-1186's check) and the cell reads 265 / 329 / 272
   ns -- the previous release, the first form, this one (ratios 1.238 and 1.026 [1.022, 1.033]; the same host and
   protocol, 4 sides, 48 launches); `Fragmented/corpus:0` is level with the previous release again (314 -> 313 ns, 0.997
   [0.970, 1.044]), the 9-line GET +1.9 %, and the byte-at-a-time parses keep the gain of one parse per target (0.86 on
@@ -3527,7 +3527,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   and in pairs, every octet at every position of 27 short host / port / literal templates, 29 port and 55 IPv6-literal
   edge cases, the NUL and cut-encoding cases of the unit test; 7 130 accepted) found no disagreement -- and the gated
   parse executes 84 fewer instructions a request for it (4 359 -> 4 275 with QB-1177's in-place reader; 4 076 before
-  the train), 273 against 280 ns on the same host in the same campaign (0.976), 1.024 [0.998, 1.041] of the previous
+  3.4), 273 against 280 ns on the same host in the same campaign (0.976), 1.024 [0.998, 1.041] of the previous
   release's parse -- level with it within that campaign's 1.7 % A/A band. MSVC 19.51 read the same cell +34 ns (318 ->
   352 ns, +11 %, [1.079, 1.127]): it kept the parser's three helpers around the check (`without_trailing_whitespace`,
   `note_host_field`, `check_host_field`) out of line -- three calls a request where g++ inlined them -- and, once those
@@ -3790,9 +3790,9 @@ All notable changes to the qbm-http module are documented here. The format is ba
   seeded order) -- the exact-length buffers fell into a glibc bin the request's own `malloc_consolidate()` empties,
   fifteen allocations a request past the tcache (`_int_malloc` +205 instructions a request, callgrind). A kept field is
   now written into the vector from the two views, name then value, and the literal name moves straight in: g++ reads
-  the request 4 % FASTER than the train before this fix, in both alignment families (0.957 [0.944, 0.968] and 0.952
+  the request 4 % FASTER than before this entry, in both alignment families (0.957 [0.944, 0.968] and 0.952
   [0.940, 0.973] with `host`, 0.959 / 0.961 under `-falign-functions=64`; the temporaries alone 1.067 / 1.042), MSVC 19.51,
-  whose allocator never had the bin walk, reads it where it read the temporaries (0.973 / 0.970 against the train, 0.974 /
+  whose allocator never had the bin walk, reads it where it read the temporaries (0.973 / 0.970 against that base, 0.974 /
   0.977 before). No behaviour changes.
 
 - **The HTTP/2 server's response fields, the HTTP/2 client's response parse and HTTP/3's field paths no longer copy
@@ -3877,7 +3877,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   put a security cookie on every `match()`: +8..11 ns on a static hit and +15..25 ns on a 404 (an i9-12900K, six placements
   a side relinked from the frozen objects, 3 copies each). `match()` now notices a `%` in the one pass over the bytes the
   split already makes and decodes out of line only then (`match_decoded()`): MSVC reads the pre-QB-1187 figures again on the
-  six cells (fix / before 0.976-0.992, the pre-QB-1187 train 0.980-0.988, 48 launches in a seeded order), g++ 14 level on
+  six cells (fix / before 0.976-0.992, the code before QB-1187 0.980-0.988, 48 launches in a seeded order), g++ 14 level on
   all six (0.997-1.009); `allowed_methods()`, the 405 answer, keeps its decode. qb reads a target's path from a table now: `request_target_uri("/health")` 24.8 to 22.0 ns,
   `request_uri()` 211.7 to 202.4. Tests: for each of the 256 bytes, the HTTP/1.1 origin-form and absolute-form readers
   and the HTTP/2-HTTP/3 one accept a path together or refuse it together, against a written-out set, and the HTTP/1.1
@@ -3983,7 +3983,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   thread's `listener::current`, that built a scheduler inside the destroyed listener; with qb's new door it would
   have stopped the process instead. They go through `qb::io::async::resume_via_current()`: queued on the thread's
   current scheduler while the loop lives -- the rule of qb-io's own wakers; it was the thread's listener's
-  scheduler, which is the same one on a core -- and dropped once it is gone. Requires the qb of the same train.
+  scheduler, which is the same one on a core -- and dropped once it is gone. Requires qb 3.4.
 
 ### Removed
 

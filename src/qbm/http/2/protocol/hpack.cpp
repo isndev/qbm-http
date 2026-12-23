@@ -287,7 +287,7 @@ Decoder::decode_block(const std::vector<uint8_t> &encoded_block, std::vector<Hea
             // then value -- no temporary, no move. Two temporaries moved in (`std::string(name), std::string(value)`)
             // cost g++ 14 +6.7 % on a browser's request with FEWER instructions: built to their exact length, their
             // buffers fell into a glibc bin the request's own malloc_consolidate() empties, fifteen allocations a
-            // request past the tcache, where assign() on an empty string sizes as the pushed train's copies did (QB-1196).
+            // request past the tcache, where assign() on an empty string sizes as 3.3.0's copy assignments did (QB-1196).
             std::string_view name, value;
             if (!get_dynamic_table_entry(index, name, value)) {
                 return false;

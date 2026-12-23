@@ -4418,7 +4418,7 @@ public:
 using StreamCtx = qb::http::Context<StreamH2Session>;
 using H2Stream  = qb::http::ResponseStream<StreamH2Session>;
 
-static_assert(qb::http::streaming_session<StreamH2Session>, "the HTTP/2 session streams since Huly QB-86's train-6 lot");
+static_assert(qb::http::streaming_session<StreamH2Session>, "the HTTP/2 session must offer ResponseStream's hooks (Huly QB-86)");
 
 inline std::atomic<int> g_h2_framing{-1};
 
@@ -4569,7 +4569,7 @@ public:
 
 class StaticH2Server : public qb::http2::use<StaticH2Server>::server<StaticH2Session> {};
 
-static_assert(qb::http::streaming_session<StaticH2Session>, "the HTTP/2 session streams since Huly QB-86's train-6 lot");
+static_assert(qb::http::streaming_session<StaticH2Session>, "the HTTP/2 session must offer ResponseStream's hooks (Huly QB-86)");
 
 /// A temporary directory removed with its scope, an early failure included.
 struct TempRoot {
