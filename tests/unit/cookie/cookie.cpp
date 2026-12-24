@@ -793,6 +793,21 @@ TEST_F(CookieTest, MaxAgeParsingEdgeCases) {
     }
 }
 
+// A lifetime that ends past the clock ends with it: the sum overflowed, and a cookie of 292 years was expired.
+TEST_F(CookieTest, ExpiresInPastTheClockIsItsLastInstant) {
+    const auto now = std::chrono::system_clock::now();
+    for (const qb::duration ttl : {qb::duration::max(), qb::duration(std::chrono::hours(24 * 365 * 290))}) {
+        const Cookie cookie = Cookie("a", "b").expires_in(ttl);
+        ASSERT_TRUE(cookie.expires().has_value());
+        EXPECT_GT(*cookie.expires(), now + std::chrono::hours(24 * 365 * 200));
+        const auto read = parse_set_cookie(cookie.to_header());
+        ASSERT_TRUE(read.has_value() && read->expires().has_value()) << cookie.to_header();
+        EXPECT_GT(*read->expires(), now + std::chrono::hours(24 * 365 * 200));
+    }
+    const Cookie gone = Cookie("a", "b").expires_in(qb::duration::min());
+    EXPECT_LT(*gone.expires(), now - std::chrono::hours(24 * 365 * 200));
+}
+
 TEST_F(CookieTest, ExpiresPastTheClockLivesAndBeforeItIsExpired) {
     const auto far = parse_set_cookie("a=b; Expires=Fri, 31 Dec 9999 23:59:59 GMT");
     ASSERT_TRUE(far.has_value() && far->expires().has_value());

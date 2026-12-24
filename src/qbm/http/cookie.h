@@ -155,11 +155,12 @@ public:
 
     /**
      * @brief Set the expires attribute from a delta from now
-     * @param ttl Lifetime from now as a `qb::duration`
+     * @param ttl Lifetime from now as a `qb::duration`. One that ends past what the clock holds, `qb::duration::max()` for one,
+     *            ends with the clock.
      */
     Cookie &
     expires_in(qb::duration ttl) {
-        _expires = std::chrono::system_clock::now() + std::chrono::duration_cast<std::chrono::system_clock::duration>(ttl);
+        _expires = qb::detail::wall_after(std::chrono::system_clock::now(), ttl);
         return *this;
     }
 
