@@ -434,10 +434,14 @@ parse_set_cookie(std::string_view header) {
                 // matching the previous from_chars (ec==0 && consumed-all) contract.
                 // On any malformed value the optional is empty and we silently skip
                 // setting Max-Age (RFC 6265 best-effort: ignore a bad attribute).
-                if (!attr_value_sv.empty()) {
-                    if (auto max_age_value = qb::to_number<int>(attr_value_sv)) {
-                        result_cookie.max_age(std::chrono::seconds(*max_age_value));
-                    }
+                // More digits than an int holds are not malformed: a lifetime that long
+                // is the longest the attribute keeps, not a cookie with no lifetime.
+                if (auto max_age_value = qb::to_number<int>(attr_value_sv)) {
+                    result_cookie.max_age(std::chrono::seconds(*max_age_value));
+                } else if (const bool negative = attr_value_sv.starts_with('-');
+                           attr_value_sv.size() > (negative ? 1u : 0u)
+                           && attr_value_sv.find_first_not_of("0123456789", negative ? 1 : 0) == std::string_view::npos) {
+                    result_cookie.max_age(negative ? qb::duration::min() : qb::duration::max());
                 }
             } else if (utility::iequals(attr_name_sv, "Domain")) {
                 result_cookie.domain(std::string(attr_value_sv));

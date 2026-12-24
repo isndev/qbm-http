@@ -1198,6 +1198,9 @@ All notable changes to the qbm-http module are documented here. The format is ba
 - **A date past the clock is still ahead, and one before it is past (Huly QB-1284).** On Linux, whose clock ends in 2262,
   a cookie or a header dated 9999 was read as 1816: the cookie was expired, and `If-Modified-Since` sent every file again.
   It is now the clock's last instant, or its first one. `Cookie::expires_in()` stops there too instead of overflowing.
+- **`Cookie::max_age(duration)` keeps the longest life it can hold (Huly QB-1284).** More seconds than an `int`, 68 years,
+  wrapped to a negative or a zero age, which deletes the cookie; it is now 2147483647, as is a `Max-Age` of more digits
+  in a parsed cookie. A lifetime under one second is 1, not the 0 that deletes.
 - **An HTTP date always has 29 characters (Huly QB-1284).** A year past 9999, which the clocks of macOS and Windows hold,
   was written with five digits; it is written as the last second of 9999. An `Expires` before 1601, which user agents
   ignore, keeping the cookie, is written as 1970. `format_timestamp()` no longer ends a Windows process on such a year.
