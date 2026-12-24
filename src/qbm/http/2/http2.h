@@ -297,19 +297,19 @@ private:
         auto it = _streams.find(stream_id);
         if (it == _streams.end())
             return;
-        if (auto stream = it->second.lock())
+        const auto stream = it->second.lock();
+        _streams.erase(it); // out of the table before anything is told
+        if (stream)
             stream->cancel();
-        _streams.erase(it);
     }
 
     /// Every response stream of this connection is cancelled (disconnect, extraction, destruction).
     void
     cancel_all_streams() noexcept {
-        for (auto &[stream_id, weak] : _streams) {
+        for (auto &[stream_id, weak] : std::exchange(_streams, {})) { // the session's own table is not walked
             if (auto stream = weak.lock())
                 stream->cancel();
         }
-        _streams.clear();
     }
 
     /// The socket took some of the output (`pending_write`, or `eos` with 0): every live response stream reads what
