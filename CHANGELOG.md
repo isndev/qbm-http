@@ -1168,8 +1168,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
     attempt and waited for it; it completes `false` there too now. A `connect()` whose attempt cannot start -- a name
     that resolves to no address, a UDP socket that cannot be opened or bound, an address whose first datagram the
     network refuses -- returns `true` and its callback hears `false` on a later turn of the loop, as on the two other
-    clients (it called the callback inside the call and returned `false`, and ran the failure of what was waiting from
-    inside the call); a `WARN` line says that nothing started, and which of the two it was: no UDP socket opened and
+    clients (it called the callback inside the call and returned `false` -- `true` after a datagram refused --, and ran the
+    failure of what was waiting from inside the call); a `WARN` line says that nothing started, and which of the two it was: no UDP socket opened and
     bound, or a first datagram the network refused. A client with no shared owner keeps the answer of 3.3.0: `false`, its
     callback called inside the call. A host
     name now connects (the entry under Fixed). With a connect timeout set, an address that does not answer is no longer
