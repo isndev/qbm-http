@@ -226,7 +226,9 @@ public:
  * The timeout is the existing connect/inactivity timeout for each attempt.
  * At the cap, on an invalid Location, on forbidden origin/downgrade or when
  * preparation fails, return the last response unchanged. No synthetic 508.
- * The callable, moved from a temporary or copied from a name (`std::ref` shares it), is invoked once after network dispatch.
+ * The callable, moved from a temporary or copied from a name (`std::ref` shares the caller's object, `std::move` gives it), is
+ * invoked once after network dispatch. One that says it can be copied and cannot -- it owns a `std::vector` of
+ * `std::unique_ptr` -- does not compile when it is given by name.
  */
 template <typename Completion>
 requires std::is_invocable_v<std::decay_t<Completion> &, async::RedirectReply &&>

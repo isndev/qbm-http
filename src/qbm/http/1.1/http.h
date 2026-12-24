@@ -1813,7 +1813,9 @@ _execute_async_request_internal(Request request, _Func &&func, qb::duration time
  * @param request The HTTP request object, its method set.
  * @param func The callable, kept until it has been called: a temporary is moved in, one given by name is copied, and
  *        `std::ref(func)` shares it. One given by name that cannot be copied, or whose class is polymorphic and not
- *        `final` (a copy could be its base alone), is referenced: keep it alive, or move it.
+ *        `final` (a copy could be its base alone), is referenced: keep it alive, or move it. One that says it can be
+ *        copied and cannot -- it owns a `std::vector` of `std::unique_ptr` -- does not compile when it is given by name:
+ *        `std::move(func)` gives it, `std::ref(func)` shares it.
  * @param timeout Connect and inactivity timeout (a `qb::duration`); zero, the default, disables it.
  * @param verify_peer Whether TLS verifies the server's certificate (every verb takes it).
  */
@@ -1827,7 +1829,8 @@ REQUEST(Request request, _Func &&func, qb::duration timeout = qb::duration::zero
  * @brief Sends an HTTP GET request asynchronously.
  * @tparam _Func Callable type for the response callback.
  * @param request The HTTP request object. Its method will be set to GET.
- * @param func The callback function, kept as REQUEST() keeps it.
+ * @param func The callback function, kept as REQUEST() keeps it: a copy of one given by name; `std::ref(func)` shares the
+ *        caller's object, `std::move(func)` gives it.
  * @param timeout Optional timeout.
  */
 template <typename _Func>
@@ -1841,7 +1844,8 @@ GET(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(), 
  * @brief Sends an HTTP POST request asynchronously.
  * @tparam _Func Callable type for the response callback.
  * @param request The HTTP request object. Its method will be set to POST.
- * @param func The callback function, kept as REQUEST() keeps it.
+ * @param func The callback function, kept as REQUEST() keeps it: a copy of one given by name; `std::ref(func)` shares the
+ *        caller's object, `std::move(func)` gives it.
  * @param timeout Optional timeout.
  */
 template <typename _Func>
@@ -1855,7 +1859,8 @@ POST(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(),
  * @brief Sends an HTTP PUT request asynchronously.
  * @tparam _Func Callable type for the response callback.
  * @param request The HTTP request object. Its method will be set to PUT.
- * @param func The callback function, kept as REQUEST() keeps it.
+ * @param func The callback function, kept as REQUEST() keeps it: a copy of one given by name; `std::ref(func)` shares the
+ *        caller's object, `std::move(func)` gives it.
  * @param timeout Optional timeout.
  */
 template <typename _Func>
@@ -1869,7 +1874,8 @@ PUT(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(), 
  * @brief Sends an HTTP DELETE request asynchronously.
  * @tparam _Func Callable type for the response callback.
  * @param request The HTTP request object. Its method will be set to DELETE.
- * @param func The callback function, kept as REQUEST() keeps it.
+ * @param func The callback function, kept as REQUEST() keeps it: a copy of one given by name; `std::ref(func)` shares the
+ *        caller's object, `std::move(func)` gives it.
  * @param timeout Optional timeout.
  */
 template <typename _Func>
@@ -1883,7 +1889,8 @@ DEL(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(), 
  * @brief Sends an HTTP HEAD request asynchronously.
  * @tparam _Func Callable type for the response callback.
  * @param request The HTTP request object. Its method will be set to HEAD.
- * @param func The callback function, kept as REQUEST() keeps it.
+ * @param func The callback function, kept as REQUEST() keeps it: a copy of one given by name; `std::ref(func)` shares the
+ *        caller's object, `std::move(func)` gives it.
  * @param timeout Optional timeout.
  */
 template <typename _Func>
@@ -1897,7 +1904,8 @@ HEAD(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(),
  * @brief Sends an HTTP OPTIONS request asynchronously.
  * @tparam _Func Callable type for the response callback.
  * @param request The HTTP request object. Its method will be set to OPTIONS.
- * @param func The callback function, kept as REQUEST() keeps it.
+ * @param func The callback function, kept as REQUEST() keeps it: a copy of one given by name; `std::ref(func)` shares the
+ *        caller's object, `std::move(func)` gives it.
  * @param timeout Optional timeout.
  */
 template <typename _Func>
@@ -1911,7 +1919,8 @@ OPTIONS(Request request, _Func &&func, qb::duration timeout = qb::duration::zero
  * @brief Sends an HTTP PATCH request asynchronously.
  * @tparam _Func Callable type for the response callback.
  * @param request The HTTP request object. Its method will be set to PATCH.
- * @param func The callback function, kept as REQUEST() keeps it.
+ * @param func The callback function, kept as REQUEST() keeps it: a copy of one given by name; `std::ref(func)` shares the
+ *        caller's object, `std::move(func)` gives it.
  * @param timeout Optional timeout.
  */
 template <typename _Func>
@@ -1929,6 +1938,8 @@ PATCH(Request request, _Func &&func, qb::duration timeout = qb::duration::zero()
 
 /**
  * @brief REQUEST(), with the truncation policy of a close-delimited response over TLS; every verb has this overload.
+ * @param func The callable, kept as the REQUEST() above keeps it: `std::ref(func)` shares the caller's object, `std::move(func)`
+ *        gives it.
  * @param truncation `tls_truncation::ignore()` gives up the truncation check (Huly QB-1284).
  */
 template <std::nullptr_t = nullptr, typename _Func>

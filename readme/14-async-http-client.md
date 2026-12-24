@@ -128,9 +128,9 @@ For an HTTP/1.1 one-shot or persistent client built with `QB_HAS_COMPRESSION`, a
 
 ## One-shot callback client (HTTP/1.1)
 
-The callback form is the native non-blocking API. You provide a callable taking `qb::http::async::Reply&&`. Network responses and failures invoke it on the I/O thread; a locally rejected scheme or missing SSL capability invokes it on the calling thread before the helper returns. The callable is kept until it has been called: a temporary is moved in, one given by name is copied, and `std::ref(callable)` shares it. One given by name whose type cannot be copied, or whose class is polymorphic and not `final` (a copy could be its base alone), is kept by reference: keep it alive until it has been called, or move it.
+The callback form is the native non-blocking API. You provide a callable taking `qb::http::async::Reply&&`. Network responses and failures invoke it on the I/O thread; a locally rejected scheme or missing SSL capability invokes it on the calling thread before the helper returns. The callable is kept until it has been called: a temporary is moved in, one given by name is copied, and `std::ref(callable)` shares it. One given by name whose type cannot be copied, or whose class is polymorphic and not `final` (a copy could be its base alone), is kept by reference: keep it alive until it has been called, or move it. A callable that says it can be copied and cannot -- it owns a `std::vector` of `std::unique_ptr` -- does not compile when it is given by name: `std::move` it, or share it with `std::ref`.
 
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:1662-1684,1774-1792,1831-1836 -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:1662-1684,1774-1792,1834-1839 -->
 ```cpp
 template <typename _Func>
 std::enable_if_t<std::is_invocable_v<_Func, async::Reply&&>, void>
@@ -175,7 +175,7 @@ For `REQUEST`, set `request.method()` yourself; the verb-named functions set it 
 
 Every verb is also overloaded to return an awaiter. These overloads are thin wrappers over the callback API — they allocate no extra thread or event loop, they only bridge the callback into `co_await`. Overload resolution distinguishes them by arity: the 3-argument form (`request, func, timeout`) is callback-style; the 2-argument form (`request, timeout`) is coroutine-style.
 
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:2099-2105 -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:2110-2116 -->
 ```cpp
 namespace qb::http {
     [[nodiscard]] async::awaiter<async::Reply>
@@ -209,7 +209,7 @@ qb::io::async::task<void> fetch() {
 
 To drive a single call from synchronous code, wrap it in `run_sync`:
 
-<!-- src: qbm/http/src/qbm/http/coro.h:284-287 -->
+<!-- src: qbm/http/src/qbm/http/coro.h:286-289 -->
 ```cpp
 #include <qbm/http/http.h>
 
@@ -228,7 +228,7 @@ int main() {
 
 To skip TLS verification for a self-signed endpoint, pass the third argument:
 
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:2099-2105 -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:2110-2116 -->
 ```cpp
 auto reply = qb::http::run_sync(
     qb::http::GET(std::move(req), qb::duration::zero(), /*verify_peer=*/false));
@@ -255,7 +255,7 @@ namespace qb::http {
                            bool verify_peer, RedirectOptions options); // all four required
 }
 ```
-<!-- src: qbm/http/src/qbm/http/redirect.h:26-44,253-262 -->
+<!-- src: qbm/http/src/qbm/http/redirect.h:26-44,255-264 -->
 
 `ignore_tls_truncation` follows every hop, another origin included (with `allow_cross_origin`), exactly as `verify_peer` does: a caller that gives up the truncation check for a server gives it up for whatever origin that server redirects to (Huly QB-1284).
 
@@ -270,7 +270,7 @@ auto reply = co_await qb::http::GET(
     std::chrono::seconds{5}, true, qb::http::RedirectOptions{});
 ```
 
-The callback takes `qb::http::async::RedirectReply&&` and is kept until it has been called: a temporary is moved in, one given by name is copied, whatever its class, and `std::ref(callable)` shares it. Final callback delivery is deferred until after the previous session's dispatch, including locally completed attempts. The coroutine form yields `async::RedirectReply`; destroying its awaiter prevents later attempts but does not cancel a session already started. Keep the originating listener running until completion: clearing or destroying it drops queued callbacks without invoking them and releases their captures. Exceptions from the final callback are contained by the listener's deferred drain.
+The callback takes `qb::http::async::RedirectReply&&` and is kept until it has been called: a temporary is moved in, one given by name is copied, whatever its class, `std::ref(callable)` shares the caller's object and `std::move(callable)` gives it. Final callback delivery is deferred until after the previous session's dispatch, including locally completed attempts. The coroutine form yields `async::RedirectReply`; destroying its awaiter prevents later attempts but does not cancel a session already started. Keep the originating listener running until completion: clearing or destroying it drops queued callbacks without invoking them and releases their captures. Exceptions from the final callback are contained by the listener's deferred drain.
 
 Before the first reply, setup exceptions propagate to the caller. A recoverable preparation or startup exception on a later hop returns the preceding completed reply. Startup ownership is guarded, including a session that deletes itself during an inline completion. This is not a general resource-exhaustion guarantee: failure to enqueue deferred work remains fatal at the existing noexcept callback boundary.
 <!-- src: qbm/http/src/qbm/http/redirect.h:98-181,193-219; qb/src/qb/io/async/listener.h:802-870,1158-1181,1618-1632 -->

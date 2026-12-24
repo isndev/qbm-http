@@ -280,13 +280,13 @@ WebSocket coroutine API — returns an `http_awaiter`. It registers no `on_cance
 `cancel()` neither wakes nor unwinds a coroutine parked on one.
 [C++20 coroutines](https://github.com/isndev/qb/blob/main/readme/3_qb_io/coroutines.md#every-awaitable-and-what-cancellation-does-to-it)
 owns the full inventory of what is and is not cancellation-aware; this module's entry is that one line.
-<!-- src: qbm/http/src/qbm/http/coro.h:188-221 (await_ready false; await_suspend launches the operation without an actor cancellation hook) -->
+<!-- src: qbm/http/src/qbm/http/coro.h:190-223 (await_ready false; await_suspend launches the operation without an actor cancellation hook) -->
 
 It is a callback bridge with two guards: a `shared_ptr<bool>` alive sentinel cleared in the destructor, so a completion
 arriving after the awaiter is gone is a no-op, and a `shared_ptr<std::atomic<bool>>` that makes the completion
 at-most-once even if the underlying operation calls back twice. It is also **immovable** — copy and move are all
 deleted — so you construct it as a prvalue from a factory and `co_await` it immediately.
-<!-- src: qbm/http/src/qbm/http/coro.h:177-185 (copy and move deleted; destructor clears the alive flag), :201-218 (the completion checks alive, then compare-exchanges completed) -->
+<!-- src: qbm/http/src/qbm/http/coro.h:179-187 (copy and move deleted; destructor clears the alive flag), :203-220 (the completion checks alive, then compare-exchanges completed) -->
 
 **What bounds it instead is its own timeout argument.** Every client entry point takes a `qb::duration` — and the
 default is `qb::duration::zero()`, which means *no timeout at all*:
@@ -296,7 +296,7 @@ default is `qb::duration::zero()`, which means *no timeout at all*:
 auto reply = co_await qb::http::GET(qb::http::Request{{"http://upstream/health"}},
                                     std::chrono::seconds(2));
 ```
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:2034-2097 (REQUEST: qb::duration timeout = zero), :2101-2105 (GET) -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:2045-2108 (REQUEST: qb::duration timeout = zero), :2112-2116 (GET) -->
 
 Pass one. A route handler that `co_await`s an upstream with the default zero holds its `Context` — and the connection
 behind it — open for as long as the upstream is willing to be slow.
