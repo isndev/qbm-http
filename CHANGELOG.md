@@ -1464,7 +1464,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   from the end of the one replaced is, and a route added while its router was routed from inside the move of its handler
   is known to the next request. A server's drain reads nothing once its callback begins to move. A captured `shared_ptr`
   alone does none of this: its copies end nothing. The system test `callable-moves` calls each of these with a closure
-  that acts at each copy and at each end in turn (18 cases, 17 of them red before), and the unit test `callable` holds
+  that acts at each copy and at each end in turn (18 cases, 16 of them red before), and the unit test `callable` holds
   the places the callables are kept in.
 
 - **What an `on_retry` hook pushes is answered after the hook has returned (Huly QB-1284).** The hook of an HTTP/2
