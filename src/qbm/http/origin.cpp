@@ -154,28 +154,6 @@ authority(qb::io::uri const &uri) {
     return value;
 }
 
-bool
-detail::is_ip_literal_authority(std::string_view const text) noexcept {
-    // An IP literal is an IPv6 address (RFC 3986 §3.2.2): `[127.0.0.1]` or `[cafe.de]` is none, and qb::io::uri
-    // drops the brackets of whatever it reads between them. Hex digits, ':' and '.' only, before inet_pton reads
-    // a C string: no NUL, no zone identifier (some inet_pton accept one, others refuse it), no IPvFuture.
-    auto const close = text.find(']');
-    if (close == std::string_view::npos)
-        return false;
-    auto const literal = text.substr(1, close - 1);
-    if (literal.empty() || literal.size() >= INET6_ADDRSTRLEN
-        || literal.find_first_not_of("0123456789abcdefABCDEF:.") != std::string_view::npos)
-        return false;
-    char address[INET6_ADDRSTRLEN];
-    std::memcpy(address, literal.data(), literal.size());
-    address[literal.size()] = '\0';
-    in6_addr parsed{};
-    if (qb::io::inet::ip::compat::inet_pton(AF_INET6, address, &parsed) != 1)
-        return false;
-    auto const suffix = text.substr(close + 1);
-    return suffix.empty() || (suffix.front() == ':' && is_port(suffix.substr(1)));
-}
-
 std::optional<qb::io::uri>
 request_uri(std::string_view scheme, std::string_view authority, std::string_view path, bool options_request) {
     if (!qb::io::uri::is_valid_scheme(scheme) || !is_request_authority(authority))
@@ -240,3 +218,25 @@ request_target_uri(qb::io::uri &uri, std::string_view target, bool connect_reque
 }
 
 } // namespace qb::http::origin
+
+bool
+qb::http::detail::is_ip_literal_authority(std::string_view const text) noexcept {
+    // An IP literal is an IPv6 address (RFC 3986 §3.2.2): `[127.0.0.1]` or `[cafe.de]` is none, and qb::io::uri
+    // drops the brackets of whatever it reads between them. Hex digits, ':' and '.' only, before inet_pton reads
+    // a C string: no NUL, no zone identifier (some inet_pton accept one, others refuse it), no IPvFuture.
+    auto const close = text.find(']');
+    if (close == std::string_view::npos)
+        return false;
+    auto const literal = text.substr(1, close - 1);
+    if (literal.empty() || literal.size() >= INET6_ADDRSTRLEN
+        || literal.find_first_not_of("0123456789abcdefABCDEF:.") != std::string_view::npos)
+        return false;
+    char address[INET6_ADDRSTRLEN];
+    std::memcpy(address, literal.data(), literal.size());
+    address[literal.size()] = '\0';
+    in6_addr parsed{};
+    if (qb::io::inet::ip::compat::inet_pton(AF_INET6, address, &parsed) != 1)
+        return false;
+    auto const suffix = text.substr(close + 1);
+    return suffix.empty() || (suffix.front() == ':' && is_port(suffix.substr(1)));
+}

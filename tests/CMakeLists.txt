@@ -140,6 +140,7 @@ qhttp_test(unit validation-error-type    unit/validation/validation-error-type.c
 qhttp_test(unit body-codec       unit/message/body-codec.cpp)
 qhttp_test(unit headers-utility  unit/message/headers-utility.cpp)
 qhttp_test(unit message-types    unit/message/message-types.cpp)
+qhttp_test(unit namespace-names  unit/message/namespace-names.cpp)
 qhttp_test(unit response-accessors unit/message/response-accessors.cpp)
 qhttp_test(unit body-uncompress-malformed unit/message/body-uncompress-malformed.cpp REQUIRES compression)
 qhttp_test(unit cookie           unit/cookie/cookie.cpp)
