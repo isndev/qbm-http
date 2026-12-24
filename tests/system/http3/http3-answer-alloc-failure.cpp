@@ -589,11 +589,10 @@ TEST_F(Http3AnswerAllocFailure, AnAnswerThatWaitsForItsPeerGoesOn) {
     server->acknowledged = nullptr;
 }
 
-// One drain writes 256 batches and asks the loop for a turn to write the rest. That turn is an allocation, the last of the
-// drain: refused, the rest is asked again as what the transport refuses is, though the peer acknowledges nothing meanwhile.
+// One drain writes 256 batches and asks the loop for a turn to write the rest. That turn may be an allocation, the last of
+// the drain: refused, the rest is asked again as what the transport refuses is, though the peer acknowledges nothing meanwhile.
 TEST_F(Http3AnswerAllocFailure, TheRestOfADrainWhoseTurnIsRefusedItsMemoryLeavesByItself) {
     static constexpr std::size_t          answers = 300;
-    static constexpr std::size_t          never   = 1'000'000;
     std::vector<std::shared_ptr<Context>> waiting;
     server->router().get("/held", [&](std::shared_ptr<Context> ctx) { waiting.push_back(std::move(ctx)); });
     auto  watched = std::make_unique<qb::http::test::HeldQuicBackend>();
@@ -607,9 +606,12 @@ TEST_F(Http3AnswerAllocFailure, TheRestOfADrainWhoseTurnIsRefusedItsMemoryLeaves
     settings.max_streams_bidi = answers;
     listen(settings);
 
-    std::size_t made = 0; // the allocations between the drain's last send and its end, counted by the first round
-    for (std::size_t nth = 0; nth <= made && !::testing::Test::HasFailure(); ++nth) {
-        SCOPED_TRACE("allocation " + std::to_string(nth) + " of " + std::to_string(made));
+    // Each allocation between the drain's last send and its end is refused in its round, until a round refuses none: how
+    // many there are is QUIC's too, and not the same from one round to the next.
+    std::size_t refused = 0;
+    for (bool fired = true; fired && !::testing::Test::HasFailure(); refused += fired) {
+        SCOPED_TRACE("allocation " + std::to_string(refused + 1));
+        ASSERT_LT(refused, 64u) << "a drain's end takes no such number of allocations";
         std::size_t arrived = 0, sends = 0;
         bool        others = true;
         waiting.clear();
@@ -633,24 +635,24 @@ TEST_F(Http3AnswerAllocFailure, TheRestOfADrainWhoseTurnIsRefusedItsMemoryLeaves
             if (sends != 256)
                 return false;
             t_fired   = false;
-            t_fail_in = nth == 0 ? never : nth;
+            t_fail_in = refused + 1;
             return true;
         };
         try {
             waiting[0]->text("an answer");
         } catch (std::bad_alloc const &) { // the program's to hear: a packet's memory, and the answer is the connection's
         }
-        const auto still = std::exchange(t_fail_in, 0);
+        t_fail_in = 0;
+        fired     = t_fired;
         ASSERT_EQ(sends, 256u) << "the case proves nothing";
-        if (nth == 0)
-            made = never - still;
-        EXPECT_EQ(t_fired, nth != 0);
         EXPECT_TRUE(pump([&] { return sends >= answers; })) << "the rest waits for its peer";
         peer->release();
         EXPECT_TRUE(pump([&] { return arrived == answers; })) << arrived << " answers";
         probe->refuse_send = nullptr;
     }
-    EXPECT_GT(made, 0u);
+#if defined(__GLIBCXX__)
+    EXPECT_GT(refused, 0u); // libstdc++'s std::function allocates for the turn; Microsoft's holds it, and nothing is refused there
+#endif
     waiting.clear();
 }
 
