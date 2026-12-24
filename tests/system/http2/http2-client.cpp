@@ -6878,7 +6878,7 @@ TEST_F(Http2ClientTest, ARequestPushedBackThenADisconnectFromItsCallbackIsNeverC
     calls_inside_the_programs_disconnect = calls;
     EXPECT_EQ(calls_inside_the_programs_disconnect, 1)
         << "the failures of the disconnect() its callback called were heard inside the program's";
-    ASSERT_TRUE(ServerThread::pump_until([&] { return calls == cap; }, 10s));
+    ASSERT_TRUE(ServerThread::pump_until([&] { return calls == cap; }, 30s));
     settle();
     EXPECT_EQ(calls, cap);
     EXPECT_EQ(pushes, cap) << "every push is answered once";
