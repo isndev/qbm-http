@@ -35,6 +35,7 @@
 #include <qb/uuid.h>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -44,7 +45,13 @@
 #include <memory>
 #include <string>
 #include <system_error>
+#include <tuple>
+#include <utility>
 #include <vector>
+#ifndef _WIN32
+#include <fcntl.h> // AT_FDCWD
+#include <sys/stat.h>
+#endif
 
 #include "../../shared/middleware_test_fixture.h"
 
@@ -582,8 +589,7 @@ TEST(StaticFilesMetadataETagTest, HeaderOwnsTheFormattedBytesAfterTheStackBuffer
 
 TEST_F(StaticFilesMiddlewareTest, LegacyDecimalValidatorsRemainUsableAfterTheEncodingChanges) {
     const auto path = _test_root_dir / "file1.txt";
-    // Well inside a second: the two existing clock-offset approximations must
-    // not straddle a boundary when ETag and Last-Modified are produced.
+    // Any time will do: the tag and the date are told from one second (Huly QB-1284).
     const auto modified = std::chrono::time_point_cast<std::chrono::seconds>(std::filesystem::file_time_type::clock::now())
                           - std::chrono::seconds(10) + std::chrono::milliseconds(500);
     std::filesystem::last_write_time(path, modified);
@@ -606,6 +612,147 @@ TEST_F(StaticFilesMiddlewareTest, LegacyDecimalValidatorsRemainUsableAfterTheEnc
             EXPECT_EQ(_session->_response.header("ETag"), compact);
         }
     }
+}
+
+// --- The time of a file (Huly QB-1284) ---------------------------------------
+
+using FileTime = std::filesystem::file_time_type;
+
+/// @p second on the file clock. Not through the conversion under test: every file clock counts from a midnight, a whole
+/// number of days from 1970-01-01, which its reading beside the system clock's gives without error.
+[[nodiscard]] FileTime
+file_time_at(std::chrono::sys_seconds second) {
+    static const auto epoch =
+        std::chrono::round<std::chrono::days>(std::chrono::floor<std::chrono::seconds>(FileTime::clock::now()).time_since_epoch()
+                                              - std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()).time_since_epoch());
+    return FileTime{second.time_since_epoch() + epoch};
+}
+
+[[nodiscard]] std::chrono::sys_seconds
+unix_second(std::int64_t second) {
+    return std::chrono::sys_seconds{std::chrono::seconds{second}};
+}
+
+constexpr FileTime::duration kLastTick = std::chrono::seconds(1) - FileTime::duration(1);
+
+TEST(StaticFilesFileTimeTest, EveryTickOfASecondIsThatSecond) {
+    for (const std::int64_t second : {0LL, 1LL, -1LL, -2LL, -14'182'940LL, 951'827'696LL, 1'700'000'000LL, 7'258'118'399LL}) {
+        const auto first = file_time_at(unix_second(second));
+        for (const auto tick : {first, first + FileTime::duration(1), first + std::chrono::milliseconds(500), first + kLastTick})
+            EXPECT_EQ(qb::http::internal::file_time_to_second(tick), unix_second(second))
+                << second << " + " << static_cast<long long>((tick - first).count()) << " ticks";
+    }
+    // The last seconds the file clock holds, and the first: no step of the conversion goes past the end of a clock.
+    using std::chrono::floor;
+    using std::chrono::seconds;
+    if constexpr (sizeof(FileTime::rep) <= sizeof(std::int64_t)) { // libc++ counts in 128 bits, more seconds than 64 hold
+        const auto apart = file_time_at(unix_second(0)).time_since_epoch();
+        for (const auto end : {FileTime::min(), FileTime::max()})
+            EXPECT_EQ(qb::http::internal::file_time_to_second(end).time_since_epoch(),
+                      floor<seconds>(end).time_since_epoch() - floor<seconds>(apart));
+    }
+}
+
+TEST(StaticFilesFileTimeTest, ATimeNoDateHoldsHasNoDate) {
+    using clock     = std::chrono::system_clock;
+    const auto date = [](std::int64_t second) {
+        return qb::http::internal::last_modified_date(unix_second(second));
+    };
+    // A clock of 64 bits of nanoseconds ends in 2262: what it cannot tell has no date either, where others tell it.
+    const auto held = [](std::int64_t second, const char *text) {
+        const auto at = unix_second(second);
+        return at >= std::chrono::ceil<std::chrono::seconds>(clock::time_point::min())
+                       && at <= std::chrono::floor<std::chrono::seconds>(clock::time_point::max())
+                   ? std::string(text)
+                   : std::string{};
+    };
+    EXPECT_EQ(date(0), "Thu, 01 Jan 1970 00:00:00 GMT");
+    EXPECT_EQ(date(-1), "Wed, 31 Dec 1969 23:59:59 GMT");
+    EXPECT_EQ(date(1'700'000'000), "Tue, 14 Nov 2023 22:13:20 GMT");
+    EXPECT_EQ(date(9'223'372'036), "Fri, 11 Apr 2262 23:47:16 GMT");
+    EXPECT_EQ(date(9'223'372'037), held(9'223'372'037, "Fri, 11 Apr 2262 23:47:17 GMT"));
+    EXPECT_EQ(date(253'402'300'799), held(253'402'300'799, "Fri, 31 Dec 9999 23:59:59 GMT"));
+    for (const std::int64_t beyond :
+         {std::int64_t{253'402'300'800}, std::int64_t{-62'135'596'801}, std::int64_t{1} << 40, -(std::int64_t{1} << 40),
+          std::numeric_limits<std::int64_t>::max(), std::numeric_limits<std::int64_t>::min()})
+        EXPECT_EQ(date(beyond), "") << beyond;
+}
+
+// A conversion that reads two clocks, one after the other, adds what passes between the two readings: at the edge of a
+// second, some answers told the neighbour.
+TEST_F(StaticFilesMiddlewareTest, AFileTimeOnTheEdgeOfASecondIsToldAtThatSecondByEveryAnswer) {
+    const auto                   path = _test_root_dir / "file1.txt";
+    const std::string            tag  = "W/\"15:6553f100\""; // 21 bytes, 1'700'000'000
+    const std::string            date = "Tue, 14 Nov 2023 22:13:20 GMT";
+    qb::http::StaticFilesOptions options(_test_root_dir);
+    options.with_directory_listing(true).with_serve_index_file(false);
+    auto       sf_mw = make_mw(options);
+    const auto first = file_time_at(unix_second(1'700'000'000));
+    for (const auto modified : {first, first + kLastTick}) {
+        std::filesystem::last_write_time(path, modified);
+        ASSERT_EQ(std::filesystem::last_write_time(path), modified) << "the file system does not keep the time asked";
+        for (int answer = 0; answer < 50; ++answer) {
+            configure_router_and_run(sf_mw, create_request(qb::http::method::GET, "/file1.txt"));
+            ASSERT_EQ(_session->_response.status(), qb::http::status::OK);
+            ASSERT_EQ(_session->_response.header("ETag"), tag) << "answer " << answer;
+            ASSERT_EQ(_session->_response.header("Last-Modified"), date) << "answer " << answer;
+            // The page of the directory names the file, then its time.
+            configure_router_and_run(sf_mw, create_request(qb::http::method::GET, "/"));
+            const auto page = _session->_response.body().as<std::string>();
+            const auto line = page.find("file1.txt</a>");
+            ASSERT_NE(line, std::string::npos);
+            ASSERT_EQ(page.substr(page.find(" GMT", line) - 25, 29), date) << "page " << answer;
+        }
+        for (const auto &[name, value, status] : std::vector<std::tuple<std::string, std::string, qb::http::status>>{
+                 {"If-None-Match", tag, qb::http::status::NOT_MODIFIED},
+                 {"If-Modified-Since", date, qb::http::status::NOT_MODIFIED},
+                 {"If-Modified-Since", "Tue, 14 Nov 2023 22:13:21 GMT", qb::http::status::NOT_MODIFIED},
+                 {"If-None-Match", "W/\"15:6553f0ff\"", qb::http::status::OK},
+                 {"If-Modified-Since", "Tue, 14 Nov 2023 22:13:19 GMT", qb::http::status::OK}
+             }) {
+            configure_router_and_run(sf_mw, create_request(qb::http::method::GET, "/file1.txt", {{name, value}}));
+            EXPECT_EQ(_session->_response.status(), status) << name << ": " << value;
+            EXPECT_EQ(_session->_response.header("ETag"), tag);
+            if (_session->_response.has_header("Last-Modified")) { // a 304 to If-None-Match has the tag alone
+                EXPECT_EQ(_session->_response.header("Last-Modified"), date);
+            }
+        }
+    }
+}
+
+// The first second of the year 10000. The file is served, with no date, which would be another one, and no date a
+// client sends is compared to it.
+TEST_F(StaticFilesMiddlewareTest, AFileWhoseTimeNoDateHoldsIsServedWithoutOne) {
+    const auto             path   = _test_root_dir / "file1.txt";
+    constexpr std::int64_t beyond = 253'402'300'800;
+#ifdef _WIN32
+    std::filesystem::last_write_time(path, file_time_at(unix_second(beyond)));
+    const bool kept = std::filesystem::last_write_time(path) == file_time_at(unix_second(beyond));
+#else // the library's file clock may not reach it (libstdc++: 2262), the file system does or not
+    const struct ::timespec times[2]{{static_cast<std::time_t>(beyond), 0}, {static_cast<std::time_t>(beyond), 0}};
+    struct ::stat           now{};
+    const bool kept = ::utimensat(AT_FDCWD, path.c_str(), times, 0) == 0 && ::stat(path.c_str(), &now) == 0 && now.st_mtime == beyond;
+#endif
+    if (!kept)
+        GTEST_SKIP() << "this file system does not keep a time of the year 10000 (tmpfs and NTFS do)";
+    qb::http::StaticFilesOptions options(_test_root_dir);
+    options.with_directory_listing(true).with_serve_index_file(false);
+    auto sf_mw = make_mw(options);
+    for (const auto method : {qb::http::method::GET, qb::http::method::HEAD}) {
+        for (const auto &conditions : std::vector<std::map<std::string, std::string>>{
+                 {}, {{"If-Modified-Since", "Fri, 31 Dec 9999 23:59:59 GMT"}}, {{"If-None-Match", "W/\"15:0\""}}
+             }) {
+            configure_router_and_run(sf_mw, create_request(method, "/file1.txt", conditions));
+            EXPECT_EQ(_session->_response.status(), qb::http::status::OK);
+            EXPECT_FALSE(_session->_response.has_header("Last-Modified")) << _session->_response.header("Last-Modified");
+        }
+    }
+    configure_router_and_run(sf_mw, create_request(qb::http::method::GET, "/"));
+    EXPECT_EQ(_session->_response.status(), qb::http::status::OK);
+    const auto page = _session->_response.body().as<std::string>();
+    const auto line = page.find("file1.txt</a>");
+    ASSERT_NE(line, std::string::npos);
+    EXPECT_NE(page.substr(line, page.find("</tr>", line) - line).find("<td>-</td>"), std::string::npos);
 }
 
 TEST_F(StaticFilesMiddlewareTest, NewEncodingCannotAliasAnOlderDecimalValidatorForDifferentMetadata) {
