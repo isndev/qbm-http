@@ -164,6 +164,7 @@ qhttp_test(unit routing-methods    unit/routing/routing-methods.cpp    EXTRA_LAB
 qhttp_test(unit routing-middleware unit/routing/routing-middleware.cpp EXTRA_LABELS routing)
 qhttp_test(unit routing-compile    unit/routing/routing-compile.cpp    EXTRA_LABELS routing)
 qhttp_test(unit path-parameters    unit/routing/path-parameters.cpp    EXTRA_LABELS routing)
+qhttp_test(unit response-stream-taken unit/routing/response-stream-taken.cpp EXTRA_LABELS routing) # Huly QB-1284: written() after a write that threw
 qhttp_test(unit handler-node       unit/routing/handler-node.cpp       EXTRA_LABELS routing)
 qhttp_test(unit handler-node-extra unit/routing/handler-node-extra.cpp EXTRA_LABELS routing)
 

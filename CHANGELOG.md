@@ -283,7 +283,10 @@ All notable changes to the qbm-http module are documented here. The format is ba
   `Context::begin_stream()` sends the head at once and returns a `qb::http::ResponseStream` the handler writes the body
   through. `write(bytes)` returns at once with a verdict: `taken`; `wait` (the session's output is too full for the
   piece -- nothing was written, and after a drain it fits); `too_large` (the piece cannot fit even into a drained
-  output, or, buffered, the body would pass `protocol_limits::MAX_BODY_SIZE`); `closed`. `needs_drain()` says when the
+  output, or, buffered, the body would pass `protocol_limits::MAX_BODY_SIZE`); `closed`. After a `write()` that threw
+  -- an allocation; on HTTP/3 what a handler under its sends threw -- `written()` tells whether the piece was taken: it
+  counts a piece as soon as the session holds it, and a piece held in part, or coded and not taken, aborts the stream
+  (Huly QB-1284; `response-stream-taken`, 8 cases over sessions that throw before, within and after). `needs_drain()` says when the
   session holds `high_watermark()` bytes the socket has not taken (1 MiB by default; `set_watermarks()` per stream,
   `stream_high_watermark()` per session, the high mark at most half the session's hard output cap, the low one under
   it); `co_await drain()` or `on_drain(fn)` waits until the output falls to `low_watermark()`. The stream owns the
