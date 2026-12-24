@@ -524,6 +524,12 @@ public:
         return _stream_live ? static_cast<std::size_t>(_server->streamed_body_pending(_connection_id, _stream_id)) : 0;
     }
 
+    /// Whether QUIC has no room for more of the stream now: the producer waits, as past its high watermark (Huly QB-1284).
+    [[nodiscard]] bool
+    stream_held_back(qb::http::ResponseStream<Derived> const &) const noexcept {
+        return _stream_live && !_stream_gone && _server->streamed_body_held_back(_connection_id, _stream_id);
+    }
+
     /// The hard cap of what a stream may hold unacknowledged: qb-io's write-buffer cap, the bound every protocol's
     /// stream shares (a producer that waits for `drain()` stays at `stream_high_watermark()`).
     [[nodiscard]] static constexpr std::size_t
@@ -580,8 +586,8 @@ public:
             contained_step("streamed response's abort", [this] { _server->abandon_streamed_response(_connection_id, _stream_id); });
     }
 
-    /// Server hook: the peer acknowledged bytes of this stream (Huly QB-86): a producer parked on `drain()` under the
-    /// low mark is resumed, at the end of the turn.
+    /// Server hook: the peer acknowledged bytes of this stream (Huly QB-86), or QUIC has room for more of it: a producer
+    /// parked on `drain()` under the low mark is resumed, at the end of the turn.
     void
     http3_stream_acked() noexcept {
         if (!_stream_live)
@@ -1400,6 +1406,13 @@ public:
             (*session)->http3_stream_acked();
     }
 
+    /// Protocol callback: QUIC took all that a stream short of room had to write (Huly QB-1284): its producer may go on.
+    void
+    on_http3_stream_has_room(std::uint64_t connection_id, std::uint64_t stream_id) noexcept {
+        if (auto const *session = find_session(connection_id, stream_id))
+            (*session)->http3_stream_acked();
+    }
+
     /**
      * @brief Protocol callback: a stream has been closed -- told once nghttp3 has returned, the stream's state still kept.
      *
@@ -1588,6 +1601,14 @@ public:
             return;
         }
         reset_http3_stream(connection_id, stream_id, NGHTTP3_H3_REQUEST_CANCELLED);
+    }
+
+    /// Whether QUIC has no room for more of @p stream_id now (Huly QB-1284): its producer is told to wait, whatever little
+    /// it wrote.
+    [[nodiscard]] bool
+    streamed_body_held_back(std::uint64_t connection_id, std::uint64_t stream_id) const noexcept {
+        const auto it = _connections.find(connection_id);
+        return it != _connections.end() && it->second->held_back(stream_id);
     }
 
     /// The bytes of a streamed response the peer has not acknowledged (Huly QB-86); 0 for any other stream.

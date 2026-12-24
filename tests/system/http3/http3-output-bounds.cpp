@@ -454,6 +454,43 @@ TEST(Http3OutputBounds, TheConnectionsOwnStreamsKeepRoomWhateverTheRequestsHold)
     pair.expect_within();
 }
 
+// Beside a large answer held back, streamed or whole, a small one leaves at once and whole: it waits for no
+// acknowledgement of the other's. And it does between two rounds of acknowledgements, each of which the large one fills.
+TEST(Http3OutputBounds, ASmallAnswerWaitsForNoRoundOfALargeOnes) {
+    for (const bool streamed : {false, true}) {
+        SCOPED_TRACE(streamed ? "streamed" : "whole");
+        Pair       pair{bounds(64, 256 * 1024)};
+        const auto large = pattern(3 * 1024 * 1024);
+        pair.ask(0);
+        if (streamed) {
+            ASSERT_TRUE(pair.server->begin_streamed_response(0, answer()));
+            for (std::size_t at = 0; at < large.size(); at += 1000)
+                ASSERT_TRUE(pair.server->write_streamed_body(0, std::string_view(large).substr(at, 1000)));
+            ASSERT_TRUE(pair.server->end_streamed_response(0, nullptr));
+        } else
+            ASSERT_TRUE(pair.server->submit_response(0, answer(large)));
+        EXPECT_TRUE(pair.server->held_back(0)) << "the case proves nothing: the large answer found room";
+        std::uint64_t id = 4;
+        for (; pair.server_side.drained.empty() || pair.server_side.drained.front() != 0; id += 4) {
+            pair.ask(id);
+            ASSERT_TRUE(pair.server->submit_response(id, answer("small " + std::to_string(id))));
+            pair.expect_within();
+            ASSERT_TRUE(pair.server_side.streams[id].fin) << "small answer " << id / 4 << " waits for the large one";
+            Pair::carry(pair.server_side, *pair.client);
+            ASSERT_EQ(pair.client_side.responses.count(id), 1u);
+            EXPECT_EQ(pair.client_side.responses.at(id).body().as<std::string>(), "small " + std::to_string(id));
+            (void) pair.acknowledge_server(id);
+            pair.close(id);
+            pair.server_side.drained.clear();
+            ASSERT_TRUE(pair.acknowledge_server(0)); // one round of the large one
+        }
+        EXPECT_GT(id / 4, 10u) << "the case proves nothing: the large answer took few rounds";
+        pair.settle();
+        ASSERT_EQ(pair.client_side.responses.count(0), 1u);
+        EXPECT_TRUE(pair.client_side.responses.at(0).body().as<std::string>() == large);
+    }
+}
+
 // Whatever is written, acknowledged, closed or reset, in whatever order, the bounds are kept and every response not reset
 // arrives whole. The seeds are fixed: a red repeats.
 TEST(Http3OutputBounds, AnyOrderOfWritesAcknowledgementsAndClosesKeepsTheBoundsAndTheBodies) {
@@ -611,6 +648,90 @@ TEST_F(Http3OutputBoundsLoopback, AResponseWrittenInManySmallPiecesArrivesWhole)
     EXPECT_EQ(responses.at(1).trailers().header("x-count"), "5000");
     ask(2, "/plain");
     EXPECT_EQ(body_of(2), "still served");
+}
+
+// Small pieces fill the chunks QUIC may hold long before the watermark's bytes: the producer is told to wait there, and to
+// go on once there is room -- by a coroutine's `drain()` or `on_drain()`'s callback --, so what it leaves queued stays small.
+TEST_F(Http3OutputBoundsLoopback, AProducerOfSmallPiecesIsToldToWaitWhileQuicHasNoRoom) {
+    std::shared_ptr<Stream> stream;
+    std::string             sent;
+    std::size_t             most_pending = 0, waits = 0, high = 0;
+    bool                    waited_for_the_head = false;
+    std::function<void()>   go_on;
+    const auto              more = [&] {
+        while (sent.size() < 5 * 4000) {
+            if (stream->needs_drain()) {
+                ++waits;
+                stream->on_drain([&] { go_on(); });
+                return;
+            }
+            const auto piece = std::to_string(10000 + sent.size() / 5);
+            ASSERT_EQ(stream->write(piece), Stream::write_result::taken);
+            sent += piece;
+            most_pending = std::max(most_pending, stream->pending());
+        }
+        stream->end();
+        stream.reset();
+    };
+    go_on = [&] {
+        EXPECT_FALSE(stream->needs_drain()) << "told to go on while QUIC has no room";
+        more();
+    };
+    server->router().get("/pieces", [&](std::shared_ptr<Context> ctx) {
+        ctx->response().status() = qb::http::status::OK;
+        stream                   = ctx->begin_stream();
+        high                     = stream->high_watermark();
+        more();
+    });
+    // A piece past the room there is, under the low watermark: an acknowledgement makes room for a part of it, which is
+    // not yet the word to go on.
+    const auto large = pattern(500 * 1000);
+    server->router().get("/large", [&](std::shared_ptr<Context> ctx) {
+        ctx->response().status() = qb::http::status::OK;
+        stream                   = ctx->begin_stream();
+        EXPECT_EQ(stream->write(large), Stream::write_result::taken);
+        EXPECT_LE(stream->pending(), stream->low_watermark());
+        EXPECT_TRUE(stream->needs_drain()) << "the case proves nothing: the piece found room";
+        stream->on_drain([&] {
+            EXPECT_FALSE(stream->needs_drain()) << "told to go on while a part of the piece waits";
+            stream->end();
+            stream.reset();
+        });
+    });
+    // A connection whose chunks are all taken when a stream begins: its producer waits before its first piece, and the
+    // head, whose acknowledgement tells a producer nothing, is all that leaves meanwhile.
+    std::shared_ptr<Stream>               late;
+    std::vector<std::shared_ptr<Context>> held;
+    server->router().get("/held", [&](std::shared_ptr<Context> ctx) { held.push_back(ctx); });
+    listen(bounds(32, 1024 * 1024));
+    ask(1, "/pieces");
+    EXPECT_EQ(body_of(1), sent);
+    EXPECT_GE(waits, 10u) << "the producer was never told to wait";
+    EXPECT_LT(most_pending, std::size_t{4096});
+    EXPECT_LT(most_pending, high / 2);
+    ask(0, "/large");
+    EXPECT_TRUE(body_of(0) == large);
+
+    for (int tag = 2; tag < 42; ++tag)
+        ask(tag, "/held");
+    ASSERT_TRUE(pump([&] { return held.size() == 40; }));
+    for (std::size_t i = 0; i + 1 < held.size(); ++i)
+        held[i]->text("whole");
+    late = held.back()->begin_stream();
+    ASSERT_TRUE(late);
+    waited_for_the_head = late->needs_drain();
+    EXPECT_TRUE(waited_for_the_head) << "the case proves nothing: the head found room";
+    bool told = false;
+    late->on_drain([&] { told = true; });
+    EXPECT_FALSE(told);
+    ASSERT_TRUE(pump([&] { return told; })) << "a producer whose head waited was never told of room";
+    EXPECT_FALSE(late->needs_drain());
+    EXPECT_EQ(late->write("late"), Stream::write_result::taken);
+    late->end();
+    late.reset();
+    held.clear();
+    for (int tag = 2; tag < 42; ++tag)
+        EXPECT_EQ(body_of(tag), tag == 41 ? "late" : "whole");
 }
 
 #if defined(QB_HAS_COMPRESSION)
