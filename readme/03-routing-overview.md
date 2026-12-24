@@ -55,13 +55,13 @@ A path pattern is split into `/`-delimited segments. Each segment is one of thre
 
 Capture names must be unique within a single pattern. A `:` or `*` with no name, an empty segment, a misplaced wildcard, or two conflicting captures at the same tree level all throw `std::invalid_argument` — raised from `add_route`, which surfaces during `compile()`.
 
-<!-- src: qbm/http/src/qbm/http/routing/radix_tree.h:362-470 -->
+<!-- src: qbm/http/src/qbm/http/routing/radix_tree.h:371-479 -->
 
 ### Match precedence and path handling
 
 When more than one branch could match a segment, the radix tree applies a fixed priority: **static > parameter > wildcard**. A wildcard is the lowest priority and is terminal-only. So for a request to `/users/active`, a registered `/users/active` wins over `/users/:status`, which wins over `/users/*rest`.
 
-<!-- src: qbm/http/src/qbm/http/routing/radix_tree.h:480-482,553-590 -->
+<!-- src: qbm/http/src/qbm/http/routing/radix_tree.h:489-491,562-599 -->
 
 Path segmentation handles slashes for you:
 
@@ -69,7 +69,7 @@ Path segmentation handles slashes for you:
 - **Consecutive slashes** produce no empty segments — `/foo//bar` segments to `{"foo", "bar"}`.
 - The root `/` segments to the empty list, so a handler registered at `/` attaches to the tree root.
 
-<!-- src: qbm/http/src/qbm/http/routing/radix_tree.h:303-337 -->
+<!-- src: qbm/http/src/qbm/http/routing/radix_tree.h:312-346 -->
 
 ### The `compile()` step
 
@@ -82,7 +82,7 @@ Path segmentation handles slashes for you:
 
 The assembled order for any endpoint is **parent middleware → this node's middleware → route handler**. Inherited tasks always run before a node's own, and a node's own before the final handler.
 
-<!-- src: qbm/http/src/qbm/http/routing/router_core.h:193-227; qbm/http/src/qbm/http/routing/route.h:309-334; qbm/http/src/qbm/http/routing/handler_node.h:262-274 -->
+<!-- src: qbm/http/src/qbm/http/routing/router_core.h:195-230; qbm/http/src/qbm/http/routing/route.h:316-342; qbm/http/src/qbm/http/routing/handler_node.h:262-274 -->
 
 `compile()` **must** be called after all routes, groups, controllers, and middleware are defined and before serving requests. Two safety nets back this up:
 
@@ -93,7 +93,7 @@ The assembled order for any endpoint is **parent middleware → this node's midd
 
 Calling `compile()` again recompiles from scratch — it is idempotent and safe to re-run after adding routes.
 
-<!-- src: qbm/http/src/qbm/http/routing/router.h:302,314,625-641 -->
+<!-- src: qbm/http/src/qbm/http/routing/router.h:302,314,625-646 -->
 
 ### Request dispatch
 
@@ -110,12 +110,12 @@ Calling `compile()` again recompiles from scratch — it is idempotent and safe 
 
 Path parameters are URI-decoded exactly once, at match time, and only when a parameterized route matches — static routes never allocate decoded strings (a path holding `%5B`, `%5D` or `%7C` is matched through one copy with those three decoded, below). In path components `+` stays literal (only query/form decoding maps `+` to a space).
 
-<!-- src: qbm/http/src/qbm/http/routing/router_core.h:370-493 -->
+<!-- src: qbm/http/src/qbm/http/routing/router_core.h:377-500 -->
 
 The `Context` returned by `route()` manages its own asynchronous lifecycle. When the chain finishes, the context invokes the router's finalization callback, which (if the session is still alive) fires `PRE_RESPONSE_SEND` and writes the response back over the session. See [Request context](./10-request-context.md) for the full lifecycle.
 
 The selected compiled chain also keeps its route-parameter names alive. A retained context can finish or run its destructor hooks after the router and session are gone; session access remains weak. Parameter names stay tied to the matching compilation through a 405 or error-chain transition. A copied standalone `PathParameters` remains a borrowed-key container, so retain the context or copy those names when keeping them separately.
-<!-- src: qbm/http/src/qbm/http/routing/async_task.h:92-115; qbm/http/src/qbm/http/routing/router_core.h:88-94,445-455; qbm/http/src/qbm/http/routing/path_parameters.h:32-57 -->
+<!-- src: qbm/http/src/qbm/http/routing/async_task.h:92-115; qbm/http/src/qbm/http/routing/router_core.h:91-97,452-462; qbm/http/src/qbm/http/routing/path_parameters.h:32-57 -->
 
 ### Compiled chains are shared and immutable
 
@@ -155,7 +155,7 @@ server->listen(qb::io::uri("http://0.0.0.0:8080"));         // begin accepting c
 
 Every handler **must** eventually call a terminal: `ctx->complete(AsyncTaskResult)` (default `AsyncTaskResult::COMPLETE`) or one of the terminal response helpers (`json`, `text`, `html`, `redirect`, `no_content`, `bad_request`, …) — each of those ends in `complete(AsyncTaskResult::COMPLETE)` for you. Forget it and the request hangs. The `Context::status(code)` setter is the exception: it sets the status, returns `Context&`, and does **not** terminate, so you can chain it ahead of a terminal call.
 
-<!-- src: qbm/http/src/qbm/http/routing/async_task.h:65-79; qbm/http/src/qbm/http/routing/context.h:1108-1312 -->
+<!-- src: qbm/http/src/qbm/http/routing/async_task.h:65-79; qbm/http/src/qbm/http/routing/context.h:1094-1298 -->
 
 ### Read captured parameters
 
@@ -181,9 +181,9 @@ Values arrive URI-decoded: a request to `/notes/My%20Note` matched by `/notes/:t
 
 `[`, `]` and `|` and their percent-encodings name one route (Huly QB-1187). A browser may send those three unencoded in a path (the server accepts them, `qb::io::is_request_path_character()`), another client may encode them: the router decodes `%5B`, `%5D` and `%7C`, in either case of hex digit, in the request path and in each static segment of the route pattern before it matches, so `/doc/[1]|a` and `/doc/%5B1%5D%7Ca` reach the route registered as either; a capture's name is kept as written, and `ctx->route_pattern()` reports the decoded spelling. No other escape is decoded before matching: `%2F` stays inside its segment, and `%257C` is `%7C` once decoded, never `|`. `uri().path()` keeps what the client sent. The static files compare the prefix they strip the same way.
 
-<!-- src: qbm/http/src/qbm/http/utility.h:162; qbm/http/src/qbm/http/routing/radix_tree.h:432-437,503-507,602-608,661-663 -->
+<!-- src: qbm/http/src/qbm/http/utility.h:162; qbm/http/src/qbm/http/routing/radix_tree.h:441-446,512-516,611-617,670-672 -->
 
-<!-- src: qbm/http/src/qbm/http/routing/router_core.h:420-432; qbm/http/src/qbm/http/routing/path_parameters.h:36-39,77-83 -->
+<!-- src: qbm/http/src/qbm/http/routing/router_core.h:427-439; qbm/http/src/qbm/http/routing/path_parameters.h:36-39,77-83 -->
 
 ### Customize the not-found and error behavior
 
@@ -206,7 +206,7 @@ router.compile();
 
 Global middleware **is** prepended to the default and custom 404 and 405 chains, but it is **not** auto-prepended to the user error chain set via `set_error_task_chain` — include any cross-cutting behavior (logging, CORS) explicitly in that chain. See [Error handling](./13-error-handling.md).
 
-<!-- src: qbm/http/src/qbm/http/routing/router_core.h:128-158,248-266,272-284 -->
+<!-- src: qbm/http/src/qbm/http/routing/router_core.h:131-160,253-271,277-289 -->
 
 ### Conceptual radix tree
 
