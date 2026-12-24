@@ -1214,6 +1214,13 @@ All notable changes to the qbm-http module are documented here. The format is ba
   `http3-response-stream` holds it (`http3-output-bounds.cpp`: the engine at both ends over a transport that counts, in
   any order of writes, acknowledgements and closes; then a server and a client over loopback).
 
+- **An HTTP/3 answer that carries no content leaves as its header section alone (Huly QB-1284).** A handler that gave a
+  204 or a 304 a body or trailers had them sent, and the answer to a HEAD its trailers: a malformed message, for which
+  a client closes the connection. They stay in the server, with a line in its log for a body; a 204 declares no
+  `content-length`, and the answer to a HEAD has the header section of its GET's, the body's length told. A response
+  that ends with an informational status (1xx) resets its stream, `H3_REQUEST_CANCELLED`, where the client waited for
+  the one to follow. Witnessed by `http3-response-stream` (`http3-answers.cpp`).
+
 - **An HTTP/3 graceful shutdown waits for every request it accepted, an upload still under way included (Huly
   QB-1284).** The server dispatches a request -- and makes its session -- once its body is whole, and the shutdown
   closed the connection, H3_NO_ERROR, once no session was left: an upload the final GOAWAY had accepted (its stream
