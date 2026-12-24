@@ -1484,9 +1484,10 @@ All notable changes to the qbm-http module are documented here. The format is ba
   connection. The rest leaves at the loop's next pass now, 256 batches a pass, and so does what waits for the room the
   transport gives back while a drain is sending: an acknowledgement, a stop, a reset or a close it tells under a send.
   No timer paces it. The streams that close under the sends give their room to others at that next pass too, never by
-  a drain inside the one that is ending. An `Owner` of a program's own whose loop is not qb's hears no such turn: the
-  rest leaves at its connection's next event, as in 3.3.0. The system test `http3-output-bounds` counts the sends of
-  each pass, and ends a stream under the sends of its own answer.
+  a drain inside the one that is ending. What is told acknowledged under its own send counts once that send is
+  counted. An `Owner` of a program's own whose loop is not qb's hears no such turn: the rest leaves at its
+  connection's next event, as in 3.3.0. The system test `http3-output-bounds` counts the sends of each pass, and ends
+  a stream under the sends of its own answer.
 
 - **An HTTP/3 server offers its QUIC transport again what the transport refused (Huly QB-1284).** A backend refuses a
   send or a reset by an exception, nothing of it taken: the native one for want of memory, a program's own

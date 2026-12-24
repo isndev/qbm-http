@@ -1251,8 +1251,10 @@ private:
     /// What QUIC holds of this connection's output (Huly QB-1284), the three streams bind_local_streams() opens included,
     /// whose part is kept here: nghttp3 writes on them and on the request streams alone.
     detail::output_ledger _ledger;
+
+    static constexpr std::uint64_t kNoStream = std::numeric_limits<std::uint64_t>::max(); ///< no stream's id
     struct local_stream {
-        std::uint64_t                 id = std::numeric_limits<std::uint64_t>::max();
+        std::uint64_t                 id = kNoStream;
         detail::output_ledger::stream output;
     };
     std::array<local_stream, 3> _local_streams;
@@ -1274,12 +1276,15 @@ private:
     /// ends the connection, which would wait for ever.
     int _schedule_error = 0;
     /// The state add_ack_offset() found, for acked_stream_data_cb, which nghttp3 calls under it.
-    stream_state *_acked_state    = nullptr;
-    bool          _output_refused = false; ///< the transport refused a send of the last drain: owes_transport()
-    bool          _reset_refused  = false; ///< and a reset of cancel_response()'s, its stream's state says which
-    bool          _refused_memory = false; ///< refused_memory()
-    bool          _output_left    = false; ///< the loop's turn is owed a drain: output_left(), take_turn()
-    bool          _turn_asked     = false; ///< the loop holds a turn of this connection's
+    stream_state *_acked_state = nullptr;
+    /// The stream a chunk is being handed to QUIC for, and what the transport told acknowledged of it meanwhile.
+    std::uint64_t _sending          = kNoStream;
+    std::uint64_t _acked_under_send = 0;
+    bool          _output_refused   = false; ///< the transport refused a send of the last drain: owes_transport()
+    bool          _reset_refused    = false; ///< and a reset of cancel_response()'s, its stream's state says which
+    bool          _refused_memory   = false; ///< refused_memory()
+    bool          _output_left      = false; ///< the loop's turn is owed a drain: output_left(), take_turn()
+    bool          _turn_asked       = false; ///< the loop holds a turn of this connection's
 
     // RAII over one engine call. Holds its own copy of the alive flag: the owner can destroy this
     // connection from inside the call, and the scope must then touch nothing.
@@ -2525,6 +2530,10 @@ public:
     add_ack_offset(std::uint64_t stream_id, std::uint64_t bytes) {
         if (bytes == 0)
             return;
+        if (stream_id == _sending) [[unlikely]] {
+            _acked_under_send += bytes; // told under the very send: nghttp3 hears it once it knows these bytes went
+            return;
+        }
         if ((stream_id & 0x3u) != 0) [[unlikely]] {
             local_stream_acked(stream_id, bytes);
             return;
@@ -3345,21 +3354,25 @@ private:
             _ledger.take(output, size);
             if (fin && st)
                 st->end_handed = !_close_asked; // a closing connection drops what it is handed
+            _sending = stream_id;
             try {
                 _owner.send_http3_stream_data(_connection_id, stream_id, std::string_view(data, size), fin);
             } catch (...) {
                 if (*alive) {
+                    _sending = kNoStream;
                     _ledger.take_back(output, size);
                     if (fin && st)
                         st->end_handed = false;
                     _output_refused = true;
                     transport_refused();
+                    add_ack_offset(stream_id, std::exchange(_acked_under_send, 0)); // told of what went before it
                 }
                 throw;
             }
             gone = !*alive;
             if (gone)
                 return false;
+            _sending = kNoStream;
             sent += size;
             if (stream_id == _control_stream_id)
                 _control_bytes_sent += size; // control_stream_acknowledged()
@@ -3368,6 +3381,10 @@ private:
             if (const auto rv = nghttp3_conn_add_write_offset(_conn, named, size); rv != 0) [[unlikely]] {
                 output_failed(rv);
                 gone = true;
+            }
+            if (!gone && _acked_under_send != 0) [[unlikely]] {
+                add_ack_offset(stream_id, std::exchange(_acked_under_send, 0));
+                gone = !*alive;
             }
             return !gone;
         };

@@ -1034,6 +1034,46 @@ TEST(Http3OutputBounds, AnyOrderOfWhatIsToldUnderTheSendsLeavesEveryAnswerWhole)
     }
 }
 
+// What is acknowledged under the very send that hands it out was not yet counted written by nghttp3, which took back, at the
+// next one, part of what the body had been told acknowledged. Less than nothing was left of it early in a body: its blocks
+// went, the next pieces were written over what had still to leave, and the peer read an answer of the right length that was
+// not the one written. A backlog, a few sends acknowledged as they are made, more pieces.
+TEST(Http3OutputBounds, PiecesAcknowledgedUnderTheirOwnSendsArriveAsTheyWereWritten) {
+    for (const std::uint64_t bytes : {4096u, 10500u, 10750u, 11000u}) {
+        for (const std::size_t piece : {200u, 300u, 320u, 340u}) {
+            for (int under = 1; under <= 6; ++under) {
+                SCOPED_TRACE(std::to_string(bytes) + " bytes, pieces of " + std::to_string(piece) + ", " + std::to_string(under) + " sends");
+                Pair pair{bounds(7, bytes)};
+                pair.ask(0);
+                ASSERT_TRUE(pair.server->begin_streamed_response(0, answer()));
+                std::string   body;
+                std::uint32_t seed  = 0;
+                const auto    write = [&](std::size_t up_to) {
+                    while (body.size() < up_to) {
+                        const auto text = pattern(piece, ++seed);
+                        ASSERT_TRUE(pair.server->write_streamed_body(0, text));
+                        body += text;
+                    }
+                };
+                write(12000);
+                int left                    = under;
+                pair.server_side.under_send = [&](std::uint64_t id) {
+                    if (left-- > 0)
+                        (void) pair.acknowledge_server(id);
+                };
+                ASSERT_TRUE(pair.acknowledge_server(0));
+                pair.server_side.under_send = nullptr;
+                write(14000);
+                ASSERT_TRUE(pair.server->end_streamed_response(0, nullptr));
+                pair.settle();
+                pair.expect_within();
+                ASSERT_EQ(pair.client_side.responses.count(0), 1u);
+                ASSERT_TRUE(pair.client_side.responses.at(0).body().as<std::string>() == body) << "not what was written";
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------- how a stream's part is cut
 // However many streams a peer may open, and whatever the others hold, a small answer is one chunk: its share is not cut
 // down to a few bytes.
