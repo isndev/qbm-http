@@ -1229,6 +1229,26 @@ TEST_F(StaticFilesMiddlewareTest, DirectoryListingEncodesUtf8Filename) {
 }
 #endif
 
+// The error of one entry was left where the loop reads the directory's: a link that leads nowhere hid every entry after it,
+// under "Error reading directory contents." (Huly QB-1284).
+TEST_F(StaticFilesMiddlewareTest, AnEntryThatCannotBeReadHidesNoOther) {
+    if (!symlinks_available_or_fail_on_ci("a-dangling-link-hides-no-entry"))
+        GTEST_SKIP() << "Platform did not allow symlink creation; skipping locally.";
+    const auto dir = _test_root_dir / "mixed";
+    for (int i = 0; i < 12; ++i) {
+        create_test_file(dir / ("file" + std::to_string(i) + ".txt"), std::string(static_cast<std::size_t>(i), 'x'));
+        std::filesystem::create_symlink(dir / "nowhere", dir / ("file" + std::to_string(i) + ".link"));
+    }
+    qb::http::StaticFilesOptions options(_test_root_dir);
+    options.with_directory_listing(true).with_serve_index_file(false);
+    configure_router_and_run(make_mw(options), create_request(qb::http::method::GET, "/mixed/"));
+    EXPECT_EQ(_session->_response.status(), qb::http::status::OK);
+    const auto page = _session->_response.body().as<std::string>();
+    for (int i = 0; i < 12; ++i)
+        EXPECT_NE(page.find(".txt</a></td><td>" + std::to_string(i) + "</td><td>"), std::string::npos) << i << "\n" << page;
+    EXPECT_EQ(page.find("Error reading"), std::string::npos) << page;
+}
+
 // A URL is UTF-8 whatever the machine: the file it names is served, and the page of its directory tells its name in the
 // same octets. On Windows a path made of a `std::string`, and `path::string()`, go through the ANSI code page, which
 // takes the octets for others and throws for what it lacks: such a file was not found, and one such name lost the page
