@@ -128,7 +128,7 @@ For an HTTP/1.1 one-shot or persistent client built with `QB_HAS_COMPRESSION`, a
 
 ## One-shot callback client (HTTP/1.1)
 
-The callback form is the native non-blocking API. You provide a callable taking `qb::http::async::Reply&&`. Network responses and failures invoke it on the I/O thread; a locally rejected scheme or missing SSL capability invokes it on the calling thread before the helper returns.
+The callback form is the native non-blocking API. You provide a callable taking `qb::http::async::Reply&&`. Network responses and failures invoke it on the I/O thread; a locally rejected scheme or missing SSL capability invokes it on the calling thread before the helper returns. The callable is kept until it has been called: a temporary is moved in, one given by name is copied, and `std::ref(callable)` shares it. One given by name whose type cannot be copied is kept by reference: keep it alive until it has been called, or move it.
 
 <!-- src: qbm/http/src/qbm/http/1.1/http.h:1645-1667,1757-1774,1817-1823 -->
 ```cpp
@@ -270,7 +270,7 @@ auto reply = co_await qb::http::GET(
     std::chrono::seconds{5}, true, qb::http::RedirectOptions{});
 ```
 
-The callback takes `qb::http::async::RedirectReply&&`; it is stored by value, so a named callable is copied and a move-only callable must be moved. Final callback delivery is deferred until after the previous session's dispatch, including locally completed attempts. The coroutine form yields `async::RedirectReply`; destroying its awaiter prevents later attempts but does not cancel a session already started. Keep the originating listener running until completion: clearing or destroying it drops queued callbacks without invoking them and releases their captures. Exceptions from the final callback are contained by the listener's deferred drain.
+The callback takes `qb::http::async::RedirectReply&&` and is kept as the callback client above keeps its own. Final callback delivery is deferred until after the previous session's dispatch, including locally completed attempts. The coroutine form yields `async::RedirectReply`; destroying its awaiter prevents later attempts but does not cancel a session already started. Keep the originating listener running until completion: clearing or destroying it drops queued callbacks without invoking them and releases their captures. Exceptions from the final callback are contained by the listener's deferred drain.
 
 Before the first reply, setup exceptions propagate to the caller. A recoverable preparation or startup exception on a later hop returns the preceding completed reply. Startup ownership is guarded, including a session that deletes itself during an inline completion. This is not a general resource-exhaustion guarantee: failure to enqueue deferred work remains fatal at the existing noexcept callback boundary.
 <!-- src: qbm/http/src/qbm/http/redirect.h:98-180,192-218; qb/src/qb/io/async/listener.h:802-870,1158-1181,1618-1632 -->

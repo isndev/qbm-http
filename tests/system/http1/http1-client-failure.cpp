@@ -17,6 +17,7 @@
  * @ingroup Http
  */
 
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -24,6 +25,7 @@
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -31,6 +33,9 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <tuple>
+#include <type_traits>
+#include <utility>
 
 #include <gtest/gtest.h>
 
@@ -1424,6 +1429,7 @@ INSTANTIATE_TYPED_TEST_SUITE_P(Http1, ClosureEnd, Http1);
 INSTANTIATE_TYPED_TEST_SUITE_P(Http1, ConnectClosureEnd, Http1);
 INSTANTIATE_TYPED_TEST_SUITE_P(Http1, PushedBackClosureEnd, Http1);
 INSTANTIATE_TYPED_TEST_SUITE_P(Http1, DrainClosureEnd, Http1);
+INSTANTIATE_TYPED_TEST_SUITE_P(Http1, GivenByName, Http1);
 
 } // namespace closure_end_test
 
@@ -1557,4 +1563,289 @@ TEST(Http1ClientFailure, ARefusalPushedBackFromTheClosuresEndIsHeardOnTheClients
     EXPECT_EQ(chain.heard_under_an_end, 0) << "a refusal was heard from inside the end of a closure";
     client.reset();
     closure_end_test::turns();
+}
+
+// ------------------------------------------------------------------- whose callable a one-shot verb calls (Huly QB-1284)
+// A one-shot verb, or the redirect follower, has returned when it calls its callable, and the scope that made the request
+// has usually ended by then: the request keeps a callable of its own, moved from a temporary, copied from a name. It is the
+// caller's object only where the caller says so, with std::ref, or where that object cannot be copied.
+namespace http1_client_failure_test {
+
+/// The eight verbs, by the name each is called by.
+inline constexpr std::array<char const *, 8> verbs{"REQUEST", "GET", "POST", "PUT", "DEL", "HEAD", "OPTIONS", "PATCH"};
+/// TCP, and TLS where the build has it.
+#if QB_HAS_SSL
+inline constexpr int transports = 2;
+#else
+inline constexpr int transports = 1;
+#endif
+
+/// One function that sends a request and calls its callable after it has returned: a verb, over TCP or TLS, that follows
+/// the redirects or not.
+struct Door {
+    std::size_t verb    = 0;
+    bool        tls     = false;
+    bool        follows = false;
+
+    /// Sends @p request, @p callable forwarded as the caller gave it.
+    template <typename Callable>
+    void
+    send(qb::http::Request request, Callable &&callable) const {
+        const auto with = [&](auto const &...options) {
+            switch (verb) {
+                case 0:
+                    return qb::http::REQUEST(std::move(request), std::forward<Callable>(callable), 30s, false, options...);
+                case 1:
+                    return qb::http::GET(std::move(request), std::forward<Callable>(callable), 30s, false, options...);
+                case 2:
+                    return qb::http::POST(std::move(request), std::forward<Callable>(callable), 30s, false, options...);
+                case 3:
+                    return qb::http::PUT(std::move(request), std::forward<Callable>(callable), 30s, false, options...);
+                case 4:
+                    return qb::http::DEL(std::move(request), std::forward<Callable>(callable), 30s, false, options...);
+                case 5:
+                    return qb::http::HEAD(std::move(request), std::forward<Callable>(callable), 30s, false, options...);
+                case 6:
+                    return qb::http::OPTIONS(std::move(request), std::forward<Callable>(callable), 30s, false, options...);
+                default:
+                    return qb::http::PATCH(std::move(request), std::forward<Callable>(callable), 30s, false, options...);
+            }
+        };
+        if (follows)
+            with(qb::http::RedirectOptions{});
+        else
+            with();
+    }
+};
+
+/// What became of a callable and of its copies.
+struct Tally {
+    int copies  = 0;
+    int moves   = 0;
+    int alive   = 0;
+    int answers = 0;
+    int status  = 0;
+};
+
+/// A callable with a state of its own: how many answers this very object heard.
+struct Counter {
+    Tally *tally;
+    int    heard = 0;
+
+    explicit Counter(Tally &t)
+        : tally(&t) {
+        ++tally->alive;
+    }
+    Counter(Counter const &other)
+        : tally(other.tally)
+        , heard(other.heard) {
+        ++tally->alive;
+        ++tally->copies;
+    }
+    Counter(Counter &&other) noexcept
+        : tally(other.tally)
+        , heard(other.heard) {
+        ++tally->alive;
+        ++tally->moves;
+    }
+    Counter &operator=(Counter const &) = delete;
+    ~Counter() {
+        --tally->alive;
+    }
+
+    void
+    operator()(qb::http::async::Reply &&reply) {
+        ++heard;
+        ++tally->answers;
+        tally->status = reply.response.status().code();
+    }
+};
+
+/// The same, which can be moved and not copied.
+struct MovedCounter : Counter {
+    using Counter::Counter;
+    MovedCounter(MovedCounter &&) noexcept = default;
+};
+static_assert(!std::is_copy_constructible_v<MovedCounter>);
+
+// What a door keeps, for each way to give it a callable.
+template <typename Given, typename Kept>
+inline constexpr bool keeps = std::is_same_v<qb::http::detail::kept_callable_t<Given>, Kept>;
+struct AbstractCallable {
+    virtual ~AbstractCallable()                        = default;
+    virtual void operator()(qb::http::async::Reply &&) = 0;
+};
+static_assert(keeps<Counter, Counter> && keeps<Counter &, Counter> && keeps<Counter const &, Counter>);
+static_assert(keeps<MovedCounter, MovedCounter> && keeps<MovedCounter &, MovedCounter &>);
+static_assert(keeps<std::reference_wrapper<Counter>, std::reference_wrapper<Counter>>);
+static_assert(keeps<std::reference_wrapper<Counter> &, std::reference_wrapper<Counter>>);
+static_assert(keeps<void (&)(qb::http::async::Reply &&), void (*)(qb::http::async::Reply &&)>);
+static_assert(keeps<AbstractCallable &, AbstractCallable &>); // no object of its type exists: the caller's is the one
+
+class OneShotDoors : public ::testing::TestWithParam<std::tuple<std::size_t, int, bool>> {
+protected:
+    OneShotDoors() {
+        qb::io::async::init();
+        door = Door{std::get<0>(GetParam()), std::get<1>(GetParam()) == 1, std::get<2>(GetParam())};
+        peer.emplace(door.tls, 3, [](int, Conn &conn) {
+            static_cast<void>(conn.read_request());
+            static_cast<void>(conn.write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+            conn.disconnect();
+        });
+    }
+
+    [[nodiscard]] qb::http::Request
+    request() const {
+        return qb::http::Request{qb::io::uri{peer->url()}};
+    }
+
+    /// Turns the loop until the request @p tally counts has been answered and has let go of what it kept.
+    static void
+    answered(Tally const &tally, int const kept_by_the_caller) {
+        EXPECT_TRUE(pump_until([&] { return tally.answers == 1 && tally.alive == kept_by_the_caller; }))
+            << tally.answers << " answer(s), " << tally.alive << " callable(s) alive for " << kept_by_the_caller;
+        EXPECT_EQ(tally.answers, 1);
+        EXPECT_EQ(tally.status, 200);
+    }
+
+    Door                      door;
+    std::optional<ScriptPeer> peer;
+};
+
+/// A function of the program, given by its name.
+inline int answers_of_a_function = 0;
+inline void
+a_function(qb::http::async::Reply &&reply) {
+    answers_of_a_function += reply.response.status() == qb::http::status::SERVICE_UNAVAILABLE ? 1 : 100;
+}
+
+} // namespace http1_client_failure_test
+
+using http1_client_failure_test::Counter;
+using http1_client_failure_test::MovedCounter;
+using http1_client_failure_test::OneShotDoors;
+using http1_client_failure_test::Tally;
+
+// The most ordinary shape there is: the callback has a name, and the function that sent the request returns.
+TEST_P(OneShotDoors, ACallableGivenByNameHearsTheAnswerAfterItsScope) {
+    int         answers = 0;
+    std::string word;
+    {
+        auto callback = [&answers, &word, mine = std::string(64, 'w')](qb::http::async::Reply &&) {
+            word = mine;
+            ++answers;
+        };
+        door.send(request(), callback);
+    }
+    EXPECT_TRUE(http1_client_failure_test::pump_until([&answers] { return answers > 0; })) << "never answered";
+    EXPECT_EQ(word, std::string(64, 'w'));
+    http1_client_failure_test::ScriptPeer &server = *peer;
+    EXPECT_TRUE(http1_client_failure_test::pump_until([&server] { return server.served == 1; }));
+    EXPECT_EQ(answers, 1);
+}
+
+TEST_P(OneShotDoors, ACallableGivenByNameIsCopiedOnceAndATemporaryIsMoved) {
+    Tally   named;
+    Counter callable{named};
+    door.send(request(), callable);
+    EXPECT_EQ(named.copies, 1);
+    answered(named, 1);
+    EXPECT_EQ(callable.heard, 0) << "the caller's own object heard the answer";
+
+    Tally temporary;
+    door.send(request(), Counter{temporary});
+    answered(temporary, 0);
+    EXPECT_EQ(temporary.copies, 0);
+    EXPECT_LE(temporary.moves, door.follows ? 2 : 1);
+
+    Tally        moved;
+    MovedCounter handed_over{moved};
+    door.send(request(), std::move(handed_over));
+    answered(moved, 1);
+    EXPECT_LE(moved.moves, door.follows ? 2 : 1);
+}
+
+TEST_P(OneShotDoors, StdRefSharesTheCallersCallable) {
+    Tally   tally;
+    Counter callable{tally};
+    door.send(request(), std::ref(callable));
+    answered(tally, 1);
+    EXPECT_EQ(callable.heard, 1);
+    auto shared   = std::ref(callable); // a name again: the reference is what is copied
+    tally.answers = 0;
+    door.send(request(), shared);
+    answered(tally, 1);
+    EXPECT_EQ(callable.heard, 2);
+    EXPECT_EQ(tally.copies + tally.moves, 0);
+}
+
+TEST_P(OneShotDoors, ANamedCallableThatCannotBeCopiedIsTheOneCalled) {
+    Tally        tally;
+    MovedCounter callable{tally};
+    door.send(request(), callable);
+    answered(tally, 1);
+    EXPECT_EQ(callable.heard, 1);
+    EXPECT_EQ(tally.moves, 0) << "the caller's object was moved from";
+}
+
+INSTANTIATE_TEST_SUITE_P(Http1ClientFailure, OneShotDoors,
+                         ::testing::Combine(::testing::Range(std::size_t{0}, http1_client_failure_test::verbs.size()),
+                                            ::testing::Range(0, http1_client_failure_test::transports), ::testing::Bool()),
+                         [](::testing::TestParamInfo<OneShotDoors::ParamType> const &info) {
+                             return std::string(http1_client_failure_test::verbs[std::get<0>(info.param)])
+                                    + (std::get<1>(info.param) == 1 ? "_tls" : "") + (std::get<2>(info.param) ? "_follows" : "");
+                         });
+
+// A scheme the verb refuses is answered inside the call: by the same callable an answer of the network would reach.
+TEST(Http1ClientFailure, ARefusedSchemeIsHeardByTheCallableTheRequestKeeps) {
+    qb::io::async::init();
+    const auto refused = [] {
+        return qb::http::Request{qb::io::uri{"ftp://127.0.0.1/f"}};
+    };
+    for (bool const follows : {false, true}) {
+        SCOPED_TRACE(follows ? "redirects followed" : "the verb alone");
+        http1_client_failure_test::Door const door{1, false, follows};
+        Tally                                 tally;
+        Counter                               callable{tally};
+        door.send(refused(), callable);
+        EXPECT_TRUE(http1_client_failure_test::pump_until([&tally] { return tally.answers == 1 && tally.alive == 1; }));
+        EXPECT_EQ(tally.status, 400);
+        EXPECT_EQ(tally.copies, 1);
+        EXPECT_EQ(callable.heard, 0);
+        door.send(refused(), std::ref(callable));
+        EXPECT_TRUE(http1_client_failure_test::pump_until([&tally] { return tally.answers == 2; }));
+        EXPECT_EQ(callable.heard, 1);
+        EXPECT_EQ(tally.copies, 1);
+    }
+}
+
+// What else has a name: a function, a constant, a std::function.
+TEST(Http1ClientFailure, AFunctionAConstantAndAStdFunctionAreGivenByName) {
+    qb::io::async::init();
+    const auto port = http1_client_failure_test::closed_port();
+    ASSERT_NE(port, 0) << "no port to close";
+    for (bool const follows : {false, true}) {
+        SCOPED_TRACE(follows ? "redirects followed" : "the verb alone");
+        http1_client_failure_test::Door const door{1, false, follows};
+        const auto                            request = [port] {
+            return qb::http::Request{qb::io::uri{"http://127.0.0.1:" + std::to_string(port) + "/f"}};
+        };
+        int constant = 0, held = 0;
+        http1_client_failure_test::answers_of_a_function = 0;
+        {
+            const auto callback = [&constant, word = std::string(64, 'w')](qb::http::async::Reply &&) {
+                constant += word == std::string(64, 'w');
+            };
+            std::function<void(qb::http::async::Reply &&)> function = [&held, word = std::string(64, 'w')](qb::http::async::Reply &&) {
+                held += word == std::string(64, 'w');
+            };
+            door.send(request(), http1_client_failure_test::a_function);
+            door.send(request(), callback);
+            door.send(request(), function);
+        }
+        EXPECT_TRUE(http1_client_failure_test::pump_until([&] {
+            return http1_client_failure_test::answers_of_a_function == 1 && constant == 1 && held == 1;
+        })) << http1_client_failure_test::answers_of_a_function
+            << ", " << constant << ", " << held;
+    }
 }

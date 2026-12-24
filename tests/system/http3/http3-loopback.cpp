@@ -6031,6 +6031,51 @@ TEST_F(Http3LoopbackTest, DualStackClosingHttp2SideKeepsHttp3SideServing) {
     qb::io::async::listener::current.clear();
 }
 
+// The facade gives one handler to both stacks: a copy of one given by name, the caller's own through std::ref (Huly QB-1284).
+TEST_F(Http3LoopbackTest, DualStackHandlerGivenByNameIsCopiedAndStdRefSharesTheCallersOwn) {
+    struct Answers {
+        int here = 0;
+        void
+        operator()(std::shared_ptr<qb::http::Context<qb::http2::DefaultSession>> ctx) {
+            ctx->text(std::to_string(++here));
+        }
+        void
+        operator()(std::shared_ptr<qb::http::Context<qb::http3::DefaultSession>> ctx) {
+            ctx->text(std::to_string(++here));
+        }
+    } handler;
+    const auto h2_port = next_tcp_port();
+    const auto h3_port = next_port();
+    auto       server  = qb::http::make_dual_stack_server();
+    server->router().get("/name", handler);
+    server->router().get("/ref", std::ref(handler));
+    server->router().compile();
+    ASSERT_TRUE(server->listen(qb::io::uri(https_origin(h2_port)), qb::io::uri(https_origin(h3_port)), cert_path(), key_path()));
+    auto http2_client = qb::http2::make_client(https_origin(h2_port));
+    http2_client->set_verify_peer(false); // self-signed test cert
+    auto http3_client = qb::http3::make_client(https_origin(h3_port));
+    http3_client->set_verify_peer(false);
+
+    const auto asks = [&](auto const &client, char const *const path) {
+        std::string body;
+        EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri(path)},
+                                         [&body](qb::http::Response res) { body = res.body().template as<std::string>(); }));
+        EXPECT_TRUE(pump([&body] { return !body.empty(); })) << path;
+        return body;
+    };
+    EXPECT_EQ(asks(http2_client, "/name"), "1");
+    EXPECT_EQ(asks(http3_client, "/name"), "2") << "one copy for the two stacks";
+    EXPECT_EQ(handler.here, 0) << "the caller's own object was called";
+    EXPECT_EQ(asks(http2_client, "/ref"), "1");
+    EXPECT_EQ(asks(http3_client, "/ref"), "2");
+    EXPECT_EQ(handler.here, 2) << "a copy was called";
+
+    http2_client->disconnect();
+    http3_client->disconnect();
+    server->close();
+    qb::io::async::listener::current.clear();
+}
+
 // A dual-stack server that is moved before it listens keeps a router facade bound to the stacks it
 // owns (Huly QB-504). The facade held a raw pointer to its owner and the implicit moves copied it,
 // so the destination's router() still drove the source -- whose stacks had just left it. Routes are

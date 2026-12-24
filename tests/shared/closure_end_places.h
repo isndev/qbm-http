@@ -6,7 +6,7 @@
  * The end of a closure is the program's code: it may push, connect, disconnect, abort a stream. The callbacks held are ended
  * where such a call is legal -- no table is being read, and nothing that call adds is lost. Each case has the end of a
  * closure do one of these where a callback is let go of, and reads what the program hears: every callback accepted, once.
- * AddressSanitizer names a table that was read across such an end.
+ * AddressSanitizer names a table that was read across such an end. The last case reads whose object each of them calls.
  *
  * Uses the kits and the helpers of closure_end.h; the kits of the clients that carry several requests at a time also say
  * how many (`carries(client, count)`).
@@ -691,5 +691,100 @@ REGISTER_TYPED_TEST_SUITE_P(DrainClosureEnd, ControlItsEndDoesNothing, AsThePeer
                             AsThePeerReadsItsEndsAbortTheNextStream, AsThePeerReadsItsEndsEndEveryStream,
                             AsThePeerReadsTheEndOfAClosureKeptApartAbortsEveryStream, AtALostConnectionItsEndsAbortEveryStream,
                             AtALostConnectionItsEndsAbortTheNextStream, TheEndOfAReplacedOneRegistersAnother);
+
+// ---- a callable given by name
+/// A callable of any of the module's signatures: how many times this very object was called, and it and its copies together.
+class Heard {
+    int *_together;
+
+public:
+    int here = 0;
+
+    explicit Heard(int &together) noexcept
+        : _together(&together) {}
+
+    template <typename... Args>
+    void
+    operator()(Args &&...) {
+        ++here;
+        ++*_together;
+    }
+};
+
+/// A client and its server keep a copy of a callable given by name, and call the caller's own through std::ref.
+template <typename Kit>
+void
+given_by_name() {
+    ASSERT_TRUE(Kit::ready());
+    qb::io::async::init();
+    using session_type                                               = typename Kit::session_type;
+    int                                                     together = 0;
+    Heard                                                   callable(together);
+    std::shared_ptr<qb::http::ResponseStream<session_type>> stream;
+    std::shared_ptr<qb::http::Context<session_type>>        context;
+    Kit                                                     kit;
+    kit.server->router().get("/ok", [](auto ctx) { ctx->text("ok"); });
+    kit.server->router().get("/stream", [&](auto ctx) {
+        stream  = ctx->begin_stream();
+        context = std::move(ctx);
+    });
+    kit.server->router().compile();
+    ASSERT_TRUE(kit.listen());
+    auto client = kit.client();
+    client->set_request_timeout(30s);
+
+    const auto called = [&](int const all, char const *const how) {
+        EXPECT_TRUE(pump([&] { return together >= all; })) << how << ": never called";
+        EXPECT_EQ(together, all) << how;
+    };
+    const auto each_way = [&](char const *const door, auto const &gives) {
+        SCOPED_TRACE(door);
+        const int before = callable.here, all = together;
+        ASSERT_TRUE(gives(callable));
+        called(all + 1, "by name");
+        EXPECT_EQ(callable.here, before) << "the caller's own object was called";
+        ASSERT_TRUE(gives(std::ref(callable)));
+        called(all + 2, "through std::ref");
+        EXPECT_EQ(callable.here, before + 1) << "a copy was called";
+    };
+    each_way("connect", [&client](auto &&given) { return client->connect(std::forward<decltype(given)>(given)); });
+    each_way("push_request", [&client](auto &&given) { return client->push_request(get("/ok"), std::forward<decltype(given)>(given)); });
+    each_way("push_requests",
+             [&client](auto &&given) { return client->push_requests({get("/ok"), get("/ok")}, std::forward<decltype(given)>(given)); });
+
+    int answers = 0;
+    ASSERT_TRUE(client->push_request(get("/stream"), [&answers](qb::http::Response) { ++answers; }));
+    ASSERT_TRUE(pump([&stream] { return stream != nullptr; }));
+    each_way("on_drain", [&stream](auto &&given) {
+        const auto wrote = stream->write(std::string(3 * 1024 * 1024, 'x')); // past what a connection holds unread
+        stream->on_drain(std::forward<decltype(given)>(given));
+        return wrote == qb::http::ResponseStream<session_type>::write_result::taken;
+    });
+    static_cast<void>(stream->end());
+    EXPECT_TRUE(pump([&answers] { return answers == 1; }));
+
+    const int before = callable.here, all = together;
+    EXPECT_TRUE(kit.server->drain(30s, std::ref(callable))); // begun once a server: this way alone
+    client->set_auto_reconnect(false);
+    client->disconnect();
+    called(all + 1, "drain, through std::ref");
+    EXPECT_EQ(callable.here, before + 1);
+    client.reset();
+    stream.reset();
+    context.reset();
+    turns();
+    kit.server.reset();
+    turns();
+}
+
+template <typename Kit>
+class GivenByName : public ::testing::Test {};
+TYPED_TEST_SUITE_P(GivenByName);
+
+TYPED_TEST_P(GivenByName, ACallableIsCopiedAndStdRefSharesTheCallersOwn) {
+    given_by_name<TypeParam>();
+}
+
+REGISTER_TYPED_TEST_SUITE_P(GivenByName, ACallableIsCopiedAndStdRefSharesTheCallersOwn);
 
 } // namespace closure_end_test

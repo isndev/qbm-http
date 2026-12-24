@@ -2192,4 +2192,29 @@ TEST(WebSocketClientHardening, ACallbackThatReplacesItselfEndsAfterItsCall) {
     EXPECT_EQ(next, 1);
 }
 
+// A callback given by name is copied; through std::ref, the caller's own object is the one called.
+TEST(WebSocketClientHardening, ACallbackGivenByNameIsCopiedAndStdRefSharesTheCallersOwn) {
+    qb::io::async::init();
+    struct Heard {
+        int *together;
+        int  here = 0;
+        void
+        operator()(qb::http::ws::client::connected &) {
+            ++here;
+            ++*together;
+        }
+    };
+    int                  together = 0;
+    Heard                callback{&together};
+    qb::http::ws::client client;
+    client.on_connected(callback);
+    client.on(qb::http::ws::client::connected{});
+    EXPECT_EQ(together, 1);
+    EXPECT_EQ(callback.here, 0);
+    client.on_connected(std::ref(callback));
+    client.on(qb::http::ws::client::connected{});
+    EXPECT_EQ(together, 2);
+    EXPECT_EQ(callback.here, 1);
+}
+
 } // namespace

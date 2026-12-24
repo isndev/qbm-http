@@ -390,6 +390,26 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Changed
 
+- **Upgrade note: a one-shot verb keeps a copy of a callback given by name (Huly QB-1284).** `auto callback = ...;
+  qb::http::GET(request, callback);` -- and `REQUEST`, `POST`, `PUT`, `DEL`, `HEAD`, `OPTIONS`, `PATCH` -- kept a
+  reference to the caller's object and read it when the answer came, which is after the function that made the request
+  has returned. The callable is now kept until it has been called: a temporary is moved in, one given by name is
+  copied, and `std::ref(callback)` shares it. One given by name whose type cannot be copied is kept by reference, as
+  before: keep it alive until it has been called, or move it. What a program sees change: a callable with a state of
+  its own -- a function object, a `mutable` lambda -- given by name no longer shares that state with the caller's
+  object, nor what is assigned to that object after the call; `std::ref` gives both back. A type that says it can be
+  copied and cannot -- a closure that holds a `std::vector<std::unique_ptr<T>>` -- no longer compiles when it is given
+  by name: `std::move` it, or `std::ref` it. The verbs that follow redirects copied a name already; they now take one
+  that cannot be copied, by the same rule, where they did not compile. A callback given as a temporary is moved as
+  often as before. The other doors -- the persistent clients, the WebSocket client, the routes, the hooks, the drains
+  -- take a `std::function`: they copy a name and share through `std::ref`, as before, but for `std::ref` of a
+  `std::function` of the door's own type, which libc++ copies. Proven by `qbm-http-test-system-http1-client-failure`
+  (`OneShotDoors`: the eight verbs, over TCP and TLS, following redirects or not -- the answer heard after the scope
+  of the name, the copies and the moves counted, `std::ref`, a type that cannot be copied), and for the other doors by
+  `GivenByName` on the three clients and their servers,
+  `DualStackHandlerGivenByNameIsCopiedAndStdRefSharesTheCallersOwn`, `RouterCallableTest` and the two WebSocket
+  suites.
+
 - **Requests of the HTTP/2 client that time out together are answered oldest first; the client arms its request
   timeout from two requests, and a firing reads the requests that are due (Huly QB-1284).** The client keeps the
   requests in flight in the order they come due -- one timeout a client, a request's deadline counted from its push

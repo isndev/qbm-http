@@ -20,6 +20,7 @@
 #pragma once
 
 #include <exception>
+#include <type_traits>
 #include <utility>
 
 #include "../logger.h"
@@ -69,6 +70,27 @@ notify(bool const destroying, char const *const client, Fn &&fn) {
         return;
     }
     std::forward<Fn>(fn)();
+}
+
+/**
+ * @brief What a function that may call a callable after it has returned keeps of it (Huly QB-1284).
+ * @details The scope that made the request has usually ended by then. An object of the function's own: moved from a
+ *          temporary, copied from a name -- `std::ref(callable)` shares the caller's. A name whose type cannot be copied is
+ *          kept by reference, and the caller keeps that object alive until it has been called.
+ * @tparam Callable The type a forwarding reference deduces: `F &` for a name, `F` for a temporary.
+ */
+template <typename Callable>
+using kept_callable_t = std::conditional_t<std::is_lvalue_reference_v<Callable> && !std::is_constructible_v<std::decay_t<Callable>, Callable>,
+                                           Callable, std::decay_t<Callable>>;
+
+/// @p callable as the function that keeps it takes it: a copy of a name that can be copied, itself otherwise.
+template <typename Callable>
+[[nodiscard]] constexpr decltype(auto)
+keep(std::remove_reference_t<Callable> &callable) {
+    if constexpr (std::is_lvalue_reference_v<Callable> && !std::is_reference_v<kept_callable_t<Callable>>)
+        return kept_callable_t<Callable>(callable);
+    else
+        return static_cast<Callable &&>(callable);
 }
 
 } // namespace qb::http::detail
