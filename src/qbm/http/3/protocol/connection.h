@@ -1268,7 +1268,7 @@ private:
     bool _pumping = false;
     /// Set by read_data_cb when a stream had nothing to give: nghttp3 then names no stream, though others may wait.
     bool _read_nothing = false;
-    /// Set when a stream's close gave another its room back: written once the closes under way are settled.
+    /// Set when a stream's close gave another its room back, until a drain: written once the closes under way are settled.
     bool _resumed_by_a_close = false;
     /// What nghttp3 answered when it could not schedule a stream again -- its one documented reason, memory --: the pump
     /// ends the connection, which would wait for ever.
@@ -1278,7 +1278,7 @@ private:
     bool          _output_refused = false; ///< the transport refused a send of the last drain: owes_transport()
     bool          _reset_refused  = false; ///< and a reset of cancel_response()'s, its stream's state says which
     bool          _refused_memory = false; ///< refused_memory()
-    bool          _output_left    = false; ///< the last drain wrote its share, and there may be more: take_turn()
+    bool          _output_left    = false; ///< the loop's turn is owed a drain: output_left(), take_turn()
     bool          _turn_asked     = false; ///< the loop holds a turn of this connection's
 
     // RAII over one engine call. Holds its own copy of the alive flag: the owner can destroy this
@@ -1346,14 +1346,17 @@ private:
             _parked_closes.erase(_parked_closes.begin());
             do_close_stream(stream_id, app_error_code);
         }
-        pump_after_a_close(alive);
+        // The streams these gave their room to have their turn with the loop's: written here, one drain led to another, as
+        // many as there were streams closed under the sends, before anything else of the loop's.
+        if (*alive && std::exchange(_resumed_by_a_close, false)) [[unlikely]]
+            output_left();
     }
 
-    /// The streams a close gave its room to are written, once the closes under way are settled, and what a drain left. What
-    /// the pump fails at -- an allocation -- is not the close's: logged, and written by the next drain.
+    /// The streams a close the transport told gave its room to are written, and what a drain left. What the pump fails at --
+    /// an allocation -- is not the close's: logged, and written by the next drain.
     void
     pump_after_a_close(std::shared_ptr<bool> const &alive) noexcept {
-        if (!*alive || (!std::exchange(_resumed_by_a_close, false) && !_output_left)) [[likely]]
+        if (!*alive || (!_resumed_by_a_close && !_output_left)) [[likely]]
             return;
         try {
             drain_after_an_event(alive);
@@ -1393,9 +1396,10 @@ private:
         }
     }
 
-    /// This drain wrote its share, and there may be more: the loop has its turn, then goes on with it (take_turn()), a pass
-    /// at a time. No timer: its resolution would be the pace of a large output. A turn no memory is left for is a refusal,
-    /// which the owner's timer asks again. An owner whose loop is not qb's hears no turn: the next event writes on.
+    /// There is more to write than this drain may, or closes gave room under it: the loop has its turn, then goes on with it
+    /// (take_turn()), a pass at a time. No timer: its resolution would be the pace of a large output. A turn no memory is
+    /// left for is a refusal, which the owner's timer asks again. An owner whose loop is not qb's hears no turn: the next
+    /// event writes on.
     QB_NOINLINE void
     output_left() noexcept {
         _output_left = true;
@@ -3244,7 +3248,7 @@ private:
     drain_output() {
         if (_pumping)
             return; // asked from under one of the pump's own sends: that pump goes on with what was queued since
-        _output_refused = _output_left = false;
+        _output_refused = _output_left = _resumed_by_a_close = false;
         // An engine call: a stream close the transport delivers while the loop below is forwarding
         // bytes is parked, and replayed by this scope's destructor — after the body has returned,
         // when nothing here reads a vector nghttp3 handed out any more.

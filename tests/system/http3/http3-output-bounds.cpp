@@ -790,6 +790,41 @@ TEST(Http3OutputBounds, ADrainWritesItsShareAndTheLoopsNextPassesTheRest) {
     EXPECT_EQ(pair.client_side.responses.size(), answers);
 }
 
+// Each answer's stream closes under its own send. The room this gives to those that wait is taken at the loop's passes too:
+// taken at once, a drain led to the next, one inside the other, until the last answer had left.
+TEST(Http3OutputBounds, TheRoomOfStreamsClosedUnderTheSendsIsTakenAtTheLoopsPasses) {
+    static constexpr std::uint64_t answers = 600;
+    Pair                           pair{bounds(16, 64 * 1024, answers)};
+    for (std::uint64_t n = 0; n < answers; ++n)
+        pair.ask(4 * n);
+    qb::io::async::run(EVRUN_NOWAIT);
+    auto &side = pair.server_side;
+    for (std::uint64_t n = 0; n < answers; ++n) { // the first ones fill what QUIC may hold; the others wait
+        ASSERT_TRUE(pair.server->submit_response(4 * n, answer("answer")));
+    }
+    ASSERT_LT(side.sends.size(), 32u);
+    const auto first = side.sends;
+    side.under_send  = [&](std::uint64_t id) {
+        side.drop(id);
+        pair.server->close_stream(id, 0);
+    };
+    std::size_t most = 0;
+    const auto  pass = [&](auto &&step) {
+        const auto written = side.sends.size();
+        step();
+        most = std::max(most, side.sends.size() - written);
+    };
+    pass([&] {
+        for (const auto id : first)
+            (void) pair.acknowledge_server(id);
+    });
+    for (int passes = 0; passes < 200 && pair.server->owes_transport(); ++passes)
+        pass([] { qb::io::async::run(EVRUN_NOWAIT); });
+    EXPECT_LE(most, 256u) << "one call, or one pass, wrote more than a drain's share";
+    for (std::uint64_t n = 0; n < answers; ++n)
+        EXPECT_TRUE(side.streams[4 * n].fin) << "stream " << 4 * n;
+}
+
 // An owner whose loop is not qb's hears no such pass. The rest leaves at the next event, whichever: an acknowledgement of
 // what the drain wrote, which must come; what the peer sends, as in 3.3.0; a stream's close.
 TEST(Http3OutputBounds, TheRestOfADrainLeavesAtTheNextEventToo) {
