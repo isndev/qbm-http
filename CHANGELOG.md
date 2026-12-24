@@ -1195,6 +1195,12 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Fixed
 
+- **`<qbm/http/http.h>` compiles in a unit that defines `DEBUG` (Huly QB-1284).** A Debug build often defines it --
+  Xcode's Debug configuration, `DEBUG=1` --, and with `QB_WITH_LOGGING` the macro rewrote the `nanolog::LogLevel::DEBUG`
+  that four of the module's log macros name and its templates expand: no unit that defined it, to 1, to nothing or to 0,
+  compiled the module's headers. They name the level `nanolog::log_level_debug`, as qb's do, and the macro stays the
+  application's own. `qbm-http-test-unit-debug-macro` compiles every public header, and each log macro, under the three.
+
 - **An HTTP/3 graceful shutdown waits for every request it accepted, an upload still under way included (Huly
   QB-1284).** The server dispatches a request -- and makes its session -- once its body is whole, and the shutdown
   closed the connection, H3_NO_ERROR, once no session was left: an upload the final GOAWAY had accepted (its stream
