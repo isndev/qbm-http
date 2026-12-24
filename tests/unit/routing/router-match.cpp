@@ -28,10 +28,15 @@
  * @ingroup Http
  */
 #include <gtest/gtest.h>
+#include <cstddef>
+#include <initializer_list>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
+#include "../../shared/allocation_counter.h" // AllocScope::count(), allocation_counter_is_live(): the replaced operator new
 #include "../../shared/mock_session.h"
 
 using qb::http::test::create_request;
@@ -731,4 +736,139 @@ TEST_F(RouterMatchTest, ClearRemovesRoutesAndRecompileServesAgain) {
     EXPECT_TRUE(mock_session->_handler_executed);
     EXPECT_EQ(mock_session->_handler_id, "new_handler");
     EXPECT_EQ(mock_session->_response.status(), HTTP_STATUS_OK);
+}
+
+// ===========================================================================
+// A path no route answers (Huly QB-1284): what it costs, counted in allocations,
+// and what a 405 is told of it. The tree itself, without the router around it.
+// ===========================================================================
+namespace router_match_test {
+using Tree = qb::http::RadixTree<MockSession>;
+
+/// A tree of @p routes, each its method and its pattern.
+[[nodiscard]] Tree
+tree_of(std::initializer_list<std::pair<qb::http::method, const char *>> routes) {
+    Tree tree;
+    for (const auto &[method, pattern] : routes)
+        tree.add_route(pattern, method, {});
+    return tree;
+}
+
+/// Whether a count of allocations is the code's own: Microsoft's debug library allocates for the iterators of every vector.
+[[nodiscard]] bool
+allocations_are_the_codes_own() {
+#if defined(_ITERATOR_DEBUG_LEVEL) && _ITERATOR_DEBUG_LEVEL > 0
+    return false;
+#else
+    return allocation_counter_is_live();
+#endif
+}
+
+/// What the two questions the router puts to @p tree about @p path allocate, each with the answer it is to have.
+[[nodiscard]] std::size_t
+match_cost(const Tree &tree, std::string_view path, bool found) {
+    bool        answer = !found;
+    std::size_t cost   = 0;
+    {
+        AllocScope scope;
+        answer = tree.match(path, HTTP_GET).has_value();
+        cost   = AllocScope::count();
+    }
+    EXPECT_EQ(answer, found) << path;
+    return cost;
+}
+[[nodiscard]] std::size_t
+allowed_cost(const Tree &tree, std::string_view path, bool found) {
+    bool        answer = !found;
+    std::size_t cost   = 0;
+    {
+        AllocScope scope;
+        answer = tree.allowed_methods(path).has_value();
+        cost   = AllocScope::count();
+    }
+    EXPECT_EQ(answer, found) << path;
+    return cost;
+}
+} // namespace router_match_test
+
+TEST(RouterMissTest, APathNoRouteAnswersAllocatesItsSegmentsOnceForEachOfTheTwoQuestions) {
+    using namespace router_match_test;
+    if (!allocations_are_the_codes_own())
+        GTEST_SKIP() << "the replaced operator new does not see the code's allocations alone on this toolchain";
+    const Tree tree = tree_of(
+        {{HTTP_GET, "/"},
+         {HTTP_GET, "/r/specific"},
+         {HTTP_GET, "/users/:id"},
+         {HTTP_POST, "/files/*path"},
+         {HTTP_GET, "/data/:user/details/*item"}});
+    for (const char *path : {"/nosuch", "/r/nosuch", "/this/path/does/not/exist", "/a/b/c/d/e/f/g/h"}) {
+        EXPECT_EQ(match_cost(tree, path, false), 1u) << path;
+        EXPECT_EQ(allowed_cost(tree, path, false), 1u) << path;
+    }
+    // A `%` that spells none of the octets the tree holds as themselves has nothing read again.
+    EXPECT_EQ(match_cost(tree, "/r/specific/%20", false), 1u);
+    EXPECT_EQ(allowed_cost(tree, "/r/specific/%20", false), 1u);
+}
+
+TEST(RouterMissTest, ARouteFoundAllocatesItsSegmentsOnceAndTheRootNothing) {
+    using namespace router_match_test;
+    if (!allocations_are_the_codes_own())
+        GTEST_SKIP() << "the replaced operator new does not see the code's allocations alone on this toolchain";
+    const Tree tree = tree_of({{HTTP_GET, "/"}, {HTTP_GET, "/one"}, {HTTP_GET, "/a/b/c/d/e/f"}});
+    for (const char *path : {"/", "", "//", "///"})
+        EXPECT_EQ(match_cost(tree, path, true), 0u) << '"' << path << '"';
+    for (const char *path : {"/one", "/a/b/c/d/e/f"})
+        EXPECT_EQ(match_cost(tree, path, true), 1u) << path;
+}
+
+TEST(RouterMissTest, ARouteThatOnlyAddsItsMethodsCopiesNoCapture) {
+    using namespace router_match_test;
+    if (!allocations_are_the_codes_own())
+        GTEST_SKIP() << "the replaced operator new does not see the code's allocations alone on this toolchain";
+    // The segments, then a list of methods for each route the path reaches; the captures of the first alone are told.
+    EXPECT_EQ(allowed_cost(tree_of({{HTTP_GET, "/s/x"}}), "/s/x", true), 2u);
+    EXPECT_EQ(allowed_cost(tree_of({{HTTP_GET, "/s/x"}, {HTTP_POST, "/s/:id"}}), "/s/x", true), 3u);
+    EXPECT_EQ(allowed_cost(tree_of({{HTTP_GET, "/s/x"}, {HTTP_POST, "/s/*rest"}}), "/s/x", true), 3u);
+}
+
+TEST(RouterMissTest, AMethodNoRouteHasIsToldTheFirstRouteOfThePathAndTheMethodsOfAll) {
+    using namespace router_match_test;
+    const Tree tree = tree_of(
+        {{HTTP_PUT, "/u/me"},
+         {HTTP_POST, "/u/:id"},
+         {HTTP_GET, "/u/*rest"},
+         {HTTP_POST, "/u/*rest"},
+         {HTTP_GET, "/a/b/d"},
+         {HTTP_POST, "/a/:x/c"},
+         {HTTP_PUT, "/a/*rest"},
+         {HTTP_GET, "/[v]/:k"}});
+    struct Case {
+        const char                                      *path;
+        const char                                      *pattern;
+        std::vector<std::pair<std::string, std::string>> captures;
+        std::vector<qb::http::method>                    methods;
+    };
+    // As match() tries them: the literal, the parameter, the wildcard; a branch that ends nowhere leaves no capture.
+    for (const Case &c : std::vector<Case>{
+             {"/u/me", "/u/me", {}, {HTTP_GET, HTTP_POST, HTTP_PUT}},
+             {"/u/7", "/u/:id", {{"id", "7"}}, {HTTP_GET, HTTP_POST}},
+             {"/u/7/8//9/", "/u/*rest", {{"rest", "7/8//9"}}, {HTTP_GET, HTTP_POST}},
+             {"/u", "/u/*rest", {{"rest", ""}}, {HTTP_GET, HTTP_POST}},
+             {"//u//", "/u/*rest", {{"rest", ""}}, {HTTP_GET, HTTP_POST}},
+             {"/a/b/c", "/a/:x/c", {{"x", "b"}}, {HTTP_POST, HTTP_PUT}},
+             {"/a/b/e", "/a/*rest", {{"rest", "b/e"}}, {HTTP_PUT}},
+             {"/%5Bv%5D/%5bz%5D", "/[v]/:k", {{"k", "[z]"}}, {HTTP_GET}},
+             {"/%5Bv%5D/%20", "/[v]/:k", {{"k", "%20"}}, {HTTP_GET}}, // the router decodes a capture, once
+         }) {
+        EXPECT_FALSE(tree.match(c.path, HTTP_DELETE)) << c.path;
+        const auto told = tree.allowed_methods(c.path);
+        ASSERT_TRUE(told) << c.path;
+        EXPECT_EQ(told->route_pattern, c.pattern) << c.path;
+        EXPECT_EQ(told->methods, c.methods) << c.path;
+        EXPECT_EQ(told->path_parameters.size(), c.captures.size()) << c.path;
+        for (const auto &[name, value] : c.captures)
+            EXPECT_EQ(told->path_parameters.get(name), value) << c.path << ' ' << name;
+    }
+    for (const char *path : {"/", "", "/v", "/a", "/U/me", "/%5Bv%5D", "/%zz", "/a%2Fb/c"})
+        EXPECT_EQ(tree.allowed_methods(path).has_value(), std::string_view(path) == "/a") << path;
 }
