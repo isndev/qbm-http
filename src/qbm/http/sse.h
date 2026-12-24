@@ -90,8 +90,8 @@ inline constexpr std::string_view content_type = "text/event-stream; charset=utf
 struct Options {
     /// A `retry:` line written first: the reconnection time the client keeps (none by default: the client's own).
     std::optional<std::chrono::milliseconds> retry{};
-    /// A comment line every `heartbeat` while the stream lives (none by default): see `Stream::heartbeat()`. Under the
-    /// session's inactivity timeout, HTTP/2's idle-stream sweep (30 s) and every proxy's idle timeout on the way.
+    /// A comment line every `heartbeat` while the stream lives (none by default): see `Stream::heartbeat()`. Set it under
+    /// the session's inactivity timeout (60 s by default), HTTP/3's QUIC idle timeout (30 s) and every proxy's on the way.
     std::optional<qb::duration> heartbeat{};
     /// `X-Accel-Buffering: no`: tells an nginx in front not to buffer the response (off by default).
     bool accel_buffering_off = false;
@@ -110,10 +110,10 @@ struct Options {
  * wait, `send_async()` for a coroutine that wants one call to do both. The client may go away at any time: the
  * session cancels the stream, `cancelled()` holds, every later write answers `closed`, and the producer stops.
  *
- * A stream that writes nothing for the session's inactivity timeout -- and, on HTTP/2, one whose stream sent no frame
- * for the connection's idle sweep (30 s, `RST_STREAM(CANCEL)`), whatever its window -- ends like a peer that left: `heartbeat()`
- * writes a comment line at an interval while the stream lives, on a `qb::io::async::callback` timer that holds the
- * stream weakly -- it stops by itself at its next tick once the stream is gone, ended or cancelled (a dropped
+ * A stream that writes nothing for the session's inactivity timeout ends like a peer that left: with its connection, or
+ * alone (`RST_STREAM(CANCEL)`) where other HTTP/2 streams keep it busy. There, 30 s end one whose peer takes nothing.
+ * `heartbeat()` writes a comment line at an interval while the stream lives, on a `qb::io::async::callback` timer that
+ * holds the stream weakly -- it stops by itself at its next tick once the stream is gone, ended or cancelled (a dropped
  * handle's timer fires once more, finds no stream and stops).
  */
 template <typename SessionType>
