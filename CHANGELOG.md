@@ -1426,6 +1426,11 @@ All notable changes to the qbm-http module are documented here. The format is ba
   pipelined request there is no memory to queue closes its HTTP/1.1 connection the same way. The system test
   `routing-throws` refuses each allocation of a routing in turn on the three servers.
 
+- **A response its session throws at is logged, and not told as answered (Huly QB-1284).** When the session threw as the
+  router handed it a response -- an allocation refused as it was serialized, a session of the program's own that refuses it --,
+  the exception was dropped in silence. The router logs it now, `The response to <method> <path> was not taken by its session`
+  and the error, at the level `ERROR`. The request ends as before, its hooks run. The unit test `router-observer` holds it.
+
 - **A route whose `name()` throws no longer ends the process (Huly QB-1284).** The log line of a failure the router has
   handled -- a handler that threw, a `cancel()` that threw -- names the route, and the adapter of a
   `qb::http::ICustomRoute` called the program's `name()` in a `noexcept` function: a name that threw, or a stored one
@@ -4427,8 +4432,10 @@ All notable changes to the qbm-http module are documented here. The format is ba
   `IRequestObserver<S>` is told `on_request(ctx)` when the router creates the request's context and, exactly once,
   `on_response(ctx, RequestEnd{outcome, duration})` when its response is decided -- after the `PRE_RESPONSE_SEND`
   hooks and the hand-over to the session, before `REQUEST_COMPLETE`: every routed request, a 404, a 405, an error
-  chain, the early path-length 400, a client that left (`SESSION_GONE`) and a suppressed response (`SUPPRESSED`,
-  at the context's destruction). `duration` runs from the router receiving the request to the response handed to
+  chain, the early path-length 400, a client that left (`SESSION_GONE`) and a request that ended with no
+  response taken by its session (`SUPPRESSED`: a suppressed response or a routing that threw, at the context's
+  destruction; a session that threw as it was handed the response, at once). `duration` runs from the router receiving
+  the request to the response handed to
   the session (the protocol's serialization included, the transmission not). Unlike router lifecycle hooks, which
   are copied into every context, an observer costs no allocation per request. A router with none pays a null-pointer
   test when it creates a context and one when it finalizes it (two instructions in

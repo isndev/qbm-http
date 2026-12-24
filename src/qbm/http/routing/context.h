@@ -34,6 +34,7 @@
 #include <qb/system/time.h>                    // For qb::mono_time, qb::mono_now (observed contexts)
 #include <qb/utility/branch_hints.h>           // For QB_NOINLINE
 #include "../detail/callable.h"                // For callable_list (lifecycle hooks)
+#include "../logger.h"                         // For LOG_HTTP_ERROR (a response its session did not take)
 #include "../request.h"                        // For qb::http::Request
 #include "../response.h"                       // For qb::http::Response
 #include "./async_task.h"                      // For IAsyncTask
@@ -373,22 +374,33 @@ private:
             answer_finalized_internal();
             return;
         }
-        // What the observers see is the response the callback handed to the session, `PRE_RESPONSE_SEND` hooks applied.
+        // What the observers see is the response the callback handed to the session, `PRE_RESPONSE_SEND` hooks applied. One
+        // the session threw at was not taken: nothing was responded, whatever the request had decided (Huly QB-1284).
         const RequestOutcome outcome = _session.expired() ? RequestOutcome::SESSION_GONE : RequestOutcome::RESPONDED;
-        answer_finalized_internal();
-        tell_observers_end_internal(outcome);
+        tell_observers_end_internal(answer_finalized_internal() ? outcome : RequestOutcome::SUPPRESSED);
     }
 
-    /// (Private) The callback that answers.
-    void
+    /// (Private) The callback that answers. @return `false` when it threw, which is logged: the session did not take the response.
+    bool
     answer_finalized_internal() {
         if (_on_finalized_callback) {
             try {
                 _on_finalized_callback(*this);
+            } catch (std::exception const &e) {
+                log_not_taken_internal(e.what());
+                return false;
             } catch (...) {
-                // Log: Context::finalize_processing_internal: Exception in _on_finalized_callback.
+                log_not_taken_internal("an exception of another type");
+                return false;
             }
         }
+        return true;
+    }
+
+    QB_NOINLINE void
+    log_not_taken_internal([[maybe_unused]] char const *error) const noexcept {
+        LOG_HTTP_ERROR("The response to " << static_cast<std::string_view>(_request.method()) << " " << _request.uri().path()
+                                          << " was not taken by its session: " << error);
     }
 
     /**

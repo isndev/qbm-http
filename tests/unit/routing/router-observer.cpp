@@ -26,6 +26,7 @@
 
 #include <chrono>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -219,6 +220,48 @@ TEST_F(RouterObserverTest, ASuppressedResponseEndsSuppressedOnceAtDestruction) {
     ASSERT_EQ(r.size(), 1u);
     EXPECT_EQ(r[0].outcome, qb::http::RequestOutcome::SUPPRESSED);
     EXPECT_EQ(r[0].pattern, "/upgrade");
+}
+
+/// A session that throws as it is handed a response, but for the last request.
+struct RefusingSession {
+    int offered = 0;
+
+    void
+    send_response(qb::http::Context<RefusingSession> &) {
+        switch (++offered) {
+            case 1:
+                throw std::runtime_error("no room for it");
+            case 2:
+                throw 2;
+            default:
+                break;
+        }
+    }
+};
+
+struct OutcomeRecorder final : qb::http::IRequestObserver<RefusingSession> {
+    std::vector<qb::http::RequestOutcome> seen;
+
+    void
+    on_response(qb::http::Context<RefusingSession> const &, qb::http::RequestEnd const &end) noexcept override {
+        seen.push_back(end.outcome);
+    }
+};
+
+// What the session throws as it is handed the response -- there is no memory to serialize it -- means that nothing was
+// taken: the observers heard RESPONDED, and an access log counted an answer that never left (Huly QB-1284).
+TEST(RouterObserver, AResponseItsSessionDidNotTakeIsNotToldAsResponded) {
+    auto                              session  = std::make_shared<RefusingSession>();
+    auto                              outcomes = std::make_shared<OutcomeRecorder>();
+    qb::http::Router<RefusingSession> router;
+    router.add_observer(outcomes);
+    router.get("/", [](std::shared_ptr<qb::http::Context<RefusingSession>> ctx) { ctx->complete(); });
+    router.compile();
+    for (int i = 0; i < 3; ++i)
+        router.route(session, create_request(qb::http::method::GET, "/"));
+    using enum qb::http::RequestOutcome;
+    EXPECT_EQ(session->offered, 3);
+    EXPECT_EQ(outcomes->seen, (std::vector{SUPPRESSED, SUPPRESSED, RESPONDED}));
 }
 
 TEST_F(RouterObserverTest, ObserversRunInOrderAndAContextKeepsItsOwn) {
