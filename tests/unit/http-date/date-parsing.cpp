@@ -78,7 +78,7 @@ TEST_F(DateParsingTest, ParseHttpDateVariousDays) {
     // Each weekday string parses AND reproduces its exact canonical date — the
     // has_value()-only version could not catch a wrong day/date computation.
     //
-    // Ground truth (date.cpp:152): format_http_date emits the day-name computed
+    // Ground truth (date.cpp:135): format_http_date emits the day-name computed
     // from the parsed instant (tm_wday); parse_rfc1123_date does NOT validate the
     // input weekday token. So the canonical output uses the REAL weekday for the
     // date. The seven dates below are the true Mon..Sun of the first week of 2024
@@ -284,7 +284,7 @@ TEST_F(DateParsingTest, ExceptionSafety) {
 // distinct interior failure branch of parse_rfc1123_date.
 TEST_F(DateParsingTest, Rfc1123InteriorFieldRejections) {
     const char *bad[] = {
-        "Sun,X06 Nov 1994 08:49:37 GMT", // no space after comma          (date.cpp:184-185)
+        "Sun,X06 Nov 1994 08:49:37 GMT", // no space after comma          (date.cpp:170-171)
         "Sun, xx Nov 1994 08:49:37 GMT", // non-numeric day               (170)
         "Sun, 06xNov 1994 08:49:37 GMT", // no space after day            (172)
         "Sun, 06 NovX1994 08:49:37 GMT", // no space after month          (183)
@@ -311,7 +311,7 @@ TEST_F(DateParsingTest, Rfc850InteriorFieldRejections) {
     ASSERT_TRUE(parse_http_date(std::string_view("Sunday, 06-Nov-94 08:49:37 GMT")).has_value());
 
     const char *bad[] = {
-        "Sunday, xx-Nov-94 08:49:37 GMT", // non-numeric day             (date.cpp:266-267)
+        "Sunday, xx-Nov-94 08:49:37 GMT", // non-numeric day             (date.cpp:252-253)
         "Sunday, 06xNov-94 08:49:37 GMT", // missing '-' after day       (242)
         "Sunday, 06-xxx-94 08:49:37 GMT", // invalid month               (251)
         "Sunday, 06-NovX94 08:49:37 GMT", // missing '-' after month     (253)
@@ -336,7 +336,7 @@ TEST_F(DateParsingTest, AsctimeInteriorFieldRejections) {
     ASSERT_TRUE(parse_http_date(std::string_view("Sun Nov  6 08:49:37 1994")).has_value());
 
     const char *bad[] = {
-        "Sun xxx  6 08:49:37 1994", // invalid month                     (date.cpp:339-340)
+        "Sun xxx  6 08:49:37 1994", // invalid month                     (date.cpp:325-326)
         "Sun Nov  6 xx:49:37 1994", // non-numeric hour                  (341)
         "Sun Nov  6 08x49:37 1994", // missing ':' after hour            (343)
         "Sun Nov  6 08:xx:37 1994", // non-numeric minute                (345)
@@ -352,8 +352,8 @@ TEST_F(DateParsingTest, AsctimeInteriorFieldRejections) {
 
 // asctime allows a single-digit day with a preceding double-space ("Sun Nov  6
 // ..."). A two-digit day with three or more digits ("...  100 ...") trips the
-// `day_len > 2` guard (date.cpp:352-353) — pin it explicitly. A two-digit day with
-// a wrong delimiter after it trips date.cpp:359-360.
+// `day_len > 2` guard (date.cpp:338-339) — pin it explicitly. A two-digit day with
+// a wrong delimiter after it trips date.cpp:345-346.
 TEST_F(DateParsingTest, AsctimeDayLengthAndDelimiterRejections) {
     // Three-digit day field is impossible in asctime → rejected (325).
     EXPECT_FALSE(parse_http_date(std::string_view("Sun Nov 100 08:49:37 994")).has_value());
@@ -394,6 +394,89 @@ TEST_F(DateParsingTest, FormatTimestampShape) {
     EXPECT_EQ(s[16], ':');
     for (std::size_t i : {0u, 1u, 2u, 3u, 5u, 6u, 8u, 9u, 11u, 12u, 14u, 15u, 17u, 18u}) {
         EXPECT_TRUE(std::isdigit(static_cast<unsigned char>(s[i]))) << "non-digit at " << i << " in [" << s << "]";
+    }
+}
+
+// ====================================================================
+// A date the clock does not hold is its nearer end, never another date (Huly QB-1284).
+//
+// system_clock counts nanoseconds from 1677 to 2262 with libstdc++: "9999-12-31" became the year
+// 1816 there, and what it dated -- a cookie, a file -- was long expired. Elsewhere the clock holds
+// every year HTTP writes, and each case then asks for the date itself.
+// ====================================================================
+
+namespace {
+
+/// Whether this build's clock holds the second `unix_seconds`.
+[[nodiscard]] bool
+clock_holds(long long unix_seconds) {
+    return unix_seconds >= epoch_seconds(system_clock::time_point::min()) && unix_seconds <= epoch_seconds(system_clock::time_point::max());
+}
+
+} // namespace
+
+TEST_F(DateParsingTest, ADatePastTheClockIsItsLastInstant) {
+    constexpr long long last_of_9999 = 253402300799;
+    for (const char *text : {"Fri, 31 Dec 9999 23:59:59 GMT", "Fri Dec 31 23:59:59 9999"}) {
+        const auto parsed = parse_http_date(std::string_view(text));
+        ASSERT_TRUE(parsed.has_value()) << text;
+        EXPECT_GT(*parsed, system_clock::now()) << text;
+        if (clock_holds(last_of_9999))
+            EXPECT_EQ(epoch_seconds(*parsed), last_of_9999) << text;
+        else
+            EXPECT_EQ(*parsed, system_clock::time_point::max()) << text;
+    }
+    // A cookie's date is read the same way.
+    EXPECT_EQ(parse_cookie_date(std::string_view("Fri, 31 Dec 9999 23:59:59 GMT")),
+              parse_http_date(std::string_view("Fri, 31 Dec 9999 23:59:59 GMT")));
+}
+
+TEST_F(DateParsingTest, ADateBeforeTheClockIsItsFirstInstant) {
+    constexpr long long first_of_1 = -62135596800;
+    const auto          parsed     = parse_http_date(std::string_view("Mon, 01 Jan 0001 00:00:00 GMT"));
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_LT(*parsed, system_clock::time_point{});
+    if (clock_holds(first_of_1))
+        EXPECT_EQ(epoch_seconds(*parsed), first_of_1);
+    else
+        EXPECT_EQ(*parsed, system_clock::time_point::min());
+}
+
+TEST_F(DateParsingTest, TheSecondsAroundTheNanosecondClocksEndsAreExactOrTheEnd) {
+    // 2262-04-11T23:47:16Z is the last second a clock of nanoseconds holds, 1677-09-21T00:12:44Z the first.
+    const struct {
+        const char *text;
+        long long   second;
+    } cases[] = {
+        {"Fri, 11 Apr 2262 23:47:15 GMT", 9223372035},  {"Fri, 11 Apr 2262 23:47:16 GMT", 9223372036},
+        {"Fri, 11 Apr 2262 23:47:17 GMT", 9223372037},  {"Tue, 21 Sep 1677 00:12:44 GMT", -9223372036},
+        {"Tue, 21 Sep 1677 00:12:43 GMT", -9223372037}, {"Tue, 21 Sep 1677 00:12:42 GMT", -9223372038},
+    };
+    for (const auto &c : cases) {
+        const auto parsed = parse_http_date(std::string_view(c.text));
+        ASSERT_TRUE(parsed.has_value()) << c.text;
+        if (clock_holds(c.second))
+            EXPECT_EQ(epoch_seconds(*parsed), c.second) << c.text;
+        else
+            EXPECT_EQ(*parsed, c.second > 0 ? system_clock::time_point::max() : system_clock::time_point::min()) << c.text;
+    }
+}
+
+TEST_F(DateParsingTest, EveryInstantIsWrittenInTheTwentyNineCharactersOfAnHttpDate) {
+    // The year of an HTTP date has four digits. A clock that holds a year past 9999 wrote five, which nothing reads.
+    for (const auto instant : {system_clock::time_point::min(), system_clock::time_point{}, system_clock::time_point::max()}) {
+        const std::string text = format_http_date(instant);
+        ASSERT_EQ(text.size(), 29u) << text;
+        const auto read = parse_http_date(std::string_view(text));
+        ASSERT_TRUE(read.has_value()) << text;
+        EXPECT_EQ(format_http_date(*read), text);
+    }
+    if (clock_holds(253402300800)) {
+        EXPECT_EQ(format_http_date(system_clock::time_point(std::chrono::seconds(253402300800))), "Fri, 31 Dec 9999 23:59:59 GMT");
+        EXPECT_EQ(format_http_date(system_clock::time_point::min()), "Mon, 01 Jan 0001 00:00:00 GMT");
+        EXPECT_EQ(format_http_date(system_clock::time_point(std::chrono::seconds(-59011459200))), "Fri, 01 Jan 0100 00:00:00 GMT");
+        // The local form writes the year it has.
+        EXPECT_EQ(format_timestamp(system_clock::time_point(std::chrono::seconds(253402300800 + 86400))).substr(0, 6), "10000-");
     }
 }
 

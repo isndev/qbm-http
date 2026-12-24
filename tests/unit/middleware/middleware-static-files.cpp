@@ -703,6 +703,20 @@ TEST_F(StaticFilesMiddlewareTest, LastModifiedAndIfModifiedSince) {
     EXPECT_FALSE(_session->_final_handler_called);
 }
 
+TEST_F(StaticFilesMiddlewareTest, IfModifiedSinceADatePastTheClockIsStillAhead) {
+    // Read as the year 1816 where system_clock counts nanoseconds (Huly QB-1284), it sent every file again.
+    qb::http::StaticFilesOptions options(_test_root_dir);
+    options.with_last_modified(true);
+    auto sf_mw = make_mw(options);
+
+    configure_router_and_run(sf_mw,
+                             create_request(qb::http::method::GET, "/file1.txt", {{"If-Modified-Since", "Fri, 31 Dec 9999 23:59:59 GMT"}}));
+    EXPECT_EQ(_session->_response.status(), qb::http::status::NOT_MODIFIED);
+    configure_router_and_run(sf_mw,
+                             create_request(qb::http::method::GET, "/file1.txt", {{"If-Modified-Since", "Mon, 01 Jan 0001 00:00:00 GMT"}}));
+    EXPECT_EQ(_session->_response.status(), qb::http::status::OK);
+}
+
 TEST_F(StaticFilesMiddlewareTest, IfNoneMatchPrecedesIfModifiedSince) {
     // With a matching If-None-Match AND an If-Modified-Since, the ETag validator
     // is evaluated first and short-circuits to 304 (RFC 9110 §13.1.3 precedence).

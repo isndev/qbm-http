@@ -16,12 +16,13 @@
 #include <array>
 #include <cctype>
 #include <charconv> // For std::from_chars - faster than std::stoi, no exceptions
+#include <cstring>
 #include <ctime>
-#include <iomanip>
-#include <sstream>
+#include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
-#include <qb/system/time.h> // qb::safe_gmtime / safe_timegm / safe_localtime (portable, thread-safe)
+#include <qb/system/time.h> // qb::date, qb::safe_gmtime / safe_localtime (portable, thread-safe)
 
 namespace qb::http::date {
 // Month name arrays for parsing different date formats
@@ -102,59 +103,44 @@ make_time_point_utc(int year, int month, int day, int hour, int minute, int seco
         return std::nullopt;
     }
 
-    const int expected_year   = year - 1900;
-    const int expected_month  = month;
-    const int expected_day    = day;
-    const int expected_hour   = hour;
-    const int expected_minute = minute;
-    const int expected_second = second;
-
-    tm tm_value{};
-    tm_value.tm_year = expected_year;
-    tm_value.tm_mon  = expected_month;
-    tm_value.tm_mday = expected_day;
-    tm_value.tm_hour = expected_hour;
-    tm_value.tm_min  = expected_minute;
-    tm_value.tm_sec  = expected_second;
-
-    // Portable UTC tm <-> time_t (qb core): exact for all dates, incl. pre-1970
-    // which _mkgmtime rejects on Windows. The round-trip below still validates
-    // the calendar date (e.g. rejects Feb 31, which normalizes to a different day).
-    const time_t time_value = qb::safe_timegm(tm_value);
-
-    tm normalized{};
-    if (!qb::safe_gmtime(time_value, normalized)) {
+    // Only the day depends on the others: 31 February is no date, and counted from the first it is one of March.
+    const std::int64_t days = qb::detail::days_from_civil(year, static_cast<unsigned>(month + 1), static_cast<unsigned>(day));
+    if (day > 28 && qb::detail::civil_from_days(days).day != static_cast<unsigned>(day))
         return std::nullopt;
-    }
 
-    if (normalized.tm_year != expected_year || normalized.tm_mon != expected_month || normalized.tm_mday != expected_day
-        || normalized.tm_hour != expected_hour || normalized.tm_min != expected_minute || normalized.tm_sec != expected_second) {
-        return std::nullopt;
-    }
-
-    return std::chrono::system_clock::from_time_t(time_value);
+    // A date past what the clock holds is its last instant, one before it the first, never another date: a cookie or a file
+    // dated 9999 is still far ahead where system_clock counts nanoseconds, to 2262.
+    return qb::wall_from_unix_seconds(days * 86400 + hour * 3600 + minute * 60 + second);
 }
 
 /**
  * @brief Format a time point as an HTTP date string
  * @param tp Time point to format
- * @return Formatted date string conforming to RFC 7231
+ * @return Formatted date string conforming to RFC 7231. Its year has four digits: an instant past the year 9999 gives the
+ *         last date the format holds, one before the year 1 the first.
  */
 std::string
 format_http_date(std::chrono::system_clock::time_point const tp) noexcept {
-    const auto time_t_value = std::chrono::system_clock::to_time_t(tp);
-    tm         tm_value{};
-
-    if (!qb::safe_gmtime(time_t_value, tm_value))
+    constexpr std::int64_t first = qb::date::from_ymd(1, 1, 1).days_since_epoch() * 86400;
+    constexpr std::int64_t last  = qb::date::from_ymd(10000, 1, 1).days_since_epoch() * 86400 - 1;
+    const auto             time  = static_cast<std::int64_t>(std::chrono::system_clock::to_time_t(tp));
+    tm                     tm_value{};
+    if (!qb::safe_gmtime(static_cast<std::time_t>(time < first ? first : time > last ? last : time), tm_value))
         return {};
 
-    std::ostringstream oss;
-    oss << DAY_NAMES[tm_value.tm_wday] << ", " << (tm_value.tm_mday < 10 ? "0" : "") << tm_value.tm_mday << " " << MONTH_NAMES[tm_value.tm_mon]
-        << " " << (tm_value.tm_year + 1900) << " " << (tm_value.tm_hour < 10 ? "0" : "") << tm_value.tm_hour << ":"
-        << (tm_value.tm_min < 10 ? "0" : "") << tm_value.tm_min << ":" << (tm_value.tm_sec < 10 ? "0" : "") << tm_value.tm_sec << " "
-        << "GMT";
-
-    return oss.str();
+    const auto pair = [](char *at, int value) {
+        (void) qb::detail::put_two(at, static_cast<unsigned>(value));
+    };
+    char text[] = "Day, 00 Mon 0000 00:00:00 GMT";
+    std::memcpy(text, DAY_NAMES[static_cast<std::size_t>(tm_value.tm_wday)], 3);
+    pair(text + 5, tm_value.tm_mday);
+    std::memcpy(text + 8, MONTH_NAMES[static_cast<std::size_t>(tm_value.tm_mon)], 3);
+    pair(text + 12, (tm_value.tm_year + 1900) / 100);
+    pair(text + 14, (tm_value.tm_year + 1900) % 100);
+    pair(text + 17, tm_value.tm_hour);
+    pair(text + 20, tm_value.tm_min);
+    pair(text + 23, tm_value.tm_sec);
+    return std::string(text, sizeof(text) - 1);
 }
 
 /**
@@ -472,9 +458,19 @@ format_timestamp(const std::chrono::system_clock::time_point &tp) {
     std::tm tm_value{};
     if (!qb::safe_localtime(time, tm_value)) // thread-safe; std::localtime shares a static tm
         return {};
-    char buf[100];
-    std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm_value);
-    return std::string(buf);
+    // Not through strftime: Microsoft's ends the process for a year past 9999, which system_clock holds there.
+    char  text[32];
+    char *p = qb::detail::put_year(text, static_cast<std::int64_t>(tm_value.tm_year) + 1900);
+    for (const auto &[before, value] :
+         {std::pair{'-', tm_value.tm_mon + 1},
+          {'-', tm_value.tm_mday},
+          {' ', tm_value.tm_hour},
+          {':', tm_value.tm_min},
+          {':', tm_value.tm_sec}}) {
+        *p++ = before;
+        p    = qb::detail::put_two(p, static_cast<unsigned>(value));
+    }
+    return std::string(text, p);
 }
 } // namespace qb::http::date
 
