@@ -459,7 +459,21 @@ Client::dial(std::vector<qb::io::endpoint> candidates, ConnectionCallback &callb
     _connect_next              = 0;
     _refused_at_start          = 0;
     _connect_candidates        = std::move(candidates);
-    const char *failure        = nullptr;
+    // What throws from here on leaves nothing that connects: the next call dials, and this one's callback ends unheard (Huly
+    // QB-1284).
+    struct attempt_scope {
+        Client         &client;
+        decltype(waits) own;
+        bool            under_way = false;
+        ~attempt_scope() {
+            if (!under_way) [[unlikely]] {
+                client._is_connecting = false;
+                client.close_failed_transport("HTTP/3 attempt could not start");
+                client.call_now([&] { static_cast<void>(client._connection_callbacks.take(own)); });
+            }
+        }
+    } attempt{*this, waits};
+    const char *failure = nullptr;
     std::string resolver_said; // the resolver's own sentence, when it gave one: the failure names it (Huly QB-1284)
     if (_connect_candidates.empty()) {
         failure = "Unable to start QUIC connection";
@@ -476,6 +490,7 @@ Client::dial(std::vector<qb::io::endpoint> candidates, ConnectionCallback &callb
     }
     if (failure == nullptr) {
         arm_connect_timeout();
+        attempt.under_way = true;
         return true;
     }
     const std::string said = resolver_said.empty() ? std::string(failure) : resolver_said;
@@ -483,6 +498,7 @@ Client::dial(std::vector<qb::io::endpoint> candidates, ConnectionCallback &callb
         // No shared owner to hear for on a later turn (a plain object, not make_client()'s): the return value alone, and
         // its own callback dropped unheard. What was already waiting hears.
         const auto unheard = _connection_callbacks.take(waits); // it ends last
+        attempt.under_way  = true;
         close_failed_transport(said);
         handle_connection_failure(said, qb::http::client_errc::unavailable); // nothing was in flight: no connection came up
         return false;
@@ -505,6 +521,7 @@ Client::dial(std::vector<qb::io::endpoint> candidates, ConnectionCallback &callb
             },
             "failure of an attempt that could not start");
     });
+    attempt.under_way = true; // its failure is
     return true;
 }
 
@@ -1055,9 +1072,10 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
         return true;
     }
 
-    const auto batch_id = _next_batch_id++;
-    auto       batch    = std::make_unique<BatchRequestContext>();
-    batch->callback     = std::move(callback);
+    const auto  batch_id = _next_batch_id++;
+    auto        created  = std::make_unique<BatchRequestContext>();
+    auto *const batch    = created.get();
+    batch->callback      = std::move(callback);
     batch->responses.resize(requests.size());
     batch->first_member = batch->members_end = _next_request_id; // the ids its queued members are given: none yet
     batch->completed.assign(requests.size(), false);
@@ -1065,34 +1083,42 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
 
     _total_requests += requests.size();
 
-    for (std::size_t i = 0; i < requests.size(); ++i) {
-        if (auto error = prepare_request(requests[i])) {
-            ++_failed_requests;
-            batch->responses[i] = std::move(*error);
-            batch->completed[i] = true;
-            ++batch->completed_count;
-            continue;
+    // Registered before its first member waits: what this call throws from here on takes back the batch whole, and none of
+    // its members is left in the queue for a later pass to send (withdraw(), Huly QB-1284).
+    _active_batches.emplace(batch_id, std::move(created));
+    try {
+        for (std::size_t i = 0; i < requests.size(); ++i) {
+            if (auto error = prepare_request(requests[i])) {
+                ++_failed_requests;
+                batch->responses[i] = std::move(*error);
+                batch->completed[i] = true;
+                ++batch->completed_count;
+                continue;
+            }
+            // The bound counts queued + active requests whatever queued them: each member is
+            // admitted as push_request would admit it, BEFORE its context and timer exist, and a
+            // member past the bound is answered 503 at its index (Huly QB-499).
+            if (_pending_requests.size() + _active_requests.size() >= _max_pending_requests) {
+                ++_failed_requests;
+                batch->responses[i] = create_error_response(qb::http::status::SERVICE_UNAVAILABLE,
+                                                            "HTTP/3 client pending request limit reached", qb::http::client_errc::unavailable);
+                batch->completed[i] = true;
+                ++batch->completed_count;
+                admitted_all = false;
+                continue;
+            }
+            auto ctx           = std::make_unique<RequestContext>();
+            ctx->request       = std::move(requests[i]);
+            ctx->created_at    = std::chrono::steady_clock::now();
+            ctx->request_id    = _next_request_id++;
+            batch->members_end = _next_request_id; // its members' ids follow one another: nothing else is pushed meanwhile
+            ctx->batch_id      = batch_id;
+            ctx->batch_index   = i;                      // no callback of its own: its answer is recorded in its batch (give())
+            _pending_requests.push_back(std::move(ctx)); // timed once it has come to rest, as a single request (admit_request())
         }
-        // The bound counts queued + active requests whatever queued them: each member is
-        // admitted as push_request would admit it, BEFORE its context and timer exist, and a
-        // member past the bound is answered 503 at its index (Huly QB-499).
-        if (_pending_requests.size() + _active_requests.size() >= _max_pending_requests) {
-            ++_failed_requests;
-            batch->responses[i] = create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/3 client pending request limit reached",
-                                                        qb::http::client_errc::unavailable);
-            batch->completed[i] = true;
-            ++batch->completed_count;
-            admitted_all = false;
-            continue;
-        }
-        auto ctx           = std::make_unique<RequestContext>();
-        ctx->request       = std::move(requests[i]);
-        ctx->created_at    = std::chrono::steady_clock::now();
-        ctx->request_id    = _next_request_id++;
-        batch->members_end = _next_request_id; // its members' ids follow one another: nothing else is pushed meanwhile
-        ctx->batch_id      = batch_id;
-        ctx->batch_index   = i;                      // no callback of its own: its answer is recorded in its batch (give())
-        _pending_requests.push_back(std::move(ctx)); // timed once it has come to rest, as a single request (admit_request())
+    } catch (...) {
+        withdraw(0, batch_id);
+        throw;
     }
 
     if (batch->completed_count == batch->responses.size()) {
@@ -1100,14 +1126,15 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
         // single request's is: inside this push, or on the client's turn when a callback of this client is on the stack
         // or an answer is owed, where a callback that pushes its batch back was called without end (Huly QB-1246).
         // Through the batch's own callback: `callback` was moved into it above, and is empty here.
-        tell_batch(*batch, from::the_client, batch_id);
+        const auto registered = _active_batches.find(batch_id);
+        const auto refused    = std::move(registered->second); // out of the registry before the program hears
+        _active_batches.erase(registered);
+        tell_batch(*refused, from::the_client, batch_id);
         if (callback) {
             call_now([&] { callback = nullptr; }); // a copy the move above left ends inside a call too, as push_request()'s
         }
         return admitted_all;
     }
-
-    _active_batches.emplace(batch_id, std::move(batch));
 
     // One outcome for this call, as for a single request: an exception that leaves it takes the whole batch back -- the
     // members still queued and the batch's callback, which is never called. The pass takes it back, as it does a single

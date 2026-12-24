@@ -1427,6 +1427,17 @@ All notable changes to the qbm-http module are documented here. The format is ba
   "unnamed" in that line and for a caller of `IAsyncTask::name()`. A route nobody logs executes nothing more. The unit
   test `router-error-handling` holds it.
 
+- **A `push_requests()` or a `connect()` that throws leaves nothing of itself in the client (Huly QB-1284).** When an
+  allocation was refused inside `push_requests()`, the exception reached the caller and the members already queued
+  stayed: the next connection sent them, for a batch whose callback was never to be called, and on HTTP/1.1 the batch
+  itself stayed as long as its client. When one was refused inside `connect()`, the three clients kept saying that an
+  attempt was under way: every later `connect()` and every later request waited for it, and its callback stayed too. The
+  call is now taken back whole: the exception is its one outcome, its callback ends without being called, none of its
+  requests is sent later, and the next `connect()` or push dials. A member that was already written when the call threw
+  is answered to nobody. On HTTP/1.1 a request that there is no memory to write is answered `400`, `client_errc::refused`,
+  as any request the client cannot write, and the ones behind it go on. The system test `batch-alloc-failure` refuses
+  each allocation of the calls in turn on the three clients.
+
 - **An HTTP/2 context leaves with its stream, whoever ended the stream (Huly QB-1284).** The session keeps a request's
   context once the routing has returned it, cancels it when its stream is reset, and lets it go once its response has
   left. A context whose own handler had reset the stream, and returned without `complete()` or `cancel()`, was kept
