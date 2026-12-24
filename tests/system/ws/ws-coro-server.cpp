@@ -239,7 +239,7 @@ class RefusingCoroServer : public qb::io::use<RefusingCoroServer<R>>::tcp::templ
 // end of the hook another one replaces. Huly QB-1284.
 // ---------------------------------------------------------------------------
 
-enum class Replaced { UnderItsCall, ByAnEnd };
+enum class Replaced { UnderItsCall, ByAnEnd, Never };
 
 template <Replaced R>
 class ReplacedHookServer;
@@ -266,6 +266,16 @@ class ReplacedHookSession : public qb::http::ws::coro_session<ReplacedHookSessio
         }
     };
 
+    struct Refuses {
+        std::string why;
+        bool
+        operator()(ReplacedHookSession &, qb::http::Request &, qb::http::Response &res) const {
+            res.status() = qb::http::status::FORBIDDEN;
+            res.body()   = why;
+            return false;
+        }
+    } _own;
+
 public:
     using base = qb::http::ws::coro_session<ReplacedHookSession<R>, ReplacedHookServer<R>>;
 
@@ -275,6 +285,9 @@ public:
             this->set_handshake_hook(refuses(qb::http::status::FORBIDDEN, [this] {
                 this->set_handshake_hook(refuses(qb::http::status::CONFLICT)); // for a next upgrade: this one goes on
             }));
+        } else if constexpr (R == Replaced::Never) { // the session's own object, shared
+            this->set_handshake_hook(std::ref(_own));
+            _own.why = std::string(200, 'x');
         } else {
             this->set_handshake_hook([held = std::make_shared<SetsAnother>(*this)](ReplacedHookSession &, qb::http::Request &,
                                                                                    qb::http::Response &) { return true; });
@@ -534,7 +547,8 @@ TEST_F(WsCoroServer, CoroHandshakeRefusalWithoutAnErrorStatusAnswers400) {
 // replaces is the one the session keeps (Huly QB-1284).
 TEST_F(WsCoroServer, AHandshakeHookReplacedUnderItsCallOrByAnEndIsNeitherReadNorLost) {
     for (auto const &response :
-         {upgrade_response<ReplacedHookServer<Replaced::UnderItsCall>>(), upgrade_response<ReplacedHookServer<Replaced::ByAnEnd>>()}) {
+         {upgrade_response<ReplacedHookServer<Replaced::UnderItsCall>>(), upgrade_response<ReplacedHookServer<Replaced::ByAnEnd>>(),
+          upgrade_response<ReplacedHookServer<Replaced::Never>>()}) {
         EXPECT_EQ(response.substr(0, 12), "HTTP/1.1 403") << response;
         EXPECT_NE(response.find(std::string(200, 'x')), std::string::npos) << response;
     }

@@ -10,7 +10,7 @@
  * (the documented reset idiom) compiles and serves valid routes normally.
  *
  * The last section pins where a closure handed to the router ends (Huly QB-1284): its end may call the router, which is
- * reading none of its tables there, and what it adds is kept.
+ * reading none of its tables there, and what it adds is kept -- and whose object the router calls when it is given a name.
  *
  * Adopts shared @ref qb::http::test::MockSession / create_request.
  *
@@ -30,9 +30,72 @@
 
 #include "../../shared/mock_session.h"
 #include <qbm/http/http.h>
+#include <qbm/http/middleware/timing.h>
 
 using qb::http::test::create_request;
 using qb::http::test::MockSession;
+
+// Whose object the router calls: a callable given by name is copied, std::ref shares the caller's (Huly QB-1284). Named: the
+// module spawns a coroutine that holds one of these.
+namespace routing_compile_test {
+using Ctx = qb::http::Context<MockSession>;
+
+/// Answers with how many requests this very object answered.
+struct Answers {
+    int here = 0;
+    void
+    operator()(std::shared_ptr<Ctx> ctx) {
+        ctx->response().body() = std::to_string(++here);
+        ctx->complete();
+    }
+};
+/// The same, from a coroutine.
+struct AnswersLater {
+    int here = 0;
+    qb::io::async::task<void>
+    operator()(std::shared_ptr<Ctx> ctx) {
+        ctx->response().body() = std::to_string(++here);
+        co_return;
+    }
+};
+/// Middleware, a hook, a callback of a middleware: counts and goes on.
+struct Counts {
+    int here = 0;
+    void
+    operator()(std::shared_ptr<Ctx> const &, std::function<void()> const &next) {
+        ++here;
+        next();
+    }
+    void
+    operator()(Ctx &, qb::http::HookPoint const point) {
+        here += point == qb::http::HookPoint::REQUEST_COMPLETE;
+    }
+    void
+    operator()(qb::http::TimingMiddleware<MockSession>::Duration const &) {
+        ++here;
+    }
+};
+struct CountsLater {
+    int here = 0;
+    qb::io::async::task<void>
+    operator()(std::shared_ptr<Ctx>) {
+        ++here;
+        co_return;
+    }
+};
+class Controller : public qb::http::Controller<MockSession> {
+    Answers &_handler;
+
+public:
+    explicit Controller(Answers &handler)
+        : _handler(handler) {}
+    void
+    initialize_routes() override {
+        get("/name", _handler);
+        get("/ref", std::ref(_handler));
+    }
+};
+} // namespace routing_compile_test
 
 namespace {
 
@@ -634,6 +697,65 @@ TEST_F(RouterClosureEndTest, OfAContextsHookAddsAHook) {
     EXPECT_EQ(added, 6);
     EXPECT_EQ(asked, 8);
     EXPECT_EQ(heard, 1 + asked + added) << "a hook added from the end of another was lost";
+}
+
+// --- a callable given by name ----------------------------------------------
+
+TEST(RouterCallableTest, GivenByNameIsCopiedAndStdRefSharesTheCallersOwn) {
+    using namespace routing_compile_test;
+    qb::io::async::init();
+    auto                          session = std::make_shared<MockSession>();
+    qb::http::Router<MockSession> router;
+    Answers                       on_router, on_group, on_controller, not_found;
+    AnswersLater                  later;
+    Counts                        before, hook, timed;
+    CountsLater                   before_later;
+    router.use(before);
+    router.use(std::ref(before));
+    router.use(before_later);
+    router.use(std::ref(before_later));
+    router.use(std::make_shared<qb::http::TimingMiddleware<MockSession>>(std::ref(timed)));
+    router.add_lifecycle_hook(hook);
+    router.add_lifecycle_hook(std::ref(hook));
+    router.get("/name", on_router);
+    router.get("/ref", std::ref(on_router));
+    router.get("/later/name", later);
+    router.get("/later/ref", std::ref(later));
+    auto group = router.group("/group");
+    group->get("/name", on_group);
+    group->get("/ref", std::ref(on_group));
+    static_cast<void>(router.controller<routing_compile_test::Controller>("/controller", std::ref(on_controller)));
+    router.set_not_found_handler(std::ref(not_found));
+    router.compile();
+
+    const auto asks = [&](std::string const &path) {
+        session->reset();
+        router.route(session, create_request(qb::http::method::GET, path));
+        for (int turn = 0; turn < 100 && session->_response_write_count == 0; ++turn) // the coroutines of the middleware, the handler
+            qb::io::async::run(EVRUN_NOWAIT);
+        EXPECT_EQ(session->_response_write_count, 1u) << path << " was not answered";
+        return session->_response.body().as<std::string>();
+    };
+    int asked = 0;
+    for (auto const &[prefix, own] :
+         {std::pair<char const *, int const *>{"", &on_router.here},
+          {"/later", &later.here},
+          {"/group", &on_group.here},
+          {"/controller", &on_controller.here}}) {
+        SCOPED_TRACE(prefix);
+        EXPECT_EQ(asks(std::string(prefix) + "/name"), "1");
+        EXPECT_EQ(*own, 0) << "the caller's own object was called";
+        EXPECT_EQ(asks(std::string(prefix) + "/ref"), "1");
+        EXPECT_EQ(asks(std::string(prefix) + "/ref"), "2");
+        EXPECT_EQ(*own, 2) << "a copy was called";
+        asked += 3;
+    }
+    EXPECT_EQ(before.here, asked);
+    EXPECT_EQ(before_later.here, asked);
+    EXPECT_EQ(timed.here, asked);
+    EXPECT_EQ(hook.here, asked);
+    EXPECT_EQ(asks("/nowhere"), "1");
+    EXPECT_EQ(not_found.here, 1);
 }
 
 } // namespace

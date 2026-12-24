@@ -418,7 +418,7 @@ llm/qbm-http.llm.api.md	src/qbm/http/middleware/static_files.cpp:118-184	4440437
 llm/qbm-http.llm.api.md	src/qbm/http/middleware/validation.h:141-141	df088fed4097	validation_middleware(std::shared_ptr<qb::http::validation::RequestVa...
 llm/qbm-http.llm.api.md	src/qbm/http/origin.h:106-192	369fb1876e48	namespace detail {
 llm/qbm-http.llm.api.md	src/qbm/http/redirect.h:192-218	89f1a961188d	start() {
-llm/qbm-http.llm.api.md	src/qbm/http/redirect.h:233-358	1e60fd74f0d0	REQUEST(Request request, Completion &&complete, qb::duration timeout,...
+llm/qbm-http.llm.api.md	src/qbm/http/redirect.h:233-358	d1bf5de20be6	REQUEST(Request request, Completion &&complete, qb::duration timeout,...
 llm/qbm-http.llm.api.md	src/qbm/http/redirect.h:26-44	fe4a7a7db897	struct RedirectOptions {
 llm/qbm-http.llm.api.md	src/qbm/http/redirect.h:98-180	6694ecc12414	launch(Request &request) {
 llm/qbm-http.llm.api.md	src/qbm/http/retry_policy.h:25-25	2a41a928458d	using RetryPolicy = qb::io::reconnect_policy;
@@ -652,7 +652,7 @@ llm/qbm-http.llm.md	src/qbm/http/middleware/metrics.h:238-238	adf2abfb6e2e	metri
 llm/qbm-http.llm.md	src/qbm/http/middleware/static_files.h:88-96	9a4465d14298	qb::duration stream_idle_deadline = std::chrono::seconds(60);
 llm/qbm-http.llm.md	src/qbm/http/origin.h:106-192	369fb1876e48	namespace detail {
 llm/qbm-http.llm.md	src/qbm/http/redirect.h:192-218	89f1a961188d	start() {
-llm/qbm-http.llm.md	src/qbm/http/redirect.h:233-358	1e60fd74f0d0	REQUEST(Request request, Completion &&complete, qb::duration timeout,...
+llm/qbm-http.llm.md	src/qbm/http/redirect.h:233-358	d1bf5de20be6	REQUEST(Request request, Completion &&complete, qb::duration timeout,...
 llm/qbm-http.llm.md	src/qbm/http/redirect.h:26-44	fe4a7a7db897	struct RedirectOptions {
 llm/qbm-http.llm.md	src/qbm/http/redirect.h:98-180	6694ecc12414	launch(Request &request) {
 llm/qbm-http.llm.md	src/qbm/http/routing/async_task.h:92-115	4c8620673d9e	struct RouteNameArena {

@@ -551,6 +551,7 @@ can re-enter cancellation or submit another request without re-notifying the fai
 
 ```cpp
 // One-shot callback (HTTP/1.1). Self-deleting heap session; callback fires exactly once (never when its loop ends first).
+// Given by name it is copied (std::ref(cb) shares it; a type that cannot be copied is kept by reference: keep it alive, or move it).
 qb::http::GET(std::move(req), [](qb::http::async::Reply&& reply) {     // also POST/PUT/DEL/HEAD/OPTIONS/PATCH/REQUEST
     if (reply.response.status() == qb::http::status::OK)
         use(reply.response.body().as<std::string_view>());
@@ -1215,7 +1216,7 @@ Usage: `auto s = qb::http::make_server(); s->router().get("/", h); s->router().c
 - Non-upgrade 1xx responses are discarded; the callback/awaiter receives only the final response or terminal error. They do not cancel the timeout. Status 101 is the answer of a request whose `Upgrade` offered the protocol it names; any other answers 502 (QB-1248). Bodies are sent immediately even with `Expect: 100-continue`.
 - `struct qb::http::async::Reply { Request request; Response response; }` — result pairing.
 - `template<typename Func> using async::HTTP = session<Func, qb::io::transport::tcp>;` and `async::HTTPS = session<Func, qb::io::transport::stcp>` (**HTTPS needs `QB_HAS_SSL`**).
-- Callback form: `template<typename Func> REQUEST(Request, Func&&, qb::duration timeout=qb::duration::zero(), bool verify_peer=true)` (method taken from request); verb helpers `GET/POST/PUT/DEL/HEAD/OPTIONS/PATCH(Request, Func&&, timeout, verify_peer)` force the method. `Func` is invoked with `async::Reply&&`, once; what it throws is contained where the session calls it (logged at WARN, `detail/client_callback.h`) and the session ends as after a `Func` that returns. Sets Host/User-Agent/Accept-Encoding if absent.
+- Callback form: `template<typename Func> REQUEST(Request, Func&&, qb::duration timeout=qb::duration::zero(), bool verify_peer=true)` (method taken from request); verb helpers `GET/POST/PUT/DEL/HEAD/OPTIONS/PATCH(Request, Func&&, timeout, verify_peer)` force the method. `Func` is invoked with `async::Reply&&`, once; what it throws is contained where the session calls it (logged at WARN, `detail/client_callback.h`) and the session ends as after a `Func` that returns. The callable is kept until it has been called: a temporary is moved in, one given by name is copied, and `std::ref(callable)` shares it. One given by name whose type cannot be copied is kept by reference: keep it alive until it has been called, or move it. Sets Host/User-Agent/Accept-Encoding if absent.
 - Coroutine form: `[[nodiscard]] async::awaiter<async::Reply> REQUEST(Request, qb::duration timeout=qb::duration::zero(), bool verify_peer=true)` and `GET/POST/PUT/DEL/HEAD/OPTIONS/PATCH(...)` — `co_await` yields `async::Reply`.
 - `std::string host_header_value(const qb::io::uri&)` — Host header value: `origin::authority(uri)` (brackets IPv6 without its zone identifier, omits the scheme's default port).
 - `template<typename Awaitable> auto run_sync(Awaitable&&)` — `src/qbm/http/coro.h:287` — drive any qbm-http awaitable to completion on the current I/O thread; a thin re-export of `qb::io::async::run_sync` so callers need not reach into `qb::io`. This is the **non-ws** `qb::http::run_sync`; `qb::http::ws::run_sync` (`src/qbm/http/ws/coro.h:550`) is the WebSocket-side alias of the same primitive. Use it from `main()`/tests, never from inside a coroutine already being driven.
@@ -1227,7 +1228,7 @@ Usage (coro): `auto reply = co_await qb::http::GET(qb::http::Request{qb::http::m
 
 `struct qb::http::RedirectOptions { std::size_t max_hops = 5; bool allow_cross_origin = false; bool ignore_tls_truncation = false; };`
 `struct qb::http::async::RedirectReply : Reply { std::vector<Reply> hops; };`
-The existing `Reply` is unchanged. These overloads have required timeout, verification and options arguments. Callback storage is decayed by value and invoked as an lvalue with `async::RedirectReply&&`:
+The existing `Reply` is unchanged. These overloads have required timeout, verification and options arguments. The callable is kept as the verbs above keep theirs, and invoked as an lvalue with `async::RedirectReply&&`:
 
 ```cpp
 namespace qb::http {

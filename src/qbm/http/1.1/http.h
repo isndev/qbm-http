@@ -1792,10 +1792,10 @@ _execute_async_request_internal(Request request, _Func &&func, qb::duration time
 
 /**
  * @brief Sends a generic HTTP/1.1 request asynchronously.
- * The HTTP method should be pre-set on the Request object.
  * @tparam _Func Callable type for the response callback. Signature: void(qb::http::async::Reply&&)
- * @param request The HTTP request object.
- * @param func The callback function to handle the response.
+ * @param request The HTTP request object, its method set.
+ * @param func The callable, kept until it has been called: a temporary is moved in, one given by name is copied, and
+ *        `std::ref(func)` shares it. One given by name that cannot be copied is referenced: keep it alive, or move it.
  * @param timeout Connect and inactivity timeout (a `qb::duration`); zero, the default, disables it.
  * @param verify_peer Whether TLS verifies the server's certificate (every verb takes it).
  * @param truncation `tls_truncation::check()` by default (every verb takes it): `tls_truncation::ignore()` gives up the
@@ -1805,7 +1805,7 @@ template <typename _Func>
 std::enable_if_t<std::is_invocable_v<_Func, async::Reply &&>, void>
 REQUEST(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(), bool verify_peer = true,
         tls_truncation truncation = tls_truncation::check()) {
-    detail::_execute_async_request_internal(std::move(request), std::forward<_Func>(func), timeout, "Generic", verify_peer,
+    detail::_execute_async_request_internal(std::move(request), detail::keep<_Func>(func), timeout, "Generic", verify_peer,
                                             truncation.ignored());
 }
 
@@ -1813,7 +1813,7 @@ REQUEST(Request request, _Func &&func, qb::duration timeout = qb::duration::zero
  * @brief Sends an HTTP GET request asynchronously.
  * @tparam _Func Callable type for the response callback.
  * @param request The HTTP request object. Its method will be set to GET.
- * @param func The callback function.
+ * @param func The callback function, kept as REQUEST() keeps it.
  * @param timeout Optional timeout.
  */
 template <typename _Func>
@@ -1821,14 +1821,14 @@ std::enable_if_t<std::is_invocable_v<_Func, async::Reply &&>, void>
 GET(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(), bool verify_peer = true,
     tls_truncation truncation = tls_truncation::check()) {
     request.method() = qb::http::Method::GET;
-    detail::_execute_async_request_internal(std::move(request), std::forward<_Func>(func), timeout, "GET", verify_peer, truncation.ignored());
+    detail::_execute_async_request_internal(std::move(request), detail::keep<_Func>(func), timeout, "GET", verify_peer, truncation.ignored());
 }
 
 /**
  * @brief Sends an HTTP POST request asynchronously.
  * @tparam _Func Callable type for the response callback.
  * @param request The HTTP request object. Its method will be set to POST.
- * @param func The callback function.
+ * @param func The callback function, kept as REQUEST() keeps it.
  * @param timeout Optional timeout.
  */
 template <typename _Func>
@@ -1836,14 +1836,14 @@ std::enable_if_t<std::is_invocable_v<_Func, async::Reply &&>, void>
 POST(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(), bool verify_peer = true,
      tls_truncation truncation = tls_truncation::check()) {
     request.method() = qb::http::Method::POST;
-    detail::_execute_async_request_internal(std::move(request), std::forward<_Func>(func), timeout, "POST", verify_peer, truncation.ignored());
+    detail::_execute_async_request_internal(std::move(request), detail::keep<_Func>(func), timeout, "POST", verify_peer, truncation.ignored());
 }
 
 /**
  * @brief Sends an HTTP PUT request asynchronously.
  * @tparam _Func Callable type for the response callback.
  * @param request The HTTP request object. Its method will be set to PUT.
- * @param func The callback function.
+ * @param func The callback function, kept as REQUEST() keeps it.
  * @param timeout Optional timeout.
  */
 template <typename _Func>
@@ -1851,14 +1851,14 @@ std::enable_if_t<std::is_invocable_v<_Func, async::Reply &&>, void>
 PUT(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(), bool verify_peer = true,
     tls_truncation truncation = tls_truncation::check()) {
     request.method() = qb::http::Method::PUT;
-    detail::_execute_async_request_internal(std::move(request), std::forward<_Func>(func), timeout, "PUT", verify_peer, truncation.ignored());
+    detail::_execute_async_request_internal(std::move(request), detail::keep<_Func>(func), timeout, "PUT", verify_peer, truncation.ignored());
 }
 
 /**
  * @brief Sends an HTTP DELETE request asynchronously.
  * @tparam _Func Callable type for the response callback.
  * @param request The HTTP request object. Its method will be set to DELETE.
- * @param func The callback function.
+ * @param func The callback function, kept as REQUEST() keeps it.
  * @param timeout Optional timeout.
  */
 template <typename _Func>
@@ -1866,7 +1866,7 @@ std::enable_if_t<std::is_invocable_v<_Func, async::Reply &&>, void>
 DEL(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(), bool verify_peer = true,
     tls_truncation truncation = tls_truncation::check()) {
     request.method() = qb::http::Method::DEL;
-    detail::_execute_async_request_internal(std::move(request), std::forward<_Func>(func), timeout, "DELETE", verify_peer,
+    detail::_execute_async_request_internal(std::move(request), detail::keep<_Func>(func), timeout, "DELETE", verify_peer,
                                             truncation.ignored());
 }
 
@@ -1874,7 +1874,7 @@ DEL(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(), 
  * @brief Sends an HTTP HEAD request asynchronously.
  * @tparam _Func Callable type for the response callback.
  * @param request The HTTP request object. Its method will be set to HEAD.
- * @param func The callback function.
+ * @param func The callback function, kept as REQUEST() keeps it.
  * @param timeout Optional timeout.
  */
 template <typename _Func>
@@ -1882,14 +1882,14 @@ std::enable_if_t<std::is_invocable_v<_Func, async::Reply &&>, void>
 HEAD(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(), bool verify_peer = true,
      tls_truncation truncation = tls_truncation::check()) {
     request.method() = qb::http::Method::HEAD;
-    detail::_execute_async_request_internal(std::move(request), std::forward<_Func>(func), timeout, "HEAD", verify_peer, truncation.ignored());
+    detail::_execute_async_request_internal(std::move(request), detail::keep<_Func>(func), timeout, "HEAD", verify_peer, truncation.ignored());
 }
 
 /**
  * @brief Sends an HTTP OPTIONS request asynchronously.
  * @tparam _Func Callable type for the response callback.
  * @param request The HTTP request object. Its method will be set to OPTIONS.
- * @param func The callback function.
+ * @param func The callback function, kept as REQUEST() keeps it.
  * @param timeout Optional timeout.
  */
 template <typename _Func>
@@ -1897,7 +1897,7 @@ std::enable_if_t<std::is_invocable_v<_Func, async::Reply &&>, void>
 OPTIONS(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(), bool verify_peer = true,
         tls_truncation truncation = tls_truncation::check()) {
     request.method() = qb::http::Method::OPTIONS;
-    detail::_execute_async_request_internal(std::move(request), std::forward<_Func>(func), timeout, "OPTIONS", verify_peer,
+    detail::_execute_async_request_internal(std::move(request), detail::keep<_Func>(func), timeout, "OPTIONS", verify_peer,
                                             truncation.ignored());
 }
 
@@ -1905,7 +1905,7 @@ OPTIONS(Request request, _Func &&func, qb::duration timeout = qb::duration::zero
  * @brief Sends an HTTP PATCH request asynchronously.
  * @tparam _Func Callable type for the response callback.
  * @param request The HTTP request object. Its method will be set to PATCH.
- * @param func The callback function.
+ * @param func The callback function, kept as REQUEST() keeps it.
  * @param timeout Optional timeout.
  */
 template <typename _Func>
@@ -1913,7 +1913,7 @@ std::enable_if_t<std::is_invocable_v<_Func, async::Reply &&>, void>
 PATCH(Request request, _Func &&func, qb::duration timeout = qb::duration::zero(), bool verify_peer = true,
       tls_truncation truncation = tls_truncation::check()) {
     request.method() = qb::http::Method::PATCH;
-    detail::_execute_async_request_internal(std::move(request), std::forward<_Func>(func), timeout, "PATCH", verify_peer, truncation.ignored());
+    detail::_execute_async_request_internal(std::move(request), detail::keep<_Func>(func), timeout, "PATCH", verify_peer, truncation.ignored());
 }
 
 // --- Coroutine HTTP/1.1 Client Functions ----------------------------------

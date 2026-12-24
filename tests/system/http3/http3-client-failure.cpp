@@ -2589,6 +2589,7 @@ INSTANTIATE_TYPED_TEST_SUITE_P(Http3, TakenBackClosureEnd, Http3);
 INSTANTIATE_TYPED_TEST_SUITE_P(Http3, ConnectClosureEnd, Http3);
 INSTANTIATE_TYPED_TEST_SUITE_P(Http3, PushedBackClosureEnd, Http3);
 INSTANTIATE_TYPED_TEST_SUITE_P(Http3, DrainClosureEnd, Http3);
+INSTANTIATE_TYPED_TEST_SUITE_P(Http3, GivenByName, Http3);
 
 } // namespace closure_end_test
 

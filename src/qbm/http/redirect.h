@@ -183,7 +183,7 @@ class redirect_state : public std::enable_shared_from_this<redirect_state<Comple
 public:
     redirect_state(Request request, Completion complete, qb::duration timeout, bool verify_peer, RedirectOptions options)
         : _logical(std::move(request))
-        , _complete(std::move(complete))
+        , _complete(std::forward<Completion>(complete))
         , _options(options)
         , _timeout(timeout)
         , _verify_peer(verify_peer) {}
@@ -225,14 +225,14 @@ public:
  * The timeout is the existing connect/inactivity timeout for each attempt.
  * At the cap, on an invalid Location, on forbidden origin/downgrade or when
  * preparation fails, return the last response unchanged. No synthetic 508.
- * Callbacks are owned by value and invoked once after network dispatch.
+ * The callable, kept as the verbs keep theirs (1.1/http.h), is invoked once after network dispatch.
  */
 template <typename Completion>
 requires std::is_invocable_v<std::decay_t<Completion> &, async::RedirectReply &&>
 void
 REQUEST(Request request, Completion &&complete, qb::duration timeout, bool verify_peer, RedirectOptions options) {
-    auto state = std::make_shared<detail::redirect_state<std::decay_t<Completion>>>(std::move(request), std::forward<Completion>(complete),
-                                                                                    timeout, verify_peer, options);
+    auto state = std::make_shared<detail::redirect_state<detail::kept_callable_t<Completion>>>(
+        std::move(request), std::forward<Completion>(complete), timeout, verify_peer, options);
     state->start();
 }
 
