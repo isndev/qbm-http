@@ -1524,7 +1524,8 @@ private:
                 flag = false;
             }
         } const scope{_in_callback};
-        qb::http::detail::contained("HTTP/1.1", [&] { _func(Reply{std::move(_request), std::move(response)}); });
+        qb::http::detail::contained("HTTP/1.1",
+                                    [&] { qb::http::detail::as_given<Func>(_func)(Reply{std::move(_request), std::move(response)}); });
     }
 
     /**
@@ -1762,13 +1763,14 @@ _execute_async_request_internal(Request request, _Func &&func, qb::duration time
     const auto scheme   = request.uri().scheme();
     const bool is_https = origin::scheme_eq(scheme, "https");
     if (!is_https && !origin::scheme_eq(scheme, "http")) {
-        detail::keep<_Func>(func)(async::Reply{std::move(request), made_by_the_client(qb::http::status::BAD_REQUEST, client_errc::refused)});
+        detail::call_at_once<_Func>(func,
+                                    async::Reply{std::move(request), made_by_the_client(qb::http::status::BAD_REQUEST, client_errc::refused)});
         return;
     }
 #if !QB_HAS_SSL
     if (is_https) {
-        detail::keep<_Func>(func)(
-            async::Reply{std::move(request), made_by_the_client(qb::http::status::SERVICE_UNAVAILABLE, client_errc::unavailable)});
+        detail::call_at_once<_Func>(
+            func, async::Reply{std::move(request), made_by_the_client(qb::http::status::SERVICE_UNAVAILABLE, client_errc::unavailable)});
         return;
     }
 #endif

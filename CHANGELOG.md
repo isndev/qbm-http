@@ -396,7 +396,9 @@ All notable changes to the qbm-http module are documented here. The format is ba
   has returned. The callable is now kept until it has been called: a temporary is moved in, one given by name is copied,
   and `std::ref(callback)` shares it. One given by name whose type cannot be copied, or whose class is polymorphic and
   not `final` (a copy could be its base alone), is kept by reference, as before: keep it alive until it has been called,
-  or move it. What a program sees change: a callable with a state of its own -- a function object, a `mutable` lambda --
+  or move it. The copy is called as the name is -- an lvalue, `const` when the name is --, at once when the request is
+  refused as from the loop later: a type with several call operators is answered by the one 3.3.0 called, and one with
+  `operator() &` alone compiles. What a program sees change: a callable with a state of its own -- a function object, a `mutable` lambda --
   given by name no longer shares that state with the caller's object, nor what is assigned to that object after the
   call; `std::ref` gives both back. A type that says it can be copied and cannot -- a closure that holds a
   `std::vector<std::unique_ptr<T>>` -- no longer compiles when it is given by name: `std::move` it, or `std::ref` it.
@@ -407,7 +409,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
   `qbm-http-test-system-http1-client-failure` (`OneShotDoors`: the eight verbs, over TCP and TLS, following redirects or
   not -- the answer heard after the scope of the name, the copies and the moves counted, a `const` name, `std::ref`;
   `OneShotDoorsThatBorrowed`: a type that cannot be copied, a reference to a base answered by the derived class;
-  `OneShotDoorsThatCopied`: a polymorphic callable gone before its answer), and for the other doors by
+  `OneShotDoorsThatCopied`: a polymorphic callable gone before its answer) and `qbm-http-test-system-named-completion`
+  (the call operator called, for each shape of callable), and for the other doors by
   `GivenByName` on the three clients and their servers,
   `DualStackHandlerGivenByNameIsCopiedAndStdRefSharesTheCallersOwn`, `RouterCallableTest` and the two WebSocket suites.
 
