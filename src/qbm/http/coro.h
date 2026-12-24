@@ -171,6 +171,8 @@ class http_awaiter {
 public:
     using value_type = T;
 
+    /// An allocation refused in here -- the two marks above -- ends the process where this is `noexcept`, as a refused `push`
+    /// does: the framework's rule.
     explicit http_awaiter(Operation op) noexcept(std::is_nothrow_move_constructible_v<Operation>)
         : _op(std::move(op)) {}
 

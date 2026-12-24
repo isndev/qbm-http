@@ -141,7 +141,7 @@ void on(RefreshCatalog const &) {
 
 The one-shot free functions (`GET`, `POST`, `REQUEST`, …) also have a callback form that heap-allocates a self-deleting session and delivers a `qb::http::async::Reply` (the request snapshot for that attempt plus the response), taking a `qb::duration` timeout:
 
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:1822-1838, 1481-1484, 1505-1742 (REQUEST and GET; Reply; the self-deleting session) -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:1824-1841, 1481-1484, 1505-1742 (REQUEST and GET; Reply; the self-deleting session) -->
 
 ```cpp
 qb::http::Request req{{"http://localhost:8080/users/42"}};
