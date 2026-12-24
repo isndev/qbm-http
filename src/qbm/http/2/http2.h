@@ -231,6 +231,14 @@ private:
         return protocol && !protocol->ok() && protocol->get_last_error_code() == qb::protocol::http2::ErrorCode::NO_ERROR;
     }
 
+    /// Whether the context of @p stream_id leaves the table at a write: its stream is closed, and it is completed -- or
+    /// its request was answered through the session itself (`session << response`), and nobody but this table holds the
+    /// context any more: nobody is left to complete it (Huly QB-1284).
+    [[nodiscard]] bool
+    leaves_with_its_stream(uint32_t stream_id, std::shared_ptr<ContextType> const &context) const noexcept {
+        return context && (context->is_completed() || context.use_count() == 1) && _http2_protocol->is_stream_closed(stream_id);
+    }
+
     void
     reclaim_completed_stream_contexts() noexcept {
         if (_reclaiming_completed_contexts)
@@ -255,30 +263,42 @@ private:
         while (remaining != 0) {
             if (!can_continue())
                 break;
-            std::size_t count = 0;
+            // The completed ones, from the front, before those nobody is left to complete, from the back and dropped
+            // when a scan finds one of the first: a hook or a destructor of a completed one may still complete them.
+            std::size_t first = 0, count = 0, unheld = 0;
             {
                 for (auto it = _contexts.begin(); it != _contexts.end(); ++it) {
-                    if (it->second && it->second->is_completed() && _http2_protocol->is_stream_closed(it->first)) {
+                    if (!leaves_with_its_stream(it->first, it->second))
+                        continue;
+                    if (it->second->is_completed()) {
                         ids[count++] = it->first;
                         if (count == ids.size() || count == remaining)
                             break;
+                    } else if (count + unheld < ids.size()) {
+                        ids[ids.size() - ++unheld] = it->first;
                     }
                 }
             }
+            if (count == 0) {
+                first = ids.size() - unheld;
+                count = unheld;
+            }
             if (count == 0)
                 break;
-            for (std::size_t index = 0; index != count && remaining != 0; ++index) {
+            for (std::size_t index = first; index != first + count && remaining != 0; ++index) {
                 if (!can_continue())
                     return;
                 std::shared_ptr<ContextType> context;
                 {
                     auto it = _contexts.find(ids[index]);
-                    if (it == _contexts.end() || !it->second || !it->second->is_completed() || !_http2_protocol->is_stream_closed(it->first))
+                    if (it == _contexts.end() || !leaves_with_its_stream(it->first, it->second))
                         continue;
                     context = std::move(it->second);
                     _contexts.erase(it);
                 }
                 --remaining;
+                if (!context->is_completed()) // answered through the session: it ends here as if its handler had completed it
+                    context->complete();
                 context->execute_hook(qb::http::HookPoint::POST_RESPONSE_SEND);
                 // REQUEST_COMPLETE and member destructors can change other
                 // entries too. Finish this release before the next ID.
@@ -286,6 +306,47 @@ private:
             }
             // Catch eligibility created without new output by any callback or
             // destructor. Only actual removals spend the initial entry budget.
+        }
+    }
+
+    /// A request being routed. Its context is the session's to keep once the routing has returned it, and not before: a
+    /// stream that ends meanwhile -- reset by the request's own handler -- finds none to cancel, and says so here.
+    struct routed_request {
+        session              &owner;
+        const uint32_t        stream_id;
+        routed_request *const outer; ///< a handler may run the loop, and another request be routed inside it
+        bool                  stream_ended = false;
+        std::string           reason;
+        routed_request(session &owner, uint32_t stream_id) noexcept
+            : owner(owner)
+            , stream_id(stream_id)
+            , outer(std::exchange(owner._routed, this)) {}
+        routed_request(routed_request const &)            = delete;
+        routed_request &operator=(routed_request const &) = delete;
+        ~routed_request() noexcept {
+            owner._routed = outer;
+        }
+    };
+    routed_request *_routed{nullptr};
+
+    /// A stream ended before its answer was complete -- reset, by either side --: its producer is told, then its context
+    /// is cancelled and leaves the table. That of a request still being routed is told to the call that routes it, which
+    /// ends the context instead of keeping it (Huly QB-1284).
+    void
+    end_stream_context(uint32_t stream_id, std::string reason) noexcept {
+        cancel_stream(stream_id); // a streamed response ends with its stream (Huly QB-86)
+        auto *routed = _routed;
+        while (routed && routed->stream_id != stream_id)
+            routed = routed->outer;
+        if (routed)
+            routed->stream_ended = true;
+        if (const auto it = _contexts.find(stream_id); it != _contexts.end()) {
+            const auto context = std::move(it->second);
+            _contexts.erase(it); // out of the table first: a hook the cancellation runs may extract the session (Huly QB-1246)
+            if (context)
+                context->cancel(reason);
+        } else if (routed) {
+            routed->reason = std::move(reason);
         }
     }
 
@@ -446,14 +507,7 @@ private:
     // public error-event contract of custom IO handlers.
     void
     on_peer_stream_reset(uint32_t stream_id) noexcept {
-        cancel_stream(stream_id); // a streamed response ends with its stream (Huly QB-86)
-        auto it = _contexts.find(stream_id);
-        if (it == _contexts.end())
-            return;
-        auto context = std::move(it->second);
-        _contexts.erase(it);
-        if (context)
-            context->cancel("HTTP/2 reset");
+        end_stream_context(stream_id, "HTTP/2 reset");
     }
 
     /**
@@ -527,7 +581,11 @@ public:
             // outside the read dispatch -- a timer, a coroutine resumed later --, the protocol would be destroyed
             // under its own function (Huly QB-1248; qb's protocol_pass()).
             const auto pass = this->protocol_pass();
+            const bool open = !protocol->is_stream_closed(stream_id);
             protocol->send_rst_stream(stream_id, error_code, reason);
+            // The protocol raises no event for a NO_ERROR reset, and the stream has ended all the same (Huly QB-1284).
+            if (error_code == qb::protocol::http2::ErrorCode::NO_ERROR && open && protocol->is_stream_closed(stream_id))
+                end_stream_context(stream_id, "HTTP/2 stream reset: " + reason);
         }
         this->ready_to_write();
         this->updateTimeout();
@@ -1006,7 +1064,8 @@ public:
         // Store stream_id directly in request (no string conversion needed)
         request.stream_id = stream_id;
 
-        auto context = router().route(this->shared_from_this(), std::move(request));
+        routed_request routed(*this, stream_id);
+        auto           context = router().route(this->shared_from_this(), std::move(request));
         if (!context) {
             LOG_HTTP_WARN_PA(this->id(), "HTTP/2 request on stream " << stream_id << " not routed. Sending RST_STREAM.");
             // Explicitly send RST_STREAM when routing fails
@@ -1015,9 +1074,13 @@ public:
                                           "Request not routed - no matching route found");
             }
             // Don't store nullptr in _contexts - only store valid contexts
+        } else if (_connection_left || (routed.stream_ended && !context->is_completed())) {
+            // Its stream, or the connection, ended under its handler: the context leaves with it, cancelled as the
+            // table's are (Huly QB-1284). One completed too waits below for the write that lets it go, as any other.
+            context->cancel(routed.stream_ended ? routed.reason : std::string("Session disconnected"));
         } else {
             // Only store valid contexts
-            _contexts[stream_id] = context;
+            _contexts[stream_id] = std::move(context);
         }
         this->updateTimeout();
     }
@@ -1153,14 +1216,7 @@ public:
     on(const qb::protocol::http2::Http2StreamErrorEvent &event) {
         LOG_HTTP_WARN_PA(this->id(), "HTTP/2 Stream Error on stream " << event.stream_id << ". Code: " << static_cast<int>(event.error_code)
                                                                       << ", Msg: " << event.message);
-        cancel_stream(event.stream_id); // a streamed response ends with its stream (Huly QB-86)
-        // Context for this stream might need to be cleared or marked.
-        auto it = _contexts.find(event.stream_id);
-        if (it != _contexts.end() && it->second) {
-            auto context = std::move(it->second);
-            _contexts.erase(it);
-            context->cancel("HTTP/2 stream error: " + event.message);
-        }
+        end_stream_context(event.stream_id, "HTTP/2 stream error: " + event.message);
     }
 
     /**
