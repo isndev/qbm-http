@@ -410,6 +410,43 @@ TYPED_TEST(ClientAllocFailure, AClientDestroyedWithNoMemoryLeftEndsEveryCallback
     EXPECT_GT(unheard, 0) << "no failure left a callback unheard: the case reads nothing";
 }
 
+// Queued requests alone, and the end of the first unheard closes the client again: the queue it empties is not the one being
+// destroyed. Where a std::deque's move asks for memory (libstdc++), the close of the destructor leaves them all in it.
+TYPED_TEST(ClientAllocFailure, AQueuedRequestThatEndsUnheardMayCloseItsClient) {
+    QBM_CLIENT_ALLOC_SKIP_IN_MSVC_DEBUG();
+    qb::io::async::init();
+    using client_type = typename TypeParam::client_type;
+    struct Closes {
+        client_type &client;
+        int         &ends;
+        ~Closes() {
+            const Admitted own;
+            ++ends;
+            client.disconnect();
+        }
+    };
+    for (std::size_t nth = 1;; ++nth) {
+        int                     ends = 0, heard = 0;
+        auto                    client = make_client<TypeParam>();
+        const qb::http::Request request{qb::io::uri{std::string(TypeParam::origin) + "/f"}};
+        for (int i = 0; i < 3; ++i) {
+            std::shared_ptr<Closes> held(new Closes{*client, ends});
+            ASSERT_TRUE(client->push_request(request, [&heard, held = std::move(held)](qb::http::Response) { ++heard; }));
+        }
+        arm(nth, true);
+        client.reset();
+        const bool fired = disarm();
+        EXPECT_EQ(ends, 3) << "no memory from allocation " << nth << " on";
+        EXPECT_LE(heard, 3);
+        turns();
+        if (!fired) {
+            EXPECT_EQ(heard, 3) << "with no failure";
+            break;
+        }
+        ASSERT_LT(nth, 4000u) << "the destructor never ends";
+    }
+}
+
 #if QB_HAS_SSL
 // Arming the reconnection cannot fail: with no memory left, the policy asked for is the one the client follows.
 TEST(ClientAllocFailureHttp2, AReconnectionPolicyIsArmedWithNoMemoryLeft) {

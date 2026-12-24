@@ -859,6 +859,23 @@ TEST(RouterLetGoOfUnderRoute, ByTheEndOfWhatACompilationThatThrowsReplaces) {
     }
 }
 
+// The end of what a compilation replaces adds a route: the router is not compiled, and the next request finds it.
+TEST(RouterLetGoOfUnderRoute, ARouteAddedAsACompilationEndsIsCompiled) {
+    std::function<void()> ended;
+    LetGo                 of;
+    of.router->get("/acts", [acts = Acts(nullptr, &ended)](std::shared_ptr<LetGo::Ctx> ctx) { ctx->complete(); });
+    of.router->compile();
+    ended = [&of] {
+        of.router->get("/added", [&of](std::shared_ptr<LetGo::Ctx> ctx) {
+            of.trace.push_back("added");
+            ctx->complete();
+        });
+    };
+    of.router->compile();
+    ASSERT_NE(of.route(qb::http::method::GET, "/added"), nullptr);
+    EXPECT_EQ(of.trace, (Trace{"added"}));
+}
+
 TEST(RouterLetGoOfUnderRoute, ByAHandlerOrAnErrorHandler) {
     for (const bool fails : {false, true}) {
         SCOPED_TRACE(fails ? "an error handler" : "a handler");

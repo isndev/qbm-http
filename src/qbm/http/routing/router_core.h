@@ -147,8 +147,9 @@ private:
         std::vector<std::shared_ptr<IAsyncTask<SessionType>>> compiled;
         compiled.reserve(global_prefix_tasks.size() + 1);
         compiled.insert(compiled.end(), global_prefix_tasks.begin(), global_prefix_tasks.end());
-        compiled.push_back(std::make_shared<RouteLambdaTask<SessionType>>(
-            detail::copied_where_it_stays{}, _not_found_handler ? *_not_found_handler : default_handler, "DefaultOrCustomNotFoundHandler"));
+        compiled.push_back(std::make_shared<RouteLambdaTask<SessionType>>(typename RouteLambdaTask<SessionType>::from_a_table{},
+                                                                          _not_found_handler ? *_not_found_handler : default_handler,
+                                                                          "DefaultOrCustomNotFoundHandler"));
         _compiled_not_found_tasks.swap(compiled); // the chain replaced ends here, last
     }
 
