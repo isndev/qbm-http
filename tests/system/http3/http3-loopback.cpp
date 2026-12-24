@@ -9361,6 +9361,8 @@ public:
     bool                       close_another_connection = false;     ///< the close delivered is of a connection the server never had
     int                        injected                 = 0;         ///< the closes delivered so far
     std::uint64_t              refuse_next_send_on = kNoStream; ///< the stream whose next send the backend refuses: it throws, taking nothing
+    int                        refusals            = 1;         ///< how many sends in a row it refuses there
+    int                        reset_refusals      = 0;         ///< the resets to come it refuses, any stream's
     std::uint64_t              drop_closes_of      = kNoStream; ///< the stream whose closes the endpoint never hears (its reset's own, say)
     std::uint64_t              hold_closes_of      = kNoStream; ///< the stream whose closes are held until released
     int                        released_delivered  = 0;         ///< the held closes a drain delivered once released
@@ -9487,7 +9489,8 @@ public:
     send_stream_data(std::uint64_t id, std::uint64_t stream, std::span<const std::byte> bytes, bool fin) override {
         last_connection_id = id;
         if (stream == refuse_next_send_on) {
-            refuse_next_send_on = kNoStream;
+            if (--refusals <= 0)
+                refuse_next_send_on = kNoStream;
             throw std::runtime_error("the backend refused the send");
         }
         _native->send_stream_data(id, stream, bytes, fin);
@@ -9502,6 +9505,10 @@ public:
     }
     void
     reset_stream(std::uint64_t id, std::uint64_t stream, std::uint64_t code) override {
+        if (reset_refusals > 0) {
+            --reset_refusals;
+            throw std::runtime_error("the backend refused the reset");
+        }
         reset_streams.push_back(stream);
         _native->reset_stream(id, stream, code);
         if (std::exchange(close_at_next_reset, false))
@@ -9705,6 +9712,9 @@ struct Outcome {
     bool             cancelled = false;
     int              answered  = 0;
     qb::http::status status    = qb::http::status::OK;
+    std::string      body;
+    bool             refused_all = false; ///< the backend refused every call it was armed to
+    std::size_t      resets      = 0;     ///< the resets it took
 };
 
 } // namespace http3_head_failure_test
@@ -9715,10 +9725,20 @@ protected:
     using Outcome = http3_head_failure_test::Outcome;
 
     /// One request (`method` on /later), held by its handler and answered later: `arm` arms the backend and the hook
-    /// just before `begin_stream()` is called from the test's turn.
+    /// just before a streamed response with no body is made from the test's turn.
     template <typename Arm>
     static Outcome
     begin_held_head(qb::http::method method, Arm arm) {
+        return answer_held(method, arm, [](auto &held) {
+            if (auto stream = held.begin_stream())
+                stream->end();
+        });
+    }
+
+    /// The same, the response made by `answer`.
+    template <typename Arm, typename Answer>
+    static Outcome
+    answer_held(qb::http::method method, Arm arm, Answer answer) {
         using http3_abort_close_hook_test::AbortHookServer;
         using http3_abort_close_hook_test::AbortHookSession;
         Outcome                                              out;
@@ -9746,13 +9766,14 @@ protected:
         if (!client->push_request(qb::http::Request{method, qb::io::uri("/later")}, [&out](qb::http::Response response) {
                 ++out.answered;
                 out.status = response.status();
+                out.body   = response.body().as<std::string>();
             }))
             return out;
         if (!pump([&] { return held != nullptr; }))
             return out;
         arm(*probe, server);
         try {
-            static_cast<void>(held->begin_stream());
+            answer(*held);
         } catch (std::runtime_error const &) {
             out.threw = true;
         }
@@ -9760,6 +9781,8 @@ protected:
         out.completed         = held->is_completed() && !held->is_cancelled();
         out.cancelled         = held->is_cancelled();
         pump([&] { return out.answered == 1; }); // the suite's bound: a loaded host is no failure of the server
+        out.refused_all = probe->refuse_next_send_on == probe->kNoStream && probe->reset_refusals == 0;
+        out.resets      = probe->reset_streams.size();
         held.reset();
         client->disconnect();
         server.close();
@@ -9787,29 +9810,65 @@ TEST_F(Http3HeadFailureTest, AHeadBegunFromTheProducersTurnWhoseHeadsSendDeliver
 }
 
 /**
- * @test A head the backend refuses to send is reset and its request cancelled by the session, HEAD or not
- * @brief Huly QB-1283: the head's own work threw -- the backend refused its send --, not a handler
- *        under it. The session knew no live stream (it is live once the head is begun), so the cancel of the request
- *        aborted nothing: the stream was submitted and never reset, and the client waited. The session resets it and
- *        cancels the request before the exception goes on.
+ * @test A response the backend refuses to send leaves whole on the server's next turns, streamed or not, HEAD or not
+ * @brief Huly QB-1284: what the transport refuses is its memory, of a response the connection has: nghttp3 offers it again
+ *        to any drain, and the server asks for one by a timer of its own. Nothing else would come here: the client waits,
+ *        and sends nothing. A whole response waited for the next event, for ever without one; a streamed one's head was
+ *        reset at the first refusal.
  */
-TEST_F(Http3HeadFailureTest, AHeadTheBackendRefusesToSendIsResetAndItsRequestCancelledByTheSession) {
-    for (const auto method : {qb::http::method::GET, qb::http::method::HEAD}) {
-        // The reset's own close cancels the request too, when the server hears it: filtered, the session's cancel is
-        // the only one -- a HEAD was otherwise completed by begin_stream()'s fallback.
-        for (const bool unheard : {false, true}) {
-            SCOPED_TRACE(std::string(method == qb::http::method::HEAD ? "HEAD" : "GET") + (unheard ? ", its reset's close unheard" : ""));
-            const auto out = begin_held_head(method, [unheard](auto &probe, auto &) {
-                probe.refuse_next_send_on = 0; // the request's stream: the head's own send is refused
-                if (unheard)
-                    probe.drop_closes_of = 0;
-            });
-            EXPECT_TRUE(out.threw) << "the refusal was lost";
-            EXPECT_TRUE(out.cancelled) << "the request was left open";
-            EXPECT_FALSE(out.completed) << "a response whose head never left was completed";
-            EXPECT_EQ(out.answered, 1) << "the stream whose head failed was never reset: the client waits";
-            EXPECT_NE(out.status, qb::http::status::OK) << "the client read a whole response";
+TEST_F(Http3HeadFailureTest, AResponseTheBackendRefusesToSendLeavesWholeOnTheServersNextTurns) {
+    for (const int refusals : {1, 2, 9}) {
+        const auto refuses = [refusals](auto &probe, auto &) {
+            probe.refuse_next_send_on = 0; // the request's stream: the head's own send, and those that ask again
+            probe.refusals            = refusals;
+        };
+        for (const auto method : {qb::http::method::GET, qb::http::method::HEAD}) {
+            for (const bool streamed : {false, true}) {
+                SCOPED_TRACE(std::string(streamed ? "streamed, " : "whole, ") + (method == qb::http::method::HEAD ? "HEAD, " : "GET, ")
+                             + std::to_string(refusals) + " refusals");
+                const auto out = streamed ? answer_held(method, refuses,
+                                                        [](auto &held) {
+                                                            auto stream = held.begin_stream();
+                                                            ASSERT_TRUE(stream);
+                                                            static_cast<void>(stream->write("the answer"));
+                                                            stream->end();
+                                                        })
+                                          : answer_held(method, refuses, [](auto &held) { held.text("the answer"); });
+                EXPECT_TRUE(out.refused_all) << "the case proves nothing: the backend took it at once";
+                EXPECT_FALSE(out.threw) << "a refusal the server answers for reached the producer";
+                EXPECT_TRUE(out.completed);
+                EXPECT_FALSE(out.cancelled);
+                EXPECT_EQ(out.answered, 1) << "the client waits for a response nobody writes";
+                EXPECT_EQ(out.status, qb::http::status::OK);
+                EXPECT_EQ(out.body, method == qb::http::method::HEAD ? "" : "the answer");
+                EXPECT_EQ(out.resets, 0u);
+            }
         }
+    }
+}
+
+/**
+ * @test The reset of a response given up leaves though the backend refuses it at first
+ * @brief Huly QB-1284: the reset is the one word the client has of its request's end; refused, it was lost, and the client
+ *        waited. The server asks again on its next turns.
+ */
+TEST_F(Http3HeadFailureTest, TheResetOfAResponseGivenUpLeavesThoughTheBackendRefusesItAtFirst) {
+    for (const int refusals : {1, 9}) {
+        SCOPED_TRACE(std::to_string(refusals) + " refusals");
+        const auto out = answer_held(
+            qb::http::method::GET, [refusals](auto &probe, auto &) { probe.reset_refusals = refusals; },
+            [](auto &held) {
+                auto stream = held.begin_stream();
+                ASSERT_TRUE(stream);
+                static_cast<void>(stream->write("a part of the answer"));
+                stream->abort();
+            });
+        EXPECT_TRUE(out.refused_all) << "the case proves nothing: no reset was refused";
+        EXPECT_FALSE(out.threw);
+        EXPECT_TRUE(out.cancelled);
+        EXPECT_EQ(out.answered, 1) << "the client waits for the rest of a response that was given up";
+        EXPECT_EQ(out.status, qb::http::status::BAD_GATEWAY) << "the client read a whole response";
+        EXPECT_EQ(out.resets, 1u);
     }
 }
 

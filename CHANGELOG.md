@@ -1221,6 +1221,14 @@ All notable changes to the qbm-http module are documented here. The format is ba
   that ends with an informational status (1xx) resets its stream, `H3_REQUEST_CANCELLED`, where the client waited for
   the one to follow. Witnessed by `http3-response-stream` (`http3-answers.cpp`).
 
+- **Memory refused to an HTTP/3 answer leaves no client waiting (Huly QB-1284).** An allocation refused while the server
+  made an answer, or handed it to the QUIC transport, left the client waiting or ended the process, by its place. An
+  answer the engine has is written whole: what the transport refuses is asked again on the server's next turns. Refused
+  its memory before that, an answer resets its stream, `H3_REQUEST_CANCELLED`, and cancels the request; a program's own
+  `session << response` throws, its stream as it was, and may answer again. A second answer on a stream that has one is
+  refused and the first goes on, as on HTTP/2: it reset the first. Witnessed by `http3-generation-alloc-failure`
+  (`http3-answer-alloc-failure.cpp`), each allocation of an answer refused in turn.
+
 - **`<qbm/http/http.h>` compiles in a unit that defines `DEBUG` (Huly QB-1284).** A Debug build often defines it --
   Xcode's Debug configuration, `DEBUG=1` --, and with `QB_WITH_LOGGING` the macro rewrote the `nanolog::LogLevel::DEBUG`
   that four of the module's log macros name and its templates expand: no unit that defined it, to 1, to nothing or to 0,

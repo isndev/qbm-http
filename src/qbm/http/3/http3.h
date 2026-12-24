@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <exception>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <set>
@@ -307,11 +308,19 @@ public:
      * @param reason Human-readable cancellation reason forwarded to the context.
      */
     void
-    cancel_context(std::string const &reason) noexcept {
-        _stream_gone = true;  // the QUIC stream, or its connection, is gone: nothing to write or reset on it
-        cancel_live_stream(); // the producer first: the cancellation of the context then resets nothing (Huly QB-86)
-        if (const auto context = _context) {
-            context->cancel(reason); // on a reference of its own: a hook the cancellation runs may end what holds its context
+    cancel_context(std::string_view reason) noexcept {
+        _stream_gone = true;                 // the QUIC stream, or its connection, is gone: nothing to write or reset on it
+        cancel_live_stream();                // the producer first: the cancellation of the context then resets nothing (Huly QB-86)
+        if (const auto context = _context) { // a reference of its own: a hook the cancellation runs may end what holds its context
+            if (!context->is_completed() && !context->is_cancelled()) {
+                std::string words;
+                try {
+                    words = reason;
+                } catch (...) {
+                    // cancelled without them: their memory was refused
+                }
+                context->cancel(words);
+            }
             _context.reset();
         } else {
             _cancelled_while_routed = true; // no context yet: its request is being routed (attach_context())
@@ -347,12 +356,19 @@ public:
     void
     finish_streamed_response_sent() {
         if (_response_sent && _context) {
-            auto ctx     = std::move(_context);
-            auto session = ctx->session();
-            qb::io::async::defer([ctx, session] {
+            auto       ctx     = std::move(_context);
+            auto       session = ctx->session();
+            const auto later   = [&] {
+                qb::io::async::defer([ctx, session] {
+                    ctx->execute_hook(qb::http::HookPoint::POST_RESPONSE_SEND);
+                    static_cast<void>(session); // held until the hook has returned
+                });
+            };
+            try {
+                later();
+            } catch (...) { // its slot's memory refused, of a response that left whole: here, or the hook is lost
                 ctx->execute_hook(qb::http::HookPoint::POST_RESPONSE_SEND);
-                static_cast<void>(session); // held until the hook has returned
-            });
+            }
         }
     }
 
@@ -390,12 +406,20 @@ public:
     /**
      * @brief Send the response of a finalised context (the router's callback): nothing for a response whose head
      *        left at `begin_stream()` and whose body went through its stream (Huly QB-86), the response otherwise.
+     * @details What refuses it before the connection has it -- its memory -- no program hears here, as the caller of
+     *          operator<< does: the stream is reset, or the client waited for an answer nobody makes again (Huly QB-1284).
      */
     void
     send_response(ContextType &ctx) {
         if (ctx.is_streaming())
             return;
-        *this << ctx.response();
+        try {
+            *this << ctx.response();
+        } catch (...) {
+            if (!_server->response_submitted(_connection_id, _stream_id))
+                _server->cancel_http3_response(_connection_id, _stream_id);
+            throw;
+        }
     }
 
     // --- the streaming hooks of qb::http::ResponseStream (Huly QB-86; the streaming_session concept) ----------------
@@ -449,11 +473,11 @@ public:
                 const ending_flag ending{_stream_ending};
                 left = _server->begin_streamed_response(_connection_id, _stream_id, response);
             } catch (...) {
-                head_failed(ctx);
+                ctx.cancel(head_unsent);
                 throw;
             }
             if (!left) {
-                ctx.cancel("the response head could not be sent"); // first: the context completes a HEAD whose head's sends threw
+                ctx.cancel(head_unsent); // first: the context completes a HEAD whose head's sends threw
                 call.finish();
                 return false;
             }
@@ -470,7 +494,7 @@ public:
         try {
             begun = _server->begin_streamed_response(_connection_id, _stream_id, response);
         } catch (...) {
-            head_failed(ctx);
+            ctx.cancel(head_unsent);
             throw;
         }
         if (begun) {
@@ -481,23 +505,14 @@ public:
         return begun;
     }
 
-    /// The head's own work threw -- an allocation, a send the backend refused; a handler's throw under its sends is
-    /// held by the call --: whether it left is not known. The response is given up -- nghttp3's write of the stream
-    /// shut, then the stream reset (H3_REQUEST_CANCELLED) -- and the request cancelled here, before the exception goes
-    /// on: nobody else would, and the peer waited (Huly QB-1283). Contained: what threw first goes
-    /// on.
-    void
-    head_failed(ContextType &ctx) noexcept {
-        if (!_stream_gone) {
-            try {
-                _server->cancel_http3_response(_connection_id, _stream_id);
-            } catch (...) {
-                // the first exception goes on
-            }
-        }
-        ctx.cancel("the response head could not be sent");
-    }
+private:
+    // Why a request is cancelled whose head, or end, could not leave: the server gave its stream up, and nobody else would
+    // cancel it (Huly QB-1283). Short enough for a std::string to hold without memory, which may be what was refused, and
+    // which cancel(), noexcept, copies them with.
+    static constexpr char const *head_unsent = "head not sent";
+    static constexpr char const *end_unsent  = "end not sent";
 
+public:
     /// Append a piece of a streamed body: handed to nghttp3 now, sent as the QUIC stream's credit allows. What it throws
     /// may leave after the piece was taken -- from its sends --: stream_taken() tells.
     void
@@ -567,7 +582,7 @@ public:
         }
         if (!ended) {
             if (ctx && !ctx->is_completed() && !ctx->is_cancelled())
-                ctx->cancel("the streamed response could not be ended: the stream was reset");
+                ctx->cancel(end_unsent); // its stream was reset
         } else
             finish_streamed_response_sent();
         call.finish();
@@ -660,6 +675,12 @@ private:
     int _read_depth = 0;
     /// What listen() started the endpoint with (http3_transport_settings()).
     std::optional<qb::io::quic::settings> _listen_settings;
+    /// What asks the transport again for what it refused (settle_refusals()): made with a generation's first connection, for
+    /// a refusal is one of memory, and gone with the generation. Its wait doubles while the transport goes on refusing.
+    std::unique_ptr<qb::http::detail::loop_timer> _settle_timer;
+    qb::duration                                  _settle_wait{};
+    bool                                          _settle_armed   = false;
+    bool                                          _settle_running = false; ///< its action is on the stack: not released
     /// set_request_limits(): `protocol_limits`' defaults, but a body limit of this server's own 64 MiB.
     qb::http::request_limits _request_limits = [] {
         qb::http::request_limits limits;
@@ -692,6 +713,8 @@ private:
         static_assert(
             std::is_same_v<typename qb::protocol::http3::detail::owner_call_scope<server>::type, qb::io::async::quic::endpoint::call_scope>,
             "the HTTP/3 server's connection drains under its endpoint's call_scope");
+        if (!_settle_timer)
+            _settle_timer = std::make_unique<qb::http::detail::loop_timer>(qb::duration::zero(), [this]() noexcept { settle_refusals(); });
         auto  conn = std::make_unique<h3_connection>(*this, connection_id, h3_connection::role::server);
         auto &ref  = *conn;
         _connections.emplace(connection_id, std::move(conn));
@@ -868,6 +891,62 @@ private:
         session->bind_http3_stream(connection_id, stream_id);
         _sessions[connection_id].emplace(stream_id, session);
         return session;
+    }
+
+    /// The settle timer: what the transport refused each connection is asked again, until it takes it -- a response that
+    /// waits for memory leaves whole once there is some (Huly QB-1284). Nothing here allocates; a connection's turn runs the
+    /// program's code, which may end others: the next one is looked up by its id.
+    void
+    settle_refusals() noexcept {
+        std::uint64_t last = 0;
+        bool          owed = false;
+        _settle_running    = true;
+        for (;;) {
+            std::uint64_t next = std::numeric_limits<std::uint64_t>::max();
+            for (auto const &[connection_id, engine] : _connections) {
+                if (connection_id > last && connection_id < next && engine->owes_transport())
+                    next = connection_id;
+            }
+            if (next == std::numeric_limits<std::uint64_t>::max())
+                break;
+            last = next;
+            contained_step("output its transport had refused", [&] { connection(next)->settle(); });
+            auto const *after = connection(next);
+            owed              = owed || (after && after->owes_transport());
+        }
+        _settle_running = false;
+        _settle_armed   = owed;
+        if (owed) {
+            _settle_wait = std::min<qb::duration>(_settle_wait * 2, std::chrono::milliseconds(100));
+            _settle_timer->restart(_settle_wait);
+        }
+    }
+
+    /**
+     * @brief Hand a response, its head or its end, to @p connection_id's connection by @p step.
+     * @param had Whether the connection has it, asked when the step throws: a send refused after that is the settle timer's
+     *            to write, and no failure of the response.
+     * @return What the step answers; false when the connection is gone.
+     * @throws What refused it before the connection had it: nothing was submitted.
+     */
+    template <typename Step, typename Had>
+    [[nodiscard]] bool
+    hand_over(std::uint64_t connection_id, Step &&step, Had &&had) {
+        auto *conn = connection(connection_id);
+        if (!conn)
+            return false;
+        call_scope call{*this};
+        bool       taken = false;
+        try {
+            taken = step(*conn);
+        } catch (...) {
+            conn = connection(connection_id);
+            if (!conn || !had(*conn))
+                throw;
+            taken = true;
+        }
+        call.finish();
+        return taken;
     }
 
     /// @p connection_id's session on @p stream_id, or null.
@@ -1096,6 +1175,10 @@ protected:
         _noticed_connections.clear();
         if (_notice_timer)
             _notice_timer->stop();
+        if (!_settle_running) {
+            _settle_timer.reset();
+            _settle_armed = false;
+        }
         for (auto &[connection_id, engine] : _connections) {
             _ended_engines.push_back(std::move(engine));
         }
@@ -1514,11 +1597,17 @@ public:
      *
      * On submission failure the stream is reset with H3_REQUEST_CANCELLED, a response abandoned (RFC 9114 §4.1.1;
      * H3_MESSAGE_ERROR, a malformed request's code, until Huly QB-1241); a close it tells asks the graceful shutdown itself.
+     * What the transport refuses of a response the connection has -- its memory -- is written on the server's next turns
+     * (Huly QB-1284): the response leaves whole, and is not the caller's any more.
      *
      * @param connection_id Owning QUIC connection.
      * @param stream_id     Target stream.
      * @param response      Response to encode and send.
-     * @return True if the response was submitted; false if the stream was reset, or the connection is gone.
+     * @return True if the response was submitted; false if the stream was reset, the connection is gone, or the stream had a
+     *         response, which goes on: it was reset, and an answer that had left was taken back.
+     * @throws What refused the response its memory before the connection had it: nothing was submitted, the stream is as it
+     *         was, and the caller may answer it again. Or what a handler threw under the sends of one it has
+     *         (response_submitted() tells): answered again, that stream refuses the second.
      */
     bool
     send_response(std::uint64_t connection_id, std::uint64_t stream_id, qb::http::Response const &response) {
@@ -1526,15 +1615,20 @@ public:
         // app produced its response, drop the response. Resurrecting it via create-if-absent would
         // emplace a dead entry and bind_local_streams() on a nonexistent QUIC connection (a zombie
         // that never reaps), or open control streams on whichever connection now holds that id.
-        auto *conn = connection(connection_id);
-        if (!conn) {
-            return false;
-        }
-        if (conn->submit_response(stream_id, response)) {
+        if (hand_over(
+                connection_id, [&](h3_connection &conn) { return conn.submit_response(stream_id, response); },
+                [&](h3_connection &conn) { return conn.response_submitted(stream_id); }))
             return true;
-        }
-        reset_http3_stream(connection_id, stream_id, NGHTTP3_H3_REQUEST_CANCELLED);
+        if (!response_submitted(connection_id, stream_id)) // a second answer is refused, and the first goes on, as on HTTP/2
+            cancel_http3_response(connection_id, stream_id);
         return false;
+    }
+
+    /// Whether @p stream_id was answered: the connection has its response, or had it.
+    [[nodiscard]] bool
+    response_submitted(std::uint64_t connection_id, std::uint64_t stream_id) const noexcept {
+        const auto it = _connections.find(connection_id);
+        return it != _connections.end() && it->second->response_submitted(stream_id);
     }
 
     /**
@@ -1542,64 +1636,92 @@ public:
      *        the body follows through write_streamed_body(). A head the connection refuses resets the stream,
      *        H3_REQUEST_CANCELLED, as a response it cannot submit is.
      * @return True once the head is submitted; false when the connection is gone or the head was refused.
+     * @throws What refused it when that was memory, the stream reset too: the producer hears it from begin_stream().
      */
     bool
     begin_streamed_response(std::uint64_t connection_id, std::uint64_t stream_id, qb::http::Response const &response) {
-        auto *conn = connection(connection_id);
-        if (!conn) {
-            return false;
+        try {
+            if (hand_over(
+                    connection_id, [&](h3_connection &conn) { return conn.begin_streamed_response(stream_id, response); },
+                    [&](h3_connection &conn) { return conn.response_submitted(stream_id); }))
+                return true;
+        } catch (...) {
+            if (!response_submitted(connection_id, stream_id))
+                cancel_http3_response(connection_id, stream_id);
+            throw;
         }
-        if (conn->begin_streamed_response(stream_id, response)) {
-            return true;
-        }
-        reset_http3_stream(connection_id, stream_id, NGHTTP3_H3_REQUEST_CANCELLED);
+        if (!response_submitted(connection_id, stream_id))
+            cancel_http3_response(connection_id, stream_id);
         return false;
     }
 
     /// Append a piece to a streamed response (Huly QB-86): handed to nghttp3, sent as the stream's credit allows. The
-    /// bytes taken are added to @p taken, when given, before any of them is sent.
+    /// bytes taken are added to @p taken, when given, before any of them is sent; what the transport refuses of them is the
+    /// server's to write, on its next turns. It throws what refused the piece its memory, nothing of it taken, and what a
+    /// handler threw under the sends.
     bool
     write_streamed_body(std::uint64_t connection_id, std::uint64_t stream_id, std::string_view bytes, std::uint64_t *taken = nullptr) {
-        auto *conn = connection(connection_id);
-        return conn && conn->write_streamed_body(stream_id, bytes, taken);
+        std::uint64_t  own    = 0;
+        std::uint64_t &count  = taken ? *taken : own;
+        const auto     before = count;
+        return hand_over(
+            connection_id, [&](h3_connection &conn) { return conn.write_streamed_body(stream_id, bytes, &count); },
+            [&](h3_connection &) { return bytes.empty() || count != before; });
     }
 
     /**
      * @brief End a streamed response (Huly QB-86): the trailer section of `final_response` when it has one, then FIN
      *        after the pieces still waiting. A trailer section the connection refuses resets the stream,
-     *        H3_REQUEST_CANCELLED: the message cannot be completed as the producer asked.
+     *        H3_REQUEST_CANCELLED: the message cannot be completed as the producer asked. So does its memory refused.
      */
     bool
     end_streamed_response(std::uint64_t connection_id, std::uint64_t stream_id, qb::http::Response const *final_response) {
-        auto *conn = connection(connection_id);
-        if (!conn) {
-            return false;
+        const auto ended = [&](h3_connection &conn) {
+            return conn.streamed_response_ended(stream_id);
+        };
+        try {
+            if (hand_over(connection_id, [&](h3_connection &conn) { return conn.end_streamed_response(stream_id, final_response); }, ended))
+                return true;
+        } catch (...) {
+            if (auto *conn = connection(connection_id); conn && ended(*conn))
+                throw; // a handler's, under the sends of an end that was taken
+            LOG_HTTP_WARN("HTTP/3 server: a streamed response could not be ended; its stream is reset");
         }
-        if (conn->end_streamed_response(stream_id, final_response)) {
-            return true;
-        }
-        reset_http3_stream(connection_id, stream_id, NGHTTP3_H3_REQUEST_CANCELLED);
+        cancel_http3_response(connection_id, stream_id);
         return false;
     }
 
-    /// Give up a response whatever it reached -- its head refused (Huly QB-1283): nghttp3's write of the
-    /// stream shut first, as abandon_streamed_response() shuts it -- what nghttp3 still held for it is never handed to
-    /// a reset stream --, then the stream reset, H3_REQUEST_CANCELLED; the connection serves on.
+    /**
+     * @brief Give up a response whatever it reached (Huly QB-1283): nghttp3's write of the stream shut first, as
+     *        abandon_streamed_response() shuts it -- what nghttp3 still held for it is never handed to a reset stream --,
+     *        then the stream reset, H3_REQUEST_CANCELLED; the connection serves on.
+     * @details The reset is the one word the client has of its request's end: refused its memory, it is asked again on the
+     *          server's next turns (Huly QB-1284).
+     */
     void
-    cancel_http3_response(std::uint64_t connection_id, std::uint64_t stream_id) {
+    cancel_http3_response(std::uint64_t connection_id, std::uint64_t stream_id) noexcept {
         if (auto *conn = connection(connection_id))
-            conn->shutdown_stream_write(stream_id);
-        reset_http3_stream(connection_id, stream_id, NGHTTP3_H3_REQUEST_CANCELLED);
+            (void) conn->cancel_response(stream_id);
     }
 
     /// Give up a streamed response (Huly QB-86): the stream is reset, H3_REQUEST_CANCELLED; the connection serves on.
     void
-    abandon_streamed_response(std::uint64_t connection_id, std::uint64_t stream_id) {
+    abandon_streamed_response(std::uint64_t connection_id, std::uint64_t stream_id) noexcept {
         auto *conn = connection(connection_id);
         if (!conn || !conn->abandon_streamed_response(stream_id)) {
             return;
         }
-        reset_http3_stream(connection_id, stream_id, NGHTTP3_H3_REQUEST_CANCELLED);
+        cancel_http3_response(connection_id, stream_id);
+    }
+
+    /// Protocol callback: the transport refused a connection's send, or a reset -- it threw, nothing of it taken --, and no
+    /// event may ever come to ask again: the settle timer does, from the server's next turn on (Huly QB-1284).
+    void
+    on_http3_transport_refused() noexcept {
+        if (!_settle_timer || std::exchange(_settle_armed, true))
+            return;
+        _settle_wait = std::chrono::milliseconds(1);
+        _settle_timer->restart(_settle_wait);
     }
 
     /// Whether QUIC has no room for more of @p stream_id now (Huly QB-1284): its producer is told to wait, whatever little

@@ -65,6 +65,8 @@ namespace http3_generation_alloc_failure_test {
 
 /// 0: every allocation of this thread succeeds. k > 0: its k-th allocation from now throws std::bad_alloc, once.
 thread_local std::size_t t_fail_in = 0;
+/// The allocations that fail right after it, one after the other (http3-answer-alloc-failure.cpp).
+thread_local std::size_t t_fail_more = 0;
 /// The armed allocation was reached, and failed.
 thread_local bool t_fired = false;
 
@@ -86,6 +88,10 @@ inline bool
 admits() noexcept {
     if (t_fail_in != 0 && --t_fail_in == 0) {
         t_fired = true;
+        if (t_fail_more != 0) {
+            --t_fail_more;
+            t_fail_in = 1;
+        }
         return false;
     }
     return true;

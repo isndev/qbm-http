@@ -528,7 +528,7 @@ public:
                 session->stream_abort(*this); // cancels the context, then ends the exchange
         }
         if (ctx && !ctx->is_completed())
-            ctx->cancel("the streamed response was aborted"); // the session was already gone
+            ctx->cancel("stream aborted"); // the session was already gone; in words a std::string holds without memory
     }
 
     /// Whether the producer should wait for `drain()` before writing on.
@@ -905,13 +905,14 @@ private:
     drop_waiters() noexcept {
         if (auto *w = std::exchange(_waiter, nullptr); w && w->handle)
             qb::io::async::schedule_via_current(std::exchange(w->handle, {}));
-        if (_on_drain) {
+        for (int tries = 0; _on_drain && tries < 2; ++tries) {
             try {
                 qb::io::async::defer([fn = _on_drain] { (*fn)(); });
                 _on_drain.reset(); // the queue holds it: no copy of the closure is made, and none ends, here (Huly QB-1284)
             } catch (...) {
-                // defer() allocates its slot; out of memory here leaves the producer uninformed until the output is
-                // reported again, and the session's timeout ends the story. Nothing may throw out of a noexcept event path.
+                // defer() allocates its slot. Refused, it is asked once more: this report may be the last, and the producer
+                // waited for ever. Refused again, the producer is left uninformed until the output is reported again, or
+                // the session's timeout: nothing may throw out of a noexcept event path.
             }
         }
     }
