@@ -64,6 +64,33 @@ StaticFilesOptions::StaticFilesOptions(std::filesystem::path root_dir)
 
 namespace internal {
 
+std::optional<std::filesystem::path>
+path_from_utf8(std::string_view octets) {
+#ifdef _WIN32
+    try {
+        return std::filesystem::path{std::u8string_view{reinterpret_cast<const char8_t *>(octets.data()), octets.size()}};
+    } catch (const std::system_error &) { // not UTF-8
+        return std::nullopt;
+    }
+#else
+    return std::filesystem::path{octets};
+#endif
+}
+
+std::optional<std::string>
+utf8_from_path(const std::filesystem::path &path) {
+#ifdef _WIN32
+    try {
+        const std::u8string octets = path.u8string();
+        return std::string{reinterpret_cast<const char *>(octets.data()), octets.size()};
+    } catch (const std::system_error &) { // UTF-16 only Windows takes: an unpaired surrogate
+        return std::nullopt;
+    }
+#else
+    return path.string();
+#endif
+}
+
 namespace {
 /// @p modified on the system clock, by arithmetic. libc++ and libstdc++ give their file_clock a to_sys(); `clock_cast`
 /// would name all three, but libc++ has none. Microsoft's library has to_utc() alone, and what goes through utc_clock
@@ -174,7 +201,11 @@ sanitize_and_resolve_path(const std::filesystem::path &base_path, std::string_vi
     const size_t     first_char_pos    = decoded_view.find_first_not_of('/');
     std::string_view path_to_append_sv = (first_char_pos == std::string_view::npos) ? std::string_view{} : decoded_view.substr(first_char_pos);
 
-    std::filesystem::path relative_candidate{path_to_append_sv};
+    const auto named = path_from_utf8(path_to_append_sv);
+    if (!named) {
+        return {};
+    }
+    const std::filesystem::path &relative_candidate = *named;
 
     // (3) After stripping the leading slashes the path must be relative.
     // If the platform interprets the remainder as absolute (e.g. a
@@ -204,13 +235,14 @@ sanitize_and_resolve_path(const std::filesystem::path &base_path, std::string_vi
     //     filesystem root, "/" or "C:\" -- carries the boundary itself: the character after it
     //     starts the child's name, and demanding another separator there refused every file
     //     below a root (Huly QB-542).
-    const std::string resolved_str = fully_resolved_path.string();
-    const std::string base_str     = canonical_base_path.string();
-    const auto        is_separator = [](char c) noexcept {
+    //     Compared as the system holds them: a name its code page lacks has no narrow string on Windows.
+    const auto &resolved_str = fully_resolved_path.native();
+    const auto &base_str     = canonical_base_path.native();
+    const auto  is_separator = [](std::filesystem::path::value_type c) noexcept {
         return c == '/' || c == std::filesystem::path::preferred_separator;
     };
 
-    if (std::string_view(resolved_str).starts_with(base_str)) {
+    if (resolved_str.starts_with(base_str)) {
         if (resolved_str.length() == base_str.length()) {
             return fully_resolved_path; // base itself
         }
@@ -224,7 +256,7 @@ sanitize_and_resolve_path(const std::filesystem::path &base_path, std::string_vi
 
 std::string
 get_mime_type_for_file(const std::filesystem::path &file_path, const StaticFilesOptions &opts) {
-    std::string ext = file_path.extension().string();
+    std::string ext = utf8_from_path(file_path.extension()).value_or(std::string{});
     if (!ext.empty()) {
         // Locale-independent ASCII lowercasing: file extensions are
         // ASCII by contract, we explicitly avoid std::tolower whose
@@ -335,7 +367,10 @@ generate_directory_listing_html(const std::filesystem::path &directory_path,
                                 const StaticFilesOptions    &opts) {
     std::ostringstream html;
 
-    std::string dir_display_name_str = directory_path.filename().string();
+    const auto last_name = [](const std::filesystem::path &path) {
+        return utf8_from_path(path.filename()).value_or("?");
+    };
+    std::string dir_display_name_str = last_name(directory_path);
     // If filename is empty (e.g. path was "/foo/") or "." (e.g. path was "/foo/."), try parent's filename.
     if ((dir_display_name_str.empty() || dir_display_name_str == ".") && directory_path.has_parent_path()) {
         // For a path like "/base/subdir/." or "/base/subdir/", parent_path is "/base/subdir", filename is "subdir"
@@ -347,11 +382,11 @@ generate_directory_listing_html(const std::filesystem::path &directory_path,
             || (parent_of_current_dir.empty() || parent_of_current_dir == directory_path)) {
             // at root
             // If it's the root directory of the static files, display a generic name or root indicator
-            dir_display_name_str = opts.root_directory.filename().string(); // or simply "/" or "Root"
+            dir_display_name_str = last_name(opts.root_directory); // or simply "/" or "Root"
             if (dir_display_name_str.empty() || dir_display_name_str == ".")
                 dir_display_name_str = "/";
         } else {
-            dir_display_name_str = parent_of_current_dir.filename().string();
+            dir_display_name_str = last_name(parent_of_current_dir);
         }
     }
     if (dir_display_name_str.empty() && request_uri_path.length() > 1) {
@@ -396,8 +431,11 @@ generate_directory_listing_html(const std::filesystem::path &directory_path,
         if (ec)
             continue; // Skip entries we can't iterate
 
-        std::string file_name = entry.path().filename().string();
-        std::string link_name = utility::escape_html(file_name);
+        const auto named = utf8_from_path(entry.path().filename());
+        if (!named)
+            continue; // no URL reaches it, and the names beside it are still told
+        const std::string &file_name = *named;
+        std::string        link_name = utility::escape_html(file_name);
         if (entry.is_directory(ec)) {
             link_name += "/";
         }

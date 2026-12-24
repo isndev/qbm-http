@@ -1243,6 +1243,53 @@ TEST_F(StaticFilesMiddlewareTest, DirectoryListingEncodesUtf8Filename) {
 }
 #endif
 
+// A URL is UTF-8 whatever the machine: the file it names is served, and the page of its directory tells its name in the
+// same octets. On Windows a path made of a `std::string`, and `path::string()`, go through the ANSI code page, which
+// takes the octets for others and throws for what it lacks: such a file was not found, and one such name lost the page
+// of the whole directory (Huly QB-1284).
+TEST_F(StaticFilesMiddlewareTest, AFileNamedOutsideAsciiIsServedAndListedByItsUtf8Octets) {
+    struct Name {
+        const char8_t *file;
+        const char    *url;
+        const char    *text;
+    };
+    const std::array names{
+        Name{u8"caf\u00e9 cr\u00e8me.TXT", "caf%C3%A9%20cr%C3%A8me.TXT", "caf\xC3\xA9 cr\xC3\xA8me.TXT"},
+        Name{u8"\u0141ukasz.txt", "%C5%81ukasz.txt", "\xC5\x81ukasz.txt"},
+        Name{u8"\u65e5\u672c.txt", "%E6%97%A5%E6%9C%AC.txt", "\xE6\x97\xA5\xE6\x9C\xAC.txt"}
+    };
+    const auto        dir = _test_root_dir / u8"\u00e9t\u00e9";
+    const std::string url = "/%C3%A9t%C3%A9/";
+    std::filesystem::create_directories(dir);
+    for (const auto &name : names)
+        std::ofstream(dir / name.file) << name.url;
+#ifdef _WIN32 // a name NTFS takes and no octets of a URL name: an unpaired surrogate
+    std::ofstream(dir / std::wstring{L'n', L'o', static_cast<wchar_t>(0xD800), L'.', L't', L'x', L't'}) << "x";
+#endif
+    qb::http::StaticFilesOptions options(_test_root_dir);
+    options.with_directory_listing(true).with_serve_index_file(false);
+    for (const bool reject_links : {false, true}) {
+        options.with_reject_symlinks(reject_links);
+        auto sf_mw = make_mw(options);
+        for (const auto &name : names) {
+            configure_router_and_run(sf_mw, create_request(qb::http::method::GET, url + name.url));
+            EXPECT_EQ(_session->_response.status(), qb::http::status::OK) << name.url;
+            EXPECT_EQ(_session->_response.body().as<std::string>(), name.url);
+            EXPECT_EQ(_session->_response.header("Content-Type"), "text/plain; charset=utf-8") << name.url;
+        }
+        configure_router_and_run(sf_mw, create_request(qb::http::method::GET, url));
+        ASSERT_EQ(_session->_response.status(), qb::http::status::OK);
+        const std::string page = _session->_response.body().as<std::string>();
+        EXPECT_NE(page.find("<title>Index of \xC3\xA9t\xC3\xA9</title>"), std::string::npos) << page;
+        for (const auto &name : names)
+            EXPECT_NE(page.find("<a href=\"" + url + name.url + "\">" + name.text + "</a>"), std::string::npos) << page;
+        // Octets that are not UTF-8 name none of these files, `%E9` being the accent in a code page: refused, never a 500.
+        configure_router_and_run(sf_mw, create_request(qb::http::method::GET, url + "caf%E9%20cr%E8me.TXT"));
+        const auto refused = _session->_response.status();
+        EXPECT_TRUE(refused == qb::http::status::NOT_FOUND || refused == qb::http::status::FORBIDDEN) << refused;
+    }
+}
+
 // The listing's link prefix is the request path, which may legally hold '&' (a sub-delim, RFC
 // 3986 section 3.3): written raw into an href, `&copy;` is a character reference and the browser
 // follows another path (Huly QB-543). The prefix is escaped for the attribute; '%' stays as is,
