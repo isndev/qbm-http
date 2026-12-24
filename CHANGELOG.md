@@ -731,6 +731,16 @@ All notable changes to the qbm-http module are documented here. The format is ba
   most, and +9 % with Apple's clang and libc++, the allocator's instructions apart. Answers, `Allow`, path parameters and
   what a middleware sees are unchanged. `qbm-http-test-unit-router-match` counts the allocations.
 
+- **A plain HTTP/1.1 request costs less than in 3.3.0, its `Host` checked (Huly QB-1284).** The parser asked each message
+  it read for `Transfer-Encoding` and `Cookie` by name, copied every field's name, and read a request's cookies into a map
+  of their own on their way to the jar; checking the `Host`, which 3.3.0 did not do, came on top. It notes those fields as
+  it stores them, gives their names to the header map and the cookies to the jar, and the connection keeps the last `Host`
+  it accepted, at most 259 octets: a request that names the same one is compared with it, not read again. A request with
+  no body makes one allocation fewer than in 3.3.0, and four fewer with two cookies. A connection's first request, and one
+  whose `Host` differs from the one before it or is longer than what is kept, pays the check: more than in 3.3.0 for a long
+  host or an IPv6 address. Verdicts, fields and cookies are unchanged. Tests: `qbm-http-test-unit-http1-protocol-framing`,
+  `-http1-parse-alloc-failure`, `-cookie`; `BM_Http1Connection_Request` times it.
+
 - **The HTTP/1.1 parser checks a `Transfer-Encoding` field without an allocation (Huly QB-1248).** The check --
   exactly one non-empty token across the field lines, `chunked` in any case, HTTP whitespace trimmed -- split the
   field into a vector of strings, two allocations or more for every message that named a coding, chunked bodies
@@ -3687,6 +3697,13 @@ All notable changes to the qbm-http module are documented here. The format is ba
 - **On Windows `StaticFilesOptions::reject_symlinks` refuses a junction (Huly QB-1284).** `std::filesystem::is_symlink()`
   answers no for one, so a path through it was served; what it leads to had to be under the root, and still has. A file
   a filter keeps elsewhere (deduplicated, in a cloud) is no link and is served.
+- **A cancellation never ends the process for memory (Huly QB-1284).** `Context::cancel()` is `noexcept` and copied its
+  reason: memory refused there called `std::terminate()`. The request is cancelled all the same, its reason read back
+  empty. `cancel()` without a reason allocates nothing, where the default text took two allocations, and
+  `cancellation_reason()` still answers "Cancelled by application"; a literal is copied once, not twice. The other
+  `noexcept` members of `Context` that copy a string are held the same way: `cancellation_reason()` answers an empty text,
+  `path_param<std::string>()` and `query_param<std::string>()` throw `std::bad_alloc`, and a `Slot` whose name is longer
+  than the library's small buffer is found without the copy. Tests: `qbm-http-test-unit-context-cancel-alloc-failure`.
 - **A value the pattern engine gives up on for its length is refused with that reason (Huly QB-1284).** Microsoft's
   `std::regex` throws `error_stack` where a repeated group nests past a limit of its own, under the 2 KiB the rule
   allows; the error said "regex complexity limit exceeded" and says now "Pattern could not be evaluated on a value this
