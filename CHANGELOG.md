@@ -1504,6 +1504,12 @@ All notable changes to the qbm-http module are documented here. The format is ba
   connect. The system test refuses the sends of a request, of an upload and of a connection's own streams, and lets the
   client go while a refusal is owed.
 
+- **`POST_RESPONSE_SEND` runs once for each HTTP/3 answer that left whole, also when its stream or its connection ends
+  under the sends (Huly QB-1284).** A transport may tell a stream's end from inside the send of its last bytes, or of
+  another stream's in the same drain, before the server was told the answer had left: the session was let go, its
+  context cancelled, and the hook never ran. An answer whose end was handed to QUIC counts as sent; one the end cut
+  short is cancelled as before, its hook not run.
+
 - **An HTTP/3 graceful shutdown waits for every request it accepted, an upload still under way included (Huly
   QB-1284).** The server dispatches a request -- and makes its session -- once its body is whole, and the shutdown
   closed the connection, H3_NO_ERROR, once no session was left: an upload the final GOAWAY had accepted (its stream

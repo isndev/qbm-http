@@ -999,6 +999,20 @@ TEST(Http3OutputBounds, AnyOrderOfWhatIsToldUnderTheSendsLeavesEveryAnswerWhole)
     }
 }
 
+// ---------------------------------------------------------------------------- how a stream's part is cut
+// However many streams a peer may open, and whatever the others hold, a small answer is one chunk: its share is not cut
+// down to a few bytes.
+// An answer has left when its end has: one whose last send is refused has not, until the transport takes it.
+TEST(Http3OutputBounds, AnAnswerWhoseEndIsRefusedHasNotLeft) {
+    Pair pair{{}};
+    pair.ask(0);
+    pair.server_side.refuse = 1;
+    ASSERT_TRUE(pair.server->submit_response(0, answer("small")));
+    EXPECT_FALSE(pair.server->answer_left(0));
+    pair.server->settle();
+    EXPECT_TRUE(pair.server->answer_left(0));
+}
+
 // ================================================================================================= part 2: QUIC loopback
 using Session = qb::http3::DefaultSession;
 using Context = qb::http::Context<Session>;
@@ -1542,6 +1556,104 @@ TEST_F(Http3OutputBoundsLoopback, AClientThatGoesWhileItsTransportRefusesIsAsked
         (void) pump([&] { return std::chrono::steady_clock::now() >= until; }, 1s);
         EXPECT_EQ(refusals, asked);
         EXPECT_EQ(answers, 1);
+    }
+}
+
+// ---------------------------------------------------------------------------- an answer handed over ran its hook, once
+// The end of a stream, or of its connection, told under the sends of the drain that wrote the answer: its own last send,
+// or another stream's, before the drain told anyone what had left. The session went with the end, and the program's
+// POST_RESPONSE_SEND hook never ran of an answer the peer had whole.
+TEST_F(Http3OutputBoundsLoopback, AnAnswerWhoseStreamEndsUnderTheSendsRunsItsHookOnce) {
+    enum class end { close, stop, connection };
+    enum class kind { whole, streamed, streamed_head };
+    enum class send { its_own, anothers, its_own_and_the_next_is_refused };
+    std::map<std::string, std::shared_ptr<Context>> waiting;
+    std::map<std::string, int>                      sent;
+    const auto                                      hold = [&](std::shared_ptr<Context> ctx) {
+        const auto who = std::string(ctx->path_param("who"));
+        ctx->add_lifecycle_hook(
+            [&sent, who](Context &, qb::http::HookPoint point) { sent[who] += point == qb::http::HookPoint::POST_RESPONSE_SEND ? 1 : 0; });
+        waiting[who] = std::move(ctx);
+    };
+    server->router().get("/:who", hold);
+    server->router().head("/:who", hold);
+    auto  watched = std::make_unique<qb::http::test::HeldQuicBackend>();
+    auto *probe   = watched.get();
+    server->set_backend(std::move(watched));
+    listen({});
+    const auto answer_it = [&](std::string const &who, kind made) {
+        auto ctx = std::exchange(waiting[who], nullptr);
+        if (made == kind::whole) {
+            ctx->text("the answer");
+            return;
+        }
+        auto stream = ctx->begin_stream();
+        if (made == kind::streamed) {
+            EXPECT_EQ(stream->write("the answer"), Stream::write_result::taken);
+            stream->end();
+        }
+    };
+    int tag = 0;
+    for (const auto told : {end::close, end::stop, end::connection}) {
+        for (const auto made : {kind::whole, kind::streamed, kind::streamed_head}) {
+            for (const auto under : {send::its_own, send::anothers, send::its_own_and_the_next_is_refused}) {
+                SCOPED_TRACE("end " + std::to_string(static_cast<int>(told)) + ", answer " + std::to_string(static_cast<int>(made)) + ", under "
+                             + std::to_string(static_cast<int>(under)));
+                auto other = qb::http3::make_client(origin());
+                other->set_verify_peer(false);
+                other->set_auto_reconnect(false);
+                const std::string name  = "a" + std::to_string(++tag);
+                const auto        fetch = [&](std::string const &who, qb::http::method method) {
+                    ASSERT_TRUE(other->push_request(qb::http::Request{method, qb::io::uri(origin() + "/" + who)}, [](qb::http::Response) {}));
+                    ASSERT_TRUE(pump([&] { return waiting.count(who) == 1; }));
+                };
+                fetch(name, made == kind::streamed_head ? qb::http::method::HEAD : qb::http::method::GET); // stream 0
+                fetch(name + "-other", qb::http::method::GET);                                             // stream 4
+                const std::uint64_t connection_id = waiting[name]->session()->connection_id();
+                int                 sends         = 0;
+                const auto          its_last      = [&](std::uint64_t stream_id) {        // of a streamed answer, the third one:
+                    return stream_id == 0 && ++sends == (made == kind::streamed ? 3 : 1); // the head, the piece, the end
+                };
+                probe->after_first_send_on = [&](std::uint64_t, std::uint64_t stream_id) {
+                    if (under == send::anothers ? stream_id != 4 : !its_last(stream_id))
+                        return false;
+                    qb::io::quic::backend_event event;
+                    event.connection_id = connection_id;
+                    event.stream_id     = 0;
+                    event.error_code    = 0x10c;
+                    event.type          = told == end::stop         ? qb::io::quic::backend_event::kind::peer_stop_sending
+                                          : told == end::connection ? qb::io::quic::backend_event::kind::connection_closed
+                                                                    : qb::io::quic::backend_event::kind::stream_closed;
+                    probe->told.push_back(std::move(event));
+                    return true;
+                };
+                if (under != send::its_own) {
+                    // Both in one drain: the second answer is made under the last send of the first.
+                    probe->after_first_send_on = [&, tell = probe->after_first_send_on, last = 0](std::uint64_t id,
+                                                                                                  std::uint64_t stream_id) mutable {
+                        if (stream_id == 0 && ++last == (made == kind::streamed ? 3 : 1))
+                            answer_it(name + "-other", kind::whole);
+                        return tell(id, stream_id);
+                    };
+                }
+                bool refused = false;
+                if (under == send::its_own_and_the_next_is_refused)
+                    probe->refuse_send = [&](std::uint64_t, std::uint64_t stream_id) {
+                        return stream_id == 4 && !std::exchange(refused, true);
+                    };
+                answer_it(name, made);
+                (void) pump([&] { return sent[name] != 0; }, 500ms);
+                EXPECT_FALSE(probe->after_first_send_on) << "nothing was told: the case proves nothing";
+                EXPECT_EQ(refused, under == send::its_own_and_the_next_is_refused && told != end::connection);
+                probe->after_first_send_on = nullptr;
+                probe->refuse_send         = nullptr;
+                for (int pass = 0; pass < 20; ++pass)
+                    qb::io::async::run(EVRUN_NOWAIT);
+                EXPECT_EQ(sent[name], 1) << "POST_RESPONSE_SEND";
+                other->disconnect();
+                waiting.clear();
+            }
+        }
     }
 }
 

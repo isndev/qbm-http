@@ -321,13 +321,21 @@ public:
     }
 
     /**
-     * @brief Cancel the in-flight routing context and release it.
+     * @brief The stream ends, or its connection: cancel the in-flight routing context and release it.
+     * @details An answer that had left whole is no cancelled request, though its session was not told yet: told under the
+     *          sends of the very drain that wrote it -- its own last send, or another stream's --, the end comes after it.
+     *          The program's POST_RESPONSE_SEND hook runs then, once, here or where the answer's sender completes its
+     *          context (Huly QB-1284).
      * @param reason Human-readable cancellation reason forwarded to the context.
      */
     void
     cancel_context(std::string_view reason) noexcept {
-        _stream_gone = true;                 // the QUIC stream, or its connection, is gone: nothing to write or reset on it
-        cancel_live_stream();                // the producer first: the cancellation of the context then resets nothing (Huly QB-86)
+        if (!_response_sent && _server->answer_left(_connection_id, _stream_id))
+            mark_response_sent();
+        _stream_gone = true;  // the QUIC stream, or its connection, is gone: nothing to write or reset on it
+        cancel_live_stream(); // the producer first: the cancellation of the context then resets nothing (Huly QB-86)
+        if (_response_sent)
+            return; // a context still here is its sender's to complete (finish_streamed_response_sent(), attach_context())
         if (const auto context = _context) { // a reference of its own: a hook the cancellation runs may end what holds its context
             if (!context->is_completed() && !context->is_cancelled()) {
                 std::string words;
@@ -1834,7 +1842,7 @@ public:
     on_http3_stream_output_drained(std::uint64_t connection_id, std::uint64_t stream_id) {
         // Handed after this side asked the connection's close, the response never leaves: it is not told sent, and no
         // POST_RESPONSE_SEND runs for bytes the closing connection drops (Huly QB-1288).
-        if (auto *conn = connection(connection_id); conn && conn->close_asked()) {
+        if (!answer_left(connection_id, stream_id)) {
             return;
         }
         if (auto const *found = find_session(connection_id, stream_id))
@@ -2042,6 +2050,13 @@ public:
     on_http3_transport_refused() noexcept {
         if (_refusals)
             _refusals->refused();
+    }
+
+    /// Whether QUIC has the whole answer of @p stream_id, its end included (connection::answer_left()).
+    [[nodiscard]] bool
+    answer_left(std::uint64_t connection_id, std::uint64_t stream_id) const noexcept {
+        const auto it = _connections.find(connection_id);
+        return it != _connections.end() && it->second->answer_left(stream_id);
     }
 
     /// Whether QUIC has no room for more of @p stream_id now (Huly QB-1284): its producer is told to wait, whatever little

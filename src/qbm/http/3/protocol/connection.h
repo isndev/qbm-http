@@ -1125,6 +1125,7 @@ private:
         bool                         response_headers_seen = false;
         bool                         response_begun        = false; ///< client: a response header section arrived; DATA follows one (QB-1284)
         bool                         output_drained        = false;
+        bool                         end_handed = false; ///< its FIN left, or is under its send, no close asked before: answer_left()
         /// Set once a body buffer has been handed to nghttp3; @c tx_body must
         /// never be reassigned afterwards (see @c read_data_cb).
         bool body_submitted = false;
@@ -3163,6 +3164,15 @@ public:
         return it != _streams.end() && it->second->body_submitted;
     }
 
+    /// Whether QUIC has the whole answer of `stream_id`, its FIN included, and had it before this side asked the
+    /// connection's close, past which nothing leaves (Huly QB-1288). That FIN's own send, still on the stack, is included:
+    /// what the transport tells under it, the stream's close say, comes after the answer (Huly QB-1284).
+    [[nodiscard]] bool
+    answer_left(std::uint64_t stream_id) const noexcept {
+        const auto it = _streams.find(stream_id);
+        return it != _streams.end() && it->second->end_handed;
+    }
+
     /// Whether end_streamed_response() ended the body of `stream_id`: its FIN follows what was written.
     [[nodiscard]] bool
     streamed_response_ended(std::uint64_t stream_id) const noexcept {
@@ -3329,11 +3339,15 @@ private:
             --room.chunks;
             const bool fin = ends != 0 && sent + size == offered;
             _ledger.take(output, size);
+            if (fin && st)
+                st->end_handed = !_close_asked; // a closing connection drops what it is handed
             try {
                 _owner.send_http3_stream_data(_connection_id, stream_id, std::string_view(data, size), fin);
             } catch (...) {
                 if (*alive) {
                     _ledger.take_back(output, size);
+                    if (fin && st)
+                        st->end_handed = false;
                     _output_refused = true;
                     transport_refused();
                 }
