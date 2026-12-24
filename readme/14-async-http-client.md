@@ -399,7 +399,7 @@ notification or a reference to the retired stream.
 
 Like every persistent client, it is non-copyable, non-movable, and must be owned by a `shared_ptr` via `qb::http2::make_client`.
 
-<!-- src: qbm/http/src/qbm/http/2/client.h:105-109,478-648,698-723,987 -->
+<!-- src: qbm/http/src/qbm/http/2/client.h:105-109,478-648,698-723,989 -->
 ```cpp
 namespace qb::http2 {
     struct ConnectResult {
@@ -484,7 +484,7 @@ For HPACK, streams, flow control, and GOAWAY handling, see [HTTP/2 protocol spec
 
 HTTP/3 runs over QUIC. The entire `qb::http3` slice is compile-time gated behind `QBM_HTTP_HAS_HTTP3` — including its header — so guard any HTTP/3 code with that macro. Only ALPN `h3` is accepted, the base URI must be `https`, and (as with HTTP/2) requests must be same-origin.
 
-<!-- src: qbm/http/src/qbm/http/3/client.h:157-161,480-488,524-569,571-607,835 -->
+<!-- src: qbm/http/src/qbm/http/3/client.h:157-161,480-488,524-569,571-607,837 -->
 ```cpp
 #ifdef QBM_HTTP_HAS_HTTP3
 namespace qb::http3 {

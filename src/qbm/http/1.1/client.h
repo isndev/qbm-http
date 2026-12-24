@@ -397,6 +397,8 @@ private:
     /// Whether an answer @p who gives is given now, or kept for the client's turn (the rule above `_owed`).
     [[nodiscard]] bool given_now(from who) const noexcept;
     /// Keeps @p answer, a closure that ends its callback as it calls it, for the client's turn, which is asked.
+    /// One there is no memory to keep is heard now instead, once, inside the call that gives it: ahead of those owed before
+    /// it, which are heard on the turn, in their order (Huly QB-1284).
     template <typename Answer>
     void owe(Answer answer) noexcept;
     /// An answer the client gives by itself, now or kept: @p answer, the completion of a coroutine's call.

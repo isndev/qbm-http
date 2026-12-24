@@ -1456,6 +1456,12 @@ All notable changes to the qbm-http module are documented here. The format is ba
   that acts at each copy and at each end in turn (18 cases, 17 of them red before), and the unit test `callable` holds
   the places the callables are kept in.
 
+- **What an `on_retry` hook pushes is answered after the hook has returned (Huly QB-1284).** The hook of an HTTP/2
+  reconnection policy was not counted among the callbacks the client runs: an empty batch, or a request the client
+  refuses, pushed from it was answered inside that very push, where the same push from any other callback is answered on
+  the client's next turn. It is one of them now. The test `http2-client-failure` holds it, and a hook that lets go of
+  the last reference to its client, whichever way the attempt before ended.
+
 - **An HTTP/2 context leaves with its stream, whoever ended the stream (Huly QB-1284).** The session keeps a request's
   context once the routing has returned it, cancels it when its stream is reset, and lets it go once its response has
   left. A context whose own handler had reset the stream, and returned without `complete()` or `cancel()`, was kept

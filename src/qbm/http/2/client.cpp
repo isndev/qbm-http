@@ -1707,8 +1707,11 @@ Client::attempt_reconnection() {
     _reconnect_delay      = delay;
     arm_request_timeout();
     if (failed > 0) {
-        // A hook of the program, brought by the loop as a callback is: what it throws is logged and goes no further.
-        _on_retry.use([&](auto &on_retry) { qb::http::detail::contained("HTTP/2", [&] { on_retry(failed, delay); }, "retry hook"); });
+        // A callback of the program, brought by the loop as the others are: what it throws is logged and goes no further, and
+        // what it pushes is answered on the client's turn. The caller holds the client, whose last reference it may drop.
+        call_now([&] {
+            _on_retry.use([&](auto &on_retry) { qb::http::detail::contained("HTTP/2", [&] { on_retry(failed, delay); }, "retry hook"); });
+        });
     }
 }
 
