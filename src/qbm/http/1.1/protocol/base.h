@@ -428,10 +428,35 @@ private:
         if constexpr (MessageType::type == HTTP_REQUEST) {
             if (name.size() == 4 && is_host_name(name.data())) {
                 ++self->_host_fields;
-                self->_host_malformed |= !value.empty() && !qb::http::origin::is_request_authority(value);
+                if (value != self->_host_accepted) // a connection names one host, request after request: read once
+                    self->read_host(value);
             } else if (name.size() == 6 && utility::iequals(name, "cookie")) {
                 self->_cookie = true;
             }
+        }
+    }
+
+    /// Reads a Host value other than the last one accepted, and keeps it when it is accepted too. What is kept is the text
+    /// itself, never a refused one, and one of at most `kept_host_size`, so that an idle connection holds no more than that.
+    /// The verdict depends on the octets alone (origin::is_request_authority()), so it is the same on every request, and on
+    /// another connection. Keeping is an economy: where the copy cannot be allocated the request is served, and the next one's
+    /// value is read.
+    QB_NOINLINE void
+    read_host(String const &value) noexcept {
+        if (value.empty())
+            return; // a target URI with no authority (RFC 9112 §3.2)
+        if (!qb::http::origin::is_request_authority(value)) {
+            _host_malformed = true;
+            return;
+        }
+        if (value.size() > kept_host_size)
+            return;
+        try {
+            if (value.size() > _host_accepted.capacity())
+                String(value).swap(_host_accepted); // of its own size: assign() may take twice the old one
+            else
+                _host_accepted = value;
+        } catch (...) {
         }
     }
 
@@ -842,10 +867,13 @@ private:
     int                      _refusal_status    = 0;       ///< The status a refusal of the current message answers (refusal_status())
     const char              *_failure_reason    = nullptr; ///< The reason a refusal of the current message gave, restored by parse() (QB-1279)
     std::size_t              _host_fields       = 0;       ///< Host field lines of the current request's header section (check_host_field())
-    bool                     _host_malformed    = false;   ///< One of them names no authority (note_header_field())
+    bool                     _host_malformed    = false;   ///< One of them names no authority (read_host())
     bool                     _transfer_encoding = false;   ///< The header section has a Transfer-Encoding field (note_header_field())
     bool                     _cookie            = false;   ///< A request's has a Cookie field (note_header_field())
-    friend struct detail::header_section;                  // what the h1 protocol asks of the two flags above
+    /// The longest Host value kept: a name of 253 octets (RFC 1035 §2.3.4), `:` and a port. A longer one is read each time.
+    static constexpr std::size_t kept_host_size = 253 + 1 + 5;
+    String                       _host_accepted; ///< The last Host value accepted, kept by reset() (read_host())
+    friend struct detail::header_section;        // what the h1 protocol asks of the two flags above
     QB_MSVC_FORCEINLINE qb::allocator::pipe<char> &
     body_buffer(std::size_t expected) { // `_chunked`; restored when null and a first write of `expected` fits: the test in line (QB-1248)
         if (_chunked.capacity() == 0) [[unlikely]]

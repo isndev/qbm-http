@@ -57,6 +57,8 @@
 #include <qbm/http/1.1/protocol/server.h>
 #include <qbm/http/http.h>
 
+#include "../../shared/allocation_counter.h" // AllocScope::count(), allocation_counter_is_live(): the replaced operator new
+
 using namespace qb::http;
 
 namespace {
@@ -2338,7 +2340,7 @@ TEST(Http1ProtocolFraming, TheParsersOwnScanRefusesChunkedNamedTwiceWith400) {
 }
 
 // What the parser holds of a header section while it reads one, on a connection that carries many (Huly QB-1284): the name and
-// the value of the field it is at, and whether the section has a Transfer-Encoding and a Cookie.
+// the value of the field it is at, whether the section has a Transfer-Encoding and a Cookie, and the last Host it accepted.
 namespace http1_header_section_test {
 
 using section = qb::http::detail::header_section;
@@ -2476,4 +2478,101 @@ TEST(Http1ProtocolFraming, TheHeaderSectionAloneTellsATransferEncodingAndACookie
         EXPECT_EQ(io.response_count, 1);
         EXPECT_TRUE(proto.ok());
     }
+}
+
+// One connection's requests, whatever Host each has: the value the parser keeps is one it accepted, and it is told by its octets.
+TEST(Http1ProtocolFraming, AHostIsReadAsOnAFirstRequestWhateverTheOnesBeforeIt) {
+    using namespace http1_header_section_test;
+    const std::string                                       longest(253, 'h');
+    const std::vector<std::pair<std::string, const char *>> table = {
+        {"example.test", ""},
+        {"example.test", ""},
+        {"example.test/", "400"},
+        {"example.test/", "400"},
+        {"example.test", ""},
+        {"", ""},
+        {"example.test", ""},
+        {"EXAMPLE.test", ""},
+        {"example.tes", ""},
+        {"example.test:80", ""},
+        {"example.test:65536", "400"},
+        {"example.test", ""},
+        {"[2001:db8::1]:8080", ""},
+        {"[2001:db8::1]:8080", ""},
+        {"[2001:db8::1:8080", "400"},
+        {"[2001:db8::1]:8080", ""},
+        {longest + ":65535", ""},
+        {longest + ":65535", ""},
+        {longest + ":65536", "400"},
+        {longest + ":65535", ""},
+        {longest + "h:65535", ""},
+        {longest + "h:65536", "400"},
+        {longest + "h:65535", ""},
+        {"u@example.test", "400"},
+        {"h", ""},
+        {"h h", "400"},
+        {"h", ""}
+    };
+    qb::http::Parser<qb::http::Request> parser;
+    for (int round = 0; round < 2; ++round)
+        for (auto const &[host, refused] : table) {
+            int const code = parse(parser, "GET / HTTP/1.1\r\nHost: " + host + "\r\n\r\n");
+            EXPECT_EQ(parser.refusal_status(), *refused ? 400 : 0) << host;
+            EXPECT_EQ(code == HPE_PAUSED, !*refused) << host;
+            EXPECT_EQ(parser.get_parsed_message().header("Host"), host);
+            parser.reset();
+        }
+    // Two Host fields, one the value kept, are two still, in either order; so is a field refused beside it.
+    for (const char *two : {"Host: h\r\nHost: h\r\n", "Host: h\r\nHost: i\r\n", "Host: i\r\nHost: h\r\n", "Host: h/\r\nHost: h\r\n"}) {
+        EXPECT_EQ(parse(parser, "GET / HTTP/1.1\r\nHost: h\r\n\r\n"), HPE_PAUSED);
+        parser.reset();
+        EXPECT_NE(parse(parser, std::string("GET / HTTP/1.1\r\n") + two + "\r\n"), HPE_PAUSED) << two;
+        EXPECT_EQ(parser.refusal_status(), 400) << two;
+        parser.reset();
+    }
+    // And with none, on a connection that has named one.
+    EXPECT_NE(parse(parser, "GET / HTTP/1.1\r\n\r\n"), HPE_PAUSED);
+    EXPECT_EQ(parser.refusal_status(), 400);
+}
+
+// What a request costs a connection that has read others, counted in allocations, the same on every machine: a time is not. The
+// parser holds the Host it accepted, once and up to a bound; a cookie is read into the request's jar and into nothing else.
+TEST(Http1ProtocolFraming, AConnectionsNextRequestPaysForItsOwnFieldsAlone) {
+    if (!allocation_counter_is_live())
+        GTEST_SKIP() << "the replaced operator new does not see the code's allocations on this toolchain";
+#if defined(_ITERATOR_DEBUG_LEVEL) && _ITERATOR_DEBUG_LEVEL > 0
+    GTEST_SKIP() << "Microsoft's debug library allocates for the iterators of every container";
+#endif
+    ServerFakeIO                             io;
+    qb::protocol::http::server<ServerFakeIO> proto(io);
+    const auto                               cost = [&](std::string const &fields) {
+        const std::string wire = "GET / HTTP/1.1\r\n" + fields + "\r\n";
+        feed(io, wire);
+        const AllocScope  scope;
+        std::size_t const read = step(proto, io);
+        std::pair const   made{AllocScope::count(), AllocScope::bytes()};
+        EXPECT_EQ(read, wire.size()) << fields;
+        return made;
+    };
+    const auto host = [](std::size_t const size) {
+        return "Host: " + std::string(size - 3, 'h') + ":80\r\n";
+    };
+    cost("Host: h\r\nX-A: " + std::string(700, 'v') + "\r\n"); // the parser's own buffers grown, for good
+    for (std::size_t const size : {std::size_t{68}, std::size_t{200}, std::size_t{259}}) {
+        auto const first = cost(host(size)), next = cost(host(size));
+        EXPECT_EQ(first.first, next.first + 1) << "a host of " << size << " octets is kept once";
+        EXPECT_LE(first.second, next.second + size + 32) << "in a block of its size, however long the one before it";
+        EXPECT_EQ(cost(host(size)), next) << size;
+    }
+    EXPECT_EQ(cost(host(100)), cost(host(100))) << "a shorter one is kept in the block there is";
+    for (std::size_t const size : {std::size_t{260}, std::size_t{600}}) { // the second is past what any library's block of 259 holds
+        auto const past = cost(host(size));
+        EXPECT_EQ(cost(host(size)), past) << "one past the longest host and a port is not kept: " << size;
+    }
+    EXPECT_EQ(cost(host(259)), cost(host(259))) << "and took the place of none";
+
+    const std::string h = "Host: h\r\n";
+    cost(h);
+    auto const two = cost(h + "Cookie: a=b; c=d\r\n");
+    EXPECT_EQ(cost(h + "Cookie: a=b; c=d; e=f\r\n").first, two.first + 1) << "a cookie costs its place in the jar";
 }

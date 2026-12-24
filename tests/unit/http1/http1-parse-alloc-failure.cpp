@@ -32,6 +32,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <qb/system/allocator/pipe.h>
@@ -94,8 +95,8 @@ std::string const kChunk(5120, 'x'); // past the body pipe's first 4 KiB: on_bod
 
 std::string const kChunkedBody = "1400\r\n" + kChunk + "\r\n";
 
-// Names and values past the small-string buffer, and each trailer longer than every field before it: the parser's
-// key and value buffers keep their capacity from one field to the next, and only a longer one allocates.
+// Names and values past the small-string buffer, and each trailer longer than every field before it: the parser's value
+// buffer keeps its capacity from one field to the next, and only a longer value allocates; a name is given to the header map.
 std::vector<Piece> const kRequest = {
     {"GET http://an-authority-longer-than-the-sso.example.test/a/path/longer/than/the/sso"
      "?a-query-key-longer-than-the-sso=a-query-value-longer-than-the-sso&k=v",
@@ -202,6 +203,40 @@ TEST(Http1ParseAllocFailure, EveryAllocationOfAResponseThatFailsFailsItsParse) {
     if (kStlAllocatesInNoexcept)
         GTEST_SKIP() << kStlAllocatesInNoexceptReason;
     EXPECT_GE(sweep<qb::http::Response>(kResponse, HTTP_STATUS_SERVICE_UNAVAILABLE), 4u);
+}
+
+// The parser keeps the Host it accepted, so that the next request of its connection is not read again (Huly QB-1284). That is
+// an economy, and the copy is the one allocation of a request whose failure costs it nothing: it is served, no value is kept,
+// and the requests after it are read as if it had been the connection's first. Every other failure is the 503 above.
+TEST(Http1ParseAllocFailure, AHostThatCannotBeKeptIsServed) {
+    if (kStlAllocatesInNoexcept)
+        GTEST_SKIP() << kStlAllocatesInNoexceptReason;
+    std::string const host(68, 'h'), get = "GET / HTTP/1.1\r\nHost: ", wire = get + host + "\r\nX-A: 1\r\n\r\n";
+    std::size_t       served = 0, refused = 0;
+    for (std::size_t nth = 1;; ++nth) {
+        qb::http::Parser<qb::http::Request> parser;
+        ASSERT_EQ(parse(parser, get + "h\r\nX-A: " + std::string(200, 'v') + "\r\n\r\n"), HPE_PAUSED); // the value buffer grown
+        parser.reset();
+        arm(nth);
+        int const result = parse(parser, wire);
+        if (!disarm()) {
+            EXPECT_EQ(result, HPE_PAUSED);
+            break;
+        }
+        (result == HPE_PAUSED ? served : refused) += 1;
+        EXPECT_EQ(parser.refusal_status(), result == HPE_PAUSED ? 0 : HTTP_STATUS_SERVICE_UNAVAILABLE) << "allocation " << nth;
+        if (result == HPE_PAUSED) {
+            EXPECT_EQ(parser.get_parsed_message().header("Host"), host) << "allocation " << nth;
+            EXPECT_EQ(parser.get_parsed_message().header("X-A"), "1") << "allocation " << nth;
+        }
+        for (auto const &[next, answer] : {std::pair{host + "/", 400}, std::pair{host, 0}, std::pair{std::string(), 0}, std::pair{host, 0}}) {
+            parser.reset();
+            EXPECT_EQ(parse(parser, get + next + "\r\n\r\n") == HPE_PAUSED, answer == 0) << "allocation " << nth << ", then " << next;
+            EXPECT_EQ(parser.refusal_status(), answer) << "allocation " << nth << ", then " << next;
+        }
+    }
+    EXPECT_EQ(served, 1u) << "the copy the parser keeps, and no other allocation";
+    EXPECT_GT(refused, 0u);
 }
 
 /// The server session's refusal hook, observable (http1-protocol-framing.cpp's).
