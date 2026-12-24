@@ -1195,6 +1195,12 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Fixed
 
+- **A date past the clock is still ahead, and one before it is past (Huly QB-1284).** On Linux, whose clock ends in 2262,
+  a cookie or a header dated 9999 was read as 1816: the cookie was expired, and `If-Modified-Since` sent every file again.
+  It is now the clock's last instant, or its first one.
+- **An HTTP date always has 29 characters (Huly QB-1284).** A year past 9999, which the clocks of macOS and Windows hold,
+  was written with five digits; it is written as the last second of 9999. An `Expires` before 1601, which user agents
+  ignore, keeping the cookie, is written as 1970. `format_timestamp()` no longer ends a Windows process on such a year.
 - **An HTTP/3 graceful shutdown waits for every request it accepted, an upload still under way included (Huly
   QB-1284).** The server dispatches a request -- and makes its session -- once its body is whole, and the shutdown
   closed the connection, H3_NO_ERROR, once no session was left: an upload the final GOAWAY had accepted (its stream

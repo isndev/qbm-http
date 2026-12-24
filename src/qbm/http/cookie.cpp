@@ -20,7 +20,7 @@
 #include <stdexcept> // For std::runtime_error
 
 #include <qb/system/parse.h> // For qb::to_number (locale-free, non-throwing string->number)
-// #include <qb/system/time.h> // Not directly used here, date.h handles conversions
+#include <qb/system/time.h>  // qb::date, qb::unix_seconds, qb::wall_from_unix_seconds
 // <chrono>, <string>, <vector> are included via cookie.h or other headers above
 
 namespace qb::http {
@@ -521,8 +521,12 @@ Cookie::to_header() const {
     result += _value;
 
     if (_expires) {
+        // A user agent ignores a year before 1601 (RFC 6265, 5.1.1), and the cookie would live as long as its session: the
+        // Unix epoch is as much in the past.
+        constexpr std::int64_t year_1601 = qb::date::from_ymd(1601, 1, 1).days_since_epoch() * 86400;
+        const bool             ignored   = qb::unix_seconds(*_expires) < year_1601;
         result += "; Expires=";
-        result += date::format_http_date(*_expires);
+        result += date::format_http_date(ignored ? qb::wall_from_unix_seconds(0) : *_expires);
     }
     if (_max_age) {
         result += "; Max-Age=";

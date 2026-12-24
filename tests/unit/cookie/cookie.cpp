@@ -1,5 +1,7 @@
 #include <chrono>
 #include <gtest/gtest.h>
+#include <optional>
+#include <string>
 #include <qbm/http/date.h> // qb::http::date::format_http_date (expiry ground-truth asserts)
 #include <qbm/http/http.h>
 
@@ -789,6 +791,21 @@ TEST_F(CookieTest, MaxAgeParsingEdgeCases) {
         EXPECT_EQ(3600, result->max_age().value());
         EXPECT_TRUE(result->expires().has_value());
     }
+}
+
+TEST_F(CookieTest, ExpiresPastTheClockLivesAndBeforeItIsExpired) {
+    const auto far = parse_set_cookie("a=b; Expires=Fri, 31 Dec 9999 23:59:59 GMT");
+    ASSERT_TRUE(far.has_value() && far->expires().has_value());
+    EXPECT_GT(*far->expires(), std::chrono::system_clock::now());
+    const auto old = parse_set_cookie("a=b; Expires=Mon, 01 Jan 0001 00:00:00 GMT");
+    ASSERT_TRUE(old.has_value() && old->expires().has_value());
+    EXPECT_LT(*old->expires(), std::chrono::system_clock::time_point{});
+    // Written again, it is still a date a user agent reads as past: one before 1601 it ignores, and keeps the cookie.
+    const auto header = old->to_header();
+    const auto year   = std::stoi(header.substr(header.find("Expires=") + 20, 4));
+    EXPECT_GE(year, 1601) << header;
+    EXPECT_LT(year, 1971) << header;
+    EXPECT_NE(Cookie("a", "b").expires(std::chrono::system_clock::time_point::min()).to_header().find("Expires="), std::string::npos);
 }
 
 TEST_F(CookieTest, MaxAgeCaseInsensitive) {
