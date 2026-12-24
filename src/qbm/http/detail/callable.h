@@ -230,10 +230,11 @@ public:
         }
         place waiting;
         waiting.callable.emplace(std::move(fn));
-        place *const at = std::exchange(_latest, &waiting);
-        at->callable.reset(); // the program's code: one it sets replaces the one that waits, in this same way
+        place *const at       = std::exchange(_latest, &waiting);
+        const Fn     replaced = std::move(*at->callable); // ends last: it may hold the last reference to what holds this
+        at->callable.reset(); // a copy the move left behind: one its end sets replaces the one that waits, in this same way
         at->callable.emplace(std::move(*waiting.callable));
-        _latest = at; // whole again, before what a move left behind ends
+        _latest = at; // whole again, before the one replaced ends
     }
 
     /// Has @p caller call the callable, given by reference, if there is one. @p caller throws nothing.

@@ -686,10 +686,12 @@ public:
      */
     void
     enable_auto_reconnect(RetryPolicy policy = RetryPolicy{}) noexcept {
+        if (_destroying)
+            return; // nothing is armed any more: the policy ends with this call
         auto on_retry     = std::exchange(policy.on_retry, nullptr);
         _auto_reconnect   = true;
         _reconnect_policy = std::move(policy);
-        _on_retry.set(std::move(on_retry)); // last: the end of the one replaced may arm another policy
+        _on_retry.set(std::move(on_retry)); // last: the end of the one replaced may arm another policy, or end the client
     }
     /**
      * @brief Disarm the automatic reconnection; an attempt already scheduled still fires (the

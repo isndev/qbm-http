@@ -1305,11 +1305,12 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 - **A callable of the program ends where the module can be called back (Huly QB-1284).** The program hands callables to
   this module: the callback of a request, of a batch, of a `connect()`, a stream's `on_drain()`, a lifecycle hook, a
-  route's handler, the callbacks of a WebSocket client. What the closure of one holds ends with it, and that end is the
-  program's code: it may push, connect, disconnect, abort a stream, add a route. The module ended some of them while it
-  read the table it had found them in, or in the slot another one took. Each is now kept in a node that never moves
-  (`qbm/http/detail/callable.h`), leaves its table by that node before anything of it runs or ends, and ends inside the
-  call that hears it, or last, once nothing of the module is being read. What was wrong, and is corrected:
+  route's handler, the callbacks of a WebSocket client, the `on_retry` of a reconnection policy. What the closure of one
+  holds ends with it, and that end is the program's code: it may push, connect, disconnect, abort a stream, add a route.
+  The module ended some of them while it read the table it had found them in, or in the slot another one took. Each is now
+  kept in a node that never moves (`qbm/http/detail/callable.h`), leaves its table by that node before anything of it runs
+  or ends, and ends inside the call that hears it, or last, once nothing of the module is being read. What was wrong, and
+  is corrected:
   - an HTTP/2 or HTTP/3 push that takes its request back, because the callback of a request refused under it threw,
     ended the callback inside the request in flight, inside the queue, or inside the list of answers kept for the
     client's turn: a `disconnect()` from there freed the request, a refused push made that list grow, and the client
@@ -1333,15 +1334,19 @@ All notable changes to the qbm-http module are documented here. The format is ba
     added while the router compiled and an error chain set from the end of the one it replaced;
   - a WebSocket client's callback that set another in its own place ended under its own call, and one set from the end of
     the callback it replaced was lost. The hook of a coroutine session's handshake is kept the same way;
+  - the `on_retry` of an HTTP/2 reconnection policy that armed another policy ended under its own call, and a policy armed
+    from the end of the one it replaced was overwritten. The hook nobody replaces ends in the client's destructor, the
+    client whole. `enable_auto_reconnect()` asks for no memory, as before;
   - the closure of a one-shot verb's callback ends with its session, and one whose end tore its thread's loop down had
     that session destroyed twice (AddressSanitizer: heap-use-after-free).
 
   A closure whose end does not call the module sees no difference, and neither does the order in which callbacks are
   heard. The system tests `http1-client-failure`, `http2-client-failure` and `http3-client-failure` hold the clients
-  and their response streams (24, 37 and 37 cases, most of them shared: `tests/shared/closure_end_places.h`),
-  `client-alloc-failure` an answer kept under each allocation that can fail (two cases a client),
+  and their response streams (24, 41 and 37 cases, most of them shared: `tests/shared/closure_end_places.h`),
+  `client-alloc-failure` an answer kept under each allocation that can fail, a client destroyed when none is granted
+  (three cases a client) and a policy armed then (one),
   `ws-client-hardening` and `ws-coro-server` the WebSocket callbacks (three), and the unit test `routing-compile`
-  the router (`RouterClosureEndTest`, eight). Under ASan+UBSan, with libc++, 80 of these 115 cases fail on the code
+  the router (`RouterClosureEndTest`, eight). Under ASan+UBSan, with libc++, 80 of these cases at least fail on the code
   as it was.
 
 - **An HTTP/2 context leaves with its stream, whoever ended the stream (Huly QB-1284).** The session keeps a request's

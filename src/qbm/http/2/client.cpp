@@ -221,6 +221,7 @@ Client::let_go_of_unanswered_requests() noexcept {
         const auto batch = std::move(owned);
     }
     _connection_callbacks.take_all().clear();
+    _on_retry.set(nullptr); // the hook of the reconnection policy, the program's too
     _destroy_answers.end_refused();
 }
 
