@@ -216,10 +216,10 @@ private:
     /// A live response stream ends with this session: its producer is told (a parked drain resumes false).
     void
     cancel_live_stream() noexcept {
-        _stream_live = false;
-        if (auto stream = _stream.lock())
+        _stream_live    = false;
+        const auto live = std::exchange(_stream, {}); // out of the session first: a stream begun as this one ends stays its own
+        if (auto stream = live.lock())
             stream->cancel();
-        _stream.reset();
     }
 
 public:

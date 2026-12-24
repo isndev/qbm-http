@@ -319,7 +319,7 @@ public:
     /// loop thread, as every use of the stream is made there: the abort reaches the session, and the stall watch's
     /// timer belongs to that loop.
     ~ResponseStream() {
-        _on_drain = nullptr;
+        const auto released = std::move(_on_drain); // it ends last: what it holds is the producer's
         if (!_ended && !_cancelled)
             abort();
     }
@@ -524,12 +524,13 @@ public:
     on_drain(std::function<void()> fn) {
         if (!fn)
             return;
+        auto       held     = std::make_shared<std::function<void()>>(std::move(fn));
+        const auto replaced = std::exchange(_on_drain, nullptr); // it ends last: its end may register another
         if (_cancelled || _ended || pending() <= _low_watermark) {
-            _on_drain = nullptr;
-            qb::io::async::defer(std::move(fn));
+            qb::io::async::defer([held] { (*held)(); });
             return;
         }
-        _on_drain = std::move(fn);
+        _on_drain = std::move(held);
     }
 
     /// The bytes the session holds for the peer, not yet taken (0 when buffered, and for a HEAD response).
@@ -808,10 +809,11 @@ private:
             qb::io::async::schedule_via_current(std::exchange(w->handle, {}));
         if (_on_drain) {
             try {
-                qb::io::async::defer(std::exchange(_on_drain, nullptr));
+                qb::io::async::defer([fn = _on_drain] { (*fn)(); });
+                _on_drain.reset(); // the queue holds it: no copy of the closure is made, and none ends, here (Huly QB-1284)
             } catch (...) {
-                // defer() allocates its slot; out of memory here leaves the producer uninformed, and the session's
-                // timeout ends the story. Nothing may throw out of a noexcept event path.
+                // defer() allocates its slot; out of memory here leaves the producer uninformed until the output is
+                // reported again, and the session's timeout ends the story. Nothing may throw out of a noexcept event path.
             }
         }
     }
@@ -985,8 +987,9 @@ private:
     bool                        _cancelled{false};
     bool                        _aborted{false};
     drain_awaiter              *_waiter{nullptr};
-    std::function<void()>       _on_drain;
-    std::uint64_t               _stream_id{0};
+    /// Where the callback stays until its turn: a session walking its streams hands it to the loop by this pointer.
+    std::shared_ptr<std::function<void()>> _on_drain;
+    std::uint64_t                          _stream_id{0};
     // The stall watch (Huly QB-1212): the settings, what waits and when it last fell, the timer, the rate's window.
     qb::duration              _idle_deadline{qb::duration::zero()};
     std::size_t               _min_rate{0};

@@ -221,10 +221,10 @@ private:
     cancel_live_stream() noexcept {
         if (!_stream_live)
             return;
-        _stream_live = false;
-        if (auto stream = _stream.lock())
+        _stream_live    = false;
+        const auto live = std::exchange(_stream, {}); // out of the session first: a stream begun as this one ends stays its own
+        if (auto stream = live.lock())
             stream->cancel();
-        _stream.reset();
     }
 
     [[nodiscard]] static bool
@@ -1505,7 +1505,7 @@ private:
     http_protocol *_http_protocol = nullptr; ///< Typed handle, for the EOF delivery of a close-delimited response
     bool           _answered      = false;   ///< The callback ran; it never runs twice
     bool           _flushing_eof  = false;   ///< Inside the EOF delivery, which a disposal is already tearing down
-    bool           _in_callback   = false;   ///< The callback is running: a loop torn down from it leaves the session alone
+    bool           _in_callback   = false;   ///< The callback runs, or ends: a loop torn down from it leaves the session alone
     bool           _truncation_ok = false;   ///< connect(): a close-delimited TLS body needs no close_notify (Huly QB-1284)
 
     /// Run the callback, at most once.
@@ -1534,8 +1534,8 @@ private:
      *          process with its buffers and its connection, open until the process was gone. Its callback is not
      *          run -- the loop drops what it owns, as it drops an `async::callback` -- and the connection is
      *          closed with the session. A session that answered and waits for its disposal goes the same way. One
-     *          whose callback is RUNNING is left alone: the callback called `listener::clear()`, or `exit()`, and
-     *          the path that called it, on the stack, ends the session itself.
+     *          whose callback is RUNNING, or ends with the session, is left alone: the program's code called
+     *          `listener::clear()`, or `exit()`, and the path that runs it, on the stack, ends the session itself.
      */
     static void
     on_loop_teardown(void *self) noexcept {
@@ -1566,7 +1566,9 @@ public:
         this->qb::io::async::with_timeout<session>::_async_event._interface->set_owner(this, &session::on_loop_teardown);
     }
 
-    ~session() = default;
+    ~session() {
+        _in_callback = true; // what the callback's closure holds ends with the members: the loop may be torn down from there
+    }
 
     [[nodiscard]] bool
     http1_response_body_forbidden() const noexcept {
