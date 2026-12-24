@@ -36,6 +36,7 @@
 #include <qb/uuid.h>
 
 #include "../coro.h"
+#include "../detail/callable.h"
 #include "../request.h"
 #include "../response.h"
 #include "protocol/connection.h"
@@ -98,7 +99,7 @@ struct RequestContext {
     std::chrono::steady_clock::time_point created_at;
     qb::http3::request_id                 request_id  = 0; ///< Never used twice: what the request's timer looks it up by
     std::uint64_t                         stream_id   = 0;
-    std::uint64_t                         batch_id    = 0;
+    std::uint64_t                         batch_id    = 0;     ///< Its batch; TAKEN_BACK: its push took it back in flight
     std::size_t                           batch_index = 0;     ///< Its place in its batch; a member has no callback of its own
     bool                                  timed       = false; ///< It has come to rest -- queued, or in flight -- and was timed there
     std::optional<request_timer>          timer;               ///< Armed from there to its answer, when a request timeout is set
@@ -106,6 +107,10 @@ struct RequestContext {
     /// behind it (Client::waiting_requests). Null in flight.
     RequestContext *waits_ahead  = nullptr;
     RequestContext *waits_behind = nullptr;
+
+    /// A number no batch is given: the push took this request back in flight, where no reset could be written. Its answer
+    /// is dropped, and its callback ends unheard with it.
+    static constexpr std::uint64_t TAKEN_BACK = ~std::uint64_t{0};
 };
 
 /**
@@ -221,12 +226,14 @@ private:
         std::uint64_t         batch   = 0;
     };
     std::deque<Owed> _owed;
-    std::uint64_t    _owed_heard      = 0;           ///< How many of them were heard: a turn hears those owed as it starts
-    bool             _turn_asked      = false;       ///< The client's turn is in the loop's queue
-    int              _callback_depth  = 0;           ///< Callbacks of this client on the stack
-    int              _destroy_answers = 0;           ///< Pushes the destructor's callbacks made, being answered inside themselves
+    std::uint64_t    _owed_heard     = 0;            ///< How many of them were heard: a turn hears those owed as it starts
+    bool             _turn_asked     = false;        ///< The client's turn is in the loop's queue
+    int              _callback_depth = 0;            ///< Callbacks of this client on the stack
     struct CallbackScope;                            ///< Counts one callback while it runs
+    struct EndsInsideACall;                          ///< Ends what a push moved from as a scope of this client is left
     enum class from : bool { the_client, the_loop }; ///< Who gives an answer: the client by itself, or the loop that brings it
+    /// Pushes the destructor's callbacks made, being answered inside themselves, and the callbacks refused meanwhile.
+    qb::http::detail::destruction_answers _destroy_answers;
 
     // Reentrancy guard for HTTP/3 reads. nghttp3_conn_read_stream2 (driven from
     // dispatch(stream_data)) runs response callbacks that can synchronously fail the
@@ -385,15 +392,16 @@ private:
     std::uint64_t                                                          _next_request_id = 1;
     std::uint64_t                                                          _next_batch_id   = 1;
 
-    std::size_t                     _max_concurrent_streams = 100;
-    std::size_t                     _max_pending_requests   = 10000; ///< Cap on queued+active requests (bounds _pending_requests)
-    std::size_t                     _max_body_size          = 64 * 1024 * 1024;
-    qb::duration                    _connect_timeout        = std::chrono::seconds(30);
-    qb::duration                    _request_timeout        = std::chrono::seconds(60);
-    bool                            _auto_reconnect         = true;
-    bool                            _verify_peer            = true;
-    std::vector<ConnectionCallback> _connection_callbacks;
-    std::vector<ConnectionCallback> _deferred_connects; ///< The callbacks of the connect() calls `_connect_after_close` holds
+    std::size_t  _max_concurrent_streams = 100;
+    std::size_t  _max_pending_requests   = 10000; ///< Cap on queued+active requests (bounds _pending_requests)
+    std::size_t  _max_body_size          = 64 * 1024 * 1024;
+    qb::duration _connect_timeout        = std::chrono::seconds(30);
+    qb::duration _request_timeout        = std::chrono::seconds(60);
+    bool         _auto_reconnect         = true;
+    bool         _verify_peer            = true;
+    qb::http::detail::callable_list<ConnectionCallback> _connection_callbacks;
+    qb::http::detail::callable_list<ConnectionCallback>
+        _deferred_connects; ///< The callbacks of the connect() calls `_connect_after_close` holds
 
     std::uint64_t _total_requests      = 0;
     std::uint64_t _successful_requests = 0;
@@ -684,21 +692,38 @@ private:
     [[nodiscard]] std::optional<qb::http::Response> prepare_request(qb::http::Request &request);
     /// Admit one request (push_request() and push_request_with_id()); @return its id, or 0 when it
     /// was answered at once. @p refused_by_bound is set when the pending bound refused it.
-    [[nodiscard]] request_id admit_request(qb::http::Request request, ResponseCallback callback, bool &refused_by_bound);
+    /// @p callback is the push's own parameter: moved from there, once, into what keeps it.
+    [[nodiscard]] request_id admit_request(qb::http::Request request, ResponseCallback &callback, bool &refused_by_bound);
     /// Submit as many queued requests as the concurrency limit allows. @p who brought the pass here: a call of the
     /// program (a push, a cancellation), or the loop. @p own_request / @p own_batch name what that call is itself pushing,
     /// 0 for none: a submission of it that an exception cuts short has that exception for its one outcome. When the
     /// callback of a request refused in the pass throws, under a call of the program, the pass runs again for the others
-    /// and the first exception goes on once that is done.
-    void process_pending_requests(from who = from::the_loop, std::uint64_t own_request = 0, std::uint64_t own_batch = 0);
+    /// and the first exception goes on once that is done. @p moved_from is the callback of @p own_request as the push moved
+    /// from it: a copy of its closure left there ends with the pass, inside a call.
+    void process_pending_requests(from who = from::the_loop, std::uint64_t own_request = 0, std::uint64_t own_batch = 0,
+                                  ResponseCallback *moved_from = nullptr);
     /// The pass itself: process_pending_requests() holds the client around it, and takes back under that hold what its
     /// caller pushed when an exception leaves the pass. With @p a_throw_is_kept, the pass that runs again: what the
     /// callback of a request refused here throws is dropped, and the pass goes on.
-    void submit_pending(from who, std::uint64_t own_request, std::uint64_t own_batch, bool a_throw_is_kept = false);
+    /// What it takes back is @p taken: its caller ends it, last (let_go()).
+    struct taken_back;
+    void submit_pending(from who, std::uint64_t own_request, std::uint64_t own_batch, taken_back &taken, bool a_throw_is_kept = false);
     /// Takes back, unanswered, what a call of the program pushed and an exception is leaving that call with: the request
     /// @p request_id, or every member of the batch @p batch_id and the batch with its callback -- queued, in flight (its
     /// answer is dropped when it comes) or answered already with that answer still owed. Never throws.
     void withdraw(std::uint64_t request_id, std::uint64_t batch_id) noexcept;
+    /// What a push takes back, out of the client's tables. Its callbacks are the program's, and so is the end of what they
+    /// hold, which may push, connect or disconnect: they end last, by let_go() (Huly QB-1284).
+    struct taken_back {
+        std::unique_ptr<RequestContext>      request;
+        std::unique_ptr<BatchRequestContext> batch;
+        std::function<void()>                owed;
+    };
+    /// withdraw()'s first half: what it takes back leaves the tables for @p taken, and none of its callbacks ends.
+    void take_back(taken_back &taken, std::uint64_t request_id, std::uint64_t batch_id) noexcept;
+    /// Its second: ends what @p taken holds, inside a call of this client. The caller holds the client, and reads nothing it
+    /// had read of it.
+    void let_go(taken_back &taken) noexcept;
     /// Mark the connection up, notify callbacks, and flush pending requests.
     void handle_connection_success(std::string const &alpn);
     /// Mark the connection down, notify callbacks, and fail all requests. @p who gives those answers: the loop, or the
@@ -715,7 +740,8 @@ private:
     /// Fail every pending/active request and batch with @p error.
     [[nodiscard]] std::exception_ptr fail_all_requests(std::string const &error, std::error_code const &in_flight, from who = from::the_loop);
     /// The destructor's last step, after the close: what no pass could answer -- an allocation failed -- out of the
-    /// client's tables, then destroyed, unheard, while the client is whole. With nothing left, three empty tables swapped.
+    /// client's tables, then destroyed, unheard, while the client is whole -- and the callbacks it refused meanwhile. With
+    /// nothing left, empty tables swapped.
     void let_go_of_unanswered_requests() noexcept;
     void complete_disconnect(
         from who = from::the_loop); ///< The close itself, no read or submission on the stack: starts, at its end, a connect() queued meanwhile
@@ -730,23 +756,32 @@ private:
     /// goes on to it.
     template <typename Fn>
     void call_now(Fn &&fn);
-    /// Keeps @p answer for the client's turn, which is asked. @p request / @p batch: whose answer it is, 0 for neither.
-    void owe(std::function<void()> answer, std::uint64_t request = 0, std::uint64_t batch = 0) noexcept;
-    /// An answer the client gives by itself: now, or kept.
+    /// Keeps @p answer, a closure that ends its callback as it calls it, for the client's turn, which is asked.
+    /// @p request / @p batch: whose answer it is, 0 for neither.
+    template <typename Answer>
+    void owe(Answer answer, std::uint64_t request = 0, std::uint64_t batch = 0) noexcept;
+    /// An answer the client gives by itself, now or kept: @p answer, the completion of a coroutine's call.
     void answer_by_itself(std::function<void()> answer);
+    /// The same to @p callback, the program's, of a push refused inside itself: ended inside a call of this client either
+    /// way, so that the push returns with no copy of its closure left to end under it.
+    template <typename Callback, typename Answer>
+    void answer_by_itself(Callback &callback, Answer answer);
     /// In the handler of a `try` around a callback given at once: rethrows under a call of the program (@p who is the
     /// client), logs and stops what the loop's callback threw otherwise.
     void escaped(from who);
-    /// The outcome of a connect(), told to @p callback: now, or kept.
-    void tell_connect(ConnectionCallback const &callback, bool ok, std::string const &error, from who);
-    /// The answer of the batch @p batch_id, told to its callback: now, or kept.
-    void tell_batch(BatchResponseCallback callback, std::vector<qb::http::Response> responses, from who, std::uint64_t batch_id);
+    /// The outcome of a connect(), told to @p callback, which ends with that call: now, or kept.
+    void tell_connect(ConnectionCallback &callback, bool ok, std::string const &error, from who);
+    /// The outcome of the connect()s that @p waited, taken out of the client: every one hears, whatever another throws or
+    /// ends. @return the first exception, for the program's call to throw on; none under the loop, which contains them.
+    std::exception_ptr tell_connects(qb::http::detail::callable_list<ConnectionCallback> waited, bool ok, std::string const &error, from who);
+    /// The answer of @p batch, out of the registry, told to its callback, which ends with that call: now, or kept.
+    void tell_batch(BatchRequestContext &batch, from who, std::uint64_t batch_id);
     /// The answer of one request -- its response, a failure, a refusal --: its timer is stopped first; a member of a
     /// batch is recorded in its batch at once (the batch's callback is the answer); a request's own callback is called
     /// now, or kept behind what is owed. Every answer of a request goes through here.
-    void give(RequestContext &ctx, qb::http::Response response, from who = from::the_loop);
+    void give(RequestContext &ctx, qb::http::Response &&response, from who = from::the_loop);
     /// One member of a batch has its answer: recorded; the batch's callback is told when it was the last.
-    void batch_member_answered(std::uint64_t batch_id, std::size_t index, qb::http::Response response, from who);
+    void batch_member_answered(std::uint64_t batch_id, std::size_t index, qb::http::Response &&response, from who);
     /// Asks the client's turn of the loop, if it is not asked.
     void ask_turn() noexcept;
     /// The client's turn: what was owed as it starts is heard, in order.
