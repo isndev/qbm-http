@@ -39,6 +39,8 @@
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <string>
@@ -129,6 +131,14 @@ concept per_stream_waiting = requires(S &s, ResponseStream<S> const &stream) {
     { s.stream_waiting(stream) } -> std::convertible_to<std::size_t>;
 };
 
+/// A session that tells how many bytes it took of a stream's pieces, ever: read where `stream_write()` threw, to know
+/// whether it had the piece (Huly QB-1284). Without it `stream_pending()` tells, which only grows under a write there;
+/// on HTTP/3 the peer's acknowledgements may lower it in the same call.
+template <typename S>
+concept counts_taken_bytes = requires(S &s, ResponseStream<S> const &stream) {
+    { s.stream_taken(stream) } -> std::convertible_to<std::uint64_t>;
+};
+
 /**
  * @brief A content coding applied to a stream's pieces as they are written (Huly QB-1208): `code()` appends to `out`
  *        what `piece` becomes, `finish()` the coding's tail at `end()`; either answering `false` ends the exchange as
@@ -187,6 +197,11 @@ public:
  *    take yet waits in the session, counted by `pending()`, until a WINDOW_UPDATE lets it go; nothing is refused for
  *    a window. On HTTP/3 the pieces wait the same way for the QUIC transport and `pending()` counts what the peer
  *    has not acknowledged.
+ *    `write()` may also throw: an allocation refused, or, on HTTP/3, what a handler threw that ran under its sends.
+ *    `written()` tells then whether the piece was taken (Huly QB-1284): it counts it as soon as the session holds it, and
+ *    a producer that goes on writes a piece again only when `written()` did not move. A piece the session holds in part,
+ *    or one the content coding consumed and the session did not take, leaves nothing to go on from: the stream is
+ *    aborted before the exception leaves, and the next `write()` answers `closed`.
  * 2. Backpressure: when `needs_drain()` -- the session holds `high_watermark()` bytes or more that the peer has not
  *    taken yet -- the producer waits: `co_await drain()` in a coroutine, `on_drain(fn)` otherwise. Both resume
  *    once the session's output falls to `low_watermark()` (half the high one by default), or when the stream is
@@ -372,29 +387,24 @@ public:
             }
             std::string_view wire = bytes;
             if (_filter) {
-                _coded.clear();
-                if (!_filter->code(bytes, _coded)) {
-                    abort(); // the coder failed: the message cannot be completed
-                    return write_result::closed;
-                }
-                if (_coded.empty()) { // the coder holds it for now: nothing leaves, the piece is taken
+                if (!coded([&] { return _filter->code(bytes, _coded); }))
+                    return write_result::closed; // the coder failed: the message cannot be completed
+                if (_coded.empty()) {            // the coder holds it for now: nothing leaves, the piece is taken
                     _written += bytes.size();
                     return write_result::taken;
                 }
                 wire = _coded;
             }
-            if (chunked)
-                session->stream_write(*this, Chunk{wire.data(), wire.size()});
-            else
-                session->stream_write(*this, wire);
+            hand_over(*session, wire, bytes.size());
             if (_watching) {
                 if (_last_pending == 0)
                     _progress_at = qb::mono_now(); // nothing waited until now: the wait for the socket starts here
                 _last_pending = waiting_now(*session, session->stream_pending(*this));
             }
+            return write_result::taken;
+        } else {
+            return write_result::closed; // unreachable: a session without the hooks gets a buffered stream
         }
-        _written += bytes.size();
-        return write_result::taken;
     }
 
     [[nodiscard]] write_result
@@ -423,14 +433,22 @@ public:
             abort();
             return;
         }
+        std::exception_ptr thrown; // what an ending that goes on lets go of once it is done
         if (_filter && _framing != stream_framing::buffered) {
             // The coding's tail (Huly QB-1208): what the coder still holds and its trailer, written as a last piece --
             // small, since every piece was flushed as it was coded -- before the message closes. A tail the output
             // cannot take, or a coder that fails, ends the exchange: the peer would take a short coded body for whole.
-            _coded.clear();
-            if (!_filter->finish(_coded) || (!_coded.empty() && write_tail(_coded) != write_result::taken)) {
-                abort();
+            if (!coded([&] { return _filter->finish(_coded); }))
                 return;
+            try {
+                if (!_coded.empty() && write_tail(_coded) != write_result::taken) {
+                    abort();
+                    return;
+                }
+            } catch (...) {
+                if (_ended || _cancelled)
+                    throw;                         // the tail was not taken: the exchange is over
+                thrown = std::current_exception(); // it was: the message ends as it would have
             }
         }
         _ended = true;
@@ -455,6 +473,8 @@ public:
         drop_waiters();
         if (auto ctx = _ctx.lock())
             ctx->stream_finished_internal(_written);
+        if (thrown) [[unlikely]]
+            std::rethrow_exception(std::move(thrown));
     }
 
     /**
@@ -566,7 +586,8 @@ public:
     head_only() const noexcept {
         return _head_only;
     }
-    /// The bytes of body taken so far, the preamble included (counted, not written, for a HEAD response).
+    /// The bytes of body taken so far, the preamble included (counted, not written, for a HEAD response). After a
+    /// `write()` that threw it tells whether the piece was taken: see the class contract.
     [[nodiscard]] std::size_t
     written() const noexcept {
         return _written;
@@ -759,6 +780,58 @@ private:
         _tail_reserve          = tail + (_framing == stream_framing::chunked ? chunk_overhead(tail) : 0);
     }
 
+    /// Run a step of the coding into `_coded`, emptied first. A step that fails, or throws, ends the exchange: the coder
+    /// has gone past what it consumed, and nothing of it can be coded again (Huly QB-1284).
+    template <typename Step>
+    [[nodiscard]] bool
+    coded(Step &&step) {
+        bool done = false;
+        try {
+            _coded.clear();
+            done = step();
+        } catch (...) {
+            abort();
+            throw;
+        }
+        if (!done)
+            abort();
+        return done;
+    }
+
+    /// The bytes the session took of this stream, as far as it tells: only their growth under one write is read.
+    [[nodiscard]] std::uint64_t
+    taken_by(SessionType &session) const {
+        if constexpr (counts_taken_bytes<SessionType>)
+            return session.stream_taken(*this);
+        else
+            return session.stream_pending(*this);
+    }
+
+    /// Hand `wire` to the session, framed, and count the `piece` bytes of the producer's it carries as soon as the session
+    /// holds it -- also where what follows throws (Huly QB-1284): `written()` then tells the producer whether to write the
+    /// piece again. Nothing taken, nothing is counted; a part of it taken, or a coded piece not taken, which its coder has
+    /// gone past, ends the exchange.
+    void
+    hand_over(SessionType &session, std::string_view wire, std::size_t piece) {
+        const bool          chunked = _framing == stream_framing::chunked;
+        const std::uint64_t whole   = wire.size() + (chunked ? chunk_overhead(wire.size()) : 0);
+        const std::uint64_t before  = taken_by(session);
+        try {
+            if (chunked)
+                session.stream_write(*this, Chunk{wire.data(), wire.size()});
+            else
+                session.stream_write(*this, wire);
+        } catch (...) {
+            const std::uint64_t now = taken_by(session);
+            if (now >= before + whole)
+                _written += piece;
+            else if (!_cancelled && (now != before || _filter))
+                abort();
+            throw;
+        }
+        _written += piece;
+    }
+
     /// The coding's tail at end(): written as the pieces are, framed, admitted against the cap, past the filter.
     [[nodiscard]] write_result
     write_tail(std::string_view wire) {
@@ -772,10 +845,7 @@ private:
             if (_write_cap != static_cast<std::size_t>(-1)
                 && (framed > _write_cap - reserve || session->stream_pending(*this) > _write_cap - reserve - framed))
                 return write_result::wait; // the tail would overrun the cap: publish() would disconnect the peer
-            if (chunked)
-                session->stream_write(*this, Chunk{wire.data(), wire.size()});
-            else
-                session->stream_write(*this, wire);
+            hand_over(*session, wire, 0);  // the coding's own bytes: none of the producer's to count
             return write_result::taken;
         } else {
             return write_result::closed;
@@ -796,7 +866,8 @@ private:
         const std::size_t bound = qb::http::protocol_limits::MAX_BODY_SIZE;
         if (body.size() > bound || bytes.size() > bound - body.size())
             return write_result::too_large; // the serializer would refuse the whole body at end()
-        body.raw().put(bytes.data(), bytes.size());
+        // Not put(ptr, size), which is noexcept and allocates: a refused allocation is the producer's to hear.
+        std::memcpy(body.raw().allocate_back(bytes.size()), bytes.data(), bytes.size());
         _written += bytes.size();
         return write_result::taken;
     }

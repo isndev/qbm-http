@@ -188,6 +188,7 @@ private:
     /// QUIC stream or its connection ended (cancel_context): nothing is written or reset on it any more.
     std::weak_ptr<qb::http::ResponseStream<Derived>> _stream;
     std::size_t                                      _stream_high_watermark = qb::http::default_stream_high_watermark;
+    std::uint64_t                                    _stream_taken          = 0; ///< the bytes of its pieces taken, ever
     bool                                             _stream_live           = false;
     bool                                             _stream_gone           = false;
     /// Inside stream_end() or a HEAD's stream_head(): a FIN the drain forwards at once would run `POST_RESPONSE_SEND`
@@ -498,11 +499,18 @@ public:
         ctx.cancel("the response head could not be sent");
     }
 
-    /// Append a piece of a streamed body: handed to nghttp3 now, sent as the QUIC stream's credit allows.
+    /// Append a piece of a streamed body: handed to nghttp3 now, sent as the QUIC stream's credit allows. What it throws
+    /// may leave after the piece was taken -- from its sends --: stream_taken() tells.
     void
     stream_write(qb::http::ResponseStream<Derived> const &, std::string_view bytes) {
         if (_stream_live)
-            (void) _server->write_streamed_body(_connection_id, _stream_id, bytes);
+            (void) _server->write_streamed_body(_connection_id, _stream_id, bytes, &_stream_taken);
+    }
+    /// The bytes of the stream's pieces this session took, ever (Huly QB-1284): what stream_pending() cannot tell of a
+    /// write that threw, an acknowledgement told under its sends lowering it.
+    [[nodiscard]] std::uint64_t
+    stream_taken(qb::http::ResponseStream<Derived> const &) const noexcept {
+        return _stream_taken;
     }
     /// A chunk never reaches HTTP/3 (a stream here is `end_of_stream` or `content_length` framed): its payload is taken.
     void
@@ -1536,11 +1544,12 @@ public:
         return false;
     }
 
-    /// Append a piece to a streamed response (Huly QB-86): handed to nghttp3, sent as the stream's credit allows.
+    /// Append a piece to a streamed response (Huly QB-86): handed to nghttp3, sent as the stream's credit allows. The
+    /// bytes taken are added to @p taken, when given, before any of them is sent.
     bool
-    write_streamed_body(std::uint64_t connection_id, std::uint64_t stream_id, std::string_view bytes) {
+    write_streamed_body(std::uint64_t connection_id, std::uint64_t stream_id, std::string_view bytes, std::uint64_t *taken = nullptr) {
         auto *conn = connection(connection_id);
-        return conn && conn->write_streamed_body(stream_id, bytes);
+        return conn && conn->write_streamed_body(stream_id, bytes, taken);
     }
 
     /**

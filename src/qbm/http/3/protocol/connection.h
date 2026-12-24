@@ -2543,18 +2543,22 @@ public:
     /**
      * @brief Append a piece to a streamed response (Huly QB-86) and resume the stream: it leaves as QUIC has room for it
      *        (drain()). An empty piece changes nothing.
+     * @param taken When given, the bytes taken are added to it before any of them is sent: a call that throws -- an
+     *        allocation, a send the transport refused, a handler under the sends -- took the piece whole, or, @p taken
+     *        unmoved, nothing of it (Huly QB-1284).
      * @return @c false when the stream carries no streamed response, or its end was written.
-     * @throws What an allocation throws. Taken or not is told by streamed_body_pending(): a piece is taken whole, and
-     *         counted there, before anything of it is sent.
      */
     bool
-    write_streamed_body(std::uint64_t stream_id, std::string_view bytes) {
+    write_streamed_body(std::uint64_t stream_id, std::string_view bytes, std::uint64_t *taken = nullptr) {
         auto *const st = streaming(stream_id);
         if (!st) {
             return false;
         }
         if (!bytes.empty()) {
             st->streamed->write(bytes);
+            if (taken) {
+                *taken += bytes.size();
+            }
             resume_reading(stream_id);
         }
         drain();

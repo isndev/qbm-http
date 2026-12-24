@@ -42,6 +42,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -84,6 +85,7 @@ struct DirectOwnerBase {
     std::optional<std::pair<std::uint64_t, std::string>> close;
     std::vector<std::uint64_t>                           drained;
     std::vector<std::uint64_t>                           shutdowns;
+    bool                                                 refuse_next_send = false; ///< the next send throws, nothing taken
 
     std::uint64_t
     open_http3_unidirectional_stream(std::uint64_t) {
@@ -93,6 +95,8 @@ struct DirectOwnerBase {
     }
     void
     send_http3_stream_data(std::uint64_t, std::uint64_t stream_id, std::string_view data, bool fin) {
+        if (std::exchange(refuse_next_send, false))
+            throw std::runtime_error("the transport refused the send");
         outbound.push_back({stream_id, std::string(data), fin});
     }
     void
@@ -355,6 +359,27 @@ TEST(Http3ResponseStreamDirect, AnAbandonedResponseHandsNothingMoreOut) {
     EXPECT_TRUE(pair.client_owner.responses.empty());
 }
 
+/// Huly QB-1284: a write whose sends threw tells that it took the piece, whole, and the piece leaves once.
+TEST(Http3ResponseStreamDirect, APieceWhoseSendIsRefusedIsCountedAndLeavesOnce) {
+    Pair pair;
+    pair.get();
+    ASSERT_TRUE(pair.server.begin_streamed_response(0, ok_response()));
+    std::uint64_t taken = 0;
+    ASSERT_TRUE(pair.server.write_streamed_body(0, "piece-one;", &taken));
+    EXPECT_EQ(taken, 10u);
+    pair.server_owner.refuse_next_send = true;
+    EXPECT_THROW(static_cast<void>(pair.server.write_streamed_body(0, "piece-two;", &taken)), std::runtime_error);
+    EXPECT_EQ(taken, 20u) << "the piece was taken before its send was refused";
+    EXPECT_EQ(pair.server.streamed_body_pending(0), 20u);
+    ASSERT_TRUE(pair.server.write_streamed_body(0, "", &taken));
+    ASSERT_TRUE(pair.server.end_streamed_response(0, nullptr));
+    EXPECT_FALSE(pair.server.write_streamed_body(0, "late", &taken));
+    EXPECT_EQ(taken, 20u) << "an empty piece and a refused one count nothing";
+    pair.settle();
+    ASSERT_EQ(pair.client_owner.responses.size(), 1u);
+    EXPECT_EQ(pair.client_owner.responses.front().body().as<std::string>(), "piece-one;piece-two;");
+}
+
 TEST(Http3ResponseStreamDirect, ASecondResponseOnTheStreamIsRefused) {
     Pair pair;
     pair.get();
@@ -375,6 +400,7 @@ using H3Ctx     = qb::http::Context<H3Session>;
 using H3Stream  = qb::http::ResponseStream<H3Session>;
 
 static_assert(qb::http::streaming_session<H3Session>, "the HTTP/3 session streams (Huly QB-86)");
+static_assert(qb::http::counts_taken_bytes<H3Session>, "an acknowledgement may lower what waits under a write (Huly QB-1284)");
 
 /// What the handlers leave for the test: everything runs on the one loop, so plain values do.
 struct Loopback {
