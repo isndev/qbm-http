@@ -104,7 +104,7 @@ Sending is not a coroutine: `operator<<` queues an outbound frame on the reactor
 The coroutine client inherits the subprotocol API from the shared CRTP base. Offer tokens in preference order before `connect()`; read the server's selection after it resolves.
 
 ```cpp
-// <!-- src: qbm/http/tests/system/ws/ws-coro-server.cpp:364-381 -->
+// <!-- src: qbm/http/tests/system/ws/ws-coro-server.cpp:430-447 -->
 qb::http::ws::coro_client ws;
 ws.set_subprotocols({"chat.v1", "chat.v2"});
 
@@ -144,7 +144,7 @@ For a server-side `coro_session`, a close already sent through `close_async()` o
 `coro_session<Self, Server>` is the server-side mirror of `coro_client`. Instead of a bag of `on(...)` handlers, you express the whole session as one `run()` coroutine. The base wires the HTTP protocol at construction, accepts the upgrade, installs `ws::protocol` on success, and spawns `run()` exactly once.
 
 ```cpp
-// <!-- src: qbm/http/tests/system/ws/ws-coro-server.cpp:64-94 -->
+// <!-- src: qbm/http/tests/system/ws/ws-coro-server.cpp:67-97 -->
 #include <qbm/http/http.h>
 #include <qbm/http/ws.h>
 
@@ -196,7 +196,7 @@ Contract:
 Customize or reject the upgrade with `set_handshake_hook(...)` **before** the session starts (the constructor is the right place). The hook runs once, on the upgrade request, before the `101` response is sent. Return `true` to accept; mutate the response to negotiate a subprotocol or add headers. Return `false` to refuse — set a non-success status and the base sends that response as-is, then drops the connection.
 
 ```cpp
-// <!-- src: qbm/http/tests/system/ws/ws-coro-server.cpp:166-178 -->
+// <!-- src: qbm/http/tests/system/ws/ws-coro-server.cpp:169-181 -->
 RejectingSession(RejectingServer &s) : base(s) {
     set_handshake_hook(
         [](RejectingSession &, qb::http::Request &, qb::http::Response &res) {
@@ -210,7 +210,7 @@ RejectingSession(RejectingServer &s) : base(s) {
 If the hook returns `false` without setting a status, the base falls back to `400 Bad Request`. A refusal always answers an error or a redirect: a status of 300 or more is sent as the hook set it, and anything below — the `200` a fresh `Response` starts with, a `101`, any `2xx` — becomes `400`. A hook that throws refuses the upgrade the same way. <!-- src: qbm/http/src/qbm/http/ws/coro.h:691-707 --> To advertise a subprotocol, append it to the response inside the hook:
 
 ```cpp
-// <!-- src: qbm/http/tests/system/ws/ws-coro-server.cpp:103-136 (condensed) -->
+// <!-- src: qbm/http/tests/system/ws/ws-coro-server.cpp:106-139 (condensed) -->
 set_handshake_hook(
     [](MySession &, qb::http::Request &req, qb::http::Response &res) {
         const auto &offered = req.header("Sec-WebSocket-Protocol");

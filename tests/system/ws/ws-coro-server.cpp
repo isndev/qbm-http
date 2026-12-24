@@ -36,11 +36,14 @@
 #include <cctype>
 #include <chrono>
 #include <cstddef>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 
 #include <gtest/gtest.h>
 
@@ -231,12 +234,69 @@ public:
 template <Refusal R>
 class RefusingCoroServer : public qb::io::use<RefusingCoroServer<R>>::tcp::template server<RefusingCoroSession<R>> {};
 
-// The raw response to one upgrade request sent to a RefusingCoroServer<R>.
-template <Refusal R>
+// ---------------------------------------------------------------------------
+// Servers whose handshake hook is replaced where the program's code runs for it: from inside its own call, or from the
+// end of the hook another one replaces. Huly QB-1284.
+// ---------------------------------------------------------------------------
+
+enum class Replaced { UnderItsCall, ByAnEnd };
+
+template <Replaced R>
+class ReplacedHookServer;
+
+template <Replaced R>
+class ReplacedHookSession : public qb::http::ws::coro_session<ReplacedHookSession<R>, ReplacedHookServer<R>> {
+    // A hook that refuses the upgrade with @p status, and says why with what its closure holds.
+    auto
+    refuses(qb::http::Status status, std::function<void()> first = {}) {
+        return [status, first = std::move(first), why = std::string(200, 'x')](ReplacedHookSession &, qb::http::Request &,
+                                                                               qb::http::Response &res) {
+            if (first)
+                first();
+            res.status() = status;
+            res.body()   = why;
+            return false;
+        };
+    }
+
+    struct SetsAnother {
+        ReplacedHookSession &session;
+        ~SetsAnother() {
+            session.set_handshake_hook(session.refuses(qb::http::status::FORBIDDEN));
+        }
+    };
+
+public:
+    using base = qb::http::ws::coro_session<ReplacedHookSession<R>, ReplacedHookServer<R>>;
+
+    explicit ReplacedHookSession(ReplacedHookServer<R> &s)
+        : base(s) {
+        if constexpr (R == Replaced::UnderItsCall) {
+            this->set_handshake_hook(refuses(qb::http::status::FORBIDDEN, [this] {
+                this->set_handshake_hook(refuses(qb::http::status::CONFLICT)); // for a next upgrade: this one goes on
+            }));
+        } else {
+            this->set_handshake_hook([held = std::make_shared<SetsAnother>(*this)](ReplacedHookSession &, qb::http::Request &,
+                                                                                   qb::http::Response &) { return true; });
+            this->set_handshake_hook(refuses(qb::http::status::CONFLICT)); // the end of the first sets the one that stays
+        }
+    }
+
+    qb::io::async::task<void>
+    run() {
+        co_return; // Never reached — handshake is rejected.
+    }
+};
+
+template <Replaced R>
+class ReplacedHookServer : public qb::io::use<ReplacedHookServer<R>>::tcp::template server<ReplacedHookSession<R>> {};
+
+// The raw response of a @p Server to one upgrade request.
+template <typename Server>
 std::string
-refused_upgrade_response() {
-    WsServerThread<RefusingCoroServer<R>> server{0};
-    qb::io::tcp::socket                   sock;
+upgrade_response() {
+    WsServerThread<Server> server{0};
+    qb::io::tcp::socket    sock;
     if (sock.connect(qb::io::uri{"tcp://localhost:" + std::to_string(server.port)}) != 0) {
         ADD_FAILURE() << "could not connect to the refusing server";
         return {};
@@ -248,6 +308,12 @@ refused_upgrade_response() {
     std::string response = read_http_response(sock);
     sock.close();
     return response;
+}
+
+template <Refusal R>
+std::string
+refused_upgrade_response() {
+    return upgrade_response<RefusingCoroServer<R>>();
 }
 
 // ---------------------------------------------------------------------------
@@ -462,6 +528,16 @@ TEST_F(WsCoroServer, CoroHandshakeRefusalWithoutAnErrorStatusAnswers400) {
     EXPECT_EQ(status_of(redirect), "HTTP/1.1 307") << redirect;
     std::transform(redirect.begin(), redirect.end(), redirect.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     EXPECT_NE(redirect.find("location: /elsewhere"), std::string::npos) << redirect;
+}
+
+// A hook that sets another in its own place ends once its call has returned; one set from the end of the hook another
+// replaces is the one the session keeps (Huly QB-1284).
+TEST_F(WsCoroServer, AHandshakeHookReplacedUnderItsCallOrByAnEndIsNeitherReadNorLost) {
+    for (auto const &response :
+         {upgrade_response<ReplacedHookServer<Replaced::UnderItsCall>>(), upgrade_response<ReplacedHookServer<Replaced::ByAnEnd>>()}) {
+        EXPECT_EQ(response.substr(0, 12), "HTTP/1.1 403") << response;
+        EXPECT_NE(response.find(std::string(200, 'x')), std::string::npos) << response;
+    }
 }
 
 TEST_F(WsCoroServer, CoroSessionClosesGracefully) {

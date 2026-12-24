@@ -646,7 +646,7 @@ private:
     qb::http::async::detail::http_completion<IncomingFrame> _frame_complete;
     qb::http::async::detail::http_completion<CloseResult>   _close_complete;
     std::size_t                                             _pending_cap{1024};
-    HandshakeHook                                           _handshake_hook;
+    qb::http::detail::callable_slot<HandshakeHook>          _handshake_hook;
     bool                                                    _upgraded{false};
     bool                                                    _run_spawned{false};
     bool                                                    _disconnected{false};
@@ -785,7 +785,7 @@ public:
      */
     void
     set_handshake_hook(HandshakeHook hook) {
-        _handshake_hook = std::move(hook);
+        _handshake_hook.set(std::move(hook));
     }
 
     // --- CRTP HTTP upgrade handler -----------------------------------------
