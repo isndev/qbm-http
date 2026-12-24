@@ -163,6 +163,7 @@ qhttp_test(unit routing-match      unit/routing/routing-match.cpp      EXTRA_LAB
 qhttp_test(unit routing-methods    unit/routing/routing-methods.cpp    EXTRA_LABELS routing)
 qhttp_test(unit routing-middleware unit/routing/routing-middleware.cpp EXTRA_LABELS routing)
 qhttp_test(unit routing-compile    unit/routing/routing-compile.cpp    EXTRA_LABELS routing)
+qhttp_test(unit routing-lifetime   unit/routing/routing-lifetime.cpp   EXTRA_LABELS routing)
 qhttp_test(unit path-parameters    unit/routing/path-parameters.cpp    EXTRA_LABELS routing)
 qhttp_test(unit handler-node       unit/routing/handler-node.cpp       EXTRA_LABELS routing)
 qhttp_test(unit handler-node-extra unit/routing/handler-node-extra.cpp EXTRA_LABELS routing)

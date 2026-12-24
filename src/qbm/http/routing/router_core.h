@@ -390,7 +390,7 @@ public:
             ctx->observe_internal(_observers);
         }
 
-        ctx->execute_hook(qb::http::HookPoint::PRE_ROUTING);
+        ctx->execute_hook_internal(qb::http::HookPoint::PRE_ROUTING); // `ctx` holds it
 
         // Pass the path as a string_view to avoid an up-front copy. The request
         // (owner of the URI string) lives inside the context for the whole routing
@@ -491,7 +491,7 @@ public:
         } else {
             ctx->adopt_task_chain_for_hooks(std::move(tasks_to_execute));
             const auto before_hooks = ctx->completion_count();
-            ctx->execute_hook(qb::http::HookPoint::PRE_HANDLER_EXECUTION);
+            ctx->execute_hook_internal(qb::http::HookPoint::PRE_HANDLER_EXECUTION);
             // A hook can complete/cancel, or already start an error chain.
             // Do not restart or replace the operation it selected.
             if (ctx->completion_count() == before_hooks)

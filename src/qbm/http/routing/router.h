@@ -362,7 +362,7 @@ Router<SessionType>::Router()
         if (auto session_ptr = ctx.session()) {
             // Ensure session is still valid
             if (!ctx.pre_response_send_ran()) // begin_stream() ran them at the head of a response it may stream (Huly QB-86)
-                ctx.execute_hook(qb::http::HookPoint::PRE_RESPONSE_SEND); // Allow final header mods
+                ctx.execute_hook_internal(qb::http::HookPoint::PRE_RESPONSE_SEND); // Allow final header mods; the finalization holds it
             if constexpr (requires(SessionType &session, Context<SessionType> &context) { session.send_response(context); }) {
                 session_ptr->send_response(ctx);
             } else {

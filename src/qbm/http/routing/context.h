@@ -81,7 +81,7 @@ namespace qb::http {
 template <typename SessionType>
 class Context : public std::enable_shared_from_this<Context<SessionType>> {
     friend class RouterCore<SessionType>;
-    friend class Router<SessionType>; // its completion callback reads pre_response_send_ran()
+    friend class Router<SessionType>; // its completion callback reads pre_response_send_ran() and runs hooks, the context held
     friend class ConditionalMiddleware<SessionType>;
     friend class ResponseStream<SessionType>;
 
@@ -241,12 +241,19 @@ private:
      * @brief (Private) Executes all registered lifecycle hooks for a given `HookPoint`.
      * Exceptions thrown by hook functions are caught and suppressed.
      * Registrations during dispatch become visible after the outermost dispatch returns.
+     * The caller holds the context across it: a hook may let go of its last owner (Huly QB-1284).
      * @param point The `HookPoint` for which to execute hooks.
      */
     void
     execute_hook_internal(HookPoint point) {
-        if (_lifecycle_hooks.empty())
-            return;
+        if (!_lifecycle_hooks.empty())
+            run_hooks_internal(point);
+    }
+
+    /// The hooks, of which there is one at least, called for @p point; the caller holds the context, or is its destructor.
+    /// Out of line, as the two below: a request without hooks pays the test alone.
+    QB_NOINLINE void
+    run_hooks_internal(HookPoint point) {
         if (_lc.hook_dispatch_depth == std::numeric_limits<std::uint32_t>::max()) [[unlikely]]
             throw std::overflow_error("HTTP lifecycle hook dispatch nesting exhausted");
         ++_lc.hook_dispatch_depth;
@@ -268,6 +275,14 @@ private:
                 }
             }
         });
+    }
+
+    /// The same for a caller that holds nothing: a hook may let go of the last owner of the context, which ends here then,
+    /// once every hook has returned. Null while the context is being destroyed: its destructor reads it to the end.
+    QB_NOINLINE void
+    run_hooks_held_internal(HookPoint point) {
+        const auto self = this->weak_from_this().lock();
+        run_hooks_internal(point);
     }
 
     /**
@@ -293,23 +308,6 @@ private:
         const RequestEnd end{outcome, qb::mono_now() - _observed_since};
         for (const auto &observer : *_observers)
             observer->on_response(*this, end);
-    }
-
-    /**
-     * @brief (Private) The finalization callback of an observed context, then its observers: the response they see
-     *        is the one the callback handed to the session, `PRE_RESPONSE_SEND` hooks applied.
-     */
-    QB_NOINLINE void
-    finalize_observed_internal() {
-        const RequestOutcome outcome = _session.expired() ? RequestOutcome::SESSION_GONE : RequestOutcome::RESPONDED;
-        if (_on_finalized_callback) {
-            try {
-                _on_finalized_callback(*this);
-            } catch (...) {
-                // Log: Context::finalize_processing_internal: Exception in _on_finalized_callback.
-            }
-        }
-        tell_observers_end_internal(outcome);
     }
 
     /**
@@ -358,12 +356,32 @@ private:
         _lc.task_in_flight    = InFlightTask::None;
         _finalization_pending = false;
 
-        execute_hook_internal(HookPoint::POST_HANDLER_EXECUTION);
-
-        if (_observers) [[unlikely]] {
-            finalize_observed_internal();
+        if (!_lifecycle_hooks.empty() || _observers) {
+            answer_watched_internal();
             return;
         }
+        answer_finalized_internal();
+    }
+
+    /// (Private) The same with hooks or observers: one that lets go of the last owner of the context has the others heard,
+    /// and its request answered.
+    QB_NOINLINE void
+    answer_watched_internal() {
+        const auto self = this->weak_from_this().lock(); // as run_hooks_held_internal(), to the last observer
+        execute_hook_internal(HookPoint::POST_HANDLER_EXECUTION);
+        if (!_observers) {
+            answer_finalized_internal();
+            return;
+        }
+        // What the observers see is the response the callback handed to the session, `PRE_RESPONSE_SEND` hooks applied.
+        const RequestOutcome outcome = _session.expired() ? RequestOutcome::SESSION_GONE : RequestOutcome::RESPONDED;
+        answer_finalized_internal();
+        tell_observers_end_internal(outcome);
+    }
+
+    /// (Private) The callback that answers.
+    void
+    answer_finalized_internal() {
         if (_on_finalized_callback) {
             try {
                 _on_finalized_callback(*this);
@@ -810,6 +828,11 @@ public:
      * Hooks are executed in the order they are added for a given `HookPoint`.
      * A hook added by a running hook joins the list after the outermost hook dispatch
      * returns; nested dispatches still use the original list.
+     * A hook, or an observer, may let go of the last owner of the context it is called with: whichever call of the
+     * program runs it, `execute_hook()`, `complete()`, `cancel()`, `begin_stream()` or the end of a finalization held
+     * back, those behind it are heard, what that call does for the request is done, and the context ends before that
+     * call returns, `REQUEST_COMPLETE` heard once (Huly QB-1284). At `REQUEST_COMPLETE` no owner is left: the context
+     * is ending.
      * @param hook_fn A `LifecycleHook` function (std::function) to be added. If `hook_fn` is null, it's ignored.
      */
     void
@@ -827,7 +850,8 @@ public:
      */
     void
     execute_hook(HookPoint point) {
-        execute_hook_internal(point);
+        if (!_lifecycle_hooks.empty())
+            run_hooks_held_internal(point);
     }
 
     // --- Custom Data Management ---
@@ -1408,6 +1432,7 @@ public:
         tell_stream_cancelled_internal(); // a producer is told; a streamed head on the wire closes the connection
 
         if (_lc.task_in_flight != InFlightTask::None && _task_chain && _current_task_index < _task_chain->size()) {
+            const auto self      = this->weak_from_this().lock(); // its cancel() is the program's: it may let go of the last owner
             const auto in_flight = std::exchange(_lc.task_in_flight, InFlightTask::None);
             if (in_flight == InFlightTask::SelectedChild) {
                 try {
@@ -1416,16 +1441,25 @@ public:
                     // Cancellation remains final even if the selected child throws.
                 }
             } else {
-                auto current_task_shared_ptr = (*_task_chain)[_current_task_index];
-                if (current_task_shared_ptr) {
+                // Its chain stays while the context does: nothing gives a cancelled context another.
+                if (const auto &task = (*_task_chain)[_current_task_index]) {
                     try {
-                        current_task_shared_ptr->cancel();
+                        task->cancel();
                     } catch (...) {
                         // Log: Context::cancel: Exception during task's cancel() method.
                     }
                 }
             }
+            answer_cancelled_internal();
+            return;
         }
+        answer_cancelled_internal();
+    }
+
+private:
+    /// The end of cancel(), the task in flight told.
+    void
+    answer_cancelled_internal() {
         // Service Unavailable on cancellation, whatever the status was -- unless the head already left with its own
         // (a streamed response, Huly QB-86): the peer received that one, and observers read what the peer received.
         if (!_streamed)
@@ -1435,6 +1469,7 @@ public:
         this->complete(cancel_result);
     }
 
+public:
     /**
      * @brief Checks if the request processing has been cancelled.
      * @return `true` if `cancel()` has been called on this context, `false` otherwise.
@@ -1512,12 +1547,22 @@ public:
      */
     [[nodiscard]] std::shared_ptr<ResponseStream<SessionType>>
     begin_stream() {
-        if (auto live = _stream.lock())
-            return live;
-        if (_stream_begun || is_finalised_internal() || _lc.is_cancelled || _finalization_pending)
+        if (_stream_begun)
+            return _stream.lock();
+        if (is_finalised_internal() || _lc.is_cancelled || _finalization_pending)
             return nullptr;
         _stream_begun     = true;
         _stream_completes = true; // from here only the stream, or a cancellation, completes this context
+        if (_lifecycle_hooks.empty() && !_observers)
+            return begin_stream_settled_internal();
+        const auto self = this->weak_from_this().lock(); // as run_hooks_held_internal(), until the stream is begun
+        return begin_stream_settled_internal();
+    }
+
+private:
+    /// begin_stream(), the context held where a hook could end it: what it throws before the head left cancels the request.
+    [[nodiscard]] std::shared_ptr<ResponseStream<SessionType>>
+    begin_stream_settled_internal() {
         try {
             return begin_stream_internal();
         } catch (...) {
@@ -1534,8 +1579,7 @@ public:
         }
     }
 
-private:
-    /// The body of begin_stream(), from its decision on: what it throws before the head left, begin_stream() settles.
+    /// The body of begin_stream(), from its decision on: what it throws before the head left is settled above.
     [[nodiscard]] std::shared_ptr<ResponseStream<SessionType>>
     begin_stream_internal() {
         auto           session   = _session.lock();
