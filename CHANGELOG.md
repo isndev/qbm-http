@@ -1265,21 +1265,63 @@ All notable changes to the qbm-http module are documented here. The format is ba
   its request for the call and destroys it inside the call, for every answer of a request -- a response, a failure
   the client makes, an answer kept for its turn: what the end of a closure asks of its client is what a callback
   asks. A `disconnect()` asked there lets the connection go at the end of the loop's turn, and a request refused
-  there is heard on the client's turn. A closure may have more than one end: where a callback is moved, a standard
-  library that keeps a small closure inside the callback object copies it, and ends the one it moved from there or
-  later -- an object the closure holds by value then ends once a copy. The client makes its moves of a request's
-  callback inside a call as well: the answer of a request refused behind an answer already kept for the client's
-  turn was kept where the request ended, under the read of the response before it, and is now kept inside a call.
-  A closure whose end does not call its client sees no difference. The HTTP/2 and HTTP/3 clients pass the same
-  cases unchanged. The system tests `http1-client-failure`, `http2-client-failure` and `http3-client-failure` hold
-  it with the same 33 cases each (`ClosureEnd`, `tests/shared/closure_end.h`), under ASan+UBSan: a request
-  answered, an answer that closes its connection, a connection lost, a timeout, the program's own `disconnect()`,
-  a request refused behind another, each with a closure whose end does nothing, disconnects, connects, pushes,
-  drops the last reference, or disconnects then pushes; then, with a closure that holds its object by value, kept
-  inside the callback object or apart from it, a request answered, a connection lost, an answer that comes behind
-  one the client keeps for its turn, a request refused inside its push. The HTTP/1.1 suite adds nine of its own
-  and the HTTP/3 suite three: among them a request accepted, whose push ends copies of such a closure. Fourteen of
-  the HTTP/1.1 cases fail on the client as it was with libc++, thirteen with libstdc++.
+  there is heard on the client's turn, as with the HTTP/2 and HTTP/3 clients (below). A closure may have more than
+  one end: where a callback is moved, a standard library that keeps a small closure inside the callback object
+  copies it, and ends the one it moved from there or later -- an object the closure holds by value then ends once a
+  copy. The client makes its moves of a request's callback inside a call as well: the answer of a request refused
+  behind an answer already kept for the client's turn was kept where the request ended, under the read of the
+  response before it, and is now kept inside a call. A closure whose end does not call its client sees no
+  difference. The HTTP/2 and HTTP/3 clients pass the same cases unchanged. The system tests `http1-client-failure`,
+  `http2-client-failure` and `http3-client-failure` hold it with the same 33 cases each (`ClosureEnd`,
+  `tests/shared/closure_end.h`), under ASan+UBSan: a request answered, an answer that closes its connection, a
+  connection lost, a timeout, the program's own `disconnect()`, a request refused behind another, each with a
+  closure whose end does nothing, disconnects, connects, pushes, drops the last reference, or disconnects then
+  pushes; then, with a closure that holds its object by value, kept inside the callback object or apart from it, a
+  request answered, a connection lost, an answer that comes behind one the client keeps for its turn, a request
+  refused inside its push. The HTTP/1.1 suite adds nine of its own and the HTTP/3 suite three: among them a request
+  accepted, whose push ends copies of such a closure. Fourteen of the HTTP/1.1 cases fail on the client as it was
+  with libc++, thirteen with libstdc++.
+
+- **A callable of the program ends where the module can be called back (Huly QB-1284).** The program hands callables to
+  this module: the callback of a request, of a batch, of a `connect()`, a stream's `on_drain()`, a lifecycle hook, a
+  route's handler, the callbacks of a WebSocket client. What the closure of one holds ends with it, and that end is the
+  program's code: it may push, connect, disconnect, abort a stream, add a route. The module ended some of them while it
+  read the table it had found them in, or in the slot another one took. Each is now kept in a node that never moves
+  (`qbm/http/detail/callable.h`), leaves its table by that node before anything of it runs or ends, and ends inside the
+  call that hears it, or last, once nothing of the module is being read. What was wrong, and is corrected:
+  - an HTTP/2 or HTTP/3 push that takes its request back, because the callback of a request refused under it threw,
+    ended the callback inside the request in flight, inside the queue, or inside the list of answers kept for the
+    client's turn: a `disconnect()` from there freed the request, a refused push made that list grow, and the client
+    read on in what was freed (AddressSanitizer: heap-use-after-free). A closure that holds a `shared_ptr` was enough;
+  - an `on_drain()` callback could end while the HTTP/2 session walked its table of streams, and the stream its end
+    aborted left that table under the walk (AddressSanitizer: heap-use-after-free, with libc++). One set from the end of
+    the callback it replaces is now the one kept;
+  - of several `connect()` callbacks that wait for one connection, some were never called when the end of one's closure
+    asked for another connection: with libc++ a vector that grows, or is cleared, ends copies of the closures it moved.
+    3.3.0 loses them too. A callback accepted is heard once;
+  - a push made by a closure's end while its client was being destroyed was answered one call deeper each time, without a
+    bound: 20 000 of them ended the process, on the three clients. The first is answered inside its push, those its end
+    makes are refused by the return value alone, and their callbacks end one after the other;
+  - a refused request pushed back from a closure's end was heard inside that push on HTTP/2 and HTTP/3, one call deeper
+    each time, and on HTTP/1.1 where the closure was kept inside the callback object. It is heard on the client's turn on
+    the three;
+  - an answer kept for the client's turn was lost, its callback never called, when the memory to keep it could not be had,
+    and an HTTP/1.1 client that could not ask the loop for that turn ended the process. The answer is heard at once
+    instead, inside the call that gives it;
+  - a hook added to a router, or to a context, from the end of another, was lost or read in freed memory; so were a route
+    added while the router compiled and an error chain set from the end of the one it replaced;
+  - a WebSocket client's callback that set another in its own place ended under its own call, and one set from the end of
+    the callback it replaced was lost. The hook of a coroutine session's handshake is kept the same way;
+  - the closure of a one-shot verb's callback ends with its session, and one whose end tore its thread's loop down had
+    that session destroyed twice (AddressSanitizer: heap-use-after-free).
+
+  A closure whose end does not call the module sees no difference, and neither does the order in which callbacks are
+  heard. The system tests `http1-client-failure`, `http2-client-failure` and `http3-client-failure` hold the clients
+  and their response streams (24, 37 and 37 cases, most of them shared: `tests/shared/closure_end_places.h`),
+  `client-alloc-failure` an answer kept under each allocation that can fail (two cases a client),
+  `ws-client-hardening` and `ws-coro-server` the WebSocket callbacks (three), and the unit test `routing-compile`
+  the router (`RouterClosureEndTest`, eight). Under ASan+UBSan, with libc++, 80 of these 115 cases fail on the code
+  as it was.
 
 - **An HTTP/2 push reads a live client when the closure of its callback lets go of the last reference to it (Huly
   QB-1284).** `push_request()` copied its callback into the request it queues. A standard library that keeps a small
@@ -1293,18 +1335,21 @@ All notable changes to the qbm-http module are documented here. The format is ba
   was.
 
 - **A one-shot verb contains what its callback throws (Huly QB-1284).** `qb::http::GET(request, callback)` and its
-  siblings call their callback once, from the loop: with the response, or with the failure their session makes at
-  its timeout, at a connection it cannot make, at a request it cannot send, at its disposal before a response. No
-  caller of the program is under that call to hear what the callback throws. Thrown at the response, the exception
-  reached a `noexcept` function of the protocol and ended the process (`std::terminate`; 3.3.0 does the same).
-  Thrown where the connection could not be made, or where the request could not be sent, it left the session before
-  the line that ends it: the session stayed for the life of its loop, with its callback, and with its connection
-  where it had one. The session now contains what the callback throws where it calls it, as the HTTP/1.1 client
-  contains every callback of the program (`qbm/http/detail/client_callback.h`): the exception is logged at WARN and
-  goes no further, the callback has run once, and the session releases its connection and ends. A callback that
-  does not throw sees no difference. `qbm-http-test-system-http1-client` holds it at the five ends
-  (`OneShotContainsACallbackThatThrowsAt...`), and for a callback that starts another one-shot, with a throw after
-  it and without: four of the seven cases fail on the session as it was, two by the end of the process.
+  siblings call the callback of a request they start once, from the loop: with the response, or with the failure
+  their session makes at its timeout, at a connection it cannot make, at a request it cannot send, at its disposal
+  before a response. No caller of the program is under that call to hear what the callback throws. Thrown at the
+  response, the exception reached a `noexcept` function of the protocol and ended the process (`std::terminate`;
+  3.3.0 does the same). Thrown where the connection could not be made, or where the request could not be sent, it
+  left the session before the line that ends it: the session stayed for the life of its loop, with its callback, and
+  with its connection where it had one. A verb that starts no session -- a URL whose scheme is neither http nor
+  https, or https in a build without TLS -- calls its callback inside the verb, before it returns, and lets what it
+  throws through to its caller, who is there to hear it, as in 3.3.0. The session now contains what the callback
+  throws where it calls it, as the HTTP/1.1 client contains every callback of the program
+  (`qbm/http/detail/client_callback.h`): the exception is logged at WARN and goes no further, the callback has run
+  once, and the session releases its connection and ends. A callback that does not throw sees no difference.
+  `qbm-http-test-system-http1-client` holds it at the five ends (`OneShotContainsACallbackThatThrowsAt...`), and for
+  a callback that starts another one-shot, with a throw after it and without: four of the seven cases fail on the
+  session as it was, two by the end of the process.
 
 - **The HTTP/3 server's steps run once a connection read that connection's own entries (Huly QB-1284).** The sessions
   are held by connection, and a connection's close reads its own alone. Whether a connection is already closing -- asked
