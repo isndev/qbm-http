@@ -107,12 +107,12 @@ public:
 };
 ```
 
-`switch_protocol` has two server overloads. It constructs the selected protocol and returns its pointer on success. <!-- src: qb/src/qb/io/async/io.h:1861-1872 -->
+`switch_protocol` has two server overloads. It constructs the selected protocol and returns its pointer on success. <!-- src: qb/src/qb/io/async/io.h:1923-1934 -->
 
 - **One-call form** — validates the handshake, builds the `101` response, **and queues it on the session** before installing the framer. This is the form shown above. <!-- src: src/qbm/http/ws/ws.h:1029-1036 -->
 - **`switch_protocol<ws_protocol>(*this, request, response)`** — fills a `response` you own but does **not** send it, so you can add headers (or transfer the socket to another actor) before flushing it yourself with `session << response`. Use this when an HTTP router handled the request and you want to hand the upgrade off. <!-- src: src/qbm/http/ws/ws.h:1045-1054; examples/06-modules/ws/01-chat-server.cpp:621-641 -->
 
-`switch_protocol<_Protocol>(...)` returns a `_Protocol*` (here a `ws_protocol*`), not a `bool`: it yields the installed protocol pointer on success and `nullptr` — marking the protocol `not_ok` — when the request is not a valid RFC 6455 upgrade. Test it as a pointer (`if (!this->switch_protocol<ws_protocol>(...))`). On failure, either `disconnect()` or queue a `400` HTTP response and `close_after_deliver()` so the client sees the error before the socket closes. <!-- src: qb/src/qb/io/async/io.h:1861-1872 -->
+`switch_protocol<_Protocol>(...)` returns a `_Protocol*` (here a `ws_protocol*`), not a `bool`: it yields the installed protocol pointer on success and `nullptr` — marking the protocol `not_ok` — when the request is not a valid RFC 6455 upgrade. Test it as a pointer (`if (!this->switch_protocol<ws_protocol>(...))`). On failure, either `disconnect()` or queue a `400` HTTP response and `close_after_deliver()` so the client sees the error before the socket closes. <!-- src: qb/src/qb/io/async/io.h:1923-1934 -->
 
 ### What the handshake validator enforces
 
@@ -134,7 +134,7 @@ server().stream_if([this](const WsSession &s) {        // a subset
 
 ### Handing the upgrade off to another actor
 
-A common pattern (see `examples/06-modules/ws/01-chat-server.cpp`) keeps the HTTP listener separate from the WebSocket actor: the HTTP route extracts the transport with `extractSession(...)`, ships it to the WebSocket actor in a `qb::Event`, and calls `ctx->suppress_response()` so the routing context destructor does not send a stale, moved-from HTTP response over the now-transferred socket. The receiving actor calls `registerSession(...)`, then the three-argument `switch_protocol` overload, then flushes the `101`: <!-- src: examples/06-modules/ws/01-chat-server.cpp:544,555-566,621-641; qbm/http/src/qbm/http/routing/context.h:1627-1631 -->
+A common pattern (see `examples/06-modules/ws/01-chat-server.cpp`) keeps the HTTP listener separate from the WebSocket actor: the HTTP route extracts the transport with `extractSession(...)`, ships it to the WebSocket actor in a `qb::Event`, and calls `ctx->suppress_response()` so the routing context destructor does not send a stale, moved-from HTTP response over the now-transferred socket. The receiving actor calls `registerSession(...)`, then the three-argument `switch_protocol` overload, then flushes the `101`: <!-- src: examples/06-modules/ws/01-chat-server.cpp:544,555-566,621-641; qbm/http/src/qbm/http/routing/context.h:1625-1629 -->
 
 ```cpp
 void on(TransferToWebSocketEvent &event) {
@@ -291,7 +291,7 @@ Over TLS, a server that skips `close_notify` after the closing handshake ends th
 - **Do not pre-mask or pre-unmask by hand.** `WebSocket::operator<<` forces `masked = true` on every outbound frame; setting `masked` yourself has no effect on the client send path. The receive path validates masking per direction and fails the connection on a violation. <!-- src: src/qbm/http/ws/ws.h:1949-1952, src/qbm/http/ws/ws.h:725-737 -->
 - **`MessageClose` throws on reserved/out-of-range codes.** `is_sendable_close_code` forbids the full reserved set — `1004` (reserved), `1005` ("no status received"), `1006` ("abnormal closure"), and `1015` ("TLS handshake failure") — none of which may appear on the wire, plus anything outside `[1000, 4999]`. Passing any of those to `MessageClose` throws `std::invalid_argument`. Receiving a 1-byte Close payload, or a reserved code on the wire, is itself a `ProtocolError`. <!-- src: src/qbm/http/ws/ws.h:258-271 (is_sendable_close_code), src/qbm/http/ws/ws.cpp:210-234, src/qbm/http/ws/ws.h:520-530 -->
 - **`set_max_payload_size(0)` removes the memory guard.** The default cap (`MAX_BODY_SIZE`) is what stops a peer from exhausting memory with unbounded continuation fragments. Lift it only when you have an independent bound. <!-- src: src/qbm/http/ws/ws.h:445, src/qbm/http/ws/ws.h:604-608 -->
-- **Transfer ownership cleanly.** When you move a session's transport to another actor for the upgrade, call `ctx->suppress_response()` so the routing context destructor does not send a moved-from HTTP response over the transferred socket. <!-- src: qbm/http/src/qbm/http/routing/context.h:1627-1631 -->
+- **Transfer ownership cleanly.** When you move a session's transport to another actor for the upgrade, call `ctx->suppress_response()` so the routing context destructor does not send a moved-from HTTP response over the transferred socket. <!-- src: qbm/http/src/qbm/http/routing/context.h:1625-1629 -->
 - **Frame events are views, not owners.** `event.data` / `event.size` point into the framer's reassembly buffer -- for a Ping, a Pong or a Close, into the buffer the frame was decoded in -- and are valid only during the `on(...)` call; copy out anything you need to keep, by its size: an empty payload may come with a null `event.data` (Huly QB-1247). The owning `event.ws` (`qb::http::ws::Message`) is what you forward when echoing. <!-- src: src/qbm/http/ws/ws.h:397-401, src/qbm/http/ws/ws.h:441 -->
 
 ## See also

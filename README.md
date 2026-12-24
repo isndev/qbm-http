@@ -267,7 +267,7 @@ These gates are real `#ifdef` boundaries in the headers, so feature availability
 
 ### Feature and build matrix
 
-<!-- src: qbm/http/CMakeLists.txt:55-61, :79-112, :189-191, qbm/http/src/qbm/http/http.h:43-54 -->
+<!-- src: qbm/http/CMakeLists.txt:55-61, :79-112, :190-192, qbm/http/src/qbm/http/http.h:43-54 -->
 
 | Capability | Header / namespace | Compile gate | Required dependency |
 |---|---|---|---|
