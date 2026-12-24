@@ -4,7 +4,7 @@ project(llhttp)
 # its own (Huly QB-1139). As a STATIC target it travelled in qbm-http's export set and installed
 # lib/libllhttp.a (lib/llhttp.lib), the very file name the vcpkg and Debian llhttp packages install:
 # a file conflict for any packaging of qbm-http. Folded, there is no llhttp archive, no qbm::llhttp
-# and nothing in the export set; its symbols link as qb_llhttp_* (src/qbm/http/vendor/llhttp.h).
+# and nothing in the export set; its symbols link as qb_llhttp_* (src/link_names.h).
 add_library(llhttp OBJECT
         src/llhttp.c
         src/api.c

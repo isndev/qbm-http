@@ -4119,11 +4119,13 @@ All notable changes to the qbm-http module are documented here. The format is ba
   http_parser held two definitions of each and the link line chose: measured on ld64 against a stand-in, qbm-http's
   HTTP/1.1 parser called the foreign `http_should_keep_alive` and a `Connection: close` request came out
   keep-alive, behind a `duplicate symbol` warning; GNU ld and MSVC refuse the second definition. Every function
-  the fork defines (123) now links as `qb_` + its upstream name (`http_execute` is `qb_llhttp_execute`) through one
-  `#define` per name at the top of `src/qbm/http/vendor/llhttp.h`, read before any declaration; source keeps the
-  `http_` spelling. The fork is also compiled into qbm-http's own archive, as an `OBJECT` library folded in with
-  `$<TARGET_OBJECTS:llhttp>`: the installed tree carried `lib/libllhttp.a` (`lib/llhttp.lib`), the exact file the
-  vcpkg and Debian llhttp packages install, and `qbm::llhttp` in the export set -- both are gone, and
+  the fork defines (123) now links as `qb_` + its upstream name (`http_execute` is `qb_llhttp_execute`). A program that
+  drives the parser itself builds as before: `<qbm/http/vendor/llhttp.h>` keeps every `http_` spelling, as an inline
+  function that calls the renamed one, and no macro, so a program's own member of such a name is left alone
+  (`qbm-http-test-unit-llhttp-identifiers`). A program that declares `http_execute` itself instead of including the
+  header no longer finds it at the link. The fork is also compiled into qbm-http's own archive, as an `OBJECT` library
+  folded in with `$<TARGET_OBJECTS:llhttp>`: the installed tree carried `lib/libllhttp.a` (`lib/llhttp.lib`), the exact
+  file the vcpkg and Debian llhttp packages install, and `qbm::llhttp` in the export set -- both are gone, and
   `find_package(qbm-http)` needs nothing new. `qbm-http-test-unit-llhttp-link-names` links an http_parser stand-in
   BEFORE qbm-http and checks both sides (it fails as above without the renaming), and
   `qbm-http-test-unit-llhttp-symbols` reads the built archive and fails on any exported `http_*` or `llhttp_*`

@@ -115,6 +115,9 @@ qb_add_test(MODULE qbm-http TIER unit NAME llhttp-link-names
             SOURCES unit/http1/llhttp-link-names/witness.cpp unit/http1/llhttp-link-names/caller.cpp
             DEPENDS llhttp-link-names-foreign-http-parser qbm-http
             LABELS http1)
+# llhttp-identifiers (Huly QB-1284): the program's side of the renaming -- no macro of qbm-http's headers rewrites a word
+# the program writes.
+qhttp_test(unit llhttp-identifiers unit/http1/llhttp-identifiers.cpp EXTRA_LABELS http1)
 # llhttp-symbols (Huly QB-1139): the census behind that witness -- no symbol libqbm-http DEFINES and exports keeps the
 # fork's or upstream's C name (http_*, llhttp_*), and the fork's carry qb_llhttp_ (qb's cmake/qbSymbolPrefix.cmake).
 # Guarded on the command: this module's own CI pairs a pull request with qb's BASE branch (tests.yml), which gains
