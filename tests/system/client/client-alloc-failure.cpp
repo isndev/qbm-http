@@ -1,0 +1,314 @@
+/**
+ * @file qbm/http/tests/system/client/client-alloc-failure.cpp
+ * @brief A client -- HTTP/1.1, HTTP/2, HTTP/3 -- that keeps an answer for its turn while an allocation fails: the process
+ *        goes on, and the callback is heard (Huly QB-1284).
+ *
+ * An answer the client gives by itself behind another one is kept for its turn: a closure in its queue, and a task asked of
+ * the loop, each of which allocates. With no memory for the first the answer is heard at once, inside the call that gives
+ * it; with none for the second it is heard with the next turn. Neither ends the process, and neither loses the answer. What
+ * its closure's end pushes is kept for the client's turn there as well: it is not heard from inside that end.
+ *
+ * This binary replaces the global allocation functions -- every form, qb's qb_test_global_allocation.h -- with ones that
+ * can be told to fail the n-th allocation of the thread from now, once. Each case runs again with every n in turn until a
+ * run makes fewer than n allocations, twice: the task a client asks of the loop allocates only where the loop's queue has no
+ * room left, with a standard library that keeps a small closure in place, so the second time that queue is filled first.
+ *
+ * MSVC's debug STL allocates a container proxy in operations the standard makes noexcept: an injected failure there ends
+ * the process inside the library, so the cases skip under _ITERATOR_DEBUG_LEVEL > 0.
+ *
+ * @author qb - C++ Actor Framework
+ * @copyright Copyright (c) 2011-2026 qb - isndev (cpp.actor)
+ * Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+ * @ingroup Http
+ */
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <new>
+#include <string>
+#include <utility>
+
+#include <gtest/gtest.h>
+
+#include <qb/io/async.h>
+
+#include <qbm/http/http.h>
+
+#include "../../shared/closure_end.h"
+#include "qb_test_global_allocation.h" // qb's tests/shared: the twenty global allocation forms, replaced
+
+// The typed cases of closure_end.h are the clients' own suites': this one takes its helpers alone.
+namespace closure_end_test {
+GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(ClosureEnd);
+}
+
+namespace client_alloc_failure_test {
+
+using closure_end_test::pump;
+using closure_end_test::turns;
+
+/// 0: every allocation of this thread succeeds. k > 0: the k-th from now throws std::bad_alloc, and the next ones succeed.
+thread_local std::size_t t_fail_in = 0;
+/// The armed allocation was reached, and failed.
+thread_local bool t_fired = false;
+
+void
+arm(std::size_t const nth) noexcept {
+    t_fired   = false;
+    t_fail_in = nth;
+}
+
+/// Disarms, and tells whether the armed allocation failed.
+bool
+disarm() noexcept {
+    t_fail_in = 0;
+    return t_fired;
+}
+
+/// Whether the allocation this thread is about to make is made: false for the armed one.
+bool
+admits() noexcept {
+    if (t_fail_in != 0 && --t_fail_in == 0) {
+        t_fired = true;
+        return false;
+    }
+    return true;
+}
+
+} // namespace client_alloc_failure_test
+
+// Every allocation of the whole program, whichever of the twenty forms makes it -- the aligned ones included -- is shown
+// to admits() first (qb_test_global_allocation.h, in qb's tests/shared).
+bool
+qb::test::global_allocation::admit(std::size_t) noexcept {
+    return client_alloc_failure_test::admits();
+}
+
+#if defined(_ITERATOR_DEBUG_LEVEL) && _ITERATOR_DEBUG_LEVEL > 0
+#define QBM_CLIENT_ALLOC_SKIP_IN_MSVC_DEBUG() \
+    GTEST_SKIP() << "MSVC's debug STL allocates a container proxy in noexcept moves: an injected failure there terminates in the library"
+#else
+#define QBM_CLIENT_ALLOC_SKIP_IN_MSVC_DEBUG() static_cast<void>(0)
+#endif
+
+namespace client_alloc_failure_test {
+
+/// What one run reads.
+struct Told {
+    int  heard              = 0; ///< the calls of the watched callback
+    int  ends               = 0; ///< the ends of its closure
+    int  ending             = 0; ///< those on the stack
+    int  again_under_an_end = 0; ///< the refusals of what those ends push, heard from inside one
+    int  before             = 0; ///< the calls of the callbacks of the answers owed before it
+    bool threw              = false;
+    bool destroying         = false; ///< the case lets go of the client
+    bool fired              = false; ///< the armed allocation was reached
+};
+
+struct Http1 {
+    using client_type                    = qb::http1::Client;
+    static constexpr char const *origin  = "http://127.0.0.1:1";
+    static constexpr char const *another = "http://127.0.0.1:2/f"; ///< of another origin: refused inside its push
+    static constexpr auto        make    = [](std::string const &uri) {
+        return qb::http1::make_client(uri);
+    };
+};
+#if QB_HAS_SSL
+struct Http2 {
+    using client_type                    = qb::http2::Client;
+    static constexpr char const *origin  = "https://127.0.0.1:1";
+    static constexpr char const *another = "https://127.0.0.1:2/f";
+    static constexpr auto        make    = [](std::string const &uri) {
+        return qb::http2::make_client(uri);
+    };
+};
+#endif
+#if QBM_HTTP_HAS_HTTP3
+struct Http3 {
+    using client_type                    = qb::http3::Client;
+    static constexpr char const *origin  = "https://127.0.0.1:1";
+    static constexpr char const *another = "https://127.0.0.1:2/f";
+    static constexpr auto        make    = [](std::string const &uri) {
+        return qb::http3::make_client(uri);
+    };
+};
+#endif
+
+/// A client of @p Kit's protocol that no server answers.
+template <typename Kit>
+std::shared_ptr<typename Kit::client_type>
+make_client() {
+    auto client = Kit::make(Kit::origin);
+    client->set_request_timeout(std::chrono::seconds(30));
+    return client;
+}
+
+/// Leaves an answer owed to the turn of @p client, no callback of it on the stack: a refusal heard inside its push, whose
+/// callback pushes another refused request.
+template <typename Kit>
+void
+owe_one(typename Kit::client_type &client, Told &run) {
+    const qb::http::Request elsewhere{qb::io::uri{Kit::another}};
+    ASSERT_TRUE(client.push_request(elsewhere, [&client, &run, &elsewhere](qb::http::Response) {
+        ++run.before;
+        ASSERT_TRUE(client.push_request(elsewhere, [&run](qb::http::Response) { ++run.before; }));
+    }));
+    ASSERT_EQ(run.before, 1) << "the second refusal was not kept for the client's turn";
+}
+
+/// The watched callback, kept apart from its callback object: the end of what it holds pushes a refused request back.
+template <typename Kit>
+std::function<void(qb::http::Response)>
+watched(typename Kit::client_type &client, Told &run) {
+    struct PushesBack {
+        typename Kit::client_type &client;
+        Told                      &run;
+        ~PushesBack() {
+            disarm(); // one failure a run, and none in the program's own push
+            ++run.ends;
+            ++run.ending;
+            static_cast<void>(client.push_request(qb::http::Request{qb::io::uri{Kit::another}}, [&run = run](qb::http::Response) {
+                run.again_under_an_end += run.destroying ? 0 : run.ending;
+            }));
+            --run.ending;
+        }
+    };
+    std::shared_ptr<PushesBack> held(new PushesBack{client, run});
+    return [held = std::move(held), &run, apart = std::array<char, 96>{}](qb::http::Response response) {
+        run.heard += 1 + apart[0];
+        EXPECT_NE(response.status(), qb::http::status::OK);
+    };
+}
+
+/// Fills this thread's loop queue, with calls that do nothing, up to the point where its next push asks for memory: each push
+/// is made with its allocation armed to fail, and the first that fails leaves the queue as it was (std::deque's push_back
+/// gives the strong guarantee). False when no push of 1024 allocated: the queue's blocks cannot be found here.
+bool
+fill_the_loops_queue() {
+    for (int i = 0; i < 1024; ++i) {
+        std::function<void()> nothing = [] {
+        };
+        arm(1);
+        try {
+            qb::io::async::defer(std::move(nothing));
+        } catch (std::bad_alloc const &) {
+            disarm();
+            return true;
+        }
+        disarm();
+    }
+    return false;
+}
+
+/// Runs @p once with the n-th allocation of its armed part failing, for every n that part reaches: with the loop's queue as
+/// it is, then with a queue whose next task asks for memory first.
+template <typename Once>
+void
+every_allocation(Once &&once) {
+    for (bool const full : {false, true}) {
+        int runs = 0, heard = 0;
+        for (std::size_t nth = 1;; ++nth) {
+            Told run;
+            once(nth, run, full);
+            if (::testing::Test::HasFatalFailure())
+                return;
+            const auto which = "allocation " + std::to_string(nth) + (full ? ", the loop's queue full" : "");
+            EXPECT_EQ(run.ends, 1) << which;
+            EXPECT_EQ(run.before, 2) << which << ": an answer owed before was lost";
+            EXPECT_EQ(run.again_under_an_end, 0) << which << ": a refusal was heard from inside the end of a closure";
+            if (!run.fired) {
+                EXPECT_EQ(run.heard, 1) << "with no failure";
+                break;
+            }
+            ++runs;
+            heard += run.heard;
+            ASSERT_LT(nth, 4000u) << "the armed part never ends";
+        }
+        std::cout << "[allocations failed in turn" << (full ? ", the loop's queue full" : "") << "] " << runs << ", the callback heard in "
+                  << heard << std::endl;
+        EXPECT_GT(heard, 0) << "no failure reached the place where the answer is kept";
+    }
+}
+
+} // namespace client_alloc_failure_test
+
+using namespace client_alloc_failure_test;
+
+using Clients = ::testing::Types<Http1
+#if QB_HAS_SSL
+                                 ,
+                                 Http2
+#endif
+#if QBM_HTTP_HAS_HTTP3
+                                 ,
+                                 Http3
+#endif
+                                 >;
+
+template <typename Kit>
+class ClientAllocFailure : public ::testing::Test {};
+TYPED_TEST_SUITE(ClientAllocFailure, Clients);
+
+// A refused request pushed while an answer is owed: its refusal is kept for the client's turn. One outcome for the push,
+// whichever of its allocations fails: the exception, or the callback heard.
+TYPED_TEST(ClientAllocFailure, ARefusalKeptForTheClientsTurnIsHeardOrItsPushThrows) {
+    QBM_CLIENT_ALLOC_SKIP_IN_MSVC_DEBUG();
+    qb::io::async::init();
+    every_allocation([](std::size_t const nth, Told &run, bool const full) {
+        auto client = make_client<TypeParam>();
+        owe_one<TypeParam>(*client, run);
+        if (::testing::Test::HasFatalFailure())
+            return;
+        qb::http::Request elsewhere{qb::io::uri{TypeParam::another}};
+        auto              callback = watched<TypeParam>(*client, run);
+        if (full)
+            ASSERT_TRUE(fill_the_loops_queue());
+        arm(nth);
+        try {
+            static_cast<void>(client->push_request(std::move(elsewhere), std::move(callback)));
+        } catch (std::bad_alloc const &) {
+            run.threw = true;
+        }
+        run.fired = disarm();
+        callback  = nullptr;
+        turns(4);
+        EXPECT_EQ(run.heard + (run.threw ? 1 : 0), 1) << "allocation " << nth << ": heard " << run.heard << ", threw " << run.threw;
+        run.destroying = true; // no turn is left to hear a refusal on: the first is answered inside its push
+        client.reset();
+        turns();
+    });
+}
+
+// A queued request that disconnect() fails while an answer is owed: its answer is given where the client has no caller to hear
+// of a failure. An allocation that fails there is logged, or leaves disconnect(), or the answer is heard at once: the process
+// goes on, what was owed before is heard, and the closure ends once.
+TYPED_TEST(ClientAllocFailure, AQueuedRequestFailedBehindAKeptAnswerNeverEndsTheProcess) {
+    QBM_CLIENT_ALLOC_SKIP_IN_MSVC_DEBUG();
+    qb::io::async::init();
+    every_allocation([](std::size_t const nth, Told &run, bool const full) {
+        auto client = make_client<TypeParam>();
+        ASSERT_TRUE(
+            client->push_request(qb::http::Request{qb::io::uri{std::string(TypeParam::origin) + "/f"}}, watched<TypeParam>(*client, run)));
+        ASSERT_EQ(run.heard, 0);
+        owe_one<TypeParam>(*client, run);
+        if (::testing::Test::HasFatalFailure())
+            return;
+        if (full)
+            ASSERT_TRUE(fill_the_loops_queue());
+        arm(nth);
+        try {
+            client->disconnect();
+        } catch (std::bad_alloc const &) {
+            run.threw = true; // the client is as it was, or part of the way: its destructor answers the rest
+        }
+        run.fired = disarm();
+        turns(4);
+        run.destroying = true; // no turn is left to hear a refusal on: the first is answered inside its push
+        client.reset();
+        turns();
+        EXPECT_LE(run.heard, 1) << "allocation " << nth;
+    });
+}

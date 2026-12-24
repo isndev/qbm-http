@@ -44,6 +44,7 @@
 #include <qbm/http/http.h>
 
 #include "../../shared/closure_end.h"
+#include "../../shared/closure_end_places.h"
 #include "../../shared/loopback_server.h"
 #include "../../shared/ssl_test_resource.h"
 
@@ -1914,9 +1915,19 @@ struct Http2 {
         if (auto session = ctx.session())
             session->disconnect();
     }
+    /// How many requests @p client has in flight at once.
+    template <typename Client>
+    static void
+    carries(Client &client, std::size_t const count) {
+        client.set_max_concurrent_streams(count);
+    }
 };
 
 INSTANTIATE_TYPED_TEST_SUITE_P(Http2, ClosureEnd, Http2);
+INSTANTIATE_TYPED_TEST_SUITE_P(Http2, TakenBackClosureEnd, Http2);
+INSTANTIATE_TYPED_TEST_SUITE_P(Http2, ConnectClosureEnd, Http2);
+INSTANTIATE_TYPED_TEST_SUITE_P(Http2, PushedBackClosureEnd, Http2);
+INSTANTIATE_TYPED_TEST_SUITE_P(Http2, DrainClosureEnd, Http2);
 
 } // namespace closure_end_test
 
@@ -1930,4 +1941,70 @@ TEST(Http2ClosureEndAtAPush, AnAcceptedPushWhoseEndsOfAClosureHeldByValuePush) {
 }
 TEST(Http2ClosureEndAtAPush, AnAcceptedPushWhoseEndsOfAClosureHeldByValueDropTheLastReference) {
     closure_end_test::accepted_with_its_push_armed<closure_end_test::Http2>(closure_end_test::Does::drops_the_last_reference);
+}
+
+// ---- the hook of a reconnection policy
+// `on_retry` is the program's, kept with its policy: called before a wait, ended when another policy replaces it.
+namespace closure_end_test {
+
+/// A client no server answers, whose requests are pushed back as they fail: it waits between two attempts, and tells its
+/// policy's hook before each wait. Pumped until @p told.
+template <typename Told>
+void
+retries_until(std::shared_ptr<qb::http2::Client> const &client, Told &&told) {
+    std::function<void(qb::http::Response)> again = [&](qb::http::Response const &) {
+        if (!told())
+            static_cast<void>(client->push_request(get("/ok"), again));
+    };
+    ASSERT_TRUE(client->push_request(get("/ok"), again));
+    EXPECT_TRUE(pump(told, 30s)) << "the hook was never told of a wait";
+    client->disconnect();
+    turns();
+}
+
+[[nodiscard]] inline qb::http2::RetryPolicy
+soon(std::function<void(int, qb::duration)> on_retry) {
+    return qb::http2::RetryPolicy{}.with_initial_delay(1ms).with_multiplier(1.0).with_jitter(false).with_max_attempts(50).with_on_retry(
+        std::move(on_retry));
+}
+
+} // namespace closure_end_test
+
+// The hook arms another policy: the one it belongs to ends once its call has returned, not under it.
+TEST(Http2RetryHookEnd, AHookThatArmsAnotherPolicyEndsAfterItsCall) {
+    using namespace closure_end_test;
+    qb::io::async::init();
+    auto        client = Http2{}.client();
+    auto *const raw    = client.get();
+    std::string read;
+    int         others = 0;
+    raw->enable_auto_reconnect(soon([&, raw, held = std::string(200, 'x')](int, qb::duration) {
+        raw->enable_auto_reconnect(soon([&others](int, qb::duration) { ++others; }));
+        read = held; // what this closure holds, read once the policy it came with is replaced
+    }));
+    retries_until(client, [&] { return others > 0; });
+    EXPECT_EQ(read, std::string(200, 'x'));
+}
+
+// The end of the hook of a replaced policy arms a third one: it is the one the client keeps.
+TEST(Http2RetryHookEnd, APolicyArmedByTheEndOfTheReplacedOneIsKept) {
+    using namespace closure_end_test;
+    qb::io::async::init();
+    auto        client = Http2{}.client();
+    auto *const raw    = client.get();
+    Seen        seen;
+    int         second = 0, third = 0;
+    {
+        auto held  = std::make_shared<Held>(seen);
+        held->then = [&, raw] {
+            raw->enable_auto_reconnect(soon([&third](int, qb::duration) { ++third; }));
+        };
+        raw->enable_auto_reconnect(soon([held = std::move(held)](int, qb::duration) {}));
+    }
+    ASSERT_EQ(seen.ends, 0);
+    raw->enable_auto_reconnect(soon([&second](int, qb::duration) { ++second; }));
+    ASSERT_EQ(seen.ends, 1);
+    retries_until(client, [&] { return second + third > 0; });
+    EXPECT_EQ(second, 0) << "the policy armed last was overwritten by the one before it";
+    EXPECT_GT(third, 0);
 }
