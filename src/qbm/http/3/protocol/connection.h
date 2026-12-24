@@ -32,14 +32,15 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -50,6 +51,7 @@
 
 #include <nghttp3/nghttp3.h>
 #include <openssl/rand.h>
+#include <qb/io/quic/types.h> // settings: the bounds of what a QUIC backend holds unacknowledged
 #include <qb/system/container/unordered_map.h>
 #include <qb/utility/branch_hints.h> // QB_NOINLINE
 
@@ -737,6 +739,324 @@ struct owner_call_scope<Owner> {
     using type = typename Owner::call_scope;
 };
 
+/**
+ * @brief What QUIC holds of a connection's output, stream by stream, and how much more each stream may hand it.
+ * @details A QUIC backend keeps every chunk `send_stream_data()` gave it until the peer has acknowledged the chunk whole.
+ *          It counts them for the connection -- `settings::max_pending_stream_frames` chunks,
+ *          `settings::max_pending_stream_bytes` bytes -- and closes the connection at the send that passes either. It
+ *          tells nobody how much it holds, so the adapter counts what it hands over and never reaches a bound: the
+ *          request streams keep to three quarters of each, the rest is for the control and QPACK streams, which nothing
+ *          else holds back (Huly QB-1284).
+ *
+ *          How the request streams divide their part: a quarter of it goes in equal shares to the streams a peer may open
+ *          (`settings::max_streams_bidi`), a share each stream always has; of the common rest a stream takes, over its
+ *          share, no more than it leaves free. One stream alone holds up to half of that rest, two a third each: a stream
+ *          that comes finds room, whatever the others hold and however long their peer takes to read.
+ *
+ *          The count is never below the backend's. A stream groups its chunks under a few marks, each released once the
+ *          peer has acknowledged all of it: constant memory, and nothing here allocates.
+ */
+class output_ledger {
+public:
+    struct amount {
+        std::uint64_t bytes  = 0;
+        std::uint64_t chunks = 0;
+    };
+
+    /// What QUIC holds of one stream.
+    class stream {
+        friend class output_ledger;
+        /// The chunks handed over since the mark before it, and the offset in the stream their last byte ends at.
+        struct mark {
+            std::uint64_t end    = 0;
+            std::uint64_t chunks = 0;
+        };
+        std::array<mark, 8> _marks{};
+        std::size_t         _first       = 0;     ///< the oldest mark in use; the others follow it, around the array
+        std::size_t         _count       = 0;     ///< the marks in use
+        bool                _acked_since = false; ///< an acknowledgement came since the newest mark was opened
+        std::uint64_t       _sent        = 0;     ///< the bytes handed over, acknowledged, and released with their marks
+        std::uint64_t       _acked       = 0;
+        std::uint64_t       _released    = 0;
+        std::uint64_t       _chunks      = 0; ///< the marks' chunks, and the empty one of a FIN that left alone
+
+        [[nodiscard]] mark &
+        at(std::size_t which) noexcept {
+            return _marks[(_first + which) % _marks.size()];
+        }
+
+    public:
+        [[nodiscard]] amount
+        held() const noexcept {
+            return {_sent - _released, _chunks};
+        }
+        [[nodiscard]] bool
+        empty() const noexcept {
+            return _chunks == 0;
+        }
+    };
+
+    explicit output_ledger(qb::io::quic::settings const &settings) noexcept
+        : _bytes(settings.max_pending_stream_bytes, qb::io::quic::settings{}.max_pending_stream_bytes, settings.max_streams_bidi, 1200)
+        , _chunks(settings.max_pending_stream_frames, qb::io::quic::settings{}.max_pending_stream_frames, settings.max_streams_bidi, 1) {}
+
+    /// What request stream @p s may hand over now.
+    [[nodiscard]] amount
+    room(stream const &s) const noexcept {
+        const auto held = s.held();
+        return {_bytes.room(held.bytes), _chunks.room(held.chunks)};
+    }
+
+    /// What the control and QPACK streams may hand over now: all the backend's bounds leave.
+    [[nodiscard]] amount
+    local_room() const noexcept {
+        return {less(_bytes.bound, _bytes.held), less(_chunks.bound, _chunks.held)};
+    }
+
+    /// The chunks the request streams may still hand over, all together: how many streams waiting for room can go on.
+    [[nodiscard]] std::uint64_t
+    request_chunks_left() const noexcept {
+        return _bytes.held < _bytes.request ? less(_chunks.request, _chunks.held) : 0;
+    }
+
+    /// Whether @p room is worth going on for: a stream held back with bytes unacknowledged waits for the next
+    /// acknowledgement rather than leave in crumbs.
+    [[nodiscard]] bool
+    worth_resuming(amount const &room) const noexcept {
+        return room.chunks != 0 && room.bytes >= std::min<std::uint64_t>(16 * 1024, _bytes.share);
+    }
+
+    /// A chunk of @p bytes is handed over: counted before its send, under which it may be acknowledged already.
+    void
+    take(stream &s, std::uint64_t bytes) noexcept {
+        change(s, [&] {
+            ++s._chunks;
+            if (bytes == 0)
+                return; // a FIN alone: no event tells its acknowledgement, the stream's close releases it
+            if (s._count == 0 || (s._count < s._marks.size() && (s._acked_since || newest_is_full(s)))) {
+                s.at(s._count++) = {};
+                s._acked_since   = false;
+            }
+            auto &newest = s.at(s._count - 1);
+            newest.end   = s._sent += bytes;
+            ++newest.chunks;
+        });
+    }
+
+    /// The transport refused the chunk just counted: nothing of it was taken.
+    void
+    take_back(stream &s, std::uint64_t bytes) noexcept {
+        change(s, [&] {
+            --s._chunks;
+            if (bytes == 0)
+                return;
+            auto &newest = s.at(s._count - 1);
+            newest.end   = s._sent -= bytes;
+            if (--newest.chunks == 0) {
+                --s._count;
+                s._acked_since = true;
+            }
+            release(s); // the refusal may have told an acknowledgement of all the rest
+        });
+    }
+
+    /// The peer acknowledged the next @p bytes of @p s.
+    void
+    acknowledge(stream &s, std::uint64_t bytes) noexcept {
+        change(s, [&] {
+            s._acked       = std::min(s._acked + bytes, s._sent);
+            s._acked_since = true;
+            release(s);
+        });
+    }
+
+    /// QUIC holds nothing of @p s any more: the stream closed, or was reset.
+    void
+    drop(stream &s) noexcept {
+        change(s, [&] { s = stream{}; });
+    }
+
+private:
+    [[nodiscard]] static std::uint64_t
+    less(std::uint64_t from, std::uint64_t what) noexcept {
+        return from > what ? from - what : 0;
+    }
+
+    /// One of the two bounds, its parts, and what is held of it.
+    struct gauge {
+        std::uint64_t bound;    ///< the backend's; the default one where the settings say none: what waits is not copied
+                                ///< whole into the QUIC queue
+        std::uint64_t request;  ///< the request streams' part
+        std::uint64_t share;    ///< what each request stream may always hold
+        std::uint64_t common;   ///< what they divide over their shares
+        std::uint64_t mark;     ///< what fills a mark: an eighth of the most a stream holds
+        std::uint64_t held = 0; ///< by every stream
+        std::uint64_t over = 0; ///< by the streams that hold more than a share, over it
+
+        gauge(std::uint64_t set, std::uint64_t by_default, std::uint64_t streams, std::uint64_t least_share) noexcept
+            : bound(set != 0 ? set : by_default)
+            , request(bound - bound / 4)
+            , share(std::max<std::uint64_t>({request / 4 / std::max<std::uint64_t>(streams, 1), std::min(least_share, request / 4), 1}))
+            , common(request - request / 4)
+            , mark((share + common / 2) / 8 + 1) {}
+
+        [[nodiscard]] std::uint64_t
+        room(std::uint64_t of_stream) const noexcept {
+            const auto free = less(common, over);
+            return std::min(less(share, of_stream) + less(free, less(of_stream, share)) / 2, less(request, held));
+        }
+        void
+        change(std::uint64_t was, std::uint64_t is) noexcept {
+            held += is - was; // unsigned: a fall wraps around, and the sum is right
+            over += less(is, share) - less(was, share);
+        }
+    };
+    gauge _bytes;
+    gauge _chunks;
+
+    static void
+    release(stream &s) noexcept {
+        while (s._count != 0 && s.at(0).end <= s._acked) {
+            s._chunks -= s.at(0).chunks;
+            s._released = s.at(0).end;
+            s._first    = (s._first + 1) % s._marks.size();
+            --s._count;
+        }
+    }
+    [[nodiscard]] bool
+    newest_is_full(stream &s) const noexcept {
+        auto const &newest = s.at(s._count - 1);
+        const auto  begin  = s._count > 1 ? s.at(s._count - 2).end : s._released;
+        return newest.end - begin >= _bytes.mark || newest.chunks >= _chunks.mark;
+    }
+    template <typename Change>
+    void
+    change(stream &s, Change &&apply) noexcept {
+        const auto was = s.held();
+        apply();
+        const auto is = s.held();
+        _bytes.change(was.bytes, is.bytes);
+        _chunks.change(was.chunks, is.chunks);
+    }
+};
+
+/**
+ * @brief The body of a streamed response (Huly QB-86): the pieces written, in blocks that stay where they are until the
+ *        peer has acknowledged them -- nghttp3 keeps the vectors hand_out() gave it until then.
+ * @details A small piece joins the last block, one already handed out in part included: a response written a few bytes at
+ *          a time holds about the bytes it wrote, and leaves in as few vectors.
+ */
+class streamed_body {
+    /// Followed in its allocation by `capacity` bytes, the body's from there on.
+    struct block {
+        block      *next     = nullptr;
+        std::size_t capacity = 0;
+        std::size_t written  = 0;
+        std::size_t handed   = 0;
+
+        [[nodiscard]] char *
+        data() noexcept {
+            return reinterpret_cast<char *>(this + 1);
+        }
+    };
+    static constexpr std::size_t kSmallest = 512;
+    static constexpr std::size_t kLargest  = 16 * 1024; ///< of the blocks small pieces share; a larger piece has its own
+
+    block        *_first       = nullptr;
+    block        *_last        = nullptr;
+    block        *_next        = nullptr; ///< the block to hand out from
+    std::uint64_t _first_begin = 0;       ///< the offset in the body of the first block's first byte
+    std::uint64_t _written     = 0;
+    std::uint64_t _acked       = 0;
+    std::size_t   _capacity    = kSmallest; ///< the next shared block's: they double, up to kLargest
+
+public:
+    bool ended = false; ///< end_streamed_response(): nothing follows what was written
+
+    streamed_body()                                 = default;
+    streamed_body(streamed_body const &)            = delete;
+    streamed_body &operator=(streamed_body const &) = delete;
+    ~streamed_body() noexcept {
+        while (_first)
+            ::operator delete(std::exchange(_first, _first->next));
+    }
+
+    /// Take @p bytes at the end of the body: whole, or -- an allocation that fails throws -- not at all.
+    void
+    write(std::string_view bytes) {
+        const std::size_t fits = _last ? std::min(bytes.size(), _last->capacity - _last->written) : 0;
+        block            *more = nullptr;
+        if (fits < bytes.size()) {
+            const std::size_t capacity = std::max(bytes.size() - fits, _capacity);
+            more                       = ::new (::operator new(sizeof(block) + capacity)) block{};
+            more->capacity             = capacity;
+            _capacity                  = std::min(_capacity * 2, kLargest);
+        }
+        if (fits != 0) {
+            std::memcpy(_last->data() + _last->written, bytes.data(), fits);
+            _last->written += fits;
+        }
+        if (more) {
+            std::memcpy(more->data(), bytes.data() + fits, bytes.size() - fits);
+            more->written                  = bytes.size() - fits;
+            (_last ? _last->next : _first) = more;
+            _last                          = more;
+            if (!_next)
+                _next = more;
+        }
+        _written += bytes.size();
+    }
+
+    /// Up to @p count vectors over the bytes written since the last call.
+    [[nodiscard]] std::size_t
+    hand_out(nghttp3_vec *vec, std::size_t count) noexcept {
+        std::size_t handed = 0;
+        while (_next && handed < count) {
+            if (_next->handed < _next->written) {
+                vec[handed].base = reinterpret_cast<std::uint8_t *>(_next->data() + _next->handed);
+                vec[handed].len  = _next->written - _next->handed;
+                _next->handed    = _next->written;
+                ++handed;
+            }
+            if (!_next->next)
+                break;
+            _next = _next->next;
+        }
+        return handed;
+    }
+
+    [[nodiscard]] bool
+    all_handed_out() const noexcept {
+        return !_next || (!_next->next && _next->handed == _next->written);
+    }
+
+    /// The peer acknowledged the next @p bytes of the body: the blocks acknowledged whole go. The last one is written
+    /// again from its start, unless a large piece made it.
+    void
+    acknowledge(std::uint64_t bytes) noexcept {
+        _acked += bytes;
+        while (_first && _first->handed == _first->written && _first_begin + _first->written <= _acked) {
+            _first_begin += _first->written;
+            if (_first == _last && _first->capacity <= kLargest) {
+                _first->written = _first->handed = 0;
+                return;
+            }
+            block *const gone = std::exchange(_first, _first->next);
+            if (_next == gone)
+                _next = _first;
+            if (_last == gone)
+                _last = nullptr;
+            ::operator delete(gone);
+        }
+    }
+
+    /// The bytes written the peer has not acknowledged.
+    [[nodiscard]] std::uint64_t
+    pending() const noexcept {
+        return _written - _acked;
+    }
+};
+
 } // namespace detail
 
 /// A test's access to a connection's own refusals (Huly QB-1284): declared, defined by no source of the module.
@@ -794,18 +1114,23 @@ private:
         /// Set once a body buffer has been handed to nghttp3; @c tx_body must
         /// never be reassigned afterwards (see @c read_data_cb).
         bool body_submitted = false;
-        /// A streamed response (Huly QB-86): the pieces written so far, each a string that stays where it is until the
-        /// peer acknowledges it -- nghttp3 keeps the vectors `read_data_cb` hands out until then -- the next piece to
-        /// hand out, the offset in the body of the deque's front piece, the bytes written and acknowledged, and whether
-        /// the end was written. `read_data_cb` answers WOULDBLOCK with nothing to hand out; write_streamed_body() and
-        /// end_streamed_response() resume the stream.
-        bool                    tx_streaming    = false;
-        bool                    tx_streamed_eof = false;
-        std::deque<std::string> tx_pieces;
-        std::size_t             tx_next_piece     = 0;
-        std::uint64_t           tx_front_offset   = 0;
-        std::uint64_t           tx_streamed_total = 0;
-        std::uint64_t           tx_streamed_acked = 0;
+        bool given_up       = false; ///< our half was shut before its end (shutdown_stream_write()): nothing more of it leaves
+        /// A streamed response's body (Huly QB-86), made by begin_streamed_response(): any other stream holds none.
+        /// `read_data_cb` answers WOULDBLOCK with nothing to hand out; write_streamed_body() and end_streamed_response()
+        /// resume the stream.
+        std::unique_ptr<detail::streamed_body> streamed;
+        /// What QUIC holds of this stream's output, and whether the pump holds the rest back: nghttp3 then writes nothing
+        /// of the stream until an acknowledgement brings room (resume_output(), Huly QB-1284).
+        detail::output_ledger::stream output;
+        bool                          held_back = false;
+        /// Its place among the streams held back that have nothing in QUIC, whose acknowledgement would resume them
+        /// (`_waiting_first`): null, and `waiting` false, for any other.
+        bool          waiting         = false;
+        stream_state *waiting_before  = nullptr;
+        stream_state *waiting_after   = nullptr;
+        stream_state *drained_after   = nullptr; ///< the next stream whose FIN left and whose owner is to be told
+        bool          to_tell_drained = false;
+        std::uint64_t id              = 0;
         /// Set when this side refused the stream (a body over the owner's limit, a malformed
         /// message): it has been reset, what still arrives on it is dropped, and the message is
         /// never handed to the owner.
@@ -866,6 +1191,33 @@ private:
         connection *self;
     };
     std::unique_ptr<native_anchor> _anchor = std::make_unique<native_anchor>(native_anchor{this});
+    /// What QUIC holds of this connection's output (Huly QB-1284), the three streams bind_local_streams() opens included,
+    /// whose part is kept here: nghttp3 writes on them and on the request streams alone.
+    detail::output_ledger _ledger;
+    struct local_stream {
+        std::uint64_t                 id = std::numeric_limits<std::uint64_t>::max();
+        detail::output_ledger::stream output;
+    };
+    std::array<local_stream, 3> _local_streams;
+    bool                        _local_held_back = false; ///< one of them found no room (hold_back())
+    /// The request streams held back that have nothing in QUIC, in the order they came: whatever room comes back is theirs
+    /// first (resume_output()).
+    stream_state *_waiting_first = nullptr;
+    stream_state *_waiting_last  = nullptr;
+    /// The streams whose FIN left and whose owner is not told yet (tell_drained()).
+    stream_state *_drained_first = nullptr;
+    stream_state *_drained_last  = nullptr;
+    /// Set while nghttp3's output is being handed out: a drain asked from under one of its sends leaves it to that one.
+    bool _pumping = false;
+    /// Set by read_data_cb when a stream had nothing to give: nghttp3 then names no stream, though others may wait.
+    bool _read_nothing = false;
+    /// Set when a stream's close gave another its room back: written once the closes under way are settled.
+    bool _resumed_by_a_close = false;
+    /// What nghttp3 answered when it could not schedule a stream again -- its one documented reason, memory --: the pump
+    /// ends the connection, which would wait for ever.
+    int _schedule_error = 0;
+    /// The state add_ack_offset() found, for acked_stream_data_cb, which nghttp3 calls under it.
+    stream_state *_acked_state = nullptr;
 
     // RAII over one engine call. Holds its own copy of the alive flag: the owner can destroy this
     // connection from inside the call, and the scope must then touch nothing.
@@ -890,6 +1242,13 @@ private:
     void
     do_close_stream(std::uint64_t stream_id, std::uint64_t app_error_code) {
         const auto alive = _alive;
+        // A client hears one event whether the stream closed whole or its server reset its half alone. Bytes of the request
+        // QUIC still holds, or that never left, are then nobody's: the request has failed. Its half is reset below, once the
+        // state is gone, which a stream already closed takes for nothing (Huly QB-1284).
+        const auto unsent = [&] {
+            const auto it = _role == role::client ? _streams.find(stream_id) : _streams.end();
+            return it != _streams.end() && it->second->body_submitted && (!it->second->output_drained || it->second->output.held().bytes != 0);
+        }();
         // Told (stream_close_cb recorded it) or refused (a stream nghttp3 does not know, or one it keeps): one path, once
         // nghttp3 has returned -- each close told to the owner, the states erased, the asked one's too, the owner asked
         // (settle_closes()). Nothing of the owner runs inside the call: nghttp3 reads its connection after the callback.
@@ -897,6 +1256,13 @@ private:
         if (!*alive)
             return; // held for defense: nothing nghttp3 calls back under a close reaches the owner's teardown
         settle_closes(&stream_id);
+        if (unsent && *alive) {
+            try {
+                _owner.reset_http3_stream(_connection_id, stream_id, NGHTTP3_H3_REQUEST_CANCELLED);
+            } catch (...) {
+                LOG_HTTP_WARN("HTTP/3 connection: a closed stream's half could not be reset; it ends with its connection");
+            }
+        }
     }
 
     void
@@ -906,6 +1272,20 @@ private:
             const auto [stream_id, app_error_code] = _parked_closes.front();
             _parked_closes.erase(_parked_closes.begin());
             do_close_stream(stream_id, app_error_code);
+        }
+        pump_after_a_close(alive);
+    }
+
+    /// The streams a close gave its room to are written, once the closes under way are settled. What the pump fails at -- an
+    /// allocation -- is not the close's: logged, and written by the next drain.
+    void
+    pump_after_a_close(std::shared_ptr<bool> const &alive) noexcept {
+        if (!*alive || !std::exchange(_resumed_by_a_close, false)) [[likely]]
+            return;
+        try {
+            drain();
+        } catch (...) {
+            LOG_HTTP_WARN("HTTP/3 connection: the output a closed stream made room for could not be handed out yet");
         }
     }
 
@@ -919,7 +1299,8 @@ private:
     state_for(std::uint64_t stream_id) {
         auto &ptr = _streams[stream_id];
         if (!ptr) {
-            ptr = std::make_unique<stream_state>();
+            ptr     = std::make_unique<stream_state>();
+            ptr->id = stream_id;
             if ((stream_id & 0x3u) == 0)
                 ++_open_request_streams; // has_open_request_stream(); left in erase_state()
         }
@@ -957,6 +1338,7 @@ private:
         } else {
             st.response.body().clear();
         }
+        shutdown_stream_write(stream_id); // what waits here for room in QUIC does not follow the reset
         _owner.reset_http3_stream(_connection_id, stream_id, NGHTTP3_H3_MESSAGE_ERROR);
         shut_refused_read(stream_id);
     }
@@ -996,6 +1378,7 @@ private:
         st.refused_body_limit = body_limit;
         st.incoming_headers.release();
         st.response.body().clear();
+        shutdown_stream_write(stream_id); // a request still leaving, as refuse_stream()'s
         _owner.reset_http3_stream(_connection_id, stream_id, NGHTTP3_H3_REQUEST_CANCELLED);
         shut_refused_read(stream_id);
     }
@@ -1099,24 +1482,17 @@ private:
             auto *me = self(conn_user_data);
             auto *state =
                 stream_user_data ? static_cast<stream_state *>(stream_user_data) : &me->state_for(static_cast<std::uint64_t>(stream_id));
-            if (state->tx_streaming) {
-                // A streamed response (Huly QB-86): the pieces written since the last call, whole -- nghttp3 cuts them
-                // to the QUIC stream's credit itself -- EOF once the end was written and every piece is handed out,
-                // WOULDBLOCK when nothing is: the stream is then suspended until write_streamed_body() resumes it.
-                if (veccnt == 0) {
-                    return NGHTTP3_ERR_WOULDBLOCK;
-                }
-                std::size_t handed = 0;
-                while (handed < veccnt && state->tx_next_piece < state->tx_pieces.size()) {
-                    auto &piece      = state->tx_pieces[state->tx_next_piece++];
-                    vec[handed].base = reinterpret_cast<uint8_t *>(piece.data());
-                    vec[handed].len  = piece.size();
-                    ++handed;
-                }
-                if (state->tx_streamed_eof && state->tx_next_piece == state->tx_pieces.size()) {
+            if (state->streamed) {
+                // A streamed response (Huly QB-86): what was written since the last call, whole -- the pump cuts it to the
+                // room QUIC has for the stream --, EOF once the end was written and everything is handed out, WOULDBLOCK
+                // when nothing is: the stream is then suspended until write_streamed_body() resumes it.
+                auto      &body   = *state->streamed;
+                const auto handed = body.hand_out(vec, veccnt);
+                if (body.ended && body.all_handed_out()) {
                     *pflags = NGHTTP3_DATA_FLAG_EOF;
                     return static_cast<nghttp3_ssize>(handed);
                 }
+                me->_read_nothing = handed == 0;
                 return handed == 0 ? NGHTTP3_ERR_WOULDBLOCK : static_cast<nghttp3_ssize>(handed);
             }
             if (state->tx_offset >= state->tx_body.size()) {
@@ -1139,18 +1515,10 @@ private:
         return guard_callback([&]() -> int {
             auto      *me  = self(conn_user_data);
             const auto sid = static_cast<std::uint64_t>(stream_id);
-            // A streamed response's pieces the peer acknowledged whole are released (Huly QB-86): nothing nghttp3 handed
-            // out points into them any more. A piece handed out and acknowledged in part stays.
-            if (auto it = me->_streams.find(sid); it != me->_streams.end() && it->second->tx_streaming) {
-                auto &st = *it->second;
-                st.tx_streamed_acked += datalen;
-                while (st.tx_next_piece > 0 && !st.tx_pieces.empty()
-                       && st.tx_front_offset + st.tx_pieces.front().size() <= st.tx_streamed_acked) {
-                    st.tx_front_offset += st.tx_pieces.front().size();
-                    st.tx_pieces.pop_front();
-                    --st.tx_next_piece;
-                }
-            }
+            // A streamed response's blocks the peer acknowledged whole are released (Huly QB-86): nothing nghttp3 handed
+            // out points into them any more.
+            if (auto *const st = me->_acked_state; st && st->id == sid && st->streamed)
+                st->streamed->acknowledge(datalen);
             if constexpr (requires(Owner &owner, std::uint64_t connection_id, std::uint64_t s, std::uint64_t bytes) {
                               owner.on_http3_stream_acked(connection_id, s, bytes);
                           }) {
@@ -1728,7 +2096,8 @@ public:
     connection(Owner &owner, std::uint64_t connection_id, role r)
         : _owner(owner)
         , _role(r)
-        , _connection_id(connection_id) {
+        , _connection_id(connection_id)
+        , _ledger(transport_settings(owner)) {
         // The decoder's dynamic table capacity stays nghttp3's default, 0 (pinned below), and a stream's close relies on it
         // too: no stream ever waits for its header section to become decodable, so nghttp3 holds no byte of a stream it
         // deletes, and deferred_consume_cb never runs under a close (Huly QB-1284).
@@ -1759,8 +2128,9 @@ public:
     /**
      * @brief Move-construct, transferring the nghttp3 connection and all of its state: nghttp3's callbacks reach the
      *        destination (its native identity re-pointed), which keeps the stream state, the bound local streams -- the
-     *        control stream, its bytes sent and acknowledged among them (Huly QB-1242: lost) --, a started shutdown and
-     *        any close still parked. The source is left empty -- @c ok() is false -- and may be destroyed at once.
+     *        control stream, its bytes sent and acknowledged among them (Huly QB-1242: lost) --, what QUIC holds of its
+     *        output, the streams held back, a started shutdown and any close still parked. The source is left empty --
+     *        @c ok() is false -- and may be destroyed at once.
      * @pre No nghttp3 call of @p rhs is on the stack: it is moved between events, never from one of its own callbacks.
      * @param rhs Source connection.
      */
@@ -1780,6 +2150,15 @@ public:
         , _engine_depth(std::exchange(rhs._engine_depth, 0))
         , _parked_closes(std::move(rhs._parked_closes))
         , _anchor(std::move(rhs._anchor))
+        , _ledger(rhs._ledger)
+        , _local_streams(rhs._local_streams)
+        , _local_held_back(std::exchange(rhs._local_held_back, false))
+        , _waiting_first(std::exchange(rhs._waiting_first, nullptr))
+        , _waiting_last(std::exchange(rhs._waiting_last, nullptr))
+        , _drained_first(std::exchange(rhs._drained_first, nullptr))
+        , _drained_last(std::exchange(rhs._drained_last, nullptr))
+        , _resumed_by_a_close(std::exchange(rhs._resumed_by_a_close, false))
+        , _schedule_error(std::exchange(rhs._schedule_error, 0))
         , _open_request_streams(std::exchange(rhs._open_request_streams, 0))
         , _closing(std::exchange(rhs._closing, false)) {
         if (_anchor) {
@@ -1809,6 +2188,7 @@ public:
         const auto control       = _owner.open_http3_unidirectional_stream(_connection_id);
         const auto qpack_encoder = _owner.open_http3_unidirectional_stream(_connection_id);
         const auto qpack_decoder = _owner.open_http3_unidirectional_stream(_connection_id);
+        _local_streams           = {local_stream{control, {}}, local_stream{qpack_encoder, {}}, local_stream{qpack_decoder, {}}};
         if (nghttp3_conn_bind_control_stream(_conn, static_cast<int64_t>(control)) != 0)
             return false;
         if (nghttp3_conn_bind_qpack_streams(_conn, static_cast<int64_t>(qpack_encoder), static_cast<int64_t>(qpack_decoder)) != 0)
@@ -1864,7 +2244,8 @@ public:
     }
 
     /**
-     * @brief Acknowledge that the peer received @p bytes of stream output.
+     * @brief Acknowledge that the peer received @p bytes of stream output: QUIC holds that much less, and what the pump
+     *        held back for want of room is written again (Huly QB-1284).
      * @param stream_id Stream whose output was acknowledged.
      * @param bytes     Number of newly acknowledged bytes (a zero count is a no-op).
      */
@@ -1872,12 +2253,19 @@ public:
     add_ack_offset(std::uint64_t stream_id, std::uint64_t bytes) {
         if (bytes == 0)
             return;
-        if (stream_id == _control_stream_id) [[unlikely]] {
-            control_stream_acked(bytes);
+        if ((stream_id & 0x3u) != 0) [[unlikely]] {
+            local_stream_acked(stream_id, bytes);
             return;
         }
-        // Last, so it stays a tail call: the ACK of a request stream pays one comparison for the control stream.
+        const auto  it = _streams.find(stream_id);
+        auto *const st = it == _streams.end() ? nullptr : it->second.get();
+        if (st)
+            _ledger.acknowledge(st->output, bytes);
+        _acked_state = st;
         (void) nghttp3_conn_add_ack_offset(_conn, static_cast<int64_t>(stream_id), bytes);
+        _acked_state = nullptr;
+        if (resume_output(st))
+            drain();
     }
 
     /**
@@ -1894,19 +2282,33 @@ public:
         return _control_bytes_acked >= _control_bytes_sent;
     }
 
+    /// The peer acknowledged bytes of the control stream or of a QPACK stream: out of line, the ACK of a request stream does
+    /// not pay for it. An id of none of the three -- a stream the owner writes on itself -- changes nothing here.
+    QB_NOINLINE void
+    local_stream_acked(std::uint64_t stream_id, std::uint64_t bytes) {
+        for (auto &local : _local_streams) {
+            if (local.id == stream_id)
+                _ledger.acknowledge(local.output, bytes);
+        }
+        const auto alive = _alive;
+        (void) nghttp3_conn_add_ack_offset(_conn, static_cast<int64_t>(stream_id), bytes);
+        if (resume_output(nullptr))
+            drain();
+        if (*alive && stream_id == _control_stream_id)
+            control_stream_acked(bytes);
+    }
+
     /**
      * @brief The peer acknowledged control-stream bytes -- a GOAWAY among them, maybe (Huly QB-91).
      *
-     * Counts them, hands them to nghttp3, then, once the connection is shutting down, tells the owner through its
-     * optional @c on_http3_control_stream_acked hook: the close may have been waiting for exactly this. Out of
-     * line, so the ACK of a request stream does not pay for it; the hook may destroy this connection, so nothing
-     * follows it.
+     * Counts them, once the connection is shutting down tells the owner through its optional
+     * @c on_http3_control_stream_acked hook: the close may have been waiting for exactly this. The hook may destroy this
+     * connection, so nothing follows it.
      * @param bytes The newly acknowledged bytes (not zero).
      */
-    QB_NOINLINE void
+    void
     control_stream_acked(std::uint64_t bytes) {
         _control_bytes_acked += bytes;
-        (void) nghttp3_conn_add_ack_offset(_conn, static_cast<int64_t>(_control_stream_id), bytes);
         if constexpr (requires(Owner &owner, std::uint64_t connection_id) { owner.on_http3_control_stream_acked(connection_id); }) {
             if (_shutdown_started)
                 _owner.on_http3_control_stream_acked(_connection_id);
@@ -1958,15 +2360,21 @@ public:
             _parked_closes.emplace_back(stream_id, app_error_code);
             return;
         }
+        const auto alive = _alive;
         do_close_stream(stream_id, app_error_code);
+        pump_after_a_close(alive);
     }
 
-    /// Whether our half of `stream_id` finished: its FIN was handed to QUIC (Huly QB-1283). None for a stream it keeps
-    /// no state for (gone, or never read).
+    /// Whether our half of `stream_id` has all it will carry: a response submitted whole, or a streamed one whose end was
+    /// written, neither given up. Its bytes may still wait here for room in QUIC (Huly QB-1284): they leave all the same,
+    /// and the stream closes once the peer has acknowledged them. None for a stream it keeps no state for (gone, or never
+    /// read).
     [[nodiscard]] bool
-    output_finished(std::uint64_t stream_id) const noexcept {
+    response_complete(std::uint64_t stream_id) const noexcept {
         const auto it = _streams.find(stream_id);
-        return it != _streams.end() && it->second->output_drained;
+        if (it == _streams.end() || !it->second->body_submitted || it->second->given_up)
+            return false;
+        return !it->second->streamed || it->second->streamed->ended;
     }
 
     /**
@@ -2085,10 +2493,11 @@ public:
             return false;
         }
         st.body_submitted = true;
+        (void) nghttp3_conn_set_stream_user_data(_conn, static_cast<int64_t>(stream_id), &st);
         if (trailers && nghttp3_conn_submit_trailers(_conn, static_cast<int64_t>(stream_id), trailers->nva.data(), trailers->nva.size()) != 0) {
+            shutdown_stream_write(stream_id); // submitted without them, it would leave with the next drain
             return false;
         }
-        (void) nghttp3_conn_set_stream_user_data(_conn, static_cast<int64_t>(stream_id), &st);
         drain();
         return true;
     }
@@ -2118,17 +2527,11 @@ public:
         if (!headers || headers->section_size > _peer_max_field_section_size) {
             return false;
         }
-        st.tx_streaming      = true;
-        st.tx_streamed_eof   = false;
-        st.tx_next_piece     = 0;
-        st.tx_front_offset   = 0;
-        st.tx_streamed_total = 0;
-        st.tx_streamed_acked = 0;
-        st.tx_pieces.clear();
+        st.streamed = std::make_unique<detail::streamed_body>();
         const auto rv =
             nghttp3_conn_submit_response(_conn, static_cast<int64_t>(stream_id), headers->nva.data(), headers->nva.size(), &st.reader);
         if (rv != 0) {
-            st.tx_streaming = false;
+            st.streamed.reset();
             return false;
         }
         st.body_submitted = true;
@@ -2138,22 +2541,22 @@ public:
     }
 
     /**
-     * @brief Append a piece to a streamed response (Huly QB-86) and resume the stream: nghttp3 reads it through the
-     *        data reader as the QUIC stream's credit allows. An empty piece changes nothing.
+     * @brief Append a piece to a streamed response (Huly QB-86) and resume the stream: it leaves as QUIC has room for it
+     *        (drain()). An empty piece changes nothing.
      * @return @c false when the stream carries no streamed response, or its end was written.
+     * @throws What an allocation throws. Taken or not is told by streamed_body_pending(): a piece is taken whole, and
+     *         counted there, before anything of it is sent.
      */
     bool
     write_streamed_body(std::uint64_t stream_id, std::string_view bytes) {
-        auto it = _streams.find(stream_id);
-        if (it == _streams.end() || !it->second->tx_streaming || it->second->tx_streamed_eof) {
+        auto *const st = streaming(stream_id);
+        if (!st) {
             return false;
         }
-        auto &st = *it->second;
         if (!bytes.empty()) {
-            st.tx_pieces.emplace_back(bytes);
-            st.tx_streamed_total += bytes.size();
+            st->streamed->write(bytes);
+            resume_reading(stream_id);
         }
-        (void) nghttp3_conn_resume_stream(_conn, static_cast<int64_t>(stream_id));
         drain();
         return true;
     }
@@ -2169,11 +2572,10 @@ public:
      */
     bool
     end_streamed_response(std::uint64_t stream_id, qb::http::Response const *final_response) {
-        auto it = _streams.find(stream_id);
-        if (it == _streams.end() || !it->second->tx_streaming || it->second->tx_streamed_eof) {
+        auto *const st = streaming(stream_id);
+        if (!st) {
             return false;
         }
-        auto &st = *it->second;
         if (final_response) {
             // A trailer section the stream cannot carry ends the response as abandon_streamed_response() does: the
             // stream is over for the producer (nothing more is handed out), and the caller resets it.
@@ -2194,8 +2596,8 @@ public:
                 }
             }
         }
-        st.tx_streamed_eof = true;
-        (void) nghttp3_conn_resume_stream(_conn, static_cast<int64_t>(stream_id));
+        st->streamed->ended = true;
+        resume_reading(stream_id);
         drain();
         return true;
     }
@@ -2207,13 +2609,9 @@ public:
      */
     bool
     abandon_streamed_response(std::uint64_t stream_id) noexcept {
-        auto it = _streams.find(stream_id);
-        if (it == _streams.end() || !it->second->tx_streaming || it->second->tx_streamed_eof) {
+        if (!streaming(stream_id))
             return false;
-        }
-        it->second->tx_streaming    = false;
-        it->second->tx_streamed_eof = true;
-        nghttp3_conn_shutdown_stream_write(_conn, static_cast<int64_t>(stream_id));
+        shutdown_stream_write(stream_id);
         return true;
     }
 
@@ -2223,9 +2621,9 @@ public:
     /// stream.
     void
     shutdown_stream_write(std::uint64_t stream_id) noexcept {
-        if (const auto it = _streams.find(stream_id); it != _streams.end() && it->second->tx_streaming) {
-            it->second->tx_streaming    = false;
-            it->second->tx_streamed_eof = true;
+        if (const auto it = _streams.find(stream_id); it != _streams.end()) {
+            it->second->given_up = true;
+            stop_waiting(*it->second); // it takes no room any more
         }
         if (_conn)
             nghttp3_conn_shutdown_stream_write(_conn, static_cast<int64_t>(stream_id));
@@ -2235,14 +2633,13 @@ public:
     [[nodiscard]] std::uint64_t
     streamed_body_pending(std::uint64_t stream_id) const noexcept {
         const auto it = _streams.find(stream_id);
-        return it != _streams.end() && it->second->tx_streaming ? it->second->tx_streamed_total - it->second->tx_streamed_acked : 0;
+        return it != _streams.end() && it->second->streamed && !it->second->given_up ? it->second->streamed->pending() : 0;
     }
 
     /// Whether `stream_id` carries a streamed response whose end has not been written (Huly QB-86).
     [[nodiscard]] bool
     is_streaming_response(std::uint64_t stream_id) const noexcept {
-        const auto it = _streams.find(stream_id);
-        return it != _streams.end() && it->second->tx_streaming && !it->second->tx_streamed_eof;
+        return streaming(stream_id) != nullptr;
     }
 
     /// A request's field sections, built and judged before a stream is opened for it (prepare_request()).
@@ -2315,6 +2712,7 @@ public:
         }
         st.body_submitted = true;
         if (trailers && nghttp3_conn_submit_trailers(_conn, static_cast<int64_t>(stream_id), trailers->nva.data(), trailers->nva.size()) != 0) {
+            shutdown_stream_write(stream_id); // submitted without them, it would leave with the next drain
             return false;
         }
         drain();
@@ -2338,17 +2736,21 @@ public:
     /**
      * @brief Pump pending HTTP/3 output to the transport.
      *
-     * Repeatedly asks nghttp3 for stream frames (bounded by a per-call budget),
-     * forwards each chunk to the owner via @c send_http3_stream_data, advances
-     * the write offset, and, when a stream's output reaches FIN, notifies the
-     * owner once via the optional @c on_http3_stream_output_drained hook. A write
-     * error closes the connection through the owner.
+     * Repeatedly asks nghttp3 for stream frames, forwards them to the owner via
+     * @c send_http3_stream_data in as few chunks as they fit, advances the write
+     * offset, and, when a stream's output reaches FIN, notifies the owner once via
+     * the optional @c on_http3_stream_output_drained hook. A write error closes the
+     * connection through the owner.
+     *
+     * Nothing it hands over takes QUIC past the bounds of what it holds for a connection
+     * (@c detail::output_ledger, Huly QB-1284): a stream that finds no room is held back, its
+     * bytes where they are, and the acknowledgement or the close that brings room writes on.
      *
      * One call of the owner's QUIC endpoint (its @c call_scope, Huly QB-1283): what a handler under a send throws is
      * held until the loop below has told nghttp3 how many bytes went (@c nghttp3_conn_add_write_offset), and goes on
      * from here, when this is the outermost call. Thrown from the send, it left between the two, and nghttp3 wrote the
      * same bytes again -- on the QPACK encoder stream, an instruction the peer reads twice. A send the transport
-     * refuses throws, nothing of it taken: what went before it in the batch is counted first. The program's
+     * refuses throws, nothing of it taken: each chunk is counted as it goes. The program's
      * POST_RESPONSE_SEND hook runs under it (a response's FIN left: the owner's on_http3_stream_output_drained()), and
      * the engine is read after: a server destroyed from that hook is undefined, as in 3.3.0 (the contract of the HTTP/3
      * `Server`); `std::exit()` from it is legal.
@@ -2384,114 +2786,311 @@ public:
     }
 
 private:
-    /// What the transport took of a stream's batch, told to nghttp3 -- it hands out the rest next -- and counted on the
-    /// control stream (control_stream_acknowledged()).
-    void
-    went(int64_t stream_id, std::size_t accepted) noexcept {
-        (void) nghttp3_conn_add_write_offset(_conn, stream_id, accepted);
-        if (static_cast<std::uint64_t>(stream_id) == _control_stream_id)
-            _control_bytes_sent += accepted;
+    /// The settings the owner's QUIC endpoint runs with; the default ones for an owner that is none (a test's double).
+    [[nodiscard]] static qb::io::quic::settings
+    transport_settings(Owner const &owner) noexcept {
+        if constexpr (requires { owner.http3_transport_settings(); })
+            return owner.http3_transport_settings();
+        else if constexpr (requires { owner.settings(); })
+            return owner.settings();
+        else
+            return {};
     }
 
-    /// The body of drain(): the frames nghttp3 writes, handed to the owner.
+    /// The state of a stream that carries a streamed response whose end has not been written, or null.
+    [[nodiscard]] stream_state *
+    streaming(std::uint64_t stream_id) const noexcept {
+        const auto it = _streams.find(stream_id);
+        if (it == _streams.end() || !it->second->streamed || it->second->streamed->ended || it->second->given_up)
+            return nullptr;
+        return it->second.get();
+    }
+
+    /// nghttp3 asks the stream's body for more at the next drain.
+    void
+    resume_reading(std::uint64_t stream_id) noexcept {
+        if (const auto rv = nghttp3_conn_resume_stream(_conn, static_cast<int64_t>(stream_id)); rv != 0) [[unlikely]]
+            _schedule_error = rv;
+    }
+
+    /// The body of drain(): what nghttp3 writes, handed to the owner.
     void
     drain_output() {
-        nghttp3_vec                vec[16];
-        std::vector<std::uint64_t> drained_streams;
+        if (_pumping)
+            return; // asked from under one of the pump's own sends: that pump goes on with what was queued since
         // An engine call: a stream close the transport delivers while the loop below is forwarding
         // bytes is parked, and replayed by this scope's destructor — after the body has returned,
         // when nothing here reads a vector nghttp3 handed out any more.
         const engine_scope scope(*this);
         // Reentrancy guard: every owner callback below may synchronously destroy this
         // connection (the owner erases it on a transport close). Hold a copy of the alive flag
-        // on the stack so we can detect that and stop touching freed members. Declared BEFORE
-        // notify_drained so that lambda can consult it too.
-        const auto alive          = _alive;
-        auto       notify_drained = [&]() {
-            for (auto stream_id : drained_streams) {
-                if constexpr (requires(Owner &owner, std::uint64_t connection_id, std::uint64_t sid) {
-                                  owner.on_http3_stream_output_drained(connection_id, sid);
-                              }) {
-                    // `on_http3_stream_output_drained` is NOT inert: the default server marks the
-                    // session's response sent, which runs the program's POST_RESPONSE_SEND hook --
-                    // code that may close the connection: close_http3_connection() →
-                    // endpoint::close_connection() → drain_backend_events() →
-                    // reap_closed_connections() → `_connections.erase()`, destroying *this (at the top
-                    // level of the loop). `_owner` and `_connection_id` are members, so a second
-                    // iteration would read them through a freed object. Re-check the flag every
-                    // round, exactly as the send loop below does — the rest of drain() was
-                    // already guarded this way and this lambda was the one path that was not.
-                    if (!*alive)
-                        return;
-                    _owner.on_http3_stream_output_drained(_connection_id, stream_id);
-                }
+        // on the stack so we can detect that and stop touching freed members.
+        const auto alive = _alive;
+        struct pumping_mark {
+            connection                  &conn;
+            std::shared_ptr<bool> const &alive;
+            pumping_mark(connection &c, std::shared_ptr<bool> const &a) noexcept
+                : conn(c)
+                , alive(a) {
+                conn._pumping = true;
+            }
+            pumping_mark(pumping_mark const &)            = delete;
+            pumping_mark &operator=(pumping_mark const &) = delete;
+            ~pumping_mark() noexcept {
+                if (*alive)
+                    conn._pumping = false;
             }
         };
-        for (std::size_t budget = 0; budget < 256; ++budget) {
-            int64_t    stream_id = -1;
-            int        fin       = 0;
-            const auto nvec      = nghttp3_conn_writev_stream(_conn, &stream_id, &fin, vec, 16);
-            if (nvec < 0) {
-                _owner.close_http3_connection(_connection_id, nghttp3_err_infer_quic_app_error_code(static_cast<int>(nvec)),
-                                              "HTTP/3 protocol write error"); // the inferred H3 code, as read_stream()
-                return;
+        try {
+            const pumping_mark pumping(*this, alive);
+            while (write_batch(alive)) {
             }
-            if (stream_id == -1) {
-                notify_drained();
-                return;
-            }
-            // The FIN rides on the batch's last bytes: nghttp3 offers a FIN again only with bytes it still holds -- one
-            // refused on its own, once its bytes were counted, would never leave (Huly QB-1283).
-            nghttp3_ssize last = -1;
-            for (nghttp3_ssize i = 0; i < nvec; ++i) {
-                if (vec[i].len != 0)
-                    last = i;
-            }
-            std::size_t accepted = 0;
+        } catch (...) {
+            // A send the transport refused (it throws, nothing of it taken: Huly QB-1283): what went before it is counted,
+            // what it refused, and the FIN with it, nghttp3 offers again. A stream whose FIN left earlier in this drain is
+            // told drained before the refusal goes on: nghttp3 offers no FIN twice. What a told owner throws goes on in
+            // its place, as from the drain's end.
+            tell_drained(alive);
+            throw;
+        }
+        tell_drained(alive);
+    }
+
+    /**
+     * @brief The next batch nghttp3 writes, for one stream, handed to QUIC within the room the stream has there.
+     * @details Its small vectors -- a frame's header, a header section, short pieces -- are gathered with the start of what
+     *          follows them into one chunk, for a chunk costs QUIC a packet of its own; a large one goes as it is, cut in
+     *          chunks the peer acknowledges one by one. The FIN rides on the batch's last bytes: nghttp3 offers a FIN again
+     *          only with bytes it still holds, and one refused on its own, once its bytes were counted, would never leave
+     *          (Huly QB-1283).
+     * @return Whether there may be more to write; false too once *this is gone, or its connection ended.
+     */
+    bool
+    write_batch(std::shared_ptr<bool> const &alive) {
+        if (_schedule_error != 0) [[unlikely]] {
+            output_failed(std::exchange(_schedule_error, 0));
+            return false;
+        }
+        nghttp3_vec vec[16];
+        int64_t     named = -1;
+        int         ends  = 0;
+        _read_nothing     = false;
+        const auto nvec   = nghttp3_conn_writev_stream(_conn, &named, &ends, vec, std::size(vec));
+        if (nvec < 0) [[unlikely]] {
+            output_failed(static_cast<int>(nvec));
+            return false;
+        }
+        if (named == -1 || (nvec == 0 && ends == 0))
+            return _read_nothing; // that stream is suspended now: the next one, if any, is asked
+        const auto    stream_id = static_cast<std::uint64_t>(named);
+        auto *const   st        = (stream_id & 0x3u) == 0 ? &state_for(stream_id) : nullptr;
+        auto         &output    = st ? st->output : local_output(stream_id);
+        auto          room      = st ? _ledger.room(output) : _ledger.local_room();
+        std::uint64_t offered   = 0;
+        for (nghttp3_ssize i = 0; i < nvec; ++i)
+            offered += vec[i].len;
+        const auto    allowed = std::min(offered, room.bytes);
+        std::uint64_t sent    = 0;
+        bool          gone    = false;
+        // One chunk: false when there is no room for it, or nothing more to do here -- a handler under a send may have given
+        // the stream up, and reset it.
+        const auto send = [&](char const *data, std::size_t size) {
+            if (room.chunks == 0 || (st && st->given_up))
+                return false;
+            --room.chunks;
+            const bool fin = ends != 0 && sent + size == offered;
+            _ledger.take(output, size);
             try {
-                for (nghttp3_ssize i = 0; i < nvec; ++i) {
-                    if (vec[i].len == 0) {
-                        continue;
-                    }
-                    _owner.send_http3_stream_data(_connection_id, static_cast<std::uint64_t>(stream_id),
-                                                  std::string_view(reinterpret_cast<const char *>(vec[i].base), vec[i].len),
-                                                  fin != 0 && i == last);
-                    if (!*alive)
-                        return; // this connection was destroyed mid-send
-                    accepted += vec[i].len;
-                }
-                if (fin && last < 0) {
-                    _owner.send_http3_stream_data(_connection_id, static_cast<std::uint64_t>(stream_id), std::string_view{}, true);
-                    if (!*alive)
-                        return;
-                }
+                _owner.send_http3_stream_data(_connection_id, stream_id, std::string_view(data, size), fin);
             } catch (...) {
-                // A send the transport refused (it throws, nothing of it taken: Huly QB-1283): what the vectors before
-                // it handed over is counted, never written again -- a request's head read twice (the second as a
-                // trailer section), an instruction of the encoder's stream read twice. What it
-                // refused, and the FIN with it, nghttp3 offers again; nothing counted keeps the whole batch to be
-                // offered again. A stream whose FIN left earlier in this drain is told drained before the refusal goes
-                // on: nghttp3 offers no FIN twice, and no later drain would tell it (the server's POST_RESPONSE_SEND hook
-                // never ran). What a told owner throws goes on in its place, as from the drain's end.
-                if (*alive && accepted > 0)
-                    went(stream_id, accepted);
-                notify_drained();
+                if (*alive)
+                    _ledger.take_back(output, size);
                 throw;
             }
-            went(stream_id, accepted);
-            if (fin) {
-                auto &st = state_for(static_cast<std::uint64_t>(stream_id));
-                if (!st.output_drained) {
-                    st.output_drained = true;
-                    drained_streams.push_back(static_cast<std::uint64_t>(stream_id));
+            gone = !*alive;
+            if (gone)
+                return false;
+            sent += size;
+            if (stream_id == _control_stream_id)
+                _control_bytes_sent += size; // control_stream_acknowledged()
+            if (fin && st)
+                to_be_told_drained(*st);
+            if (const auto rv = nghttp3_conn_add_write_offset(_conn, named, size); rv != 0) [[unlikely]] {
+                output_failed(rv);
+                gone = true;
+            }
+            return !gone;
+        };
+        if (offered == 0 && ends != 0)
+            (void) send(nullptr, 0); // a FIN alone
+        char        gathered[kGathered];
+        std::size_t in_gathered = 0;
+        bool        going       = true;
+        for (std::uint64_t i = 0, read = 0; going && read < allowed; ++i) {
+            auto const *data = reinterpret_cast<char const *>(vec[i].base);
+            auto        size = static_cast<std::size_t>(std::min<std::uint64_t>(vec[i].len, allowed - read));
+            read += size;
+            while (going && size != 0) {
+                if (in_gathered == 0 && size >= kGathered) {
+                    const auto piece = std::min(size, kLargestChunk);
+                    going            = send(data, piece);
+                    data += piece;
+                    size -= piece;
+                    continue;
+                }
+                const auto piece = std::min(size, kGathered - in_gathered);
+                std::memcpy(gathered + in_gathered, data, piece);
+                in_gathered += piece;
+                data += piece;
+                size -= piece;
+                if (in_gathered == kGathered) {
+                    going       = send(gathered, in_gathered);
+                    in_gathered = 0;
                 }
             }
-            if (nvec == 0 && !fin) {
-                notify_drained();
-                return;
+        }
+        if (going && in_gathered != 0)
+            (void) send(gathered, in_gathered);
+        if (gone)
+            return false;
+        if ((sent != offered || (ends != 0 && st && !st->output_drained)) && !(st && st->given_up))
+            hold_back(stream_id, st);
+        return true;
+    }
+    static constexpr std::size_t kGathered     = 4096;
+    static constexpr std::size_t kLargestChunk = 64 * 1024;
+
+    /// What QUIC holds of the control stream or of a QPACK stream: nghttp3 writes on no other but the request streams.
+    [[nodiscard]] detail::output_ledger::stream &
+    local_output(std::uint64_t stream_id) noexcept {
+        for (auto &local : _local_streams) {
+            if (local.id == stream_id)
+                return local.output;
+        }
+        return _local_streams.front().output;
+    }
+
+    /// nghttp3 failed to write: the connection ends, with the H3 code nghttp3 infers, as read_stream()'s does. *this may be
+    /// gone after it.
+    QB_NOINLINE void
+    output_failed(int rv) {
+        _owner.close_http3_connection(_connection_id, nghttp3_err_infer_quic_app_error_code(rv), "HTTP/3 protocol write error");
+    }
+
+    /// A stream with more to write than QUIC has room for: nghttp3 writes nothing of it, and goes on with the others, until
+    /// resume_output(). One that holds nothing in QUIC has no acknowledgement of its own to wait for: it waits for anyone's.
+    void
+    hold_back(std::uint64_t stream_id, stream_state *st) noexcept {
+        nghttp3_conn_block_stream(_conn, static_cast<int64_t>(stream_id));
+        if (!st) {
+            _local_held_back = true;
+            return;
+        }
+        st->held_back = true;
+        if (st->output.empty())
+            wait_for_room(*st);
+    }
+
+    /**
+     * @brief QUIC let go of some of what it held: the streams held back that can go on are given back to nghttp3.
+     * @details Those that hold nothing in QUIC first, in their order, one for each chunk there is room for; then the stream
+     *          acknowledged, if none of them is left. The others wait for their own acknowledgements, which must come: they
+     *          hold something. So nothing here reads more streams than it resumes.
+     * @param acked The request stream acknowledged, or null.
+     * @return Whether one goes on: the caller drains.
+     */
+    [[nodiscard]] bool
+    resume_output(stream_state *acked) noexcept {
+        bool resumed = false;
+        if (_local_held_back && _ledger.local_room().chunks != 0) [[unlikely]] {
+            _local_held_back = false;
+            for (auto const &local : _local_streams)
+                unblock(local.id);
+            resumed = true;
+        }
+        if (_waiting_first) [[unlikely]] {
+            for (auto chunks = _ledger.request_chunks_left(); chunks != 0 && _waiting_first; --chunks) {
+                go_on(*_waiting_first);
+                resumed = true;
             }
         }
-        notify_drained();
+        if (acked && acked->held_back && !acked->waiting && !acked->given_up) {
+            if (acked->output.empty() && _waiting_first)
+                wait_for_room(*acked);
+            else if (acked->output.empty() || (!_waiting_first && _ledger.worth_resuming(_ledger.room(acked->output)))) {
+                go_on(*acked);
+                resumed = true;
+            }
+        }
+        return resumed;
+    }
+    void
+    go_on(stream_state &st) noexcept {
+        stop_waiting(st);
+        st.held_back = false;
+        unblock(st.id);
+    }
+    void
+    unblock(std::uint64_t stream_id) noexcept {
+        if (const auto rv = nghttp3_conn_unblock_stream(_conn, static_cast<int64_t>(stream_id)); rv != 0) [[unlikely]]
+            _schedule_error = rv;
+    }
+
+    /// `st` last in the queue of the streams that wait for room, and out of it. Neither allocates.
+    void
+    wait_for_room(stream_state &st) noexcept {
+        if (st.waiting)
+            return;
+        st.waiting                                                              = true;
+        st.waiting_before                                                       = std::exchange(_waiting_last, &st);
+        (st.waiting_before ? st.waiting_before->waiting_after : _waiting_first) = &st;
+    }
+    void
+    stop_waiting(stream_state &st) noexcept {
+        if (!std::exchange(st.waiting, false))
+            return;
+        (st.waiting_before ? st.waiting_before->waiting_after : _waiting_first) = st.waiting_after;
+        (st.waiting_after ? st.waiting_after->waiting_before : _waiting_last)   = st.waiting_before;
+        st.waiting_before = st.waiting_after = nullptr;
+    }
+
+    /// The FIN of `st` left: its owner is told once, at the end of the drain (tell_drained()). Nothing here can fail.
+    void
+    to_be_told_drained(stream_state &st) noexcept {
+        if (std::exchange(st.output_drained, true))
+            return;
+        st.to_tell_drained                                              = true;
+        (_drained_last ? _drained_last->drained_after : _drained_first) = &st;
+        _drained_last                                                   = &st;
+    }
+    void
+    forget_drained(stream_state &st) noexcept {
+        stream_state *before = nullptr;
+        for (auto *at = _drained_first; at && at != &st; at = at->drained_after)
+            before = at;
+        (before ? before->drained_after : _drained_first) = st.drained_after;
+        if (_drained_last == &st)
+            _drained_last = before;
+        st.to_tell_drained = false;
+    }
+
+    /// Each stream whose FIN left, told to the owner in its order. `on_http3_stream_output_drained` is NOT inert: the
+    /// default server marks the session's response sent, which runs the program's POST_RESPONSE_SEND hook -- code that may
+    /// close the connection and destroy *this, or answer another request: the flag and the list are read again at every
+    /// turn.
+    void
+    tell_drained(std::shared_ptr<bool> const &alive) {
+        while (*alive && _drained_first) {
+            auto &st           = *_drained_first;
+            st.to_tell_drained = false;
+            _drained_first     = std::exchange(st.drained_after, nullptr);
+            if (!_drained_first)
+                _drained_last = nullptr;
+            if constexpr (requires(Owner &owner, std::uint64_t connection_id, std::uint64_t sid) {
+                              owner.on_http3_stream_output_drained(connection_id, sid);
+                          })
+                _owner.on_http3_stream_output_drained(_connection_id, st.id);
+        }
     }
 
     /// A close stream_close_cb recorded under the nghttp3 call on the stack: settled once that call has returned.
@@ -2517,7 +3116,12 @@ private:
         const auto it = _streams.find(stream_id);
         if (it == _streams.end())
             return;
-        if (it->second && (stream_id & 0x3u) == 0)
+        auto &st = *it->second;
+        _ledger.drop(st.output); // a stream's whole close, or its reset: QUIC let go of its chunks before it told it
+        stop_waiting(st);
+        if (st.to_tell_drained) [[unlikely]]
+            forget_drained(st);
+        if ((stream_id & 0x3u) == 0)
             --_open_request_streams;
         _streams.erase(it);
     }
@@ -2551,6 +3155,8 @@ private:
             told.clear();
             _told_closes.swap(told);
         }
+        if (resume_output(nullptr))
+            _resumed_by_a_close = true; // pump_after_a_close(), or the drain that ends a read
         if constexpr (requires(Owner &owner, std::uint64_t connection_id) { owner.on_http3_stream_released(connection_id); })
             _owner.on_http3_stream_released(_connection_id); // may destroy *this: nothing after it
     }

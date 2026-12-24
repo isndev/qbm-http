@@ -28,6 +28,7 @@
 #include <exception>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string_view>
 #include <type_traits>
@@ -644,6 +645,8 @@ private:
     // after_dispatch_events DEFERS the reap while this is >0; dispatch(stream_data) reaps once
     // the outermost read unwinds.
     int _read_depth = 0;
+    /// What listen() started the endpoint with (http3_transport_settings()).
+    std::optional<qb::io::quic::settings> _listen_settings;
     /// set_request_limits(): `protocol_limits`' defaults, but a body limit of this server's own 64 MiB.
     qb::http::request_limits _request_limits = [] {
         qb::http::request_limits limits;
@@ -969,15 +972,17 @@ protected:
 
     void
     dispatch(qb::io::async::quic::event::stream_closed const &ev) override {
-        // The peer reset its half of a request stream alone (a close of one half, Huly QB-1283): the exchange ends, and
-        // our half is given up too unless our response's FIN already went to QUIC -- every direction still open is
-        // terminated (RFC 9114 §4.1.1). Read here, before the stream's state goes with it. The reset that answers our
-        // own STOP_SENDING finds our half finished (a refused request's answer left whole) or reset (nghttp3's
-        // rejection).
+        // The peer's half of a request stream ended alone (a close of one half, Huly QB-1283) -- its reset, or our own
+        // STOP_SENDING. A response that has all it will carry goes on to its end: what of it waits for room in QUIC still
+        // leaves, and the stream's whole close, told once the peer has acknowledged it, ends the exchange (Huly QB-1284).
+        // Anything less is given up with the peer's reset -- every direction still open is terminated (RFC 9114 §4.1.1).
         bool give_up_ours = false;
-        if (ev.one_half && ev.reason == qb::io::quic::stream_close_reason::reset && (ev.id & 0x2) == 0) [[unlikely]] {
-            if (auto *conn = connection(ev.connection_id))
-                give_up_ours = !conn->output_finished(ev.id);
+        if (ev.one_half && (ev.id & 0x3u) == 0) [[unlikely]] {
+            if (auto *conn = connection(ev.connection_id)) {
+                if (conn->response_complete(ev.id))
+                    return;
+                give_up_ours = ev.reason == qb::io::quic::stream_close_reason::reset;
+            }
         }
         if (auto const *found = find_session(ev.connection_id, ev.id)) {
             const auto session = *found; // the cancellation runs the program's code
@@ -1192,8 +1197,10 @@ public:
      */
     bool
     listen(qb::io::uri const &uri, std::filesystem::path const &cert_file, std::filesystem::path const &key_file) {
+        const auto settings = this->settings();
         if (!qb::io::async::quic::endpoint::listen(uri, cert_file, key_file, {"h3"}))
             return false;
+        _listen_settings = settings;
         if (_drain.started())
             (void) this->set_accepting_connections(false);
         return true;
@@ -1291,6 +1298,13 @@ public:
     [[nodiscard]] bool
     draining() const noexcept {
         return _drain.started();
+    }
+
+    /// The QUIC settings the server listens with, whatever `set_settings()` said since: a connection keeps its output
+    /// within their bounds (Huly QB-1284).
+    [[nodiscard]] qb::io::quic::settings const &
+    http3_transport_settings() const noexcept {
+        return _listen_settings ? *_listen_settings : this->settings();
     }
 
     /**

@@ -951,8 +951,8 @@ TEST_F(Http3ClientFailure, ARequestRefusedWhereItIsSubmittedFailsRefusedForAFiel
     server->close();
 }
 
-// A request whose submission ends its connection -- an upload whose send overflows the transport's queue on a
-// connection that is up -- was submitted, its stream written: `connection_closed`, 503, never `unavailable`.
+// A request whose submission ends its connection -- the transport closes it under an upload's sends, on a connection
+// that is up -- was submitted, its stream written: `connection_closed`, 503, never `unavailable`.
 TEST_F(Http3ClientFailure, ARequestWhoseSubmissionClosesItsConnectionFailsConnectionClosed) {
     auto server = http3_client_failure_test::server_on(port);
     ASSERT_TRUE(server);
@@ -960,8 +960,11 @@ TEST_F(Http3ClientFailure, ARequestWhoseSubmissionClosesItsConnectionFailsConnec
     auto    client = http3_client_failure_test::client_of(port);
     client->set_auto_reconnect(false);
     auto settings                     = client->settings();
-    settings.max_pending_stream_bytes = 16 * 1024; // the upload below overflows it: the send closes the transport
+    settings.max_pending_stream_bytes = 16 * 1024;
     client->set_settings(settings);
+    auto backend           = std::make_unique<qb::http::test::HeldQuicBackend>();
+    backend->overfill_past = 1024; // a send of the upload below closes the transport
+    client->set_backend(std::move(backend));
     ASSERT_TRUE(client->connect(nullptr));
     ASSERT_TRUE(pump([&] { return client->is_connected(); })) << "the client never connected";
     qb::http::Request upload{qb::http::method::POST, qb::io::uri(http3_client_failure_test::origin(port) + "/upload")};

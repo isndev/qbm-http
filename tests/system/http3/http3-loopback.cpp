@@ -64,6 +64,7 @@
 #include <vector>
 
 #include "../../shared/loopback_server.h"
+#include "../../shared/quic_held_backend.h"
 #include "../../shared/ssl_test_resource.h"
 #include "../../shared/watchdog.h"
 
@@ -127,6 +128,14 @@ protected:
             << "HTTP/3 system tests require the test TLS certificate pair; resolved cert=" << qb::http::test::ssl_cert_path()
             << " key=" << qb::http::test::ssl_key_path();
         qb::io::async::init();
+    }
+
+    /// A client's transport that closes the connection inside a send of an upload, once a stream carried 1 KiB.
+    static std::unique_ptr<qb::http::test::HeldQuicBackend>
+    overfilled_by_an_upload() {
+        auto backend           = std::make_unique<qb::http::test::HeldQuicBackend>();
+        backend->overfill_past = 1024;
+        return backend;
     }
 
     /** @brief A fresh kernel-assigned loopback port, probed in the UDP space (QUIC binds UDP). */
@@ -238,9 +247,9 @@ TEST_F(Http3LoopbackTest, SimpleGetRequest) {
     server->close();
 }
 
-// Reentrancy repro: a routed handler emits a response far larger than a tiny configured
-// QUIC stream TX budget. Serializing it overflows send_stream_data (quic.cpp), which queues a
-// connection close and reentrantly delivers dispatch(connection_closed) WHILE the server is still
+// Reentrancy repro: a routed handler emits a response under whose sends the transport closes the connection: the
+// backend is handed more than its bound (HeldQuicBackend::overfill_past; the response alone did it until Huly QB-1284),
+// which queues a connection close and reentrantly delivers dispatch(connection_closed) WHILE the server is still
 // inside nghttp3_conn_read_stream2 for this request. Before the fix, that reentrant close ran
 // _connections.erase (→ nghttp3_conn_del) mid-read = use-after-free. The fix defers the connection
 // free until the read unwinds. The load-bearing assertion here is IMPLICIT: under ASan this test
@@ -253,6 +262,10 @@ TEST_F(Http3LoopbackTest, OversizedResponseReentrantCloseDuringReadIsUseAfterFre
     auto st                     = server->settings();
     st.max_pending_stream_bytes = 16 * 1024; // enough for handshake/QPACK, far below the response
     server->set_settings(st);
+    auto  backend        = std::make_unique<qb::http::test::HeldQuicBackend>();
+    auto *probe          = backend.get();
+    probe->overfill_past = 1024;
+    server->set_backend(std::move(backend));
 
     std::atomic<int> handled{0};
     server->router().get("/big", [&handled](auto ctx) {
@@ -278,6 +291,7 @@ TEST_F(Http3LoopbackTest, OversizedResponseReentrantCloseDuringReadIsUseAfterFre
     pump([&] { return settled.load(); }, 5s);
     EXPECT_TRUE(settled.load());
     EXPECT_GE(handled.load(), 1) << "the request must have reached the handler (reentrancy path taken)";
+    EXPECT_GE(probe->overfilled, 1) << "the case proves nothing: no close came under the response's sends";
 
     // Server survived and is not wedged: a fresh connection still serves.
     auto client2 = qb::http3::make_client(https_origin(port));
@@ -2840,7 +2854,7 @@ TEST_F(Http3LoopbackTest, ARunSyncOfConnectFromAFailureCallbackOfAConnectionTheS
 }
 
 // run_sync(client->connect()) from the failure callback of a request whose connection closed during its own submission
-// -- its body past the transport's queue bound, pushed on a connection that is up -- returns at once, `false`, and nothing
+// -- the transport closes it under the upload's sends, on a connection that is up -- returns at once, `false`, and nothing
 // connects for it: that callback answers a connection that has just ended, as every failure's does. It ran after the
 // teardown's callbacks, outside their count: run_sync() started the next attempt there and returned its outcome, `true`
 // with the server answering. One rule for every close and failure (Huly QB-1246).
@@ -2862,6 +2876,7 @@ TEST_F(Http3LoopbackTest, ARunSyncOfConnectFromTheFailureCallbackOfARequestWhose
     auto settings                     = client->settings();
     settings.max_pending_stream_bytes = 16 * 1024;
     client->set_settings(settings);
+    client->set_backend(overfilled_by_an_upload()); // a send of the upload below closes the transport
     ASSERT_TRUE(client->connect(nullptr));
     ASSERT_TRUE(pump([&] { return client->is_connected(); }));
     qb::http::Request upload{qb::http::method::POST, qb::io::uri("/upload")};
@@ -4117,7 +4132,7 @@ TEST_F(Http3LoopbackTest, ALoneAddressThatDoesNotAnswerFailsAtTheConnectTimeout)
 namespace http3_client_submit_test {
 
 // A client whose transport hands an exception to a submission. The QUIC endpoint runs two of its virtual hooks inside
-// the send a submission makes -- the end of its drain, and the close it delivers when that send overflows its queue --,
+// the send a submission makes -- the end of its drain, and the close it delivers when the transport ends under it --,
 // and what one of them throws leaves through submit_request(): an allocation does the same from anywhere under it.
 struct CutShort : qb::http3::Client {
     using qb::http3::Client::Client;
@@ -4169,7 +4184,7 @@ protected:
 };
 
 /// The hooks of the cases below. Each cuts a submission short, and the connection ends with it, whichever: the two last
-/// make the send overflow its queue first, so that the transport is lost under the submission.
+/// overfill the transport's queue under the send first, so that the transport is lost under the submission.
 struct Hook {
     std::string_view name;
     CutShort::at     where;
@@ -4280,7 +4295,8 @@ inline connection<qb::http3::internal::server<http3_client_submit_test::TableSer
     std::uint64_t connection_id, role r)
     : _owner(owner)
     , _role(r)
-    , _connection_id(connection_id) {
+    , _connection_id(connection_id)
+    , _ledger(transport_settings(owner)) {
     nghttp3_settings settings;
     nghttp3_settings_default(&settings);
     settings.qpack_blocked_streams     = 32;
@@ -4326,8 +4342,9 @@ TEST_F(Http3LoopbackTest, ASubmissionCutShortInsideThePushThatMadeItHasTheExcept
             client->set_request_timeout(400ms);
             if (hook.overflows) {
                 auto quic                     = client->settings();
-                quic.max_pending_stream_bytes = 16 * 1024; // the upload below overflows it: the send closes the transport
+                quic.max_pending_stream_bytes = 16 * 1024;
                 client->set_settings(quic);
+                client->set_backend(overfilled_by_an_upload()); // a send of the upload below closes the transport
             }
             ASSERT_TRUE(client->connect(nullptr));
             ASSERT_TRUE(pump([&] { return client->is_connected(); }));
@@ -4345,7 +4362,7 @@ TEST_F(Http3LoopbackTest, ASubmissionCutShortInsideThePushThatMadeItHasTheExcept
             if (form != "co_await push_request()") { // the coroutine arms the hook itself, at its push
                 client->throws = hook.where;
                 client->times  = hook.times;
-                client->skip   = second_member && hook.where == CutShort::at::the_end_of_a_send ? 2 : 0; // the first member's two sends
+                client->skip   = second_member && hook.where == CutShort::at::the_end_of_a_send ? 1 : 0; // the first member's one send
             }
             bool threw = false;
             if (form == "push_request()") {
@@ -4441,8 +4458,9 @@ TEST_F(Http3LoopbackTest, ASubmissionCutShortWhereTheLoopOrAnotherCallMadeItAnsw
             client->set_verify_peer(false);
             if (hook.overflows) {
                 auto quic                     = client->settings();
-                quic.max_pending_stream_bytes = 16 * 1024; // the upload below overflows it: the send closes the transport
+                quic.max_pending_stream_bytes = 16 * 1024;
                 client->set_settings(quic);
+                client->set_backend(overfilled_by_an_upload()); // a send of the upload below closes the transport
             }
             ASSERT_TRUE(client->connect(nullptr));
             ASSERT_TRUE(pump([&] { return client->is_connected(); }));
@@ -4464,7 +4482,7 @@ TEST_F(Http3LoopbackTest, ASubmissionCutShortWhereTheLoopOrAnotherCallMadeItAnsw
             ASSERT_NE(first_id, 0u);
             client->set_request_timeout(qb::duration::zero()); // the request that waits has no deadline of its own
             qb::http::Request second{qb::io::uri("/ok")};
-            if (hook.overflows) { // an upload whose send overflows the queue: the transport closes under it
+            if (hook.overflows) { // an upload under whose sends the transport closes
                 second        = qb::http::Request{qb::http::method::POST, qb::io::uri("/upload")};
                 second.body() = std::string(256 * 1024, 'x');
             }
@@ -4533,8 +4551,9 @@ TEST_F(Http3LoopbackTest, APushWhoseSubmissionLosesTheConnectionGivesTheOtherFai
             client->set_verify_peer(false);
             client->set_auto_reconnect(false);
             auto quic                     = client->settings();
-            quic.max_pending_stream_bytes = 16 * 1024; // the upload below overflows it: the send closes the transport
+            quic.max_pending_stream_bytes = 16 * 1024;
             client->set_settings(quic);
+            client->set_backend(overfilled_by_an_upload()); // a send of the upload below closes the transport
             ASSERT_TRUE(client->connect(nullptr));
             ASSERT_TRUE(pump([&] { return client->is_connected(); }));
             client->push_request(qb::http::Request{qb::io::uri("/stall")}, [&](qb::http::Response response) { // in flight
@@ -5270,6 +5289,7 @@ TEST_F(Http3LoopbackTest, SynchronousCloseDuringSubmitCompletesSubmittingRequest
     auto settings                     = client->settings();
     settings.max_pending_stream_bytes = 16 * 1024;
     client->set_settings(settings);
+    client->set_backend(overfilled_by_an_upload()); // a send of the upload below closes the transport
     client->set_request_timeout(qb::duration::zero());
     ASSERT_TRUE(client->connect(nullptr));
     ASSERT_TRUE(pump([&] { return client->is_connected(); }));
@@ -5308,6 +5328,7 @@ TEST_F(Http3LoopbackTest, SynchronousCloseStillCompletesSubmitWhenOldFailureCall
     auto settings                     = client->settings();
     settings.max_pending_stream_bytes = 16 * 1024;
     client->set_settings(settings);
+    client->set_backend(overfilled_by_an_upload()); // a send of the upload below closes the transport
     client->set_request_timeout(qb::duration::zero());
     ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri("/hold")}, [&](qb::http::Response response) {
         EXPECT_EQ(response.status(), qb::http::status::SERVICE_UNAVAILABLE);
@@ -6628,12 +6649,12 @@ template struct qb::io::test::private_member_door<http3_loopback_parked_close_te
 
 // A drain ends at the close of the last request stream it waited for, whichever way that close reaches the HTTP/3
 // engine -- at once, or parked: a response submitted from a callback of the loop's own drains under the engine, the
-// application's POST_RESPONSE_SEND hook runs there, and a stop or a reset of its stream the hook asks is told by the
+// application's POST_RESPONSE_SEND hook runs there, and a reset of its stream the hook asks is told by the
 // transport at once, with the engine's call on the stack: the engine parks that close and replays it as the call
-// unwinds (asserted from inside the hook). The shutdown waits for the stream's state, which the replay removes after
-// telling the server; the engine then asks the server whether the shutdown can end (on_http3_stream_released()), once
-// nghttp3 has returned, and the drain reports `drained` at once, the close carrying the graceful shutdown's words -- not
-// at its deadline.
+// unwinds (asserted from inside the hook). A stop the hook asks closes the peer's half alone: the response, complete,
+// goes on, and the exchange ends at the stream's own close, once the client has it (Huly QB-1284). The shutdown waits for the stream's state,
+// which the replay removes after telling the server; the engine then asks the server whether the shutdown can end (on_http3_stream_released()),
+// once nghttp3 has returned, and the drain reports `drained` at once, the close carrying the graceful shutdown's words -- not at its deadline.
 TEST_F(Http3LoopbackTest, ADrainEndsAtTheCloseOfItsLastStreamWhenThatCloseIsParkedUnderTheEngine) {
     for (bool const resets : {false, true}) {
         SCOPED_TRACE(resets ? "the hook resets the stream" : "the hook stops the stream's reading");
@@ -6691,7 +6712,7 @@ TEST_F(Http3LoopbackTest, ADrainEndsAtTheCloseOfItsLastStreamWhenThatCloseIsPark
                   << (outcome == qb::http::drain_outcome::drained ? "drained" : "deadline") << " after " << took.count() << " ms (deadline "
                   << std::chrono::duration_cast<std::chrono::milliseconds>(deadline).count() << " ms)" << std::endl;
         ASSERT_EQ(hooked, 1) << "the case proves nothing: the hook did not run";
-        ASSERT_EQ(parked, 1u) << "the case proves nothing: the stream's close was not parked under the engine";
+        ASSERT_EQ(parked, resets ? 1u : 0u) << "the stream's close was not parked under the engine, or its half's was";
         EXPECT_EQ(outcome, qb::http::drain_outcome::drained);
         EXPECT_LT(took, 2s) << "the drain waited for its deadline";
         ASSERT_TRUE(pump([&] { return client->closes > 0; }));
@@ -9365,13 +9386,20 @@ public:
     /// drain, on the connection of the last send.
     void
     inject_half_reset(std::uint64_t stream) {
+        inject_reset(stream, true);
+    }
+
+    /// The close of `stream` after a reset -- of one half alone, or whole, both halves done -- delivered as above. A
+    /// response that is complete goes on past the half's (Huly QB-1284): what ends its exchange is the whole one.
+    void
+    inject_reset(std::uint64_t stream, bool one_half) {
         qb::io::quic::backend_event closed;
         closed.type          = qb::io::quic::backend_event::kind::stream_closed;
         closed.connection_id = last_connection_id;
         closed.stream_id     = stream;
         closed.error_code    = 0x10c; // H3_REQUEST_CANCELLED
         closed.stream_reason = qb::io::quic::stream_close_reason::reset;
-        closed.one_half      = true;
+        closed.one_half      = one_half;
         _injected_first.push_back(std::move(closed)); // ahead of the drain's own: as the peer's reset precedes its close
     }
 
@@ -10024,10 +10052,10 @@ protected:
     using Outcome = http3_close_under_a_throw_test::Outcome;
 
     /// One GET on /held, the server draining (`drains`, deadline 10 s) or shutting down gracefully: the response's call
-    /// `c` is made from the loop's own turn, and in its drain come the peer's reset of the stream's half -- the last
-    /// stream the shutdown waits for -- and the close of a connection the server never had, whose documented
-    /// `on(connection_closed)` throws: held by the QUIC endpoint, it goes on from the outermost call. `own_close`: no
-    /// other connection's close; the hook throws for the close the end of the shutdown makes, under that call.
+    /// `c` is made from the loop's own turn, and in its drain come the close of the stream -- the last one the shutdown
+    /// waits for: the peer's reset of its half, both halves' under a call that completes the response -- and the close of a connection the
+    /// server never had, whose documented `on(connection_closed)` throws: held by the QUIC endpoint, it goes on from the outermost call.
+    /// `own_close`: no other connection's close; the hook throws for the close the end of the shutdown makes, under that call.
     static Outcome
     close_under_a_throw(call c, bool drains, bool own_close = false) {
         using http3_abort_close_hook_test::AbortHookServer;
@@ -10080,8 +10108,8 @@ protected:
         }
 
         auto handed_at = std::chrono::steady_clock::now();
-        qb::io::async::callback([&] { // the loop's own callback: no transport event under it
-            probe->inject_half_reset(0);
+        qb::io::async::callback([&] {                                    // the loop's own callback: no transport event under it
+            probe->inject_reset(0, c == call::head || c == call::piece); // whole, under a response this call completes
             if (!own_close) {
                 probe->close_another_connection = true;
                 probe->close_at_next_send_on    = 0; // the stream's next send delivers the close the hook throws for
@@ -10131,8 +10159,8 @@ protected:
 
 /**
  * @test A drain ends at the close of its last request stream when a handler throws in the drain that tells that close
- * @brief The close of the stream the drain waited for last comes in the drain of a response's own call -- the peer's
- *        reset of the stream's half, any event a backend holds may come in any drain --, with the HTTP/3 engine's call
+ * @brief The close of the stream the drain waited for last comes in the drain of a response's own call -- after the
+ *        peer's reset, any event a backend holds may come in any drain --, with the HTTP/3 engine's call
  *        on the stack: the engine parks it and replays it as the call unwinds. In the same drain a handler of the
  *        endpoint throws -- the documented `on(connection_closed)`, for a close of a connection the server never had
  *        --: the QUIC endpoint holds it, and it goes on from the outermost call. The drain reports `drained` at once,
@@ -10212,7 +10240,7 @@ TEST_F(Http3CloseUnderAThrowTest, TheCloseThatEndsADrainToldToAThrowingHookGoesO
  * @test A drain ends at the close of its last request stream when the close of a peer's unidirectional stream of a type
  *       HTTP/3 does not know comes after it in the same drain of the engine
  * @brief A graceful shutdown ends at the close of the last request stream it waited for, whatever close the engine
- *        holds behind it (Huly QB-1284). That close -- the peer's reset of its half -- and then the close of the
+ *        holds behind it (Huly QB-1284). That close, both halves done, and then the close of the
  *        client's unidirectional stream of a reserved type come in the drain of the request's answer: the backend holds
  *        the second until then -- as many closes of that stream as it delivered. The engine parks them all and
  *        replays them in order as the answer's call unwinds: the first, told, ends the shutdown -- the server closes the
@@ -10269,9 +10297,9 @@ TEST_F(Http3HalfResetTest, ADrainEndsWhenAPeersUnidirectionalStreamsCloseComesAf
 
     int  first = -1, released = -1;
     auto handed_at = std::chrono::steady_clock::now();
-    qb::io::async::callback([&] {     // the loop's own callback: no transport event under it
-        probe->inject_half_reset(0);  // ahead of the drain's own events: the request stream's close
-        probe->release_held_closes(); // after them: the unidirectional stream's
+    qb::io::async::callback([&] {      // the loop's own callback: no transport event under it
+        probe->inject_reset(0, false); // ahead of the drain's own events: the request stream's close
+        probe->release_held_closes();  // after them: the unidirectional stream's
         handed_at = std::chrono::steady_clock::now();
         held->text("held-ok");
         first    = probe->delivered_first;
