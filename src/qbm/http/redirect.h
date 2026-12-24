@@ -62,7 +62,7 @@ template <typename Completion>
 class redirect_state : public std::enable_shared_from_this<redirect_state<Completion>> {
     static_assert(std::is_nothrow_move_constructible_v<async::Reply>);
     Request                     _logical;
-    Completion                  _complete;
+    kept_callable_t<Completion> _complete;
     RedirectOptions             _options;
     qb::duration                _timeout;
     bool                        _verify_peer;
@@ -181,7 +181,7 @@ class redirect_state : public std::enable_shared_from_this<redirect_state<Comple
     }
 
 public:
-    redirect_state(Request request, Completion complete, qb::duration timeout, bool verify_peer, RedirectOptions options)
+    redirect_state(Request request, Completion &&complete, qb::duration timeout, bool verify_peer, RedirectOptions options)
         : _logical(std::move(request))
         , _complete(std::forward<Completion>(complete))
         , _options(options)
@@ -231,8 +231,8 @@ template <typename Completion>
 requires std::is_invocable_v<std::decay_t<Completion> &, async::RedirectReply &&>
 void
 REQUEST(Request request, Completion &&complete, qb::duration timeout, bool verify_peer, RedirectOptions options) {
-    auto state = std::make_shared<detail::redirect_state<detail::kept_callable_t<Completion>>>(
-        std::move(request), std::forward<Completion>(complete), timeout, verify_peer, options);
+    auto state = std::make_shared<detail::redirect_state<Completion>>(std::move(request), std::forward<Completion>(complete), timeout,
+                                                                      verify_peer, options);
     state->start();
 }
 

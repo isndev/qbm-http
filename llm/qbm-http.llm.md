@@ -536,7 +536,7 @@ can re-enter cancellation or submit another request without re-notifying the fai
 
 ```cpp
 // One-shot callback (HTTP/1.1). Self-deleting heap session; callback fires exactly once (never when its loop ends first).
-// Given by name it is copied (std::ref(cb) shares it; a type that cannot be copied is kept by reference: keep it alive, or move it).
+// Given by name it is copied (std::ref(cb) shares it; a type that cannot be copied, or a polymorphic class that is not final, is kept by reference: keep it alive, or move it).
 qb::http::GET(std::move(req), [](qb::http::async::Reply&& reply) {     // also POST/PUT/DEL/HEAD/OPTIONS/PATCH/REQUEST
     if (reply.response.status() == qb::http::status::OK)
         use(reply.response.body().as<std::string_view>());

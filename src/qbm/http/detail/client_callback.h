@@ -75,15 +75,19 @@ notify(bool const destroying, char const *const client, Fn &&fn) {
 /**
  * @brief What a function that may call a callable after it has returned keeps of it (Huly QB-1284).
  * @details The scope that made the request has usually ended by then. An object of the function's own: moved from a
- *          temporary, copied from a name -- `std::ref(callable)` shares the caller's. A name whose type cannot be copied is
- *          kept by reference, and the caller keeps that object alive until it has been called.
- * @tparam Callable The type a forwarding reference deduces: `F &` for a name, `F` for a temporary.
+ *          temporary, copied from a name -- `std::ref(callable)` shares the caller's. A name whose type cannot be copied, or
+ *          whose class is polymorphic and not final (a copy could be its base alone), is kept by reference: the caller keeps
+ *          that object alive until it has been called.
+ * @tparam F The type a forwarding reference deduces: `T &` for a name, `T` for a temporary.
  */
-template <typename Callable>
-using kept_callable_t = std::conditional_t<std::is_lvalue_reference_v<Callable> && !std::is_constructible_v<std::decay_t<Callable>, Callable>,
-                                           Callable, std::decay_t<Callable>>;
+template <typename F>
+using kept_callable_t =
+    std::conditional_t<std::is_lvalue_reference_v<F>
+                           && (!std::is_constructible_v<std::decay_t<F>, F>
+                               || (std::is_polymorphic_v<std::remove_cvref_t<F>> && !std::is_final_v<std::remove_cvref_t<F>>) ),
+                       F, std::decay_t<F>>;
 
-/// @p callable as the function that keeps it takes it: a copy of a name that can be copied, itself otherwise.
+/// @p callable as a function that keeps it would, for one that calls it at once: a copy of a name, itself otherwise.
 template <typename Callable>
 [[nodiscard]] constexpr decltype(auto)
 keep(std::remove_reference_t<Callable> &callable) {
