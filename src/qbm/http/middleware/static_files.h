@@ -244,6 +244,19 @@ format_static_file_etag(StaticFileETagBuffer &buffer, std::uintmax_t size, std::
 }
 
 /**
+ * @brief The path @p octets name: a URL's are UTF-8 whatever the machine, and a `std::filesystem::path` made of a narrow
+ *        string is read in the ANSI code page on Windows, where `caf%C3%A9.txt` named no file (Huly QB-1284). Nothing
+ *        where no file bears such a name: octets that are not UTF-8, on Windows. Elsewhere a name is its octets.
+ */
+[[nodiscard]] std::optional<std::filesystem::path> path_from_utf8(std::string_view octets);
+
+/**
+ * @brief The octets a URL names @p path by, the way back of path_from_utf8(). Nothing for a name with none -- unpaired
+ *        surrogates, on Windows -- where `path::string()` throws, for that name and for each the code page lacks.
+ */
+[[nodiscard]] std::optional<std::string> utf8_from_path(const std::filesystem::path &path);
+
+/**
  * @brief The second a file's time falls in, on the system clock: converted with no reading of a clock, so that a file left
  *        alone keeps its validators for the life of the process and after a restart (Huly QB-1284).
  *
@@ -540,18 +553,15 @@ public:
         std::error_code ec;
         if (!std::filesystem::exists(_options.root_directory, ec) || !std::filesystem::is_directory(_options.root_directory, ec)) {
             if (ec) {
-                throw std::runtime_error("Error checking StaticFilesOptions::root_directory: " + _options.root_directory.string() + " - "
-                                         + ec.message());
+                throw std::runtime_error("Error checking StaticFilesOptions::root_directory: " + root_text() + " - " + ec.message());
             } else {
-                throw std::runtime_error("StaticFilesOptions::root_directory does not exist or is not a directory: "
-                                         + _options.root_directory.string());
+                throw std::runtime_error("StaticFilesOptions::root_directory does not exist or is not a directory: " + root_text());
             }
         }
         // Normalize AND canonicalize root_directory to ensure consistent path comparisons and operations.
         _options.root_directory = std::filesystem::canonical(_options.root_directory, ec);
         if (ec) {
-            throw std::runtime_error("Failed to get canonical path for root_directory: " + _options.root_directory.string() + " - "
-                                     + ec.message());
+            throw std::runtime_error("Failed to get canonical path for root_directory: " + root_text() + " - " + ec.message());
         }
         // The prefix is compared with `[`, `]` and `|` as themselves, as the request path is (Huly QB-1187).
         if (std::string decoded; utility::decode_raw_path_octets(_options.path_prefix_to_strip, decoded))
@@ -619,7 +629,8 @@ public:
             std::filesystem::path walker       = _options.root_directory;
             bool                  symlink_seen = false;
             if (!rel_view.empty()) {
-                const std::filesystem::path rel_path{rel_view};
+                // The octets named a path above, or the request was refused there.
+                const std::filesystem::path rel_path = internal::path_from_utf8(rel_view).value_or(std::filesystem::path{});
                 for (const auto &segment : rel_path) {
                     if (segment.empty() || segment == std::filesystem::path("."))
                         continue;
@@ -1035,6 +1046,12 @@ public:
 private:
     StaticFilesOptions _options;
     std::string        _name;
+
+    /// The root as the text of an error says it: `path::string()` would throw in its place for a name the code page lacks.
+    [[nodiscard]] std::string
+    root_text() const {
+        return internal::utf8_from_path(_options.root_directory).value_or("?");
+    }
 
     /// Whether the session could stream the response to `ctx` now (Huly QB-101): it offers the streaming hooks
     /// (HTTP/1.1) and answers this context. The same question `begin_stream()` asks first.
