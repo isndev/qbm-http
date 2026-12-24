@@ -974,9 +974,8 @@ struct qb::protocol::http3::ConnectionTestPeer<qb::protocol::http3::connection<O
     streamed_bytes_kept(qb::protocol::http3::connection<Owner> const &connection) {
         std::size_t bytes = 0;
         for (auto const &[stream_id, state] : connection._streams)
-            if (state)
-                for (auto const &piece : state->tx_pieces)
-                    bytes += piece.size();
+            if (state && state->streamed)
+                bytes += state->streamed->pending();
         return bytes;
     }
 };

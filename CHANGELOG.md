@@ -94,8 +94,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
   would otherwise leave together on one `WINDOW_UPDATE`, past the cap `publish()` disconnects at), the session's next
   write pass sending the rest; a `Transfer-Encoding: chunked` a handler written for HTTP/1.1 said is dropped, not
   refused. On HTTP/3 the pieces are handed to nghttp3 through a data reader that answers `NGHTTP3_ERR_WOULDBLOCK`
-  with nothing to hand out and is resumed by each write (`nghttp3_conn_resume_stream`), each piece kept until the peer
-  acknowledges it; `pending()` is what the peer has not acknowledged, and the acknowledgements resume the drain
+  with nothing to hand out and is resumed by each write (`nghttp3_conn_resume_stream`), their bytes copied into blocks
+  kept until the peer acknowledges them; `pending()` is what the peer has not acknowledged, and the acknowledgements resume the drain
   (the connection calls a three-argument `on_http3_stream_acked(connection_id, stream_id, bytes)` where the owner has
   one). The peer ending the stream alone -- a `RST_STREAM`, a `GOAWAY` that ends the connection, a QUIC stream reset or
   `STOP_SENDING` -- cancels the stream exactly as the peer leaving does on HTTP/1.1 (a parked `drain()` resumes `false`,
@@ -1194,6 +1194,20 @@ All notable changes to the qbm-http module are documented here. The format is ba
   the entry says: the coroutine `connect()` for a host that is not an address, which completes `false` once.
 
 ### Fixed
+
+- **What an HTTP/3 connection hands its QUIC transport stays within what the transport may hold (Huly QB-1284).**
+  qb-io closes a connection on which it holds more than `settings::max_pending_stream_bytes` (16 MiB) or
+  `settings::max_pending_stream_frames` (4096) that the peer has not acknowledged, and the HTTP/3 engine, both ends'
+  of it, handed over all it had: a body past 16 MiB, response or request, or bodies past it together, ended the
+  connection and every exchange on it. The engine counts now what each of its streams has with the transport, in bytes
+  and in sends, and keeps under both bounds, as the settings in force when the connection started say them. Past its
+  part a stream waits in the engine, and an acknowledgement, or the end of another stream, resumes the ones that wait
+  in their turn. A stream takes no more of the common room than it leaves free -- alone, a little over a quarter of it
+  all --, each that the connection allows at once keeps a part of its own, and the streams HTTP/3 itself needs keep a
+  reserve, so none waits on another whose peer takes nothing. Small writes are gathered before they are handed
+  over. A producer that streams reads it as before: `pending()` counts what waits in the engine too. The system test
+  `http3-response-stream` holds it (`http3-output-bounds.cpp`: the engine at both ends over a transport that counts, in
+  any order of writes, acknowledgements and closes; then a server and a client over loopback).
 
 - **An HTTP/3 graceful shutdown waits for every request it accepted, an upload still under way included (Huly
   QB-1284).** The server dispatches a request -- and makes its session -- once its body is whole, and the shutdown

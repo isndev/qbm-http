@@ -3674,11 +3674,12 @@ TEST(Http3ConnectionDirect, ASendTheTransportRefusesLeavesWhatWentBeforeItCounte
     ASSERT_TRUE(server.bind_local_streams());
     pump(client_owner, client, server_owner, server);
 
-    // What the stream carries when nothing is refused: the same request on another connection of the same shape.
-    const auto request = [] {
+    // What the stream carries when nothing is refused: the same request on another connection of the same shape. Its body
+    // is longer than one send carries (small bytes are gathered in one, Huly QB-1284): the last send is not the only one.
+    const std::string body(200'000, 'p');
+    const auto        request = [&body] {
         qb::http::Request r{qb::http::method::POST, qb::io::uri("https://example.test/refused")};
-        r.body() = "payload-bytes";
-        r.set_header("content-length", "13");
+        r.body() = body;
         return r;
     };
     std::string whole;
@@ -3700,12 +3701,12 @@ TEST(Http3ConnectionDirect, ASendTheTransportRefusesLeavesWhatWentBeforeItCounte
     ASSERT_EQ(transport->fins[0], 0);
 
     client.drain(); // what nghttp3 still holds for the stream: the refused bytes, and the FIN with them
-    EXPECT_EQ(transport->taken[0], whole) << "nghttp3 wrote again bytes the transport took before the send it refused";
+    EXPECT_TRUE(transport->taken[0] == whole) << "nghttp3 wrote again bytes the transport took before the send it refused";
     EXPECT_EQ(transport->fins[0], 1) << "the refused FIN was not handed out again";
     pump(client_owner, client, server_owner, server);
     ASSERT_EQ(server_owner.requests.size(), 1u) << "the peer did not read the request whole";
     EXPECT_EQ(server_owner.requests.front().uri().path(), "/refused");
-    EXPECT_EQ(server_owner.requests.front().body().template as<std::string>(), "payload-bytes");
+    EXPECT_TRUE(server_owner.requests.front().body().template as<std::string>() == body);
     EXPECT_FALSE(server_owner.close.has_value()) << "the peer ended the connection";
 }
 

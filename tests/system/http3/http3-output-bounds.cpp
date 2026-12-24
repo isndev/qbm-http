@@ -1,0 +1,722 @@
+/**
+ * @file qbm/http/tests/system/http3/http3-output-bounds.cpp
+ * @brief The output of an HTTP/3 connection keeps within what its QUIC transport may hold (Huly QB-1284).
+ *
+ * A QUIC backend keeps every chunk it is handed until the peer has acknowledged it, and closes the connection at the send
+ * that passes either of its bounds -- `settings::max_pending_stream_frames` chunks, `settings::max_pending_stream_bytes`
+ * bytes, for the whole connection. The adapter handed over whatever it was given: a response written in small pieces, one
+ * larger than the bytes, or enough answers at once closed the connection their peer was reading.
+ *
+ * Part 1 runs the real nghttp3 engines against a transport double that holds chunks and counts them as the native backend
+ * does, its peer acknowledging what the case says and when: what no socket can be made to do twice the same way. Part 2 is
+ * the server and the client over loopback QUIC, their bounds set low enough for small bodies to pass them.
+ *
+ * Platforms: wherever QBM_HTTP_HAS_HTTP3 is; part 2 needs the TLS test certificates.
+ *
+ * @author qb - C++ Actor Framework
+ * @copyright Copyright (c) 2011-2026 qb - isndev (cpp.actor)
+ * Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+ * @ingroup Http
+ */
+#include <gtest/gtest.h>
+
+#include <qbm/http/http.h>
+
+#if defined(QBM_HTTP_HAS_HTTP3)
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <random>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <qb/io/quic/types.h>
+#include <qbm/http/middleware/compression.h>
+
+#include "../../shared/loopback_server.h"
+#include "../../shared/quic_held_backend.h"
+#include "../../shared/ssl_test_resource.h"
+
+using namespace std::chrono_literals;
+
+namespace http3_output_bounds_test {
+
+// ================================================================================================= part 1: the engines
+using qb::protocol::http3::connection;
+
+/// A transport that holds what it is handed as the native QUIC backend does: chunk by chunk, each until its last byte is
+/// acknowledged, an empty one until all before it is. The bounds are checked as there, before the chunk is taken; passing
+/// one is recorded, where the backend closes the connection.
+struct Transport {
+    struct chunk {
+        std::uint64_t end;
+        std::size_t   size;
+    };
+    struct stream {
+        std::deque<chunk> held;
+        std::string       wire;
+        std::uint64_t     acked    = 0;
+        std::size_t       read     = 0; ///< what the peer was given of `wire`
+        bool              fin      = false;
+        bool              fin_read = false;
+    };
+    qb::io::quic::settings          bounds;
+    std::map<std::uint64_t, stream> streams;
+    std::uint64_t                   frames = 0, bytes = 0, most_frames = 0, most_bytes = 0;
+    bool                            passed   = false; ///< a send passed a bound: the connection would be closed
+    int                             refuse   = 0;     ///< the sends still to refuse, each `refuse_every`-th one
+    std::uint64_t                   next_uni = 0;
+    std::vector<std::uint64_t>      resets;
+    std::vector<std::uint64_t>      drained;
+    std::optional<std::string>      closed;
+
+    [[nodiscard]] qb::io::quic::settings const &
+    settings() const noexcept {
+        return bounds;
+    }
+    std::uint64_t
+    open_http3_unidirectional_stream(std::uint64_t) {
+        return std::exchange(next_uni, next_uni + 4);
+    }
+    void
+    send_http3_stream_data(std::uint64_t, std::uint64_t id, std::string_view data, bool fin) {
+        if (frames >= bounds.max_pending_stream_frames || data.size() > bounds.max_pending_stream_bytes - bytes) {
+            passed = true;
+            return;
+        }
+        auto &s = streams[id];
+        EXPECT_FALSE(s.fin) << "stream " << id << " was handed more after its FIN";
+        s.wire.append(data);
+        s.held.push_back({s.wire.size(), data.size()});
+        s.fin = fin;
+        ++frames;
+        bytes += data.size();
+        most_frames = std::max(most_frames, frames);
+        most_bytes  = std::max(most_bytes, bytes);
+    }
+    void
+    extend_http3_stream_credit(std::uint64_t, std::uint64_t, std::uint64_t) {}
+    void
+    reset_http3_stream(std::uint64_t, std::uint64_t id, std::uint64_t) {
+        resets.push_back(id);
+        drop(id);
+    }
+    void
+    stop_http3_stream(std::uint64_t, std::uint64_t, std::uint64_t) {}
+    void
+    close_http3_connection(std::uint64_t, std::uint64_t, std::string_view reason) {
+        closed = std::string(reason);
+    }
+    void
+    on_http3_stream_output_drained(std::uint64_t, std::uint64_t id) {
+        drained.push_back(id);
+    }
+    void
+    on_http3_shutdown(std::uint64_t, std::uint64_t) {}
+
+    /// What the backend does when it closes a stream: its chunks go.
+    void
+    drop(std::uint64_t id) {
+        for (auto const &c : streams[id].held) {
+            --frames;
+            bytes -= c.size;
+        }
+        streams[id].held.clear();
+    }
+    /// The peer acknowledges the next `n` bytes of `id`, at most what is out: how many of them.
+    std::uint64_t
+    acknowledge(std::uint64_t id, std::uint64_t n) {
+        auto &s = streams[id];
+        n       = std::min<std::uint64_t>(n, s.wire.size() - s.acked);
+        s.acked += n;
+        while (!s.held.empty() && s.held.front().end <= s.acked) {
+            --frames;
+            bytes -= s.held.front().size;
+            s.held.pop_front();
+        }
+        return n;
+    }
+};
+
+struct ServerOwner : Transport {
+    std::map<std::uint64_t, qb::http::Request> requests;
+    std::uint64_t                              acked = 0;
+
+    ServerOwner() {
+        next_uni = 3;
+    }
+    void
+    on_http3_request(std::uint64_t, std::uint64_t id, qb::http::Request request) {
+        requests.emplace(id, std::move(request));
+    }
+    void
+    on_http3_stream_closed(std::uint64_t, std::uint64_t, std::uint64_t) {}
+    void
+    on_http3_stream_acked(std::uint64_t, std::uint64_t, std::uint64_t bytes) {
+        acked += bytes;
+    }
+};
+struct ClientOwner : Transport {
+    std::map<std::uint64_t, qb::http::Response> responses;
+
+    ClientOwner() {
+        next_uni = 2;
+    }
+    void
+    on_http3_response(std::uint64_t id, qb::http::Response response) {
+        responses.emplace(id, std::move(response));
+    }
+    void
+    on_http3_stream_closed(std::uint64_t, std::uint64_t) {}
+    void
+    on_http3_stream_acked(std::uint64_t, std::uint64_t) {}
+};
+
+using ServerConnection = connection<ServerOwner>;
+using ClientConnection = connection<ClientOwner>;
+
+/// The bounds of a case, small, and the streams a peer may open.
+qb::io::quic::settings
+bounds(std::uint64_t frames, std::uint64_t bytes, std::uint64_t streams = 100) {
+    qb::io::quic::settings s;
+    s.max_pending_stream_frames = frames;
+    s.max_pending_stream_bytes  = bytes;
+    s.max_streams_bidi          = streams;
+    return s;
+}
+
+/// A server and a client engine, each on its transport. Nothing moves, and nothing is acknowledged, but when the case says.
+struct Pair {
+    ServerOwner                       server_side;
+    ClientOwner                       client_side;
+    std::unique_ptr<ServerConnection> server;
+    std::unique_ptr<ClientConnection> client;
+
+    explicit Pair(qb::io::quic::settings const &of_server, qb::io::quic::settings const &of_client = {}) {
+        server_side.bounds = of_server;
+        client_side.bounds = of_client;
+        server             = std::make_unique<ServerConnection>(server_side, 7, ServerConnection::role::server);
+        client             = std::make_unique<ClientConnection>(client_side, 1, ClientConnection::role::client);
+        EXPECT_TRUE(server->bind_local_streams());
+        EXPECT_TRUE(client->bind_local_streams());
+        settle();
+    }
+    /// What `from` has out and `to` was not given, stream by stream.
+    template <typename From, typename To>
+    static bool
+    carry(From &from, To &to) {
+        bool moved = false;
+        for (auto &[id, s] : from.streams) {
+            if (s.read == s.wire.size() && s.fin == s.fin_read)
+                continue;
+            const auto data = s.wire.substr(s.read);
+            s.read          = s.wire.size();
+            s.fin_read      = s.fin;
+            moved           = true;
+            EXPECT_TRUE(to.read_stream(id, data, s.fin)) << "stream " << id;
+        }
+        return moved;
+    }
+    /// Everything out is read by the other side, and acknowledged, until nothing moves.
+    void
+    settle() {
+        for (bool moved = true; moved;) {
+            moved = carry(client_side, *server);
+            moved = carry(server_side, *client) || moved;
+            moved = acknowledge_all() || moved;
+        }
+    }
+    bool
+    acknowledge_all() {
+        bool moved = false;
+        for (std::vector<std::uint64_t> ids = ids_of(server_side); auto const id : ids)
+            moved = acknowledge_server(id) || moved;
+        for (std::vector<std::uint64_t> ids = ids_of(client_side); auto const id : ids) {
+            if (const auto n = client_side.acknowledge(id, ~std::uint64_t{0}); n != 0) {
+                client->add_ack_offset(id, n);
+                moved = true;
+            }
+        }
+        return moved;
+    }
+    bool
+    acknowledge_server(std::uint64_t id, std::uint64_t at_most = ~std::uint64_t{0}) {
+        const auto n = server_side.acknowledge(id, at_most);
+        if (n != 0)
+            server->add_ack_offset(id, n);
+        return n != 0;
+    }
+    /// A stream both sides ended closes: the transport drops what it holds of it, then says so.
+    void
+    close(std::uint64_t id, std::uint64_t code = 0) {
+        server_side.drop(id);
+        server->close_stream(id, code);
+        client_side.drop(id);
+        client->close_stream(id, code);
+    }
+    static std::vector<std::uint64_t>
+    ids_of(Transport const &side) {
+        std::vector<std::uint64_t> ids;
+        for (auto const &[id, s] : side.streams)
+            ids.push_back(id);
+        return ids;
+    }
+    void
+    ask(std::uint64_t id) {
+        ASSERT_TRUE(client->submit_request(id, qb::http::Request{qb::http::method::GET, qb::io::uri("https://example.test/")}));
+        while (carry(client_side, *server)) {
+        }
+        for (auto const each : ids_of(client_side))
+            client->add_ack_offset(each, client_side.acknowledge(each, ~std::uint64_t{0}));
+        ASSERT_EQ(server_side.requests.count(id), 1u);
+    }
+    void
+    expect_within() const {
+        EXPECT_FALSE(server_side.passed) << "the server handed QUIC more than it may hold: the connection would close";
+        EXPECT_FALSE(client_side.passed) << "the client handed QUIC more than it may hold: the connection would close";
+        EXPECT_FALSE(server_side.closed) << *server_side.closed;
+        EXPECT_FALSE(client_side.closed) << *client_side.closed;
+    }
+};
+
+qb::http::Response
+answer(std::string body = {}) {
+    qb::http::Response response{qb::http::status::OK};
+    if (!body.empty())
+        response.body() = std::move(body);
+    return response;
+}
+
+std::string
+pattern(std::size_t size, std::uint32_t seed = 7) {
+    std::string   text(size, '\0');
+    std::uint32_t x = seed;
+    for (auto &c : text) {
+        x = x * 1664525u + 1013904223u;
+        c = static_cast<char>('a' + (x >> 24) % 26);
+    }
+    return text;
+}
+
+TEST(Http3OutputBounds, PiecesWrittenWithNothingAcknowledgedStayWithinTheChunksQuicMayHold) {
+    Pair pair{bounds(4096, 16 * 1024 * 1024)};
+    pair.ask(0);
+    ASSERT_TRUE(pair.server->begin_streamed_response(0, answer()));
+    std::string sent;
+    for (int i = 0; i < 6000; ++i) {
+        const auto piece = std::to_string(10000 + i); // five bytes
+        ASSERT_TRUE(pair.server->write_streamed_body(0, piece));
+        sent += piece;
+    }
+    EXPECT_EQ(pair.server->streamed_body_pending(0), sent.size()) << "written, none of it acknowledged";
+    ASSERT_TRUE(pair.server->end_streamed_response(0, nullptr));
+    pair.expect_within();
+    pair.settle();
+    pair.expect_within();
+    ASSERT_EQ(pair.client_side.responses.count(0), 1u) << "an acknowledgement did not bring the rest";
+    EXPECT_EQ(pair.client_side.responses.at(0).body().as<std::string>(), sent);
+}
+
+TEST(Http3OutputBounds, ABodyLargerThanTheBytesQuicMayHoldLeavesAsTheyAreAcknowledged) {
+    const auto body = pattern(3 * 1024 * 1024);
+    {
+        Pair whole{bounds(64, 256 * 1024)};
+        whole.ask(0);
+        ASSERT_TRUE(whole.server->submit_response(0, answer(body)));
+        whole.expect_within();
+        EXPECT_TRUE(whole.server_side.drained.empty()) << "its FIN cannot have left";
+        whole.settle();
+        whole.expect_within();
+        ASSERT_EQ(whole.client_side.responses.count(0), 1u);
+        EXPECT_TRUE(whole.client_side.responses.at(0).body().as<std::string>() == body);
+        EXPECT_EQ(whole.server_side.drained, std::vector<std::uint64_t>{0}) << "told drained once";
+    }
+    Pair streamed{bounds(64, 256 * 1024)};
+    streamed.ask(0);
+    ASSERT_TRUE(streamed.server->begin_streamed_response(0, answer()));
+    ASSERT_TRUE(streamed.server->write_streamed_body(0, body)); // one piece
+    auto last = answer();
+    last.trailers().set_header("x-checksum", "cafe");
+    ASSERT_TRUE(streamed.server->end_streamed_response(0, &last));
+    streamed.expect_within();
+    streamed.settle();
+    streamed.expect_within();
+    ASSERT_EQ(streamed.client_side.responses.count(0), 1u);
+    EXPECT_TRUE(streamed.client_side.responses.at(0).body().as<std::string>() == body);
+    EXPECT_EQ(streamed.client_side.responses.at(0).trailers().header("x-checksum"), "cafe");
+}
+
+TEST(Http3OutputBounds, AnUploadLargerThanTheBytesQuicMayHoldArrivesWhole) {
+    const auto body = pattern(3 * 1024 * 1024);
+    Pair       pair{{}, bounds(64, 256 * 1024)};
+    auto       request = qb::http::Request{qb::http::method::POST, qb::io::uri("https://example.test/")};
+    request.body()     = body;
+    ASSERT_TRUE(pair.client->submit_request(0, request));
+    pair.expect_within();
+    pair.settle();
+    pair.expect_within();
+    ASSERT_EQ(pair.server_side.requests.count(0), 1u);
+    EXPECT_TRUE(pair.server_side.requests.at(0).body().as<std::string>() == body);
+}
+
+// More answers than QUIC may hold chunks, none acknowledged before the last is submitted: those that found no room, and
+// hold nothing whose acknowledgement would resume them, leave as any stream's bytes are acknowledged or its stream closes.
+TEST(Http3OutputBounds, MoreAnswersThanThereAreChunksAllLeave) {
+    for (const bool closes : {false, true}) {
+        Pair pair{bounds(16, 64 * 1024)};
+        for (std::uint64_t id = 0; id < 4 * 60; id += 4)
+            pair.ask(id);
+        for (std::uint64_t id = 0; id < 4 * 60; id += 4)
+            ASSERT_TRUE(pair.server->submit_response(id, answer("answer " + std::to_string(id))));
+        pair.expect_within();
+        EXPECT_LT(pair.server_side.drained.size(), 60u) << "the case proves nothing: they all found room";
+        for (int round = 0; round < 60 && pair.server_side.drained.size() < 60; ++round) {
+            // One stream's answer at a time: acknowledged, or its stream closed with nothing of it acknowledged.
+            const auto id = pair.server_side.drained.at(static_cast<std::size_t>(round));
+            Pair::carry(pair.server_side, *pair.client);
+            if (closes)
+                pair.close(id);
+            else
+                ASSERT_TRUE(pair.acknowledge_server(id));
+            pair.expect_within();
+        }
+        EXPECT_EQ(pair.server_side.drained.size(), 60u) << "an answer waits for room nobody will tell it of" << (closes ? " (closes)" : "");
+        Pair::carry(pair.server_side, *pair.client);
+        for (std::uint64_t id = 0; id < 4 * 60; id += 4) {
+            ASSERT_EQ(pair.client_side.responses.count(id), 1u) << id;
+            EXPECT_EQ(pair.client_side.responses.at(id).body().as<std::string>(), "answer " + std::to_string(id));
+        }
+    }
+}
+
+// Two downloads whose peer acknowledges nothing of them, each far larger than all QUIC may hold: a third stream's answers
+// go on, one after the other.
+TEST(Http3OutputBounds, StreamsWhosePeerTakesNothingStarveNoOther) {
+    Pair pair{bounds(256, 1024 * 1024, 16)};
+    pair.ask(0);
+    pair.ask(4);
+    ASSERT_TRUE(pair.server->submit_response(0, answer(pattern(4 * 1024 * 1024))));
+    ASSERT_TRUE(pair.server->begin_streamed_response(4, answer()));
+    ASSERT_TRUE(pair.server->write_streamed_body(4, pattern(4 * 1024 * 1024)));
+    pair.expect_within();
+    for (std::uint64_t id = 8; id < 8 + 4 * 40; id += 4) {
+        const auto body = pattern(200 * 1024, static_cast<std::uint32_t>(id));
+        pair.ask(id);
+        ASSERT_TRUE(pair.server->submit_response(id, answer(body)));
+        for (int turn = 0; turn < 200 && pair.client_side.responses.count(id) == 0; ++turn) {
+            Pair::carry(pair.server_side, *pair.client);
+            (void) pair.acknowledge_server(id);
+        }
+        pair.expect_within();
+        ASSERT_EQ(pair.client_side.responses.count(id), 1u) << "starved by two streams nobody reads";
+        EXPECT_TRUE(pair.client_side.responses.at(id).body().as<std::string>() == body);
+        (void) pair.acknowledge_server(id);
+        pair.close(id);
+    }
+}
+
+// A small answer is one send, its head, body, trailers and end together: each send takes one of the chunks QUIC may hold,
+// and a packet of its own.
+TEST(Http3OutputBounds, ASmallAnswerLeavesInOneSend) {
+    Pair pair{bounds(4096, 16 * 1024 * 1024)};
+    pair.ask(0);
+    auto response = answer("a small body");
+    response.trailers().set_header("x-sum", "a trailer");
+    ASSERT_TRUE(pair.server->submit_response(0, response));
+    EXPECT_EQ(pair.server_side.streams.at(0).held.size(), 1u);
+    EXPECT_TRUE(pair.server_side.streams.at(0).fin);
+    pair.settle();
+    ASSERT_EQ(pair.client_side.responses.count(0), 1u);
+    EXPECT_EQ(pair.client_side.responses.at(0).trailers().header("x-sum"), "a trailer");
+}
+
+// The requests' streams hold all they may, nothing acknowledged: what the connection itself has to say, a shutdown's notice
+// on its control stream, leaves at once all the same.
+TEST(Http3OutputBounds, TheConnectionsOwnStreamsKeepRoomWhateverTheRequestsHold) {
+    Pair pair{bounds(16, 64 * 1024)};
+    for (std::uint64_t id = 0; id < 4 * 60; id += 4)
+        pair.ask(id);
+    for (std::uint64_t id = 0; id < 4 * 60; id += 4)
+        ASSERT_TRUE(pair.server->submit_response(id, answer("answer " + std::to_string(id))));
+    ASSERT_LT(pair.server_side.drained.size(), 60u) << "the case proves nothing: they all found room";
+    const auto said = pair.server_side.streams.at(3).wire.size(); // the server's first unidirectional stream: control
+    ASSERT_TRUE(pair.server->submit_shutdown_notice());
+    EXPECT_GT(pair.server_side.streams.at(3).wire.size(), said) << "the notice waits for the requests' streams";
+    pair.expect_within();
+}
+
+// Whatever is written, acknowledged, closed or reset, in whatever order, the bounds are kept and every response not reset
+// arrives whole. The seeds are fixed: a red repeats.
+TEST(Http3OutputBounds, AnyOrderOfWritesAcknowledgementsAndClosesKeepsTheBoundsAndTheBodies) {
+    for (std::uint32_t seed = 1; seed <= 60; ++seed) {
+        std::mt19937 random{seed};
+        const auto   up_to = [&](std::uint64_t n) {
+            return static_cast<std::uint64_t>(random()) % n + 1;
+        };
+        Pair                                 pair{bounds(up_to(5) == 1 ? 4 + up_to(6) : 16 + up_to(200), 2000 + up_to(300000), up_to(40))};
+        std::map<std::uint64_t, std::string> bodies;   // what each stream's response carries
+        std::map<std::uint64_t, bool>        streamed; // still open
+        std::uint64_t                        next = 0;
+        for (int step = 0; step < 400 && !::testing::Test::HasFailure(); ++step) {
+            switch (up_to(8)) {
+                case 1:
+                case 2:
+                    if (bodies.size() < 80) {
+                        const auto id = std::exchange(next, next + 4);
+                        pair.ask(id);
+                        if (up_to(2) == 1) {
+                            bodies[id] = pattern(up_to(up_to(3) == 1 ? 400000 : 3000) - 1, seed);
+                            ASSERT_TRUE(pair.server->submit_response(id, answer(bodies[id])));
+                        } else {
+                            bodies[id].clear();
+                            streamed[id] = true;
+                            ASSERT_TRUE(pair.server->begin_streamed_response(id, answer()));
+                        }
+                    }
+                    break;
+                case 3:
+                case 4:
+                case 5:
+                    if (!streamed.empty()) {
+                        auto at = std::next(streamed.begin(), static_cast<std::ptrdiff_t>(up_to(streamed.size()) - 1));
+                        for (auto pieces = up_to(30); pieces != 0; --pieces) {
+                            const auto piece = pattern(up_to(up_to(10) == 1 ? 50000 : 40), static_cast<std::uint32_t>(step));
+                            ASSERT_TRUE(pair.server->write_streamed_body(at->first, piece));
+                            bodies[at->first] += piece;
+                        }
+                        if (up_to(3) == 1) {
+                            ASSERT_TRUE(pair.server->end_streamed_response(at->first, nullptr));
+                            streamed.erase(at);
+                        } else if (up_to(12) == 1) {
+                            ASSERT_TRUE(pair.server->abandon_streamed_response(at->first));
+                            pair.server_side.drop(at->first);
+                            pair.server->close_stream(at->first, 0x10c);
+                            bodies.erase(at->first);
+                            streamed.erase(at);
+                        }
+                    }
+                    break;
+                default: {
+                    const auto ids = Pair::ids_of(pair.server_side);
+                    Pair::carry(pair.server_side, *pair.client);
+                    for (auto n = up_to(6); n != 0; --n)
+                        (void) pair.acknowledge_server(ids[up_to(ids.size()) - 1], up_to(up_to(2) == 1 ? 1500 : 200000));
+                } break;
+            }
+            ASSERT_FALSE(pair.server_side.passed) << "seed " << seed << ", step " << step;
+            ASSERT_FALSE(pair.server_side.closed) << "seed " << seed << ", step " << step << ": " << *pair.server_side.closed;
+        }
+        for (auto const &[id, open] : streamed)
+            ASSERT_TRUE(pair.server->end_streamed_response(id, nullptr));
+        pair.settle();
+        pair.expect_within();
+        for (auto const &[id, body] : bodies) {
+            ASSERT_EQ(pair.client_side.responses.count(id), 1u) << "seed " << seed << ", stream " << id << " never ended";
+            ASSERT_TRUE(pair.client_side.responses.at(id).body().as<std::string>() == body) << "seed " << seed << ", stream " << id;
+        }
+    }
+}
+
+// ================================================================================================= part 2: QUIC loopback
+using Session = qb::http3::DefaultSession;
+using Context = qb::http::Context<Session>;
+using Stream  = qb::http::ResponseStream<Session>;
+
+class Http3OutputBoundsLoopback : public ::testing::Test {
+protected:
+    std::uint16_t                        port   = qb::http::test::ephemeral_udp_port();
+    std::unique_ptr<qb::http3::Server<>> server = qb::http3::make_server();
+    std::shared_ptr<qb::http3::Client>   client = qb::http3::make_client(origin());
+    std::map<int, qb::http::Response>    responses;
+    std::vector<std::shared_ptr<Stream>> streams;
+
+    void
+    SetUp() override {
+        ASSERT_TRUE(qb::http::test::certs_available()) << "the HTTP/3 system tests need the TLS test certificates";
+        client->set_verify_peer(false);
+        client->set_auto_reconnect(false); // a connection closed under a case is its failure, not a retry
+    }
+    void
+    TearDown() override {
+        streams.clear();
+        client->disconnect();
+        server->close();
+    }
+    [[nodiscard]] std::string
+    origin() const {
+        return "https://127.0.0.1:" + std::to_string(port);
+    }
+    void
+    listen(qb::io::quic::settings const &settings) {
+        server->set_settings(settings);
+        server->router().compile();
+        ASSERT_TRUE(server->listen(qb::io::uri(origin()), qb::http::test::ssl_cert_path(), qb::http::test::ssl_key_path()));
+        server->set_settings({}); // the connections keep to what the server listens with
+    }
+    void
+    ask(int tag, std::string const &path, std::string body = {}) {
+        qb::http::Request request{body.empty() ? qb::http::method::GET : qb::http::method::POST, qb::io::uri(origin() + path)};
+        if (!body.empty())
+            request.body() = std::move(body);
+        ASSERT_TRUE(client->push_request(std::move(request), [this, tag](qb::http::Response r) { responses.emplace(tag, std::move(r)); }));
+    }
+    static bool
+    pump(std::function<bool()> const &done, std::chrono::milliseconds budget = 20s) {
+        const auto deadline = std::chrono::steady_clock::now() + budget;
+        while (!done()) {
+            if (std::chrono::steady_clock::now() >= deadline)
+                return false;
+            if (!qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT))
+                std::this_thread::sleep_for(1ms);
+        }
+        return true;
+    }
+    /// The response to `tag`, once it came.
+    std::string
+    body_of(int tag) {
+        EXPECT_TRUE(pump([&] { return responses.count(tag) == 1; })) << "no answer to " << tag;
+        if (responses.count(tag) == 0)
+            return "(none)";
+        EXPECT_EQ(responses.at(tag).status(), qb::http::status::OK) << responses.at(tag).body().as<std::string>();
+        return responses.at(tag).body().as<std::string>();
+    }
+};
+
+TEST_F(Http3OutputBoundsLoopback, AResponseWrittenInManySmallPiecesArrivesWhole) {
+    std::string sent;
+    server->router().get("/pieces", [&](std::shared_ptr<Context> ctx) {
+        ctx->response().status() = qb::http::status::OK;
+        auto stream              = ctx->begin_stream();
+        for (int i = 0; i < 5000; ++i) {
+            const auto piece = std::to_string(10000 + i);
+            sent += piece;
+            EXPECT_EQ(stream->write(piece), Stream::write_result::taken);
+        }
+        ctx->response().trailers().set_header("x-count", "5000");
+        stream->end();
+    });
+    server->router().get("/plain", [](std::shared_ptr<Context> ctx) { ctx->text("still served"); });
+    listen({});
+    ask(1, "/pieces");
+    EXPECT_EQ(body_of(1), sent);
+    EXPECT_EQ(responses.at(1).trailers().header("x-count"), "5000");
+    ask(2, "/plain");
+    EXPECT_EQ(body_of(2), "still served");
+}
+
+#if defined(QB_HAS_COMPRESSION)
+TEST_F(Http3OutputBoundsLoopback, ACompressedResponseWrittenInManySmallPiecesArrivesWhole) {
+    std::string sent;
+    server->router().use(qb::http::compression_middleware<Session>());
+    server->router().get("/pieces", [&](std::shared_ptr<Context> ctx) {
+        ctx->response().status() = qb::http::status::OK;
+        ctx->response().set_header("content-type", "text/plain");
+        auto stream = ctx->begin_stream();
+        for (int i = 0; i < 5000; ++i) {
+            const auto piece = std::to_string(10000 + i);
+            sent += piece;
+            EXPECT_EQ(stream->write(piece), Stream::write_result::taken);
+        }
+        ctx->response().trailers().set_header("x-count", "5000");
+        stream->end();
+    });
+    listen(bounds(64, 64 * 1024));
+    qb::http::Request request{qb::http::method::GET, qb::io::uri(origin() + "/pieces")};
+    request.set_header("accept-encoding", "gzip");
+    ASSERT_TRUE(client->push_request(std::move(request), [this](qb::http::Response r) { responses.emplace(1, std::move(r)); }));
+    ASSERT_TRUE(pump([&] { return responses.count(1) == 1; }));
+    auto &response = responses.at(1);
+    ASSERT_EQ(response.status(), qb::http::status::OK) << response.body().as<std::string>();
+    if (!response.header("content-encoding").empty()) {
+        EXPECT_EQ(response.header("content-encoding"), "gzip");
+        response.body().uncompress("gzip");
+    }
+    EXPECT_EQ(response.body().as<std::string>(), sent);
+    EXPECT_EQ(response.trailers().header("x-count"), "5000");
+}
+#endif
+
+TEST_F(Http3OutputBoundsLoopback, ManyLargeAnswersAndUploadsAtOnceAllArrive) {
+    const auto body = pattern(200 * 1024);
+    server->router().get("/large", [&](std::shared_ptr<Context> ctx) { ctx->text(std::string{body}); });
+    server->router().post("/upload", [&](std::shared_ptr<Context> ctx) {
+        ctx->text(ctx->request().body().as<std::string>() == body ? "whole" : "not what was sent");
+    });
+    listen(bounds(64, 256 * 1024));
+    client->set_settings(bounds(64, 256 * 1024));
+    for (int tag = 0; tag < 40; ++tag)
+        ask(tag, tag % 2 ? "/upload" : "/large", tag % 2 ? body : std::string{});
+    for (int tag = 0; tag < 40; ++tag)
+        ASSERT_TRUE(body_of(tag) == (tag % 2 ? "whole" : body)) << tag;
+}
+
+// Requests refused for their size while the client acknowledges nothing: more answers than the connection has chunks for.
+// Each is followed by a STOP_SENDING, whose close of one half came while the answer still waited, and took it.
+TEST_F(Http3OutputBoundsLoopback, ARefusedRequestsAnswerLeavesThoughItWaitedForRoom) {
+    server->router().post("/upload", [](std::shared_ptr<Context> ctx) { ctx->text("taken"); });
+    qb::http::request_limits limits;
+    limits.max_body_size = 1000;
+    server->set_request_limits(limits);
+    listen(bounds(16, 1024 * 1024));
+    auto  held  = std::make_unique<qb::http::test::HeldQuicBackend>();
+    auto *probe = held.get();
+    client->set_backend(std::move(held));
+    ask(0, "/upload", "small"); // the connection, up and settled
+    EXPECT_EQ(body_of(0), "taken");
+    probe->hold = true;
+    for (int tag = 1; tag <= 40; ++tag)
+        ask(tag, "/upload", std::string(2000, 'x'));
+    const auto until = std::chrono::steady_clock::now() + 300ms; // the server reads them all, and answers
+    ASSERT_FALSE(pump([&] { return std::chrono::steady_clock::now() >= until && responses.size() > 1; }, 400ms));
+    probe->release();
+    client->poll();
+    ASSERT_TRUE(pump([&] { return responses.size() == 41; })) << responses.size() - 1 << " of 40 answered";
+    for (int tag = 1; tag <= 40; ++tag)
+        EXPECT_EQ(responses.at(tag).status(), qb::http::status::PAYLOAD_TOO_LARGE) << tag;
+}
+
+// The client resets its half of an exchange whose answer is made but still waits for room: the answer goes on.
+TEST_F(Http3OutputBoundsLoopback, AnAnswerThatWaitsForRoomOutlivesTheResetOfTheRequestsHalf) {
+    const auto body = pattern(300 * 1024);
+    server->router().get("/large", [&](std::shared_ptr<Context> ctx) { ctx->text(std::string{body}); });
+    auto  watched = std::make_unique<qb::http::test::HeldQuicBackend>();
+    auto *probe   = watched.get();
+    server->set_backend(std::move(watched));
+    listen(bounds(64, 64 * 1024));
+    ask(1, "/large");
+    // The peer's reset of its half, told as the answer's first bytes leave.
+    probe->after_first_send_on = [probe](std::uint64_t connection_id, std::uint64_t stream_id) {
+        if (stream_id != 0)
+            return false;
+        qb::io::quic::backend_event reset;
+        reset.type          = qb::io::quic::backend_event::kind::stream_closed;
+        reset.connection_id = connection_id;
+        reset.stream_id     = stream_id;
+        reset.error_code    = 0x10c; // H3_REQUEST_CANCELLED
+        reset.stream_reason = qb::io::quic::stream_close_reason::reset;
+        reset.one_half      = true;
+        probe->told.push_back(std::move(reset));
+        return true;
+    };
+    EXPECT_TRUE(body_of(1) == body);
+    EXPECT_FALSE(probe->after_first_send_on) << "the reset was never told: the case proves nothing";
+}
+
+} // namespace http3_output_bounds_test
+
+#else // !QBM_HTTP_HAS_HTTP3
+
+TEST(Http3OutputBounds, SkippedWithoutHttp3) {
+    GTEST_SKIP() << "HTTP/3 is not built: QBM_HTTP_HAS_HTTP3 is off";
+}
+
+#endif
