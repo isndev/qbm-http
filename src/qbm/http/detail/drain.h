@@ -16,6 +16,8 @@
  */
 #pragma once
 
+#include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -84,6 +86,63 @@ public:
     on(qb::io::async::event::timer const &) noexcept {
         if (_action)
             _action();
+    }
+};
+
+/**
+ * @brief What a QUIC transport refused an HTTP/3 endpoint -- a send, a reset: it threw, nothing of it taken -- is asked
+ *        again from the loop until the transport takes it (Huly QB-1284).
+ * @details A refusal is one of memory, and no event may ever come to ask again. So one timer an endpoint, made before any
+ *          refusal, and nothing here allocates after: it asks 1 ms after the first refusal, then waits twice as long each
+ *          time one was told meanwhile, up to 100 ms. One told while it asks counts as any other, whatever it is of: the
+ *          code of a program, which runs under what is sent, may send elsewhere what was asked already.
+ */
+class refusal_timer {
+    std::function<void()> _ask;
+    loop_timer            _timer;
+    qb::duration          _wait{};
+    bool                  _armed   = false;
+    bool                  _asking  = false; ///< the asking is on the stack
+    bool                  _refused = false; ///< told while it was
+
+    void
+    expired() noexcept {
+        _asking  = true;
+        _refused = false;
+        _ask();
+        _asking = false;
+        _armed  = _refused;
+        if (_armed) {
+            _wait = std::min<qb::duration>(_wait * 2, std::chrono::milliseconds(100));
+            _timer.restart(_wait);
+        }
+    }
+
+public:
+    /// @param ask Asks the transport again for all it refused; must not throw, nor release this timer (asking()).
+    explicit refusal_timer(std::function<void()> ask)
+        : _ask(std::move(ask))
+        , _timer(qb::duration::zero(), [this]() noexcept { expired(); }) {}
+    refusal_timer(refusal_timer const &)            = delete;
+    refusal_timer &operator=(refusal_timer const &) = delete;
+
+    /// The transport refused something.
+    void
+    refused() noexcept {
+        if (_asking) {
+            _refused = true;
+            return;
+        }
+        if (std::exchange(_armed, true))
+            return;
+        _wait = std::chrono::milliseconds(1);
+        _timer.restart(_wait);
+    }
+
+    /// Whether what it runs is on the stack: its owner keeps it until then.
+    [[nodiscard]] bool
+    asking() const noexcept {
+        return _asking;
     }
 };
 

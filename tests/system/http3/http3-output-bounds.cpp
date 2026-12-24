@@ -1271,6 +1271,84 @@ TEST_F(Http3OutputBoundsLoopback, AnAnswerThatWaitsForRoomOutlivesTheResetOfTheR
 // ---------------------------------------------------------------------------- what the transport refuses is asked again
 // Two connections. The first one's answer is refused under the turn that asks the transport again for the second's: that
 // turn had passed the first connection, nothing told of its answer again, and its client waited for ever.
+TEST_F(Http3OutputBoundsLoopback, AnAnswerRefusedWhileAnothersIsAskedAgainIsAskedAgainToo) {
+    std::map<std::string, std::shared_ptr<Context>> waiting;
+    server->router().get("/:who", [&](std::shared_ptr<Context> ctx) { waiting[std::string(ctx->path_param("who"))] = ctx; });
+    auto  watched = std::make_unique<qb::http::test::HeldQuicBackend>();
+    auto *probe   = watched.get();
+    server->set_backend(std::move(watched));
+    listen({});
+    auto other = qb::http3::make_client(origin());
+    other->set_verify_peer(false);
+    other->set_auto_reconnect(false);
+    ask(1, "/first");
+    ASSERT_TRUE(pump([&] { return waiting.count("first") == 1; }));
+    qb::http::Request request{qb::http::method::GET, qb::io::uri(origin() + "/second")};
+    ASSERT_TRUE(other->push_request(std::move(request), [this](qb::http::Response r) { responses.emplace(2, std::move(r)); }));
+    ASSERT_TRUE(pump([&] { return waiting.count("second") == 1; }));
+
+    int  refusals      = 0;
+    bool refuse        = false;
+    probe->refuse_send = [&](std::uint64_t, std::uint64_t stream_id) {
+        const bool now = stream_id == 0 && std::exchange(refuse, false);
+        refusals += now ? 1 : 0;
+        return now;
+    };
+    waiting["second"]->add_lifecycle_hook([&](Context &, qb::http::HookPoint point) {
+        if (point == qb::http::HookPoint::POST_RESPONSE_SEND) {
+            refuse = true;
+            waiting["first"]->text("the first");
+        }
+    });
+    refuse = true;
+    waiting["second"]->text("the second");
+    EXPECT_TRUE(pump([&] { return responses.size() == 2; }, 5s)) << "one answer is never asked again";
+    EXPECT_EQ(refusals, 2) << "the case proves nothing";
+    EXPECT_EQ(body_of(1), "the first");
+    EXPECT_EQ(body_of(2), "the second");
+    other->disconnect();
+    waiting.clear();
+}
+
+// The peer resets its half of an exchange whose answer is not made, and the transport refuses the reset of ours. That
+// reset is the peer's one word of the exchange's end: it was forgotten with the stream's state.
+TEST_F(Http3OutputBoundsLoopback, ARefusedResetOutlivesTheCloseOfTheRequestsHalf) {
+    std::shared_ptr<Stream> stream;
+    server->router().get("/", [&](std::shared_ptr<Context> ctx) {
+        stream = ctx->begin_stream();
+        EXPECT_EQ(stream->write("a piece"), Stream::write_result::taken);
+    });
+    auto  watched = std::make_unique<qb::http::test::HeldQuicBackend>();
+    auto *probe   = watched.get();
+    server->set_backend(std::move(watched));
+    listen({});
+    std::uint64_t connection_id = 0;
+    probe->after_first_send_on  = [&](std::uint64_t id, std::uint64_t stream_id) {
+        connection_id = id;
+        return stream_id == 0;
+    };
+    ask(1, "/");
+    ASSERT_TRUE(pump([&] { return stream != nullptr; }));
+    int resets          = 0;
+    probe->refuse_reset = [&](std::uint64_t, std::uint64_t) {
+        return ++resets <= 2;
+    };
+    qb::io::quic::backend_event reset;
+    reset.type          = qb::io::quic::backend_event::kind::stream_closed;
+    reset.connection_id = connection_id;
+    reset.stream_id     = 0;
+    reset.error_code    = 0x10c; // H3_REQUEST_CANCELLED
+    reset.stream_reason = qb::io::quic::stream_close_reason::reset;
+    reset.one_half      = true;
+    probe->told.push_back(std::move(reset));
+    ask(2, "/none"); // its bytes bring the server a drain
+    ASSERT_TRUE(pump([&] { return responses.count(1) == 1; }, 5s)) << "the reset was asked " << resets << " times, and never left";
+    EXPECT_EQ(responses.at(1).failure, qb::http::client_errc::stream_reset);
+    EXPECT_EQ(resets, 3);
+    EXPECT_TRUE(stream->cancelled());
+    EXPECT_TRUE(pump([&] { return server->http3_stream_state_count() <= 3; }, 5s)) << "a state is left, the peer's own three aside";
+}
+
 // A backend replaced, and started again, while the loop owes a turn to a connection of the former one: that turn writes
 // nothing, for the connection's id is another peer's by then.
 TEST_F(Http3OutputBoundsLoopback, TheTurnOfAReplacedBackendsConnectionWritesNothing) {

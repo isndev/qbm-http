@@ -732,12 +732,9 @@ private:
     int _read_depth = 0;
     /// What listen() started the endpoint with (http3_transport_settings()).
     std::optional<qb::io::quic::settings> _listen_settings;
-    /// What asks the transport again for what it refused (settle_refusals()): made with a generation's first connection, for
-    /// a refusal is one of memory, and gone with the generation. Its wait doubles while the transport goes on refusing.
-    std::unique_ptr<qb::http::detail::loop_timer> _settle_timer;
-    qb::duration                                  _settle_wait{};
-    bool                                          _settle_armed   = false;
-    bool                                          _settle_running = false; ///< its action is on the stack: not released
+    /// Asks the transport again for what it refused a connection (settle_refusals()): made with a generation's first
+    /// connection, gone with the generation.
+    std::unique_ptr<qb::http::detail::refusal_timer> _refusals;
     /// set_request_limits(): `protocol_limits`' defaults, but a body limit of this server's own 64 MiB.
     qb::http::request_limits _request_limits = [] {
         qb::http::request_limits limits;
@@ -811,8 +808,8 @@ private:
         h3_connection                              *ref = nullptr;
         typename h3_connection::own_streams_outcome outcome;
         try {
-            if (!_settle_timer)
-                _settle_timer = std::make_unique<qb::http::detail::loop_timer>(qb::duration::zero(), [this]() noexcept { settle_refusals(); });
+            if (!_refusals)
+                _refusals = std::make_unique<qb::http::detail::refusal_timer>([this]() noexcept { settle_refusals(); });
             // Its places in the lists its end is told by, which nothing refuses then.
             const auto live = _connections.size() + 1;
             make_room(_closed_connections, _closed_connections.size() + live);
@@ -1082,14 +1079,13 @@ private:
         return session;
     }
 
-    /// The settle timer: what the transport refused each connection is asked again, until it takes it -- a response that
-    /// waits for memory leaves whole once there is some (Huly QB-1284). Nothing here allocates; a connection's turn runs the
-    /// program's code, which may end others: the next one is looked up by its id.
+    /// The refusal timer's turn: what the transport refused each connection is asked again -- a response that waits for
+    /// memory leaves whole once there is some (Huly QB-1284). Nothing here allocates; a connection's turn runs the program's
+    /// code, which may end others: the next one is looked up by its id. One refused again, or refused under this very turn,
+    /// is told to the timer, which comes back.
     void
     settle_refusals() noexcept {
         std::uint64_t last = 0;
-        bool          owed = false;
-        _settle_running    = true;
         for (;;) {
             std::uint64_t next = std::numeric_limits<std::uint64_t>::max();
             for (auto const &[connection_id, engine] : _connections) {
@@ -1100,20 +1096,12 @@ private:
                 break;
             last = next;
             contained_step("output its transport had refused", [&] { connection(next)->settle(); });
-            auto const *after = connection(next);
-            owed              = owed || (after && after->owes_transport());
-        }
-        _settle_running = false;
-        _settle_armed   = owed;
-        if (owed) {
-            _settle_wait = std::min<qb::duration>(_settle_wait * 2, std::chrono::milliseconds(100));
-            _settle_timer->restart(_settle_wait);
         }
     }
 
     /**
      * @brief Hand a response, its head or its end, to @p connection_id's connection by @p step.
-     * @param had Whether the connection has it, asked when the step throws: a send refused after that is the settle timer's
+     * @param had Whether the connection has it, asked when the step throws: a send refused after that is the refusal timer's
      *            to write, and no failure of the response.
      * @return What the step answers; false when the connection is gone.
      * @throws What refused it before the connection had it: nothing was submitted.
@@ -1296,8 +1284,8 @@ protected:
         // Left open, our half waited for a response nobody would finish -- an incomplete request nobody answers, a
         // handler still working, a streamed response under way --: the peer waited, and the stream never closed, its
         // slot never given back.
-        if (give_up_ours)
-            cancel_http3_response(ev.connection_id, ev.id);
+        if (give_up_ours && !cancel_http3_response(ev.connection_id, ev.id))
+            return; // its reset is owed, and the stream's state alone says so: that goes with the close the reset tells
         // nghttp3 frees a stream only when told, and the per-stream state of the HTTP/3 connection
         // (request, response, body copy) goes with it; until 3.2 nobody told it, and a long-lived
         // connection kept every request it had ever served. The engine asks whether a graceful shutdown can end once
@@ -1400,10 +1388,8 @@ protected:
         _noticed_connections.clear();
         if (_notice_timer)
             _notice_timer->stop();
-        if (!_settle_running) {
-            _settle_timer.reset();
-            _settle_armed = false;
-        }
+        if (_refusals && !_refusals->asking())
+            _refusals.reset();
         // The connections refused for their own streams: a record kept for one of them, its close never told, refused in
         // silence a new connection that reuses its id (Huly QB-1287).
         _refused_connections.clear();
@@ -2032,11 +2018,12 @@ public:
      *        then the stream reset, H3_REQUEST_CANCELLED; the connection serves on.
      * @details The reset is the one word the client has of its request's end: refused its memory, it is asked again on the
      *          server's next turns (Huly QB-1284).
+     * @return Whether nothing of it is owed: the reset left, or the connection is gone.
      */
-    void
+    bool
     cancel_http3_response(std::uint64_t connection_id, std::uint64_t stream_id) noexcept {
-        if (auto *conn = connection(connection_id))
-            (void) conn->cancel_response(stream_id);
+        auto *conn = connection(connection_id);
+        return !conn || conn->cancel_response(stream_id);
     }
 
     /// Give up a streamed response (Huly QB-86): the stream is reset, H3_REQUEST_CANCELLED; the connection serves on.
@@ -2050,13 +2037,11 @@ public:
     }
 
     /// Protocol callback: the transport refused a connection's send, or a reset -- it threw, nothing of it taken --, and no
-    /// event may ever come to ask again: the settle timer does, from the server's next turn on (Huly QB-1284).
+    /// event may ever come to ask again: the refusal timer does, from the server's next turn on (Huly QB-1284).
     void
     on_http3_transport_refused() noexcept {
-        if (!_settle_timer || std::exchange(_settle_armed, true))
-            return;
-        _settle_wait = std::chrono::milliseconds(1);
-        _settle_timer->restart(_settle_wait);
+        if (_refusals)
+            _refusals->refused();
     }
 
     /// Whether QUIC has no room for more of @p stream_id now (Huly QB-1284): its producer is told to wait, whatever little

@@ -1487,6 +1487,15 @@ All notable changes to the qbm-http module are documented here. The format is ba
   connection's next event, as in 3.3.0. The system test `http3-output-bounds` counts the sends of each pass, and ends
   a stream under the sends of its own answer.
 
+- **An HTTP/3 server offers its QUIC transport again what the transport refused (Huly QB-1284).** A backend refuses a
+  send or a reset by an exception, nothing of it taken: the native one for want of memory, a program's own
+  (`set_backend()`) whenever it chooses. 3.3.0 offered it again at the next event of that connection alone, and with
+  nothing on its way none may ever come: the client waited for an answer the server believed gone. The server asks
+  again from its loop, after 1 ms, then twice as long each time up to 100 ms, until the transport takes it. What is
+  refused while it asks is asked again too, whichever connection it is of, and the reset of a streamed answer given up
+  is not forgotten with its stream. An `Owner` of a program's own without the `on_http3_transport_refused()` hook
+  hears the exception as before, and what was refused leaves at its connection's next event.
+
 - **An HTTP/3 graceful shutdown waits for every request it accepted, an upload still under way included (Huly
   QB-1284).** The server dispatches a request -- and makes its session -- once its body is whole, and the shutdown
   closed the connection, H3_NO_ERROR, once no session was left: an upload the final GOAWAY had accepted (its stream
