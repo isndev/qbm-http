@@ -475,8 +475,13 @@ TEST_F(DateParsingTest, EveryInstantIsWrittenInTheTwentyNineCharactersOfAnHttpDa
         EXPECT_EQ(format_http_date(system_clock::time_point(std::chrono::seconds(253402300800))), "Fri, 31 Dec 9999 23:59:59 GMT");
         EXPECT_EQ(format_http_date(system_clock::time_point::min()), "Mon, 01 Jan 0001 00:00:00 GMT");
         EXPECT_EQ(format_http_date(system_clock::time_point(std::chrono::seconds(-59011459200))), "Fri, 01 Jan 0100 00:00:00 GMT");
-        // The local form writes the year it has.
-        EXPECT_EQ(format_timestamp(system_clock::time_point(std::chrono::seconds(253402300800 + 86400))).substr(0, 6), "10000-");
+        // The local form writes the year it has. Microsoft's localtime_s has no day after the year 3000: there it is the empty string.
+        const std::string local = format_timestamp(system_clock::time_point(std::chrono::seconds(253402300800 + 86400)));
+#if defined(_WIN32)
+        EXPECT_EQ(local, "");
+#else
+        EXPECT_EQ(local.substr(0, 6), "10000-");
+#endif
     }
 }
 
