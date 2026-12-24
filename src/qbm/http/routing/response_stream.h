@@ -244,9 +244,9 @@ public:
  * may stream -- they see the head that leaves and an empty body, so a body-rewriting hook sets a content coding on the stream instead
  * (`Context::set_stream_coding()`, Huly QB-1208) -- and at
  * the ordinary completion when the response is buffered from the start, so compression, logging and timing see
- * the body they are owed. `POST_RESPONSE_SEND` runs when the last byte is delivered, as for any response. A session
- * whose inactivity timeout runs while a producer writes nothing ends the stream like a peer that left: a stream of
- * events writes a heartbeat, or the session's timeout is raised.
+ * the body they are owed. `POST_RESPONSE_SEND` runs once the last byte left the session, as for any response: for the socket, or on HTTP/3
+ * for QUIC's queue; the peer may not have it yet. A session whose inactivity timeout runs while a producer writes nothing ends the stream
+ * like a peer that left: a stream of events writes a heartbeat, or the session's timeout is raised.
  */
 
 template <typename SessionType>

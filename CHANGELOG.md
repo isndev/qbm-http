@@ -1200,19 +1200,13 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 - **What an HTTP/3 connection hands its QUIC transport stays within what the transport may hold (Huly QB-1284).**
   qb-io closes a connection on which it holds more than `settings::max_pending_stream_bytes` (16 MiB) or
-  `settings::max_pending_stream_frames` (4096) that the peer has not acknowledged, and the HTTP/3 engine, both ends'
-  of it, handed over all it had: a body past 16 MiB, response or request, or bodies past it together, ended the
-  connection and every exchange on it. The engine counts now what each of its streams has with the transport, in bytes
-  and in sends, and keeps under both bounds, as the settings in force when the connection started say them. Past its
-  part a stream waits in the engine, and an acknowledgement, or the end of another stream, resumes the ones that wait
-  in their turn. A stream takes no more of the common room than it leaves free -- alone, a little over a quarter of it
-  all --, each that the connection allows at once keeps a part of its own, and the streams HTTP/3 itself needs keep a
-  reserve, so none waits on another whose peer takes nothing. Small writes are gathered before they are handed
-  over. A producer that streams reads it as before -- `pending()` counts what waits in the engine too --, and while its
-  stream waits for room `needs_drain()` says so, however little it wrote: `drain()` and `on_drain()` resume once the
-  transport took what waited. The system test
-  `http3-response-stream` holds it (`http3-output-bounds.cpp`: the engine at both ends over a transport that counts, in
-  any order of writes, acknowledgements and closes; then a server and a client over loopback).
+  `settings::max_pending_stream_frames` (4096) that the peer has not acknowledged, and the HTTP/3 engine of both ends
+  handed over all it had: a body past 16 MiB, response or request, or bodies past it together, ended the connection.
+  The engine counts what each stream has with the transport and keeps under both bounds: past its part a stream waits
+  in the engine and goes on as acknowledgements make room, and each stream the connection allows keeps a part of its
+  own, so none waits on another whose peer takes nothing. Small writes are gathered. While a stream waits for room
+  `needs_drain()` says so, however little it wrote, and `drain()` and `on_drain()` resume once the transport took what
+  waited. Witnessed by `http3-response-stream` (`http3-output-bounds.cpp`).
 
 - **An HTTP/3 answer that carries no content leaves as its header section alone (Huly QB-1284).** A handler that gave a
   204 or a 304 a body or trailers had them sent, and the answer to a HEAD its trailers: a malformed message, for which

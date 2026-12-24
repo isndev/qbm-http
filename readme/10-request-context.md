@@ -282,7 +282,7 @@ A `LifecycleHook` is `std::function<void(Context<Session>&, HookPoint)>` you reg
 | `PRE_HANDLER_EXECUTION` | `RouterCore` | after a route matches, just before its task chain starts |
 | `POST_HANDLER_EXECUTION` | `Context` (during finalize) | after the chain's logical processing, before the send callback |
 | `PRE_RESPONSE_SEND` | default finalize callback; `Context::begin_stream()` for a response that may stream | immediately before the response is serialized and sent — ideal for final headers (`Date`, `Server`) or end-of-timing. A response that may stream runs it once, at `begin_stream()`, before its head leaves, with the body empty: a body already set is the stream's first piece |
-| `POST_RESPONSE_SEND` | session / IO layer | transport-write cleanup: HTTP/1 fires it at output drain; HTTP/2 collects completed contexts whose native stream is closed on write progress and full-drain EOS |
+| `POST_RESPONSE_SEND` | session / IO layer | transport-write cleanup: HTTP/1 fires it at output drain; HTTP/2 collects completed contexts whose native stream is closed on write progress and full-drain EOS; HTTP/3 fires it when the end of the response (FIN) is handed to QUIC's queue, before the client has read it |
 | `REQUEST_COMPLETE` | `Context` destructor | when the context is about to be destroyed — final logging, releasing request-scoped resources |
 
 ```cpp
