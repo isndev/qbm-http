@@ -1174,8 +1174,12 @@ TEST(RequestCookieHeader, EveryCookieLineIsReadAsIfJoined) {
     Request dup; // a name's first value wins, across lines as within one
     dup.add_header("cookie", "k=first; k=second");
     dup.add_header("cookie", "k=third");
+    dup.add_header("cookie", "K=fourth; Other=1");
     dup.parse_cookie_header();
     EXPECT_EQ(dup.cookie_value("k"), "first");
+    EXPECT_EQ(dup.cookies().size(), 2u);
+    ASSERT_NE(dup.cookie("OTHER"), nullptr);
+    EXPECT_EQ(dup.cookie("OTHER")->name(), "other") << "a request's cookie is told by its name in lower case, however it was sent";
 }
 
 TEST(RequestCookieHeader, ARefusedLineLeavesNoCookie) {

@@ -302,6 +302,11 @@ class CookieJar {
 private:
     qb::icase_unordered_map<Cookie> _cookies;
 
+    friend class Request; // its parse_cookie_header() reads the lines
+    /// Adds the pairs of one line of a request's `Cookie` header, as parse_cookies() reads them and folds their names. A name the
+    /// jar has keeps its value: the first one wins, in a line and over the lines read before it.
+    void add_line(std::string_view line);
+
 public:
     /**
      * @brief Default constructor
