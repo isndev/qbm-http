@@ -240,11 +240,11 @@ llm/qbm-http.llm.api.md	options.h:267-267	3d8a962e7727	get_secret_key() const no
 llm/qbm-http.llm.api.md	options.h:358-358	2d39edb3088f	[[nodiscard]] static std::optional<Algorithm> algorithm_from_string(s...
 llm/qbm-http.llm.api.md	options.h:41-41	8d4484d96af6	enum class Algorithm {
 llm/qbm-http.llm.api.md	options.h:93-93	710655727ebb	secret_key(const std::string &secret) {
-llm/qbm-http.llm.api.md	origin.h:104-104	8024453a1850	[[nodiscard]] std::string authority(qb::io::uri const &uri);
+llm/qbm-http.llm.api.md	origin.h:144-144	8024453a1850	[[nodiscard]] std::string authority(qb::io::uri const &uri);
 llm/qbm-http.llm.api.md	origin.h:166-166	aaf0bd11b891	[[nodiscard]] QB_MSVC_FORCEINLINE bool
 llm/qbm-http.llm.api.md	origin.h:219-219	981f041c2fa6	[[nodiscard]] std::optional<qb::io::uri> request_uri(std::string_view...
 llm/qbm-http.llm.api.md	origin.h:251-251	1a667f94e9cb	[[nodiscard]] bool request_target_uri(qb::io::uri &uri, std::string_v...
-llm/qbm-http.llm.api.md	origin.h:38-38	59a9a4c0618e	[[nodiscard]] bool scheme_eq(std::string_view lhs, std::string_view r...
+llm/qbm-http.llm.api.md	origin.h:78-78	59a9a4c0618e	[[nodiscard]] bool scheme_eq(std::string_view lhs, std::string_view r...
 llm/qbm-http.llm.api.md	parameter_validator.h:115-115	85c8074984bc	class ParameterValidator {
 llm/qbm-http.llm.api.md	parameter_validator.h:35-35	bdccc56f9657	struct ParameterRuleSet {
 llm/qbm-http.llm.api.md	protocol/connection.h:1017-1017	e710b5de4f17	answer_refused_request(std::uint64_t stream_id, stream_state &st, qb:...
@@ -416,7 +416,8 @@ llm/qbm-http.llm.api.md	src/qbm/http/middleware/jwt.h:345-351	bf3c28a6912a	/// C
 llm/qbm-http.llm.api.md	src/qbm/http/middleware/recaptcha.h:248-260	2df053804e74	struct RecaptchaResult {
 llm/qbm-http.llm.api.md	src/qbm/http/middleware/static_files.cpp:214-285	1a40083a2b3c	sanitize_and_resolve_path(const std::filesystem::path &base_path, std...
 llm/qbm-http.llm.api.md	src/qbm/http/middleware/validation.h:141-141	df088fed4097	validation_middleware(std::shared_ptr<qb::http::validation::RequestVa...
-llm/qbm-http.llm.api.md	src/qbm/http/origin.h:106-192	369fb1876e48	namespace detail {
+llm/qbm-http.llm.api.md	src/qbm/http/origin.h:146-192	2af1fd49eda4	/**
+llm/qbm-http.llm.api.md	src/qbm/http/origin.h:28-66	46024ec35e75	namespace qb::http::detail {
 llm/qbm-http.llm.api.md	src/qbm/http/redirect.h:192-218	89f1a961188d	start() {
 llm/qbm-http.llm.api.md	src/qbm/http/redirect.h:233-358	1e60fd74f0d0	REQUEST(Request request, Completion &&complete, qb::duration timeout,...
 llm/qbm-http.llm.api.md	src/qbm/http/redirect.h:26-44	fe4a7a7db897	struct RedirectOptions {
@@ -650,7 +651,8 @@ llm/qbm-http.llm.md	src/qbm/http/middleware/conditional.h:87-111	4a2fae499b3f	pr
 llm/qbm-http.llm.md	src/qbm/http/middleware/metrics.h:175-175	370a5f973069	request_metrics(RequestMetricsOptions options = {}) {
 llm/qbm-http.llm.md	src/qbm/http/middleware/metrics.h:238-238	adf2abfb6e2e	metrics_handler(qb::Actor &actor, MetricsEndpointOptions options = {}) {
 llm/qbm-http.llm.md	src/qbm/http/middleware/static_files.h:88-96	9a4465d14298	qb::duration stream_idle_deadline = std::chrono::seconds(60);
-llm/qbm-http.llm.md	src/qbm/http/origin.h:106-192	369fb1876e48	namespace detail {
+llm/qbm-http.llm.md	src/qbm/http/origin.h:146-192	2af1fd49eda4	/**
+llm/qbm-http.llm.md	src/qbm/http/origin.h:28-66	46024ec35e75	namespace qb::http::detail {
 llm/qbm-http.llm.md	src/qbm/http/redirect.h:192-218	89f1a961188d	start() {
 llm/qbm-http.llm.md	src/qbm/http/redirect.h:233-358	1e60fd74f0d0	REQUEST(Request request, Completion &&complete, qb::duration timeout,...
 llm/qbm-http.llm.md	src/qbm/http/redirect.h:26-44	fe4a7a7db897	struct RedirectOptions {

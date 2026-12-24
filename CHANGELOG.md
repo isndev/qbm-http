@@ -3746,7 +3746,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   seeded order, the parse of a two-line GET; 217 instructions a request, 171 of them `is_request_authority()` -- a call
   that scanned the host, then re-read the port with `std::from_chars`), so the grammar is one pass now, inline where the
   parser stores each field line: the host's octets through the table, the port's digits bounded as they are read, nothing
-  allocated, only an IP literal calling out (`origin::detail::is_ip_literal_authority`); the accept / refuse set is the
+  allocated, only an IP literal calling out (`qb::http::detail::is_ip_literal_authority`); the accept / refuse set is the
   first form's, byte for byte -- a differential run of the two forms over 72 903 generated values (every octet alone
   and in pairs, every octet at every position of 27 short host / port / literal templates, 29 port and 55 IPv6-literal
   edge cases, the NUL and cut-encoding cases of the unit test; 7 130 accepted) found no disagreement -- and the gated

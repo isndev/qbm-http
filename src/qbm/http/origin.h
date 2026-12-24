@@ -25,6 +25,46 @@
 #include <qb/io/uri.h>
 #include <qb/utility/branch_hints.h> // QB_MSVC_FORCEINLINE (is_request_authority, Huly QB-1186)
 
+namespace qb::http::detail {
+
+/// The octets a reg-name holds as themselves (RFC 3986 §3.2.2): the unreserved characters and the sub-delims, as
+/// qb::io::is_unreserved() and is_sub_delim() class them -- one lookup an octet, on the path of every request, whose
+/// Host field and `:authority` are read here (Huly QB-1186). unit/message-types holds it to those two functions.
+inline constexpr auto reg_name_octet = [] {
+    std::array<bool, 256> table{};
+    for (unsigned char const c : std::string_view{"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~!$&'()*+,;="})
+        table[c] = true;
+    return table;
+}();
+
+/// A hexadecimal digit, as std::isxdigit() classes it in the "C" locale: no locale call on the request path.
+[[nodiscard]] constexpr bool
+is_hex_octet(unsigned char const c) noexcept {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+/// `port = *DIGIT` (RFC 3986 §3.2.3), as a port qb can reach: leading zeros allowed, no greater than 65535, read in one
+/// pass -- the value is bounded at every digit, so no width can overflow it. An empty port is the scheme's default.
+[[nodiscard]] constexpr bool
+is_port(std::string_view const port) noexcept {
+    std::uint32_t value = 0;
+    for (char const c : port) {
+        unsigned const digit = static_cast<unsigned char>(c) - static_cast<unsigned>('0');
+        if (digit > 9u)
+            return false;
+        value = value * 10u + digit;
+        if (value > 65535u)
+            return false;
+    }
+    return true;
+}
+
+/// The IP-literal form of an authority, `[` an IPv6 address `]` and an optional `:port`: the one branch of
+/// origin::is_request_authority() that calls out (`inet_pton`), kept off the inline path.
+[[nodiscard]] bool is_ip_literal_authority(std::string_view text) noexcept;
+
+} // namespace qb::http::detail
+
 namespace qb::http::origin {
 
 /**
@@ -102,46 +142,6 @@ namespace qb::http::origin {
  *         the URI has no host.
  */
 [[nodiscard]] std::string authority(qb::io::uri const &uri);
-
-namespace detail {
-
-/// The octets a reg-name holds as themselves (RFC 3986 §3.2.2): the unreserved characters and the sub-delims, as
-/// qb::io::is_unreserved() and is_sub_delim() class them -- one lookup an octet, on the path of every request, whose
-/// Host field and `:authority` are read here (Huly QB-1186). unit/message-types holds it to those two functions.
-inline constexpr auto reg_name_octet = [] {
-    std::array<bool, 256> table{};
-    for (unsigned char const c : std::string_view{"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~!$&'()*+,;="})
-        table[c] = true;
-    return table;
-}();
-
-/// A hexadecimal digit, as std::isxdigit() classes it in the "C" locale: no locale call on the request path.
-[[nodiscard]] constexpr bool
-is_hex_octet(unsigned char const c) noexcept {
-    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-}
-
-/// `port = *DIGIT` (RFC 3986 §3.2.3), as a port qb can reach: leading zeros allowed, no greater than 65535, read in one
-/// pass -- the value is bounded at every digit, so no width can overflow it. An empty port is the scheme's default.
-[[nodiscard]] constexpr bool
-is_port(std::string_view const port) noexcept {
-    std::uint32_t value = 0;
-    for (char const c : port) {
-        unsigned const digit = static_cast<unsigned char>(c) - static_cast<unsigned>('0');
-        if (digit > 9u)
-            return false;
-        value = value * 10u + digit;
-        if (value > 65535u)
-            return false;
-    }
-    return true;
-}
-
-/// The IP-literal form of an authority, `[` an IPv6 address `]` and an optional `:port`: the one branch of
-/// is_request_authority() that calls out (`inet_pton`), kept off the inline path.
-[[nodiscard]] bool is_ip_literal_authority(std::string_view text) noexcept;
-
-} // namespace detail
 
 /**
  * @brief Whether @p text is an authority a request may name: `uri-host [ ":" port ]` (RFC 3986 §3.2)
