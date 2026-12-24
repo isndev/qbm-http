@@ -500,15 +500,15 @@ public:
         if (begun) {
             _stream      = stream;
             _stream_live = true;
-        }
+        } else
+            ctx.cancel(head_unsent); // here: the words begin_stream() has for it take memory
         call.finish();
         return begun;
     }
 
 private:
-    // Why a request is cancelled whose head, or end, could not leave: the server gave its stream up, and nobody else would
-    // cancel it (Huly QB-1283). Short enough for a std::string to hold without memory, which may be what was refused, and
-    // which cancel(), noexcept, copies them with.
+    // Why a request is cancelled whose head, or end, could not leave: nobody else would (Huly QB-1283). A std::string holds
+    // these without memory, which may be what was refused, and which cancel(), noexcept, would take for a longer text.
     static constexpr char const *head_unsent = "head not sent";
     static constexpr char const *end_unsent  = "end not sent";
 

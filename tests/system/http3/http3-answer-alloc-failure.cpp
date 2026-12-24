@@ -411,13 +411,15 @@ TEST_F(Http3AnswerAllocFailure, AStreamedAnswerGivenUpIsReset) {
 
 // A head and a trailer section HTTP/3 refuses for what they say: the answer is given up, and what that takes may be refused.
 TEST_F(Http3AnswerAllocFailure, AStreamedAnswerThatCannotBeSentIsResetWhateverIsRefused) {
-    server->router().head("/refused-head", [this](std::shared_ptr<Context> ctx) {
+    const auto refused_head = [this](std::shared_ptr<Context> ctx) {
         watch(ctx);
         ctx->response().status() = qb::http::status::OK;
         ctx->response().set_header("te", "gzip");
         const Window window(left);
         static_cast<void>(ctx->begin_stream());
-    });
+    };
+    server->router().get("/refused-head", refused_head);
+    server->router().head("/refused-head", refused_head);
     server->router().get("/refused-end", [this](std::shared_ptr<Context> ctx) {
         watch(ctx);
         ctx->response().status() = qb::http::status::OK;
@@ -429,8 +431,11 @@ TEST_F(Http3AnswerAllocFailure, AStreamedAnswerThatCannotBeSentIsResetWhateverIs
         stream->end();
     });
     listen();
-    sweep("/refused-head", {.method = qb::http::method::HEAD, .given_up = true});
-    sweep("/refused-end", {.given_up = true});
+    for (const std::size_t in_a_row : {1u, 2u, 3u, 8u}) {
+        sweep("/refused-head", {.given_up = true, .in_a_row = in_a_row});
+        sweep("/refused-head", {.method = qb::http::method::HEAD, .given_up = true, .in_a_row = in_a_row});
+        sweep("/refused-end", {.given_up = true, .in_a_row = in_a_row});
+    }
 }
 
 // Ended on a later turn of its producer's: the hook of an answer that left is deferred then, which takes memory of its own.
