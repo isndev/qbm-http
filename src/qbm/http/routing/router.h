@@ -58,7 +58,23 @@ private:
     std::shared_ptr<RouteGroup<SessionType>> _root_group;
     ///< A default root group attached to the router for convenience.
     ///< Routes and middleware added directly to the Router are attached to this group.
-    bool _is_compiled = false; ///< Flag indicating if `compile()` has been called.
+
+    /// Sets the routes up: @p change is given the root group, and the next `route()` compiles. The copy, the move and the
+    /// end of a handler are the program's code, which may let go of this router: its parts are held meanwhile, and nothing
+    /// of it is read behind that code (Huly QB-1284).
+    template <typename Change>
+    Router<SessionType> &
+    changed(Change &&change) {
+        const auto core = _router_core;
+        const auto root = _root_group;
+        if (root) {
+            std::forward<Change>(change)(*root);
+        }
+        if (core) {
+            core->_is_compiled = false;
+        }
+        return *this;
+    }
 
 public:
     /**
@@ -116,12 +132,7 @@ public:
     template <typename H>                                                                                                           \
     requires RouteHandlerLike<std::remove_cvref_t<H>, SessionType>                                                                  \
     Router<SessionType> &NAME(std::string path, H &&handler) {                                                                      \
-        if constexpr (CoroRouteHandler<std::remove_cvref_t<H>, SessionType>) {                                                      \
-            return add_route(std::move(path), qb::http::method::METHOD,                                                             \
-                             detail::wrap_coro_route_handler<SessionType>(std::forward<H>(handler)));                               \
-        } else {                                                                                                                    \
-            return add_route(std::move(path), qb::http::method::METHOD, RouteHandlerFn<SessionType>(std::forward<H>(handler)));     \
-        }                                                                                                                           \
+        return changed([&](RouteGroup<SessionType> &root) { root.NAME(std::move(path), std::forward<H>(handler)); });               \
     }                                                                                                                               \
     template <typename Obj, typename M>                                                                                             \
     requires std::is_member_function_pointer_v<M>                                                                                   \
@@ -152,7 +163,7 @@ public:
     requires CoroMiddlewareHandler<std::remove_cvref_t<H>, SessionType>
     Router<SessionType> &
     use(H &&handler, std::string name = "UnnamedCoroMiddleware") {
-        return use(detail::wrap_coro_middleware_handler<SessionType>(std::forward<H>(handler)), std::move(name));
+        return changed([&](RouteGroup<SessionType> &root) { root.use(std::forward<H>(handler), std::move(name)); });
     }
 
     // --- Typed ICustomRoute support at root level ---
@@ -232,11 +243,7 @@ public:
     requires SyncMiddleware<std::remove_cvref_t<H>, SessionType>
     Router<SessionType> &
     use(H &&mw_fn, std::string name = "UnnamedGlobalFunctionalMiddleware") {
-        if (_root_group) {
-            _root_group->use(std::forward<H>(mw_fn), std::move(name));
-        }
-        _is_compiled = false;
-        return *this;
+        return changed([&](RouteGroup<SessionType> &root) { root.use(std::forward<H>(mw_fn), std::move(name)); });
     }
 
     /**
@@ -379,9 +386,7 @@ Router<SessionType>::Router()
             // This would typically be handled by a proper logging framework.
         }
     }))
-    , _root_group(std::make_shared<RouteGroup<SessionType>>(""))
-    , // Root group has an empty path prefix
-    _is_compiled(false) {
+    , _root_group(std::make_shared<RouteGroup<SessionType>>("")) { // Root group has an empty path prefix
     if (_router_core) {
         _router_core->add_handler_node(_root_group); // Add the root group to the core
     }
@@ -395,11 +400,7 @@ Router<SessionType>::~Router() = default; // Default destructor is sufficient
 template <typename SessionType>
 Router<SessionType> &
 Router<SessionType>::add_route(std::string path, qb::http::method method, RouteHandlerFn<SessionType> handler_fn) {
-    if (_root_group) {
-        _root_group->add_route(std::move(path), method, std::move(handler_fn));
-    }
-    _is_compiled = false;
-    return *this;
+    return changed([&](RouteGroup<SessionType> &root) { root.add_route(std::move(path), method, std::move(handler_fn)); });
 }
 
 // NOTE: the synchronous per-verb methods (get/post/put/del/patch/options/head taking a
@@ -411,71 +412,43 @@ Router<SessionType>::add_route(std::string path, qb::http::method method, RouteH
 template <typename SessionType>
 Router<SessionType> &
 Router<SessionType>::get(std::string path, std::shared_ptr<ICustomRoute<SessionType>> custom_route) {
-    if (_root_group) {
-        _root_group->get(std::move(path), std::move(custom_route));
-    }
-    _is_compiled = false;
-    return *this;
+    return changed([&](RouteGroup<SessionType> &root) { root.get(std::move(path), std::move(custom_route)); });
 }
 
 template <typename SessionType>
 Router<SessionType> &
 Router<SessionType>::post(std::string path, std::shared_ptr<ICustomRoute<SessionType>> custom_route) {
-    if (_root_group) {
-        _root_group->post(std::move(path), std::move(custom_route));
-    }
-    _is_compiled = false;
-    return *this;
+    return changed([&](RouteGroup<SessionType> &root) { root.post(std::move(path), std::move(custom_route)); });
 }
 
 template <typename SessionType>
 Router<SessionType> &
 Router<SessionType>::put(std::string path, std::shared_ptr<ICustomRoute<SessionType>> custom_route) {
-    if (_root_group) {
-        _root_group->put(std::move(path), std::move(custom_route));
-    }
-    _is_compiled = false;
-    return *this;
+    return changed([&](RouteGroup<SessionType> &root) { root.put(std::move(path), std::move(custom_route)); });
 }
 
 template <typename SessionType>
 Router<SessionType> &
 Router<SessionType>::del(std::string path, std::shared_ptr<ICustomRoute<SessionType>> custom_route) {
-    if (_root_group) {
-        _root_group->del(std::move(path), std::move(custom_route));
-    }
-    _is_compiled = false;
-    return *this;
+    return changed([&](RouteGroup<SessionType> &root) { root.del(std::move(path), std::move(custom_route)); });
 }
 
 template <typename SessionType>
 Router<SessionType> &
 Router<SessionType>::patch(std::string path, std::shared_ptr<ICustomRoute<SessionType>> custom_route) {
-    if (_root_group) {
-        _root_group->patch(std::move(path), std::move(custom_route));
-    }
-    _is_compiled = false;
-    return *this;
+    return changed([&](RouteGroup<SessionType> &root) { root.patch(std::move(path), std::move(custom_route)); });
 }
 
 template <typename SessionType>
 Router<SessionType> &
 Router<SessionType>::options(std::string path, std::shared_ptr<ICustomRoute<SessionType>> custom_route) {
-    if (_root_group) {
-        _root_group->options(std::move(path), std::move(custom_route));
-    }
-    _is_compiled = false;
-    return *this;
+    return changed([&](RouteGroup<SessionType> &root) { root.options(std::move(path), std::move(custom_route)); });
 }
 
 template <typename SessionType>
 Router<SessionType> &
 Router<SessionType>::head(std::string path, std::shared_ptr<ICustomRoute<SessionType>> custom_route) {
-    if (_root_group) {
-        _root_group->head(std::move(path), std::move(custom_route));
-    }
-    _is_compiled = false;
-    return *this;
+    return changed([&](RouteGroup<SessionType> &root) { root.head(std::move(path), std::move(custom_route)); });
 }
 
 // --- Typed ICustomRoute support at root level ---
@@ -484,11 +457,9 @@ template <typename CustomRouteType, typename... Args>
 requires DerivedFrom<CustomRouteType, ICustomRoute<SessionType>>
 Router<SessionType> &
 Router<SessionType>::add_custom_route(std::string path, qb::http::method method, Args &&...ctor_args) {
-    if (_root_group) {
-        _root_group->template add_custom_route<CustomRouteType>(std::move(path), method, std::forward<Args>(ctor_args)...);
-    }
-    _is_compiled = false;
-    return *this;
+    return changed([&](RouteGroup<SessionType> &root) {
+        root.template add_custom_route<CustomRouteType>(std::move(path), method, std::forward<Args>(ctor_args)...);
+    });
 }
 
 template <typename SessionType>
@@ -551,8 +522,9 @@ Router<SessionType>::head(std::string path, Args &&...ctor_args) {
 template <typename SessionType>
 std::shared_ptr<RouteGroup<SessionType>>
 Router<SessionType>::group(std::string path_prefix) {
-    _is_compiled = false;
-    return _root_group ? _root_group->group(std::move(path_prefix)) : nullptr;
+    std::shared_ptr<RouteGroup<SessionType>> made;
+    changed([&](RouteGroup<SessionType> &root) { made = root.group(std::move(path_prefix)); });
+    return made;
 }
 
 template <typename SessionType>
@@ -560,8 +532,9 @@ template <typename C, typename... Args>
 requires DerivedFrom<C, Controller<SessionType>>
 std::shared_ptr<C>
 Router<SessionType>::controller(std::string path_prefix, Args &&...args) {
-    _is_compiled = false;
-    return _root_group ? _root_group->template controller<C>(std::move(path_prefix), std::forward<Args>(args)...) : nullptr;
+    std::shared_ptr<C> made;
+    changed([&](RouteGroup<SessionType> &root) { made = root.template controller<C>(std::move(path_prefix), std::forward<Args>(args)...); });
+    return made;
 }
 
 // --- Middleware methods (apply to _root_group) ---
@@ -570,11 +543,7 @@ Router<SessionType>::controller(std::string path_prefix, Args &&...args) {
 template <typename SessionType>
 Router<SessionType> &
 Router<SessionType>::use(std::shared_ptr<IMiddleware<SessionType>> mw_ptr, std::string name_override) {
-    if (_root_group) {
-        _root_group->use(std::move(mw_ptr), std::move(name_override));
-    }
-    _is_compiled = false;
-    return *this;
+    return changed([&](RouteGroup<SessionType> &root) { root.use(std::move(mw_ptr), std::move(name_override)); });
 }
 
 template <typename SessionType>
@@ -582,19 +551,15 @@ template <typename MiddlewareType, typename... Args>
 requires DerivedFrom<MiddlewareType, IMiddleware<SessionType>>
 Router<SessionType> &
 Router<SessionType>::use(Args &&...args) {
-    if (_root_group) {
-        _root_group->template use<MiddlewareType>(std::forward<Args>(args)...);
-    }
-    _is_compiled = false;
-    return *this;
+    return changed([&](RouteGroup<SessionType> &root) { root.template use<MiddlewareType>(std::forward<Args>(args)...); });
 }
 
 // --- Special Handlers (delegate to RouterCore) ---
 template <typename SessionType>
 void
 Router<SessionType>::set_not_found_handler(RouteHandlerFn<SessionType> handler_fn) {
-    if (_router_core) {
-        _router_core->set_not_found_handler(std::move(handler_fn));
+    if (const auto core = _router_core) { // held, as changed() does
+        core->set_not_found_handler(std::move(handler_fn));
     }
 }
 
@@ -609,8 +574,8 @@ Router<SessionType>::set_error_task_chain(std::vector<std::shared_ptr<IAsyncTask
 template <typename SessionType>
 Router<SessionType> &
 Router<SessionType>::add_lifecycle_hook(typename Context<SessionType>::LifecycleHook hook_fn) {
-    if (_router_core) {
-        _router_core->add_lifecycle_hook(std::move(hook_fn));
+    if (const auto core = _router_core) { // held, as changed() does
+        core->add_lifecycle_hook(std::move(hook_fn));
     }
     return *this;
 }
@@ -628,15 +593,14 @@ Router<SessionType>::add_observer(std::shared_ptr<IRequestObserver<SessionType>>
 template <typename SessionType>
 void
 Router<SessionType>::compile() {
-    _is_compiled = true; // first: a route added while it compiles, by the end of a handler replaced, asks for another
     // Held, and nothing of this router read after it: what compiling copies and ends is the program's, which may let go of
     // the router (Huly QB-1284).
     if (const auto core = _router_core) {
-        core->_compile_failed = false;
+        core->_is_compiled = true; // first: a route added while it compiles, by the end of a handler replaced, asks for another
         try {
             core->compile_all_routes();
         } catch (...) {
-            core->_compile_failed = true;
+            core->_is_compiled = false;
             throw;
         }
     }
@@ -649,7 +613,7 @@ Router<SessionType>::route(std::shared_ptr<SessionType> session, qb::http::Reque
     // observer, a handler -- may let go of this router, and the request is then routed by it all the same (Huly QB-1284).
     // The context keeps a weak reference, as ever: it is not what keeps a router.
     if (const auto core = _router_core) {
-        if (!_is_compiled || core->_compile_failed) {
+        if (!core->_is_compiled) {
             // Auto-compile if not already compiled
             compile();
         }
@@ -674,9 +638,9 @@ Router<SessionType>::clear() {
     // Re-initialize the root group for this router instance and add it to the core again, before what they held ends.
     auto       root      = std::make_shared<RouteGroup<SessionType>>("");
     const auto held_root = std::exchange(_root_group, std::move(root));
-    _is_compiled         = false;
     if (_router_core) {
-        const auto held = _router_core->take_contents();
+        _router_core->_is_compiled = false;
+        const auto held            = _router_core->take_contents();
         _router_core->add_handler_node(_root_group);
     }
 }

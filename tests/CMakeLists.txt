@@ -55,6 +55,7 @@ endfunction()
 qhttp_test(unit utility-codec  unit/utility/utility-codec.cpp  EXTRA_LABELS utility)
 qhttp_test(unit utility-split  unit/utility/utility-split.cpp  EXTRA_LABELS utility)
 qhttp_test(unit utility-chars  unit/utility/utility-chars.cpp  EXTRA_LABELS utility)
+qhttp_test(unit callable       unit/utility/callable.cpp       EXTRA_LABELS utility) # Huly QB-1284
 qhttp_test(unit uri-parse      unit/uri/uri-parse.cpp          EXTRA_LABELS uri)
 qhttp_test(unit http1-serialize-limits unit/http1/http1-serialize-limits.cpp EXTRA_LABELS http1)
 # The >100MB body-rejection path is the ONLY place `protocol_limits::MAX_BODY_SIZE` is enforced
@@ -242,6 +243,7 @@ qhttp_test(system http1-client         system/http1/http1-client.cpp         REQ
 # Huly QB-1246: a client with static storage -- destroyed after the main thread's event loop -- ends cleanly at process
 # exit, one child per case (qb's static_exit_support.h). No `ws` / `http3` label: CI counts the http3-labelled tests.
 qhttp_test(system client-static-exit system/client/client-static-exit.cpp REQUIRES live EXTRA_LABELS http1)
+qhttp_test(system callable-moves system/client/callable-moves.cpp REQUIRES ssl EXTRA_LABELS http1 http2 routing ssl) # Huly QB-1284
 if (TARGET qbm-http-test-system-client-static-exit)
     target_include_directories(qbm-http-test-system-client-static-exit PRIVATE "${QB_ROOT_DIR}/tests/io/shared")
 endif ()

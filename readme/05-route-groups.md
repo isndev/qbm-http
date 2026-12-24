@@ -20,7 +20,7 @@ Groups are part of the routing tree, so they obey the same compile rule as route
 
 You create a top-level group from the router with `group(path_prefix)`, and a nested group from another group with the same method. Both return a `std::shared_ptr<RouteGroup<SessionType>>` — the result is `[[nodiscard]]`, so capture it and define routes against the pointer.
 
-<!-- src: qbm/http/src/qbm/http/routing/router.h:208, qbm/http/src/qbm/http/routing/route_group.h:214-219 -->
+<!-- src: qbm/http/src/qbm/http/routing/router.h:219, qbm/http/src/qbm/http/routing/route_group.h:217-222 -->
 ```cpp
 #include <qbm/http/http.h>   // Router, RouteGroup, Context, method
 
@@ -74,7 +74,7 @@ The reason groups matter beyond tidiness is shared middleware. Call `use()` on a
 
 `RouteGroup::use()` has the same four overloads as the router:
 
-<!-- src: qbm/http/src/qbm/http/routing/route_group.h:149 (coro), :252 (sync functional), :268 (shared_ptr), :298 (in-place) -->
+<!-- src: qbm/http/src/qbm/http/routing/route_group.h:151 (coro), :255 (sync functional), :272 (shared_ptr), :302 (in-place) -->
 ```cpp
 // 1. Coroutine middleware (ctx) -> qb::io::async::task<void>.
 //    Normal coroutine return continues the chain automatically.
@@ -136,7 +136,7 @@ v2->get("/info", h_info);                        // no v1_logging_mw here
 
 A group can host a [`Controller`](./06-controllers.md) the same way the router can, with `controller<C>(path_prefix, ctor_args...)`. The controller's own routes are prefixed by the group's full path, and requests into them pass through the group's middleware stack in addition to the controller's own middleware.
 
-<!-- src: qbm/http/src/qbm/http/routing/route_group.h:233-241 -->
+<!-- src: qbm/http/src/qbm/http/routing/route_group.h:236-244 -->
 ```cpp
 #include <qbm/http/http.h>
 

@@ -78,7 +78,7 @@ private:
     // Stores the user-defined task chain for handling errors signaled by AsyncTaskResult::ERROR.
     std::vector<std::shared_ptr<IAsyncTask<SessionType>>> _user_defined_error_chain;
     bool _user_error_chain_explicitly_set = false; ///< True if `set_error_task_chain` was explicitly called.
-    bool _compile_failed                  = false; ///< The last compile() of a router threw: its next route() compiles again.
+    bool _is_compiled                     = false; ///< False after a change, or a compilation that threw: the next route() compiles.
 
     /** @brief Callback invoked by the `Context` when request processing is fully finalized (after response is sent or context cancelled). */
     std::function<void(Context<SessionType> &)> _on_request_finalized_callback;
@@ -299,7 +299,8 @@ public:
         if (hook_fn) {
             if (!_router_lifecycle_hooks)
                 _router_lifecycle_hooks = std::make_shared<detail::callable_list<typename Context<SessionType>::LifecycleHook>>();
-            _router_lifecycle_hooks->push_back(std::move(hook_fn));
+            const auto hooks = _router_lifecycle_hooks; // held: the move of the hook is the program's code, which may clear the router
+            hooks->push_back(std::move(hook_fn));
         }
     }
 

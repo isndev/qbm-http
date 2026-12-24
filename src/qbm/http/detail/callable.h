@@ -101,7 +101,7 @@ public:
     take_first() noexcept {
         auto *const taken = _first;
         if (taken) {
-            _first = std::exchange(taken->_next, nullptr);
+            _first = taken->_next;
             if (!_first) {
                 _last = nullptr;
             }
@@ -115,7 +115,7 @@ public:
         node *before = nullptr;
         for (auto *at = _first; at != nullptr; before = std::exchange(at, at->_next)) {
             if (at == one) {
-                (before ? before->_next : _first) = std::exchange(at->_next, nullptr);
+                (before ? before->_next : _first) = at->_next;
                 if (_last == one) {
                     _last = before;
                 }
@@ -187,16 +187,21 @@ template <typename R, typename... Args>
 class callable_slot<std::function<R(Args...)>> {
 public:
     /// Replaces the callable; an empty @p fn leaves the slot empty. Throws what the allocation throws: the slot keeps the
-    /// callable it had, and @p fn is still the caller's.
+    /// callable it had, and @p fn is still the caller's. The slot is whole before @p fn is moved to where it stays: that
+    /// move is the program's code, which may let go of what holds the slot, or set another callable, the one kept then.
     void
     set(std::function<R(Args...)> &&fn) {
-        auto       next = fn ? std::make_shared<std::function<R(Args...)>>(std::move(fn)) : nullptr;
-        const auto old  = std::exchange(_held, std::move(next)); // ends here, last, unless its own call is under way
+        const auto next = fn ? std::make_shared<place>() : nullptr;
+        const auto old  = std::exchange(_held, next); // ends here, last, unless its own call is under way
+        if (next) {
+            next->callable = std::move(fn);
+            next->stands   = true;
+        }
     }
 
     [[nodiscard]] explicit
     operator bool() const noexcept {
-        return static_cast<bool>(_held);
+        return _held && _held->stands;
     }
 
     /// Calls the callable, which the slot must hold.
@@ -204,11 +209,15 @@ public:
     R
     operator()(Given &&...args) const {
         const auto held = _held; // to the end of the call, whatever it sets
-        return (*held)(std::forward<Given>(args)...);
+        return held->callable(std::forward<Given>(args)...);
     }
 
 private:
-    std::shared_ptr<std::function<R(Args...)>> _held;
+    struct place {
+        std::function<R(Args...)> callable;
+        bool                      stands = false; ///< Its move here is over
+    };
+    std::shared_ptr<place> _held;
 };
 
 /**
@@ -235,19 +244,21 @@ public:
     callable_place(callable_place const &)            = delete;
     callable_place &operator=(callable_place const &) = delete;
 
+    /// Replaces the callable. Each move here is the program's code, as the end of the one replaced is: what it sets is the
+    /// latest, so the one kept, and waits until this one stands.
     void
     set(Fn &&fn) noexcept {
-        if (!_latest->callable) {
-            _latest->callable.emplace(std::move(fn));
-            return;
+        place             waiting;
+        place *const      at = std::exchange(_latest, &waiting);
+        std::optional<Fn> replaced; // ends last: it may hold the last reference to what holds this
+        if (at->callable) {
+            replaced.emplace(std::move(*at->callable));
         }
-        place waiting;
-        waiting.callable.emplace(std::move(fn));
-        place *const at       = std::exchange(_latest, &waiting);
-        const Fn     replaced = std::move(*at->callable); // ends last: it may hold the last reference to what holds this
-        at->callable.reset(); // a copy the move left behind: one its end sets replaces the one that waits, in this same way
-        at->callable.emplace(std::move(*waiting.callable));
-        _latest = at; // whole again, before the one replaced ends
+        at->callable.emplace(std::move(fn));
+        _latest = at;
+        if (waiting.callable) {
+            set(std::move(*waiting.callable));
+        }
     }
 
     /// Has @p caller call the callable, given by reference, if there is one. @p caller throws nothing.
@@ -255,7 +266,7 @@ public:
     void
     use(Caller &&caller) noexcept {
         place *const called = _latest->callable ? _latest : _latest->under;
-        if (!called || !called->callable || !*called->callable) {
+        if (!called || !*called->callable) {
             return;
         }
         place waiting;

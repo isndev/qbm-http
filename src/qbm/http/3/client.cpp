@@ -380,11 +380,11 @@ Client::set_verify_peer(bool value) noexcept {
 
 bool
 Client::connect(ConnectionCallback callback) {
-    return connect_from(std::move(callback), std::chrono::steady_clock::time_point{});
+    return connect_from(callback, std::chrono::steady_clock::time_point{});
 }
 
 bool
-Client::connect_from(ConnectionCallback callback, std::chrono::steady_clock::time_point asked) {
+Client::connect_from(ConnectionCallback &callback, std::chrono::steady_clock::time_point asked) {
     if (_destroying) {
         // Refused, by the return value alone: the callback of a connect() that starts nothing is never called (QB-1246)
         _destroy_answers.refuse(callback);
@@ -436,7 +436,7 @@ Client::connect_from(ConnectionCallback callback, std::chrono::steady_clock::tim
     } catch (...) {
         // the lookup could not allocate its answer: no address
     }
-    return dial(std::move(candidates), std::move(callback), began, resolution);
+    return dial(std::move(candidates), callback, began, resolution);
 }
 
 std::error_code
@@ -446,7 +446,7 @@ Client::ended_in_flight() const noexcept {
 }
 
 bool
-Client::dial(std::vector<qb::io::endpoint> candidates, ConnectionCallback callback, std::chrono::steady_clock::time_point began,
+Client::dial(std::vector<qb::io::endpoint> candidates, ConnectionCallback &callback, std::chrono::steady_clock::time_point began,
              std::error_code const &resolution) {
     auto              owner    = weak_from_this().lock();
     const auto *const waits    = callback ? _connection_callbacks.push_back(std::move(callback)) : nullptr;
@@ -809,7 +809,8 @@ Client::start_deferred_connect() {
     if (_connect_after_close) {
         give_up_deferred_connects(); // not given up: their callbacks wait for the attempt started here, and hear its outcome
         // (an attempt that cannot start fails them with everything else that waits). Its timeout counts from the ask.
-        (void) connect_from(nullptr, _connect_asked_at);
+        ConnectionCallback none;
+        (void) connect_from(none, _connect_asked_at);
     }
 }
 
@@ -918,22 +919,25 @@ Client::admit_request(qb::http::Request request, ResponseCallback &callback, boo
                                                          qb::http::client_errc::unavailable));
         return 0;
     }
-    auto ctx              = std::make_unique<RequestContext>();
-    ctx->request          = std::move(request);
-    ctx->callback         = std::move(callback);
-    ctx->created_at       = std::chrono::steady_clock::now();
-    ctx->request_id       = _next_request_id++;
-    const auto request_id = ctx->request_id;
-    _pending_requests.push_back(std::move(ctx));
+    // Moved, a callable of the program may run the program's code: a standard library copies a small closure, or ends the
+    // one it moved from, inside the move. It may let go of the last owner of this client, which lives to the end of the
+    // call: its request is then answered by the client's end (Huly QB-1284).
+    const auto owner      = weak_from_this().lock();
+    const auto request_id = _next_request_id++;
+    _pending_requests.push_back(std::unique_ptr<RequestContext>(new RequestContext{
+        .request    = std::move(request),
+        .callback   = std::move(callback),
+        .created_at = std::chrono::steady_clock::now(),
+        .request_id = request_id,
+        .timer      = {}
+    }));
     // Its timeout is armed once it has come to rest -- left in the queue, or in flight --, not here: a request refused
     // where it is submitted would have a timer armed only for its answer to stop it, one for each push of a callback that
     // pushes back at every refusal (Huly QB-1246). process_pending_requests() arms it, for what it submits and leaves.
     // One outcome for this call: its answer through the callback, or the exception that leaves it. What an exception
     // leaves this call with is taken back unanswered -- a submission cut short answered the request AND threw: a
     // coroutine caught the exception, awaited its next request, and was resumed by the answer of this one (Huly QB-1246).
-    // The pass takes the request back itself, under its own hold: this function holds nothing, and reads nothing of the
-    // client once the pass has returned or thrown -- a callback under the pass may have dropped the last reference. Taken
-    // back here, after the pass, the request was looked up in a client that such a callback had just destroyed.
+    // The pass takes the request back itself.
     if (is_connected()) {
         process_pending_requests(from::the_client, request_id, 0, &callback);
         return request_id;

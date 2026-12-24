@@ -556,11 +556,14 @@ public:
             return;
         if (_cancelled || _ended || has_room()) {
             const auto replaced = std::exchange(_on_drain, nullptr); // it ends last: its end may register another
+            // Last: the move of the callable is the program's code, which may let go of this stream.
             qb::io::async::defer(std::move(fn));
             return;
         }
-        auto       held     = std::make_shared<std::function<void()>>(std::move(fn)); // held twice as it is told: drop_waiters()
-        const auto replaced = std::exchange(_on_drain, std::move(held));
+        const auto held     = std::make_shared<std::function<void()>>(); // held twice as it is told: drop_waiters()
+        const auto replaced = std::exchange(_on_drain, held);
+        // Last, as above: nothing of the stream is read once the callable has moved.
+        *held = std::move(fn);
     }
 
     /// The bytes the session holds for the peer, not yet taken (0 when buffered, and for a HEAD response).
