@@ -555,6 +555,13 @@ Client::refusal_of(qb::http::Request &request, bool &past_the_bound) {
     return std::nullopt;
 }
 
+qb::http::Response
+Client::refusal_while_destroying() {
+    return create_error_response(qb::http::status::SERVICE_UNAVAILABLE,
+                                 _auto_reconnect ? "HTTP/1.1 client no longer available" : "HTTP/1.1 client is not connected",
+                                 qb::http::client_errc::unavailable);
+}
+
 bool
 Client::push_request(qb::http::Request request, ResponseCallback callback) {
     if (!callback) {
@@ -570,11 +577,8 @@ Client::push_request(qb::http::Request request, ResponseCallback callback) {
             _destroy_answers.refuse(callback);
             return false;
         }
-        const auto *const text = _auto_reconnect ? "HTTP/1.1 client no longer available" : "HTTP/1.1 client is not connected";
         const qb::http::detail::destruction_answers::answer answering{_destroy_answers};
-        call_now([&] {
-            call_and_end(callback, create_error_response(qb::http::status::SERVICE_UNAVAILABLE, text, qb::http::client_errc::unavailable));
-        });
+        call_now([&] { call_and_end(callback, refusal_while_destroying()); });
         return true;
     }
     bool past_the_bound = false;
@@ -642,26 +646,29 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
     if (!callback) {
         return false;
     }
-    if (requests.empty()) {
-        if (_destroying) {
-            // As a request pushed from a callback the destructor runs: answered inside the push, and refused by the return
-            // value alone from inside that answer -- an empty batch pushed back from its own callback had no end there.
-            if (_destroy_answers.answering()) {
-                _destroy_answers.refuse(callback);
-                return false;
-            }
-            const qb::http::detail::destruction_answers::answer answering{_destroy_answers};
-            call_now([&] { call_and_end(callback, std::vector<qb::http::Response>{}); });
-            return true;
-        }
-        answer_by_itself(callback, std::vector<qb::http::Response>{});
-        return true;
-    }
-    if (_destroying && _destroy_answers.answering()) {
+    if (_destroying) {
+        // As a request pushed from a callback the destructor runs: every member answered here, the batch's callback called once,
+        // and refused by the return value alone from inside that answer -- an empty batch too, which had no end there.
         _total_requests += requests.size();
         _failed_requests += requests.size();
-        _destroy_answers.refuse(callback);
-        return false; // as push_request() there: refused by the return value alone, the batch's callback unheard
+        if (_destroy_answers.answering()) {
+            _destroy_answers.refuse(callback);
+            return false;
+        }
+        const qb::http::detail::destruction_answers::answer answering{_destroy_answers};
+        call_now([&] {
+            std::vector<qb::http::Response> refused;
+            refused.reserve(requests.size());
+            for (std::size_t i = 0; i < requests.size(); ++i) {
+                refused.push_back(refusal_while_destroying());
+            }
+            call_and_end(callback, std::move(refused));
+        });
+        return true;
+    }
+    if (requests.empty()) {
+        answer_by_itself(callback, std::vector<qb::http::Response>{});
+        return true;
     }
     const auto  owner    = weak_from_this().lock(); // as push_request()
     const auto  batch_id = _next_batch_id++;

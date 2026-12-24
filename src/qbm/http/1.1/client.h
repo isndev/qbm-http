@@ -395,7 +395,9 @@ private:
     [[nodiscard]] std::optional<qb::http::Response> prepare_request(qb::http::Request &request);
     /// Prepares @p request; @return the answer of one refused where it is pushed. @p past_the_bound: by the pending bound.
     [[nodiscard]] std::optional<qb::http::Response> refusal_of(qb::http::Request &request, bool &past_the_bound);
-    void                                            hold_through_current_tick();
+    /// The answer of a request pushed from a callback the destructor runs.
+    [[nodiscard]] qb::http::Response refusal_while_destroying();
+    void                             hold_through_current_tick();
     enum class from : bool { the_client, the_loop }; ///< Who gives an answer: the client by itself, or the loop that brings it
     /// Whether an answer @p who gives is given now, or kept for the client's turn (the rule above `_owed`).
     [[nodiscard]] bool given_now(from who) const noexcept;
