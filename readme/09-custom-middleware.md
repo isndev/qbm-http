@@ -150,7 +150,7 @@ Lifecycle hooks are covered in [The request context](./10-request-context.md); `
 
 If your middleware does asynchronous work, the coroutine form expresses it directly. Pass a `task<void>(ctx)` lambda **directly** to `router.use(...)` — the router auto-detects the coroutine return type via the `CoroMiddlewareHandler` concept and wraps it automatically. No separate wrapper call is needed:
 
-<!-- src: qbm/http/src/qbm/http/routing/coro_task.h:75-82, qbm/http/src/qbm/http/routing/router.h:143-149 -->
+<!-- src: qbm/http/src/qbm/http/routing/coro_task.h:75-82, qbm/http/src/qbm/http/routing/router.h:154-160 -->
 
 ```cpp
 #include <qbm/http/http.h>
@@ -277,7 +277,7 @@ Middleware communicates with downstream middleware and the route handler through
 
 **String-keyed** access — quick, untyped:
 
-<!-- src: qbm/http/src/qbm/http/routing/context.h:872-960 -->
+<!-- src: qbm/http/src/qbm/http/routing/context.h:874-962 -->
 
 ```cpp
 ctx->set("request_id", std::string("abc-123"));        // store
@@ -294,7 +294,7 @@ bool present = ctx->has("payload");                    // contains() is an alias
 
 **Typed slots** — compile-time keys, the safer choice for state that crosses module boundaries:
 
-<!-- src: qbm/http/src/qbm/http/routing/slot.h:79-95, qbm/http/src/qbm/http/routing/context.h:995-1107 -->
+<!-- src: qbm/http/src/qbm/http/routing/slot.h:79-95, qbm/http/src/qbm/http/routing/context.h:997-1109 -->
 
 ```cpp
 // Declare once, in a shared header.
@@ -316,7 +316,7 @@ A `Slot<T>` binds a string name to a static type, so producers and consumers agr
 
 You register middleware with `use()` on a `Router`, `RouteGroup`, or `Controller`. Four overloads exist:
 
-<!-- src: qbm/http/src/qbm/http/routing/router.h:154 (coro), :234 (sync functional), :248 (shared_ptr), :259 (in-place) -->
+<!-- src: qbm/http/src/qbm/http/routing/router.h:165 (coro), :245 (sync functional), :255 (shared_ptr), :266 (in-place) -->
 
 ```cpp
 // 1. Coroutine (ctx) -> qb::io::async::task<void> handler.

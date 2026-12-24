@@ -789,7 +789,7 @@ private:
     /// Arm the one-shot connect-timeout callback, for what is left of the connect timeout.
     void arm_connect_timeout();
     /// connect() once the host is resolved: dials @p candidates in turn, under the connect timeout counted from @p began.
-    bool dial(std::vector<qb::io::endpoint> candidates, ConnectionCallback callback, std::chrono::steady_clock::time_point began,
+    bool dial(std::vector<qb::io::endpoint> candidates, ConnectionCallback &callback, std::chrono::steady_clock::time_point began,
               std::error_code const &resolution = {});
     /// Dials the next address that takes an attempt, and arms its share; false when none is left.
     [[nodiscard]] bool start_attempt();
@@ -805,7 +805,7 @@ private:
     /// Gives up that connect(): a disconnect() came after it, or the destructor. Its callbacks hear `false` with the close.
     void give_up_deferred_connects();
     /// connect(), its timeout counted from @p asked when that is a time: the moment a connect() held back was asked.
-    [[nodiscard]] bool connect_from(ConnectionCallback callback, std::chrono::steady_clock::time_point asked);
+    [[nodiscard]] bool connect_from(ConnectionCallback &callback, std::chrono::steady_clock::time_point asked);
     /// Times @p ctx, once: it has come to rest. Its timer is armed when a request timeout is set.
     void time(RequestContext &ctx);
     /// The refusal of a request that was queued: the request ends here, its timer with it, and its callback hears

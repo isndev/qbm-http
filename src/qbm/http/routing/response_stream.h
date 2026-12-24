@@ -524,13 +524,14 @@ public:
     on_drain(std::function<void()> fn) {
         if (!fn)
             return;
-        auto       held     = std::make_shared<std::function<void()>>(std::move(fn));
+        const auto held     = std::make_shared<std::function<void()>>();
         const auto replaced = std::exchange(_on_drain, nullptr); // it ends last: its end may register another
         if (_cancelled || _ended || pending() <= _low_watermark) {
             qb::io::async::defer([held] { (*held)(); });
-            return;
+        } else {
+            _on_drain = held;
         }
-        _on_drain = std::move(held);
+        *held = std::move(fn); // last: its move is the program's code, which may let go of this stream
     }
 
     /// The bytes the session holds for the peer, not yet taken (0 when buffered, and for a HEAD response).

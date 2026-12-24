@@ -1374,6 +1374,22 @@ All notable changes to the qbm-http module are documented here. The format is ba
   router ends with its server (Changed: "A server's lifetime against its own callbacks is written down"). The unit test
   `routing-lifetime` holds it.
 
+- **A callable of the program may let go of the object it is given to as it is moved there (Huly QB-1284).** A standard
+  library keeps a small closure inside the `std::function` that holds it. Moved, that function copies the closure and
+  leaves the copy it came from (libc++), or ends that copy within the move (Microsoft's library): what the closure holds
+  by value -- an object whose copy or whose end is code of the program -- then ran inside `push_request()`,
+  `push_requests()`, `connect()`, `enable_auto_reconnect()`, the registration of a route, a middleware, a hook or a not
+  found handler, `on_drain()`, or the `on_...()` of a WebSocket client, and dropping the last reference to the client,
+  the router, the context or the stream from there left the call reading freed memory (AddressSanitizer:
+  heap-use-after-free; 3.3.0 does the same). The rule is one: the object lives to the end of the call it was given the
+  callable by, or is whole before the callable is moved and read no more after. The request pushed is answered by the
+  client's end, the hook hears the context's. A callable set from inside the move of another is the one kept, as one set
+  from the end of the one replaced is, and a route added while its router was routed from inside the move of its handler
+  is known to the next request. A server's drain reads nothing once its callback begins to move. A captured `shared_ptr`
+  alone does none of this: its copies end nothing. The system test `callable-moves` calls each of these with a closure
+  that acts at each copy and at each end in turn (18 cases, 17 of them red before), and the unit test `callable` holds
+  the places the callables are kept in.
+
 - **An HTTP/2 context leaves with its stream, whoever ended the stream (Huly QB-1284).** The session keeps a request's
   context once the routing has returned it, cancels it when its stream is reset, and lets it go once its response has
   left. A context whose own handler had reset the stream, and returned without `complete()` or `cancel()`, was kept

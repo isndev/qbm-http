@@ -405,7 +405,8 @@ Client::connect(ConnectionCallback callback) {
         tell_connect(callback, true, "", from::the_client); // contained, as every callback of this client (Huly QB-1246)
         return true;
     }
-    if (weak_from_this().expired()) {
+    const auto owner = weak_from_this().lock(); // to the end of the call: see push_request()
+    if (!owner) {
         return false; // no shared owner to connect for: refused the same way
     }
     if (_is_connecting) {
@@ -571,16 +572,20 @@ Client::push_request(qb::http::Request request, ResponseCallback callback) {
                                                          qb::http::client_errc::unavailable));
         return true;
     }
-    auto ctx              = std::make_unique<RequestContext>();
-    ctx->request_id       = _next_request_id++;
-    ctx->request          = std::move(request);
-    ctx->callback         = std::move(callback);
-    ctx->created_at       = std::chrono::steady_clock::now();
-    const auto request_id = ctx->request_id;
-    _pending_requests.emplace_back(std::move(ctx));
+    // Moved, a callable of the program may run the program's code: a standard library copies a small closure, or ends the
+    // one it moved from, inside the move. It may let go of the last owner of this client, which lives to the end of the
+    // call: its request is then answered by the client's end (Huly QB-1284).
+    const auto owner      = weak_from_this().lock();
+    const auto request_id = _next_request_id++;
+    _pending_requests.push_back(std::unique_ptr<RequestContext>(new RequestContext{
+        .request_id = request_id,
+        .request    = std::move(request),
+        .callback   = std::move(callback),
+        .created_at = std::chrono::steady_clock::now(),
+        .timer      = {}
+    }));
     process_pending_requests();
-    // Timed here only while it waits: sent, its connection times it; refused where it is sent, nothing is left to time. A
-    // callback that ran above left a hold behind (enter_user_callback()), so this client is alive whatever it dropped.
+    // Timed here only while it waits: sent, its connection times it; refused where it is sent, nothing is left to time.
     const bool rests = arm_pending_timeout(request_id) || (_active_request && _active_request->request_id == request_id);
     if (!rests && callback) {
         within_a_call([&] { callback = nullptr; }); // answered inside this push: a copy the move above left ends inside a call too
@@ -647,6 +652,7 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
         _destroy_answers.refuse(callback);
         return false; // as push_request() there: refused by the return value alone, the batch's callback unheard
     }
+    const auto owner    = weak_from_this().lock(); // as push_request()
     const auto batch_id = _next_batch_id++;
     auto       batch    = std::make_unique<BatchRequestContext>();
     batch->callback     = std::move(callback);

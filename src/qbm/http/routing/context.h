@@ -837,8 +837,10 @@ public:
      */
     void
     add_lifecycle_hook(LifecycleHook hook_fn) {
-        if (hook_fn)
+        if (hook_fn) {
+            const auto self = this->weak_from_this().lock(); // the move of the hook is the program's: it may let go of the last owner
             (_lc.hook_dispatch_depth != 0 ? _deferred_lifecycle_hooks : _lifecycle_hooks).push_back(std::move(hook_fn));
+        }
     }
 
     /**

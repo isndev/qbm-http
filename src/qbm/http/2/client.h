@@ -687,10 +687,11 @@ public:
     void
     enable_auto_reconnect(RetryPolicy policy = RetryPolicy{}) noexcept {
         if (_destroying)
-            return; // nothing is armed any more: the policy ends with this call
-        auto on_retry     = std::exchange(policy.on_retry, nullptr);
-        _auto_reconnect   = true;
-        _reconnect_policy = std::move(policy);
+            return;                                    // nothing is armed any more: the policy ends with this call
+        const auto owner    = weak_from_this().lock(); // the move of the hook is the program's code, as in push_request()
+        auto       on_retry = std::exchange(policy.on_retry, nullptr);
+        _auto_reconnect     = true;
+        _reconnect_policy   = std::move(policy);
         _on_retry.set(std::move(on_retry)); // last: the end of the one replaced may arm another policy, or end the client
     }
     /**

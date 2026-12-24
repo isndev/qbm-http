@@ -22,7 +22,7 @@ For a handful of stateless endpoints, an inline `RouteGroup` is lighter. Control
 
 ## Anatomy of a controller
 
-<!-- src: qbm/http/src/qbm/http/routing/controller.h:53-168, tests/unit/routing/router-controller.cpp:94-145 -->
+<!-- src: qbm/http/src/qbm/http/routing/controller.h:53-169, tests/unit/routing/router-controller.cpp:94-145 -->
 
 ```cpp
 #include <qbm/http/http.h>   // qb::http::Controller, Context, Router, status
@@ -115,7 +115,7 @@ The bound member takes `std::shared_ptr<Context>` and returns either `void` (syn
 
 ## Mounting a controller
 
-<!-- src: qbm/http/src/qbm/http/routing/router.h:219-220, qbm/http/src/qbm/http/routing/route_group.h:231-233, tests/unit/routing/router-controller.cpp:572-583 -->
+<!-- src: qbm/http/src/qbm/http/routing/router.h:230-231, qbm/http/src/qbm/http/routing/route_group.h:234-236, tests/unit/routing/router-controller.cpp:572-583 -->
 
 Mount a controller on a `Router` or a `RouteGroup` with `controller<C>(path_prefix, ctor_args...)`:
 
@@ -176,11 +176,11 @@ Effective path = `/api/v1/users/â€¦`; middleware runs outermost-first: global â†
 
 ## Controller-scoped middleware
 
-<!-- src: qbm/http/src/qbm/http/routing/controller.h:327-372, tests/unit/routing/router-controller.cpp:549-568, 763-786 -->
+<!-- src: qbm/http/src/qbm/http/routing/controller.h:330-376, tests/unit/routing/router-controller.cpp:549-568, 763-786 -->
 
 Middleware declared on a controller applies to **all** routes the controller defines, and only those routes. Declare it from inside `initialize_routes()` with `this->use(...)`, or add it after mounting through the returned handle. **Four** overloads, matching the router and group APIs: a coroutine `(ctx) -> qb::io::async::task<void>` handler, a sync functional `(ctx, next)` lambda, a `shared_ptr<IMiddleware>`, and in-place construction from the middleware type and its ctor args. The coroutine and sync forms are *separate* overloads selected by concept, not one unified overload. The example below shows three of the four:
 
-<!-- src: qbm/http/src/qbm/http/routing/controller.h:218 (coro), :327 (sync functional), :342 (shared_ptr), :370 (in-place) -->
+<!-- src: qbm/http/src/qbm/http/routing/controller.h:220 (coro), :330 (sync functional), :346 (shared_ptr), :374 (in-place) -->
 
 ```cpp
 class AdminController : public qb::http::Controller<MySession> {
@@ -251,7 +251,7 @@ That shared mutable state is exactly why controllers carry a concurrency contrac
 
 ## How a controller compiles
 
-<!-- src: qbm/http/src/qbm/http/routing/controller.h:372-401 -->
+<!-- src: qbm/http/src/qbm/http/routing/controller.h:376-405 -->
 
 You rarely touch this, but the mechanics explain a few behaviors worth knowing. During `router.compile()`, each controller's `compile_tasks_and_register` runs once:
 

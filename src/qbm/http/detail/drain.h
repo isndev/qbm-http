@@ -88,10 +88,11 @@ public:
 class drain_state {
     friend struct drain_test_peer;
 
-    bool                                         _started  = false;
-    bool                                         _reported = false;
-    std::function<void(qb::http::drain_outcome)> _on_drained;
-    std::unique_ptr<loop_timer>                  _deadline;
+    bool _started  = false;
+    bool _reported = false;
+    /// Where it does not move again: the move of a callable is the program's code too, which may end the server (Huly QB-1284)
+    std::unique_ptr<std::function<void(qb::http::drain_outcome)>> _on_drained;
+    std::unique_ptr<loop_timer>                                   _deadline;
 
     // Who to ask whether the drain still waits (a_session_takes_part()): the ids of the sessions that took part at the
     // last walk of the server's table, in the order of that walk, and the first of them not dropped yet.
@@ -117,8 +118,11 @@ public:
     begin(std::function<void(qb::http::drain_outcome)> on_drained) {
         if (_started)
             return false;
+        auto kept = on_drained ? std::make_unique<std::function<void(qb::http::drain_outcome)>>(std::move(on_drained)) : nullptr;
+        if (_started)
+            return false; // begun from inside that move
         _started    = true;
-        _on_drained = std::move(on_drained);
+        _on_drained = std::move(kept);
         return true;
     }
 
@@ -208,12 +212,11 @@ public:
         _first_to_ask = 0;
         if (_deadline)
             _deadline->stop();
-        auto on_drained = std::move(_on_drained);
-        _on_drained     = nullptr;
+        const auto on_drained = std::move(_on_drained);
         if (!on_drained)
             return;
         try {
-            on_drained(outcome);
+            (*on_drained)(outcome);
         } catch (const std::exception &e) {
             LOG_HTTP_ERROR(server << " drain callback threw: " << e.what());
         } catch (...) {

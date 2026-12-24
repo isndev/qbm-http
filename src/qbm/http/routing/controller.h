@@ -68,7 +68,8 @@ protected:
      */
     Controller<Session> &
     add_controller_route(std::string path, qb::http::method method, RouteHandlerFn<Session> handler_fn) {
-        auto route_node = std::make_shared<Route<Session>>(std::move(path), method, std::move(handler_fn));
+        const auto self       = this->weak_from_this().lock(); // as RouteGroup::add_route()
+        auto       route_node = std::make_shared<Route<Session>>(std::move(path), method, std::move(handler_fn));
         route_node->set_parent(this->weak_from_this()); // Route's parent is this controller instance
         _controller_routes.push_back(std::move(route_node));
         return *this;
@@ -179,6 +180,7 @@ public:
     template <typename H>                                                                                                              \
     requires RouteHandlerLike<std::remove_cvref_t<H>, Session>                                                                         \
     Controller<Session> &NAME(std::string path, H &&handler) {                                                                         \
+        const auto self = this->weak_from_this().lock(); /* as RouteGroup::add_route() */                                              \
         if constexpr (CoroRouteHandler<std::remove_cvref_t<H>, Session>) {                                                             \
             return add_controller_route(std::move(path), qb::http::method::METHOD,                                                     \
                                         detail::wrap_coro_route_handler<Session>(std::forward<H>(handler)));                           \
@@ -216,6 +218,7 @@ public:
     requires CoroMiddlewareHandler<std::remove_cvref_t<H>, Session>
     Controller<Session> &
     use(H &&handler, std::string name = "UnnamedCoroMiddleware") {
+        const auto self = this->weak_from_this().lock(); // as RouteGroup::add_route()
         return use(detail::wrap_coro_middleware_handler<Session>(std::forward<H>(handler)), std::move(name));
     }
 
@@ -325,7 +328,8 @@ public:
     requires SyncMiddleware<std::remove_cvref_t<H>, Session>
     Controller<Session> &
     use(H &&mw_fn, std::string name = "UnnamedFunctionalMiddleware") {
-        auto functional_middleware =
+        const auto self = this->weak_from_this().lock(); // as RouteGroup::add_route()
+        auto       functional_middleware =
             std::make_shared<FunctionalMiddleware<Session>>(MiddlewareHandlerFn<Session>(std::forward<H>(mw_fn)), name);
         auto middleware_task = std::make_shared<MiddlewareTask<Session>>(std::move(functional_middleware), std::move(name));
         this->add_middleware(std::move(middleware_task)); // From IHandlerNode

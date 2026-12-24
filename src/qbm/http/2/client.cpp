@@ -500,9 +500,9 @@ Client::connect(ConnectionCallback callback) {
         _destroy_answers.refuse(callback);
         return false;
     }
+    const auto owner = weak_from_this().lock(); // a callback, heard or moved, may drop the last reference: alive to the end of the call
     if (_is_connected) {
         LOG_HTTP_DEBUG_PA(_client_id, "Already connected");
-        auto owner = weak_from_this().lock();               // the callback may drop the last reference: the client lives to the end of the call
         tell_connect(callback, true, "", from::the_client); // an answer the client gives by itself: now, or on its turn
         return true;
     }
@@ -758,15 +758,14 @@ Client::push_request(qb::http::Request request, ResponseCallback callback) {
         return false;
     }
 
-    // Create request context
-    auto context        = std::make_unique<RequestContext>();
-    context->request    = std::move(request);
-    context->callback   = std::move(callback);
-    context->created_at = std::chrono::steady_clock::now();
-    context->id         = _next_request_id++;
-    const auto pushed   = context->id;
-
-    const auto pushed_at = context->created_at; // what takes this push back reads the requests in flight back to it
+    // Moved, a callable of the program may run the program's code: a standard library copies a small closure, or ends the
+    // one it moved from, inside the move. It may let go of the last owner of this client, which lives to the end of the
+    // call: its request is then answered by the client's end (Huly QB-1284).
+    const auto owner     = weak_from_this().lock();
+    const auto pushed    = _next_request_id++;
+    const auto pushed_at = std::chrono::steady_clock::now(); // what takes this push back reads the requests in flight back to it
+    auto       context   = std::unique_ptr<RequestContext>(
+        new RequestContext{.request = std::move(request), .callback = std::move(callback), .created_at = pushed_at, .id = pushed});
     LOG_HTTP_DEBUG_PA(_client_id, "Queuing request: " << context->request.method() << " " << context->request.uri().path());
 
     // Queue the request
@@ -776,10 +775,7 @@ Client::push_request(qb::http::Request request, ResponseCallback callback) {
     // One outcome for this call: its answer through the callback, or the exception that leaves it -- the rule of an
     // initiating function that throws, as on HTTP/3. The pass below sends what waited before this request too, and the
     // callback of one it refuses may throw: the exception left this call, and the request stayed queued, sent and
-    // answered by the next pass -- thrown at AND answered (Huly QB-1246). The pass takes the request back itself, under
-    // its own hold: this function holds nothing, and reads nothing of the client once the pass has returned or thrown --
-    // a callback under the pass may have dropped the last reference. Taken back here, after the pass, the request was
-    // looked up in a client that such a callback had just destroyed.
+    // answered by the next pass -- thrown at AND answered (Huly QB-1246). The pass takes the request back itself.
     if (is_connected()) {
         process_pending_requests(from::the_client, pushed, 0, pushed_at, &callback);
         return true;
