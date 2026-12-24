@@ -63,6 +63,8 @@ public:
     public:
         explicit node(Fn &&fn)
             : callable(std::move(fn)) {}
+        node(copied_where_it_stays, Fn const &fn)
+            : callable(fn) {}
     };
 
     callable_list() noexcept = default;
@@ -85,9 +87,13 @@ public:
     /// too.
     node *
     push_back(Fn &&fn) {
-        auto *const last                = std::make_unique<node>(std::move(fn)).release();
-        (_last ? _last->_next : _first) = last;
-        return _last                    = last;
+        return link(std::make_unique<node>(std::move(fn)));
+    }
+
+    /// Adds a copy of @p fn behind the others, made in its node; @return the node. Throws as above, and what the copy throws.
+    node *
+    push_back(copied_where_it_stays where, Fn const &fn) {
+        return link(std::make_unique<node>(where, fn));
     }
 
     /// Takes the first one out: null when there is none. Nothing runs, nothing ends.
@@ -157,6 +163,13 @@ public:
     }
 
 private:
+    node *
+    link(std::unique_ptr<node> made) noexcept {
+        auto *const last                = made.release();
+        (_last ? _last->_next : _first) = last;
+        return _last                    = last;
+    }
+
     node *_first = nullptr; ///< Owned, and every one behind it
     node *_last  = nullptr;
 };

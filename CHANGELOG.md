@@ -1360,6 +1360,18 @@ All notable changes to the qbm-http module are documented here. The format is ba
   a hook or an observer costs no more than before; one with hooks counts one reference more. The unit test
   `routing-lifetime` holds it, a case for each call.
 
+- **A program may let go of its router under `Router::route()` (Huly QB-1284).** An application that owns a
+  `qb::http::Router` and calls `route()` itself may drop the router from the code that call runs: a `PRE_ROUTING` or
+  `PRE_HANDLER_EXECUTION` hook, an observer's `on_request()`, the copy of a hook's closure into the request, the end of
+  the session or of what an automatic compilation replaces. The request was then matched on a route table already freed
+  (AddressSanitizer: heap-use-after-free; 3.3.0 does the same). `route()` holds the routes for the length of the call:
+  the request is matched and answered by them, and the context is returned as ever. A `compile()` that throws under
+  `route()` writes nothing in a router let go of meanwhile; one still there compiles again at its next `route()`, as
+  before. A context does not keep its router once `route()` has returned: a request in flight whose router is gone goes
+  on, and one that ends with an error is answered `500` without the router's error chain, as in 3.3.0. A server's own
+  router ends with its server (Changed: "A server's lifetime against its own callbacks is written down"). The unit test
+  `routing-lifetime` holds it.
+
 - **An HTTP/2 context leaves with its stream, whoever ended the stream (Huly QB-1284).** The session keeps a request's
   context once the routing has returned it, cancels it when its stream is reset, and lets it go once its response has
   left. A context whose own handler had reset the stream, and returned without `complete()` or `cancel()`, was kept

@@ -310,6 +310,11 @@ public:
      * @param request The incoming `qb::http::Request` object to be processed (moved into the context).
      * @return A `std::shared_ptr<Context<SessionType>>` representing the context of this request processing.
      *         The context manages its own lifecycle and asynchronous task execution.
+     * @details What this call runs of the program -- what compiling ends, a hook, an observer, a handler, the end of the
+     *          session -- may let go of this router: the request is matched and started by the routes this router had,
+     *          and the context is returned as ever. The context does not keep its router past this call: a request in
+     *          flight then goes on, and one that ends with an error is answered 500 without the router's error chain
+     *          (Huly QB-1284).
      */
     std::shared_ptr<Context<SessionType>> route(std::shared_ptr<SessionType> session, qb::http::Request request);
 
@@ -624,11 +629,14 @@ template <typename SessionType>
 void
 Router<SessionType>::compile() {
     _is_compiled = true; // first: a route added while it compiles, by the end of a handler replaced, asks for another
-    if (_router_core) {
+    // Held, and nothing of this router read after it: what compiling copies and ends is the program's, which may let go of
+    // the router (Huly QB-1284).
+    if (const auto core = _router_core) {
+        core->_compile_failed = false;
         try {
-            _router_core->compile_all_routes();
+            core->compile_all_routes();
         } catch (...) {
-            _is_compiled = false;
+            core->_compile_failed = true;
             throw;
         }
     }
@@ -637,12 +645,15 @@ Router<SessionType>::compile() {
 template <typename SessionType>
 std::shared_ptr<Context<SessionType>>
 Router<SessionType>::route(std::shared_ptr<SessionType> session, qb::http::Request request) {
-    if (!_is_compiled && _router_core) {
-        // Auto-compile if not already compiled
-        compile();
-    }
-    if (_router_core) {
-        return _router_core->route_request(std::move(session), std::move(request));
+    // Held until the request is routed: the program's code it runs -- what compiling ends, the session's end, a hook, an
+    // observer, a handler -- may let go of this router, and the request is then routed by it all the same (Huly QB-1284).
+    // The context keeps a weak reference, as ever: it is not what keeps a router.
+    if (const auto core = _router_core) {
+        if (!_is_compiled || core->_compile_failed) {
+            // Auto-compile if not already compiled
+            compile();
+        }
+        return core->route_request(std::move(session), std::move(request));
     }
     // Should not happen if constructor succeeded, but return nullptr as a fallback.
     // Or, throw an exception indicating router is not properly initialized.

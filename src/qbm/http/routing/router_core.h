@@ -78,6 +78,7 @@ private:
     // Stores the user-defined task chain for handling errors signaled by AsyncTaskResult::ERROR.
     std::vector<std::shared_ptr<IAsyncTask<SessionType>>> _user_defined_error_chain;
     bool _user_error_chain_explicitly_set = false; ///< True if `set_error_task_chain` was explicitly called.
+    bool _compile_failed                  = false; ///< The last compile() of a router threw: its next route() compiles again.
 
     /** @brief Callback invoked by the `Context` when request processing is fully finalized (after response is sent or context cancelled). */
     std::function<void(Context<SessionType> &)> _on_request_finalized_callback;
@@ -383,8 +384,10 @@ public:
                                                           _on_request_finalized_callback,
                                                           this->weak_from_this() // Pass weak_ptr of RouterCore to Context
         );
-        if (const auto hooks = _router_lifecycle_hooks) { // held: a copy ends with each, and its end may add one or clear the router
-            hooks->each([&](const typename Context<SessionType>::LifecycleHook &hook) { ctx->add_lifecycle_hook(hook); });
+        if (const auto hooks = _router_lifecycle_hooks) { // held: the copy of one is the program's code, which may clear the router
+            hooks->each([&](const typename Context<SessionType>::LifecycleHook &hook) {
+                ctx->_lifecycle_hooks.push_back(detail::copied_where_it_stays{}, hook);
+            });
         }
         if (_observers) [[unlikely]] {
             ctx->observe_internal(_observers);
