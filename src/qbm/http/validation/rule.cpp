@@ -752,7 +752,10 @@ validate_pattern(const IRule &rule, const std::string &pattern, const std::regex
 
     // Both regex operations can THROW std::regex_error at match time — on libc++ its
     // catastrophic-backtracking guard throws "complexity exceeded" (libstdc++ has no such
-    // guard, but the MAX_REGEX_INPUT_LENGTH cap above bounds its backtracking). This is
+    // guard, but the MAX_REGEX_INPUT_LENGTH cap above bounds its backtracking), and Microsoft's
+    // library throws error_stack where a repeated group nests deeper than a limit of its own, a
+    // plain pattern on a valid value included. The value is then refused unjudged, and the error
+    // says so: told as a mismatch, it would send its author looking for a fault it has not. This is
     // reached from the body-schema path (SchemaValidator::apply_primitive_rules), which has
     // NO try/catch up to ValidationMiddleware and the noexcept I/O boundary — an uncaught
     // regex_error would cross it. Treat an engine failure as a validation failure.
@@ -769,8 +772,11 @@ validate_pattern(const IRule &rule, const std::string &pattern, const std::regex
             result.add_error(field_path, rule.rule_name(), "String does not match pattern: " + pattern, std::make_optional(value));
             return false;
         }
-    } catch (const std::regex_error &) {
-        result.add_error(field_path, rule.rule_name(), "Pattern could not be evaluated (regex complexity limit exceeded).",
+    } catch (const std::regex_error &e) {
+        result.add_error(field_path, rule.rule_name(),
+                         e.code() == std::regex_constants::error_stack
+                             ? "Pattern could not be evaluated on a value this long (regex recursion limit exceeded)."
+                             : "Pattern could not be evaluated (regex complexity limit exceeded).",
                          std::make_optional(value));
         return false;
     }
