@@ -311,38 +311,8 @@ private:
      */
     [[nodiscard]] static std::vector<std::string_view>
     split_path_to_segments(std::string_view path_sv) noexcept {
-        std::vector<std::string_view> segments;
-        if (path_sv.empty()) {
-            return segments;
-        }
-
-        size_t start = 0;
-        size_t n     = path_sv.length();
-
-        // Skip leading slash
-        if (n > 0 && path_sv[0] == '/') {
-            start = 1;
-        }
-
-        for (size_t i = start; i < n; ++i) {
-            if (path_sv[i] == '/') {
-                if (i > start) {
-                    // Avoid empty segment from consecutive slashes or initial slash if start was 0
-                    segments.push_back(path_sv.substr(start, i - start));
-                }
-                start = i + 1;
-            }
-        }
-
-        // Add the last segment if it exists
-        if (start < n) {
-            segments.push_back(path_sv.substr(start, n - start));
-        }
-        // If path_sv was just "/", start becomes 1, n is 1. Loop doesn't run. start < n is false. segments is empty. Correct.
-        // If path_sv was "/foo", start becomes 1. Loop finds no '/'. start (1) < n (4). segments gets {"foo"}. Correct.
-        // If path_sv was "/foo/", start becomes 1. Loop finds '/' at i=4. segments gets {"foo"}. start becomes 5. start < n (5) is false.
-        // Correct.
-        return segments;
+        bool percent = false;
+        return split_path_to_segments(path_sv, percent);
     }
 
 public:
@@ -512,7 +482,7 @@ public:
         bool                                percent  = false;
         const std::vector<std::string_view> segments = split_path_to_segments(path_sv, percent);
         if (percent) [[unlikely]]
-            return match_decoded(path_sv, slot);
+            return match_decoded(path_sv, segments, slot);
         return match_recursive(_root.get(), segments, slot, 0, PathParameters{});
     }
 
@@ -603,47 +573,51 @@ private:
 
     /**
      * @brief match() for a request path holding a `%`: `%5B`, `%5D` and `%7C` decoded to the `[`, `]` and `|` the tree
-     *        holds (Huly QB-1187), the path split again and matched. Out of line, so that the common path -- a path with
-     *        no `%` -- carries neither the std::string this fills (its buffer gave match() a security cookie on MSVC)
-     *        nor a call; the captures are copies, so the decoded path may die with this frame.
+     *        holds (Huly QB-1187), the path split again and matched; a path whose `%` spells none of the three -- `%20` --
+     *        by the @p segments it has. Out of line, so that the common path -- a path with no `%` -- carries neither the
+     *        std::string this fills (its buffer gave match() a security cookie on MSVC) nor a call; the captures are
+     *        copies, so the decoded path may die with this frame.
      */
     [[nodiscard]] QB_NOINLINE std::optional<MatchedRouteInfo<SessionType>>
-                              match_decoded(std::string_view path_sv, std::size_t slot) const {
+                              match_decoded(std::string_view path_sv, const std::vector<std::string_view> &segments, std::size_t slot) const {
         std::string decoded_path;
-        if (utility::decode_raw_path_octets(path_sv, decoded_path))
-            path_sv = decoded_path;
-        const std::vector<std::string_view> segments = split_path_to_segments(path_sv);
-        return match_recursive(_root.get(), segments, slot, 0, PathParameters{});
+        if (!utility::decode_raw_path_octets(path_sv, decoded_path))
+            return match_recursive(_root.get(), segments, slot, 0, PathParameters{});
+        return match_recursive(_root.get(), split_path_to_segments(decoded_path), slot, 0, PathParameters{});
     }
 
     /**
-     * @brief split_path_to_segments() for the match path: the same segments, and whether the path holds a `%` -- read by
-     *        the one pass over the bytes the split makes anyway, where a scan of its own cost a call and a vectorised
-     *        find a match (Huly QB-1187).
+     * @brief split_path_to_segments(), and whether the path holds a `%` -- read by the one pass over the bytes the split
+     *        makes anyway, where a scan of its own cost a call and a vectorised find a match (Huly QB-1187).
      * @param path_sv The request path.
-     * @param percent Set to whether @p path_sv holds a `%` at any position the split reads (every byte but a leading `/`).
+     * @param percent Set to whether @p path_sv holds a `%`.
      */
-    [[nodiscard]] static std::vector<std::string_view>
+    [[nodiscard]] QB_GNU_ALWAYS_INLINE static std::vector<std::string_view>
     split_path_to_segments(std::string_view path_sv, bool &percent) noexcept {
         std::vector<std::string_view> segments;
-        percent = false;
-        if (path_sv.empty()) {
-            return segments;
-        }
-        size_t       start = 0;
+        percent            = false;
         const size_t n     = path_sv.length();
-        if (path_sv[0] == '/') {
-            start = 1;
+        size_t       start = 0;
+        while (start < n && path_sv[start] == '/') {
+            ++start;
         }
+        if (start == n) {
+            return segments; // the root, however written: no segment, nothing allocated
+        }
+        segments.reserve(8); // one allocation for nearly every path: grown as it filled, five segments took four
         bool seen = false;
         for (size_t i = start; i < n; ++i) {
-            const char c = path_sv[i];
-            seen |= c == '%';
+            // Letters, digits and '_' are above '/', and '%' is below it: one comparison for nearly every byte.
+            const auto c = static_cast<unsigned char>(path_sv[i]);
+            if (c > '/') [[likely]]
+                continue;
             if (c == '/') {
                 if (i > start) {
                     segments.push_back(path_sv.substr(start, i - start));
                 }
                 start = i + 1;
+            } else if (c == '%') {
+                seen = true;
             }
         }
         if (start < n) {
@@ -666,85 +640,78 @@ public:
      */
     [[nodiscard]] std::optional<PathAllowedMethodsInfo<SessionType>>
     allowed_methods(std::string_view path_sv) const {
-        PathParameters params;
-        std::string    decoded_path; // as match() reads the path (Huly QB-1187)
-        if (utility::decode_raw_path_octets(path_sv, decoded_path))
-            path_sv = decoded_path;
-        std::vector<std::string_view> segments = split_path_to_segments(path_sv);
-
-        std::function<std::optional<PathAllowedMethodsInfo<SessionType>>(const Node *, size_t, PathParameters)> find_path_recursive =
-            [&](const Node *current_node_ptr, size_t segment_idx,
-                PathParameters current_params) -> std::optional<PathAllowedMethodsInfo<SessionType>> {
-            if (!current_node_ptr) {
-                return std::nullopt;
+        std::optional<PathAllowedMethodsInfo<SessionType>> found;
+        if (!_root) {
+            return found;
+        }
+        bool                                percent  = false;
+        const std::vector<std::string_view> segments = split_path_to_segments(path_sv, percent);
+        if (percent) [[unlikely]] { // decoded as match() reads the path (Huly QB-1187); the captures are copies
+            std::string decoded_path;
+            if (utility::decode_raw_path_octets(path_sv, decoded_path)) {
+                add_methods_along(*_root, split_path_to_segments(decoded_path), 0, PathParameters{}, found);
+                return found;
             }
-
-            std::optional<PathAllowedMethodsInfo<SessionType>> result;
-            const auto merge_result = [&](std::optional<PathAllowedMethodsInfo<SessionType>> candidate) {
-                if (!candidate || candidate->methods.empty()) {
-                    return;
-                }
-                if (!result) {
-                    result = std::move(candidate);
-                    std::sort(result->methods.begin(), result->methods.end(),
-                              [](qb::http::method lhs, qb::http::method rhs) { return method_slot(lhs) < method_slot(rhs); });
-                    result->methods.erase(
-                        std::unique(result->methods.begin(), result->methods.end(),
-                                    [](qb::http::method lhs, qb::http::method rhs) { return method_slot(lhs) == method_slot(rhs); }),
-                        result->methods.end());
-                } else {
-                    merge_allowed_methods(result->methods, candidate->methods);
-                }
-            };
-
-            if (segment_idx == segments.size()) {
-                if (has_any_handler(*current_node_ptr)) {
-                    merge_result(PathAllowedMethodsInfo<SessionType>(current_params, collect_allowed_methods(*current_node_ptr),
-                                                                     current_node_ptr->pattern));
-                }
-                if (current_node_ptr->wildcard_child && has_any_handler(*current_node_ptr->wildcard_child)) {
-                    PathParameters final_params_for_wc = current_params;
-                    final_params_for_wc.set(current_node_ptr->wildcard_child->segment_match, "");
-                    merge_result(PathAllowedMethodsInfo<SessionType>(std::move(final_params_for_wc),
-                                                                     collect_allowed_methods(*current_node_ptr->wildcard_child),
-                                                                     current_node_ptr->wildcard_child->pattern));
-                }
-                return result;
-            }
-
-            const std::string_view &current_path_segment_view = segments[segment_idx];
-
-            auto static_child_it = current_node_ptr->static_children.find(current_path_segment_view);
-            if (static_child_it != current_node_ptr->static_children.end()) {
-                merge_result(find_path_recursive(static_child_it->second.get(), segment_idx + 1, current_params));
-            }
-
-            if (current_node_ptr->param_child) {
-                PathParameters params_for_param_branch = current_params;
-                params_for_param_branch.set(current_node_ptr->param_name, current_path_segment_view);
-                merge_result(find_path_recursive(current_node_ptr->param_child.get(), segment_idx + 1, std::move(params_for_param_branch)));
-            }
-
-            if (current_node_ptr->wildcard_child && has_any_handler(*current_node_ptr->wildcard_child)) {
-                const auto      &first_seg   = segments[segment_idx];
-                const auto      &last_seg    = segments.back();
-                const char      *slice_begin = first_seg.data();
-                const char      *slice_end   = last_seg.data() + last_seg.size();
-                std::string_view wildcard_captured_view{slice_begin, static_cast<std::size_t>(slice_end - slice_begin)};
-
-                PathParameters params_for_wildcard_branch = current_params;
-                params_for_wildcard_branch.set(current_node_ptr->wildcard_child->segment_match, wildcard_captured_view);
-                merge_result(PathAllowedMethodsInfo<SessionType>(std::move(params_for_wildcard_branch),
-                                                                 collect_allowed_methods(*current_node_ptr->wildcard_child),
-                                                                 current_node_ptr->wildcard_child->pattern));
-            }
-
-            return result;
-        };
-
-        return find_path_recursive(_root.get(), 0, params);
+        }
+        add_methods_along(*_root, segments, 0, PathParameters{}, found);
+        return found;
     }
 
+private:
+    /**
+     * @brief Recursive walk of allowed_methods() (private): every terminal node the path reaches from @p node adds its
+     *        methods to @p found, and the first one, in the order match() tries the branches, gives it the captures and
+     *        the pattern. Once there is a first, a branch copies no captures: nobody reads them. A member function, as
+     *        match_recursive() is: a `std::function` allocated itself and a copy of the captures at every level, on
+     *        every request no route answers.
+     * @param captures What the path captured above @p node; a branch that captures copies them and adds its own.
+     */
+    static void
+    add_methods_along(const Node &node, const std::vector<std::string_view> &segments, std::size_t segment_idx, const PathParameters &captures,
+                      std::optional<PathAllowedMethodsInfo<SessionType>> &found) {
+        const bool path_ends = segment_idx == segments.size();
+        if (path_ends) {
+            if (has_any_handler(node)) {
+                if (found) {
+                    merge_allowed_methods(found->methods, collect_allowed_methods(node));
+                } else {
+                    found.emplace(captures, collect_allowed_methods(node), node.pattern);
+                }
+            }
+        } else {
+            const std::string_view segment = segments[segment_idx];
+            if (const auto it = node.static_children.find(segment); it != node.static_children.end()) {
+                add_methods_along(*it->second, segments, segment_idx + 1, captures, found);
+            }
+            if (node.param_child) {
+                if (found) {
+                    add_methods_along(*node.param_child, segments, segment_idx + 1, captures, found);
+                } else {
+                    PathParameters with_segment = captures;
+                    with_segment.set(node.param_name, segment);
+                    add_methods_along(*node.param_child, segments, segment_idx + 1, with_segment, found);
+                }
+            }
+        }
+        // The wildcard takes what is left of the path, which is nothing for `/files` under `/files/ *path`.
+        if (node.wildcard_child && has_any_handler(*node.wildcard_child)) {
+            const Node &wildcard = *node.wildcard_child;
+            if (found) {
+                merge_allowed_methods(found->methods, collect_allowed_methods(wildcard));
+                return;
+            }
+            std::string_view rest;
+            if (!path_ends) { // the segments view one path: from the first left to the last is one piece of it
+                const char *const first = segments[segment_idx].data();
+                rest = std::string_view(first, static_cast<std::size_t>(segments.back().data() + segments.back().size() - first));
+            }
+            PathParameters with_rest = captures;
+            with_rest.set(wildcard.segment_match, rest);
+            found.emplace(std::move(with_rest), collect_allowed_methods(wildcard), wildcard.pattern);
+        }
+    }
+
+public:
     /**
      * @brief Clears all routes from the Radix Tree, resetting it to an empty state with only a root node.
      */
