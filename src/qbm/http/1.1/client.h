@@ -32,6 +32,7 @@
 #include <qb/system/container/unordered_map.h>
 
 #include "../coro.h"
+#include "../detail/callable.h"
 #include "../logger.h"
 #include "../request.h"
 #include "../response.h"
@@ -154,9 +155,10 @@ class Client : public std::enable_shared_from_this<Client> {
     // What is kept is heard in two places only: the client's turn (a task of its own in the loop's deferred queue, one a
     // loop turn at most), and its destructor. So the order is total, and what a callback pushes is never answered in the push.
     std::deque<std::function<void()>> _owed;
-    std::uint64_t                     _owed_heard      = 0;     ///< How many of them were heard: a turn hears those owed as it starts
-    bool                              _turn_asked      = false; ///< The client's turn is in the loop's queue
-    std::size_t                       _destroy_answers = 0;     ///< Pushes the destructor's callbacks made, being answered inside themselves
+    std::uint64_t                     _owed_heard = 0;     ///< How many of them were heard: a turn hears those owed as it starts
+    bool                              _turn_asked = false; ///< The client's turn is in the loop's queue
+    /// Pushes the destructor's callbacks made, being answered inside themselves, and the callbacks refused meanwhile.
+    qb::http::detail::destruction_answers _destroy_answers;
     // While true, _connection still owns the retired dispatch. connect() may
     // record a new intent, but only deferred cleanup can replace that owner.
     bool _deferred_connection_reset = false;
@@ -168,12 +170,13 @@ class Client : public std::enable_shared_from_this<Client> {
     std::uint64_t                                                          _next_request_id = 1;
     std::uint64_t                                                          _next_batch_id   = 1;
 
-    qb::duration                    _connect_timeout      = std::chrono::seconds(30);
-    qb::duration                    _request_timeout      = std::chrono::seconds(60);
-    std::size_t                     _max_pending_requests = 1024;
-    bool                            _auto_reconnect       = true;
-    bool                            _verify_peer          = true; /**< Verify the server TLS certificate (https). */
-    std::vector<ConnectionCallback> _connection_callbacks;
+    qb::duration _connect_timeout      = std::chrono::seconds(30);
+    qb::duration _request_timeout      = std::chrono::seconds(60);
+    std::size_t  _max_pending_requests = 1024;
+    bool         _auto_reconnect       = true;
+    bool         _verify_peer          = true; /**< Verify the server TLS certificate (https). */
+
+    qb::http::detail::callable_list<ConnectionCallback> _connection_callbacks;
 
     std::uint64_t _total_requests      = 0;
     std::uint64_t _successful_requests = 0;
@@ -393,13 +396,20 @@ private:
     enum class from : bool { the_client, the_loop }; ///< Who gives an answer: the client by itself, or the loop that brings it
     /// Whether an answer @p who gives is given now, or kept for the client's turn (the rule above `_owed`).
     [[nodiscard]] bool given_now(from who) const noexcept;
-    void               owe(std::function<void()> answer) noexcept;     ///< Kept for the client's turn, which is asked
-    void               answer_by_itself(std::function<void()> answer); ///< An answer the client gives by itself: now, or kept
-    void               tell_connect(ConnectionCallback const &callback, bool ok, std::string const &error, from who) noexcept;
+    /// Keeps @p answer, a closure that ends its callback as it calls it, for the client's turn, which is asked.
+    template <typename Answer>
+    void owe(Answer answer) noexcept;
+    /// An answer the client gives by itself, now or kept: @p answer, the completion of a coroutine's call.
+    void answer_by_itself(std::function<void()> answer);
+    /// The same to @p callback, the program's, of a push refused inside itself: ended inside a call of this client either
+    /// way, so that the push returns with no copy of its closure left to end under it.
+    template <typename Callback, typename Answer>
+    void               answer_by_itself(Callback &callback, Answer answer);
+    void               tell_connect(ConnectionCallback &callback, bool ok, std::string const &error, from who) noexcept;
     void               ask_turn() noexcept;       ///< The client's turn is asked of the loop, if it is not
     void               run_turn() noexcept;       ///< The client's turn: what was owed as it starts is heard
     [[nodiscard]] bool can_send() const noexcept; ///< Connected, on a connection that is open
-    void               enter_user_callback();
+    void               enter_user_callback() noexcept;
     void               leave_user_callback() noexcept;
     // Call a user-supplied callback now, under a callback_scope, containing any
     // exception it throws. User callbacks are reached from qb-io's noexcept
@@ -416,7 +426,8 @@ private:
                                std::string const &pending_error, qb::http::status pending_status, from who, std::error_code const &failure,
                                std::error_code const &pending_failure);
     void process_pending_requests();
-    void arm_pending_timeout(std::uint64_t request_id);        ///< For a request still queued; nothing otherwise
+    /// For a request still queued; nothing otherwise. @return whether it is.
+    bool arm_pending_timeout(std::uint64_t request_id);
     void pending_timed_out(std::uint64_t request_id) noexcept; ///< The timer of a queued request's wait fired
     /// The answer of one request -- its response, a failure --: its timer is stopped first, then its callback is called,
     /// or kept for the client's turn behind what is owed. Every answer of a request goes through here. @p make builds

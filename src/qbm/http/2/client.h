@@ -63,6 +63,7 @@
 #include <qb/uuid.h>
 
 #include "../coro.h"
+#include "../detail/callable.h"
 #include "../logger.h"
 #include "../request.h"
 #include "../response.h"
@@ -120,7 +121,11 @@ struct RequestContext {
     uint32_t                              stream_id = 0;
     bool                                  completed = false;
     /// The batch this request is a member of, and its place there; 0 for a request with a callback of its own. A member
-    /// has no callback: its answer is recorded in its batch, whose callback is what the program hears.
+    /// has no callback: its answer is recorded in its batch, whose callback is what the program hears. TAKEN_BACK, a number
+    /// no batch is given: its push took it back in flight, where no reset could be written; its answer is dropped, and its
+    /// callback ends unheard with it.
+    static constexpr std::uint64_t TAKEN_BACK = ~std::uint64_t{0};
+
     std::uint64_t batch_id    = 0;
     std::size_t   batch_index = 0;
     /// Its number among the requests pushed on this client, a member of a batch included: the queue of those that wait
@@ -359,13 +364,15 @@ private:
     // `connect()` made BY the run, which keeps its count; `_in_failure_pass` marks a failure
     // handler failing the outstanding work, during which a request pushed from a callback queues
     // and the handler decides once, through the policy, instead of the push connecting on its own.
-    RetryPolicy _reconnect_policy{};
-    int         _reconnect_attempts     = 0;
-    bool        _reconnect_scheduled    = false;
-    bool        _reconnect_firing       = false;
-    bool        _in_failure_pass        = false;
-    bool        _intentional_disconnect = false; ///< disconnect() was asked: the disconnected that follows starts no run (as http1)
-    bool        _destroying             = false; ///< The destructor runs: nothing is accepted, armed or connected (Huly QB-1246)
+    // The policy is never changed in place: another replaces it, and its `on_retry`, the program's, ends once no call of it
+    // is under way (Huly QB-1284). Null: the default one.
+    std::shared_ptr<RetryPolicy const> _reconnect_policy;
+    int                                _reconnect_attempts  = 0;
+    bool                               _reconnect_scheduled = false;
+    bool                               _reconnect_firing    = false;
+    bool                               _in_failure_pass     = false;
+    bool _intentional_disconnect = false; ///< disconnect() was asked: the disconnected that follows starts no run (as http1)
+    bool _destroying             = false; ///< The destructor runs: nothing is accepted, armed or connected (Huly QB-1246)
     // An explicit disconnect() of a live connection delivers GOAWAY(NO_ERROR) before the socket closes (Huly QB-1059):
     // `_graceful_close_pending` while that delivery runs, bounded by GOAWAY_FLUSH_LIMIT; the epoch ties the limit's timer to its close.
     bool                                  _graceful_close_pending = false;
@@ -379,7 +386,7 @@ private:
     std::optional<qb::duration> _linger_before_flood;
 
     // Callbacks
-    std::vector<ConnectionCallback> _connection_callbacks;
+    qb::http::detail::callable_list<ConnectionCallback> _connection_callbacks;
 
     // The answers this client owes, in the order it came to owe them (Huly QB-1246). An answer the client gives by itself
     // -- a refusal, a connect() on a connected client, an empty batch, a coroutine push completed at once -- is given
@@ -395,12 +402,15 @@ private:
         std::uint64_t         batch   = 0;
     };
     std::deque<Owed> _owed;
-    std::uint64_t    _owed_heard      = 0;           ///< How many of them were heard: a turn hears those owed as it starts
-    bool             _turn_asked      = false;       ///< The client's turn is in the loop's queue
-    int              _callback_depth  = 0;           ///< Callbacks of this client on the stack
-    int              _destroy_answers = 0;           ///< Pushes the destructor's callbacks made, being answered inside themselves
+    std::uint64_t    _owed_heard     = 0;            ///< How many of them were heard: a turn hears those owed as it starts
+    bool             _turn_asked     = false;        ///< The client's turn is in the loop's queue
+    int              _callback_depth = 0;            ///< Callbacks of this client on the stack
     struct CallbackScope;                            ///< Counts one callback while it runs
+    struct EndsInsideACall;                          ///< Ends what a push moved from as a scope of this client is left
     enum class from : bool { the_client, the_loop }; ///< Who gives an answer: the client by itself, or the loop that brings it
+
+    /// Pushes the destructor's callbacks made, being answered inside themselves, and the callbacks refused meanwhile.
+    qb::http::detail::destruction_answers _destroy_answers;
 
     /// What four steps read, counted for the suite's door (ClientTestPeer, Huly QB-1284): arming the timeout and a
     /// firing of it, the requests whose instant they read -- a firing, those that are due and the first that is not --;
@@ -673,11 +683,7 @@ public:
      * of connecting on its own. Until 3.2 both were otherwise: the reconnection was immediate,
      * unbounded, and started from inside the failing handler.
      */
-    void
-    enable_auto_reconnect(RetryPolicy policy = RetryPolicy{}) noexcept {
-        _auto_reconnect   = true;
-        _reconnect_policy = std::move(policy);
-    }
+    void enable_auto_reconnect(RetryPolicy policy = RetryPolicy{}) noexcept;
     /**
      * @brief Disarm the automatic reconnection; an attempt already scheduled still fires (the
      *        same rule as redis: in-flight reconnects finish). Keeps the policy.
@@ -774,9 +780,10 @@ private:
     /// @p own_request / @p own_batch name what that call is itself pushing, 0 for none: taken back, under the pass's own
     /// hold on the client, when an exception leaves the pass -- the callback of a request refused there, under a call of
     /// the program. The pass then runs again for the others, and the first exception goes on once that is done.
-    /// @p own_instant is the instant @p own_request was pushed at; a batch carries its own.
+    /// @p own_instant is the instant @p own_request was pushed at; a batch carries its own. @p moved_from is the callback of
+    /// @p own_request as the push moved from it: a copy of its closure left there ends with the pass, inside a call.
     void process_pending_requests(from who = from::the_loop, std::uint64_t own_request = 0, std::uint64_t own_batch = 0,
-                                  std::chrono::steady_clock::time_point own_instant = {});
+                                  std::chrono::steady_clock::time_point own_instant = {}, ResponseCallback *moved_from = nullptr);
     /// The pass itself (process_pending_requests() holds the client around it). With @p a_throw_is_kept, the pass that
     /// runs again: what the callback of a request refused here throws is dropped, and the pass goes on.
     void send_pending(from who, bool a_throw_is_kept = false);
@@ -844,28 +851,50 @@ private:
     /// last in flight: the queue is read from its last request and the requests in flight from the last pushed, each
     /// to the first that was pushed before this push's, and nothing older is read.
     void withdraw(std::uint64_t request_id, std::uint64_t batch_id, std::chrono::steady_clock::time_point pushed_at = {}) noexcept;
+    /// What a push takes back, out of the client's tables. Its callbacks are the program's, and so is the end of what they
+    /// hold, which may push, connect or disconnect: they end last, by let_go() (Huly QB-1284).
+    struct taken_back {
+        std::unique_ptr<RequestContext>      request;
+        std::unique_ptr<BatchRequestContext> batch;
+        std::function<void()>                owed;
+    };
+    /// withdraw()'s first half: what it takes back leaves the tables for @p taken, and nothing of the program runs for it.
+    void take_back(taken_back &taken, std::uint64_t request_id, std::uint64_t batch_id,
+                   std::chrono::steady_clock::time_point pushed_at) noexcept;
+    /// Its second: ends what @p taken holds, inside a call of this client. The caller holds the client, and reads nothing it
+    /// had read of it.
+    void let_go(taken_back &taken) noexcept;
     /// Whether an answer @p who gives is given now, or kept for the client's turn (the rule above `_owed`).
     [[nodiscard]] bool given_now(from who) const noexcept;
     /// Calls @p fn, a callback of the program, now: counted while it runs. What @p fn throws goes on to the caller.
     template <typename Fn>
     void call_now(Fn &&fn);
-    /// Keeps @p answer for the client's turn, which is asked. @p request / @p batch: whose answer it is, 0 for neither.
-    void owe(std::function<void()> answer, std::uint64_t request = 0, std::uint64_t batch = 0) noexcept;
-    /// An answer the client gives by itself: now, or kept.
+    /// Keeps @p answer, a closure that ends its callback as it calls it, for the client's turn, which is asked.
+    /// @p request / @p batch: whose answer it is, 0 for neither.
+    template <typename Answer>
+    void owe(Answer answer, std::uint64_t request = 0, std::uint64_t batch = 0) noexcept;
+    /// An answer the client gives by itself, now or kept: @p answer, the completion of a coroutine's call.
     void answer_by_itself(std::function<void()> answer);
+    /// The same to @p callback, the program's, of a push refused inside itself: ended inside a call of this client either
+    /// way, so that the push returns with no copy of its closure left to end under it.
+    template <typename Callback, typename Answer>
+    void answer_by_itself(Callback &callback, Answer answer);
     /// In the handler of a `try` around a callback given at once: rethrows under a call of the program (@p who is the
     /// client), logs and stops what the loop's callback threw otherwise.
     void escaped(from who);
-    /// The outcome of a connect(), told to @p callback: now, or kept.
-    void tell_connect(ConnectionCallback const &callback, bool ok, std::string const &error, from who);
-    /// The answer of the batch @p batch_id, told to its callback: now, or kept.
-    void tell_batch(BatchResponseCallback callback, std::vector<qb::http::Response> responses, from who, std::uint64_t batch_id);
+    /// The outcome of a connect(), told to @p callback, which ends with that call: now, or kept.
+    void tell_connect(ConnectionCallback &callback, bool ok, std::string const &error, from who);
+    /// The outcome of the connect()s that @p waited, taken out of the client: every one hears, whatever another throws or
+    /// ends. @return the first exception, for the program's call to throw on; none under the loop, which contains them.
+    std::exception_ptr tell_connects(qb::http::detail::callable_list<ConnectionCallback> waited, bool ok, std::string const &error, from who);
+    /// The answer of @p batch, out of the registry, told to its callback, which ends with that call: now, or kept.
+    void tell_batch(BatchRequestContext &batch, from who, std::uint64_t batch_id);
     /// The answer of one request -- its response, a failure, a refusal --: a member of a batch is recorded in its batch at
     /// once (the batch's callback is the answer); a request's own callback is called now, or kept behind what is owed.
     /// Every answer of a request goes through here.
-    void give(RequestContext &ctx, qb::http::Response response, from who = from::the_loop);
+    void give(RequestContext &ctx, qb::http::Response &&response, from who = from::the_loop);
     /// One member of a batch has its answer: recorded; the batch's callback is told when it was the last.
-    void batch_member_answered(std::uint64_t batch_id, std::size_t index, qb::http::Response response, from who);
+    void batch_member_answered(std::uint64_t batch_id, std::size_t index, qb::http::Response &&response, from who);
     /// Asks the client's turn of the loop, if it is not asked.
     void ask_turn() noexcept;
     /// The client's turn: what was owed as it starts is heard, in order.

@@ -25,7 +25,8 @@
 
 namespace qb::http3 {
 
-using qb::http::detail::notify; // a user callback's call: contained while the client is being destroyed (Huly QB-1246)
+using qb::http::detail::call_and_end; // a callback heard once, ended inside its call (Huly QB-1284)
+using qb::http::detail::notify;       // a user callback's call: contained while the client is being destroyed (Huly QB-1246)
 
 // The engine opens this client's own endpoint call_scope around its connection's drain: never the no-op of an owner that is no
 // endpoint (Huly QB-1283).
@@ -48,10 +49,6 @@ struct FailureScope {
         --depth;
     }
 };
-
-/// In place of the callback of a request taken back while in flight: its answer, when it comes, is dropped.
-void
-dropped(qb::http::Response) noexcept {}
 
 /// In place of an answer kept for the client's turn that is taken back: its turn comes, and nothing is heard.
 void
@@ -108,7 +105,7 @@ Client::~Client() {
         auto answer = std::move(_owed.front().answer);
         _owed.pop_front();
         ++_owed_heard;
-        qb::http::detail::contained("HTTP/3", [&] { call_now(answer); });
+        qb::http::detail::contained("HTTP/3", [&] { call_now([&] { call_and_end(answer); }); });
     }
     try {
         (void) fail_all_requests("HTTP/3 client destroyed",
@@ -138,21 +135,19 @@ struct Client::CallbackScope {
     }
 };
 
-namespace {
-/// One push a callback of the destructor makes, while it is answered inside itself.
-struct DestroyAnswer {
-    int &count;
-    explicit DestroyAnswer(int &value) noexcept
-        : count(value) {
-        ++count;
-    }
-    DestroyAnswer(DestroyAnswer const &)            = delete;
-    DestroyAnswer &operator=(DestroyAnswer const &) = delete;
-    ~DestroyAnswer() noexcept {
-        --count;
+/// A callback the program gave to a push, moved from: a standard library may leave a copy of the closure there, and the end
+/// of the last copy is the program's code. It ends inside a call, while the client is held, where what it pushes is kept for
+/// the client's turn: ended as the push returned, a closure that pushes a refused request back was one more level each.
+struct Client::EndsInsideACall {
+    Client           &client;
+    ResponseCallback *moved_from;
+    ~EndsInsideACall() {
+        if (moved_from && *moved_from) {
+            const CallbackScope called{client};
+            *moved_from = nullptr;
+        }
     }
 };
-} // namespace
 
 template <typename Fn>
 void
@@ -178,15 +173,18 @@ Client::given_now(from who) const noexcept {
     return _owed.empty();
 }
 
+template <typename Answer>
 void
-Client::owe(std::function<void()> answer, std::uint64_t request, std::uint64_t batch) noexcept {
+Client::owe(Answer answer, std::uint64_t request, std::uint64_t batch) noexcept {
+    // Its own memory first, asked before it is moved there: a std::function takes a closure by value and asks after, so a
+    // failure ended the closure unheard.
+    std::shared_ptr<Answer> kept;
     try {
-        auto &kept   = _owed.emplace_back(); // moved in once there is room: with none, it is still here to be heard below
-        kept.answer  = std::move(answer);
-        kept.request = request;
-        kept.batch   = batch;
+        kept = std::make_shared<Answer>(std::move(answer));
+        _owed.push_back(Owed{[kept] { (*kept)(); }, request, batch});
     } catch (...) {
-        qb::http::detail::contained("HTTP/3", [&] { call_now(answer); }); // no room to keep it (an allocation): heard now, never lost
+        // no room to keep it (an allocation): heard now, never lost
+        qb::http::detail::contained("HTTP/3", [&] { call_now([&] { kept ? (*kept)() : answer(); }); });
         return;
     }
     ask_turn();
@@ -220,7 +218,8 @@ Client::run_turn() noexcept {
         auto answer = std::move(_owed.front().answer);
         _owed.pop_front();
         ++_owed_heard;
-        qb::http::detail::contained("HTTP/3", [&] { call_now(answer); }); // no caller is left to hear what it throws
+        // No caller is left to hear what it throws. It ends inside the call, where what its closure's end pushes is kept.
+        qb::http::detail::contained("HTTP/3", [&] { call_now([&] { call_and_end(answer); }); });
     }
     if (!_owed.empty()) {
         ask_turn(); // asked already by the answer that was kept, unless that could not be (an allocation): asked again here
@@ -232,13 +231,28 @@ Client::answer_by_itself(std::function<void()> answer) {
     // The answer below may drop the last reference to this client: it lives to the end of this call (Huly QB-1246).
     auto owner = weak_from_this().lock();
     if (given_now(from::the_client)) {
-        call_now(answer); // inside the call, as before: what the callback throws reaches the caller
+        call_now([&] { call_and_end(answer); }); // and ended inside the call; what the callback throws reaches the caller
         return;
     }
     // A callback of this client is on the stack, or an answer is owed before this one. Answered inside the call, a
     // callback that pushes its request back at every refusal was called from inside its own push, and an answer given
     // here overtook the ones owed: it is heard on the client's turn.
     owe(std::move(answer));
+}
+
+template <typename Callback, typename Answer>
+void
+Client::answer_by_itself(Callback &callback, Answer answer) {
+    auto owner = weak_from_this().lock(); // as above
+    call_now([&, now = given_now(from::the_client)] {
+        if (now) {
+            call_and_end(callback, std::move(answer));
+        } else {
+            owe([callback = std::exchange(callback, nullptr), answer = std::move(answer)]() mutable {
+                call_and_end(callback, std::move(answer));
+            });
+        }
+    });
 }
 
 void
@@ -254,57 +268,87 @@ Client::escaped(from who) {
 }
 
 void
-Client::tell_connect(ConnectionCallback const &callback, bool ok, std::string const &error, from who) {
+Client::tell_connect(ConnectionCallback &callback, bool ok, std::string const &error, from who) {
     if (!callback) {
         return;
     }
-    if (given_now(who)) {
-        try {
-            call_now([&] { callback(ok, error); });
-        } catch (...) {
-            escaped(who);
-        }
-        return;
+    // Kept inside a call as well: a copy of the closure that a move leaves behind ends here, and its end is the program's.
+    try {
+        call_now([&, now = given_now(who)] {
+            if (now) {
+                call_and_end(callback, ok, error);
+            } else {
+                owe([ok, error, callback = std::exchange(callback, nullptr)]() mutable { call_and_end(callback, ok, error); });
+            }
+        });
+    } catch (...) {
+        escaped(who);
     }
-    owe([callback, ok, error] { callback(ok, error); });
+}
+
+std::exception_ptr
+Client::tell_connects(qb::http::detail::callable_list<ConnectionCallback> waited, bool ok, std::string const &error, from who) {
+    std::exception_ptr thrown;
+    while (const auto one = waited.take_first()) {
+        try {
+            notify(_destroying, "HTTP/3", [&] { tell_connect(one->callable, ok, error, who); });
+        } catch (...) {
+            if (!thrown) {
+                thrown = std::current_exception();
+            }
+        }
+    }
+    return thrown;
 }
 
 void
-Client::tell_batch(BatchResponseCallback callback, std::vector<qb::http::Response> responses, from who, std::uint64_t batch_id) {
-    if (given_now(who)) {
-        try {
-            call_now([&] { callback(std::move(responses)); });
-        } catch (...) {
-            escaped(who);
-        }
-        return;
+Client::tell_batch(BatchRequestContext &batch, from who, std::uint64_t batch_id) {
+    try {
+        call_now([&, now = given_now(who)] {
+            if (now) {
+                call_and_end(batch.callback, std::move(batch.responses));
+            } else {
+                owe([callback  = std::exchange(batch.callback, nullptr),
+                     responses = std::move(batch.responses)]() mutable { call_and_end(callback, std::move(responses)); },
+                    0, batch_id);
+            }
+        });
+    } catch (...) {
+        escaped(who);
     }
-    owe([callback = std::move(callback), responses = std::move(responses)]() mutable { callback(std::move(responses)); }, 0, batch_id);
 }
 
 void
-Client::give(RequestContext &ctx, qb::http::Response response, from who) {
+Client::give(RequestContext &ctx, qb::http::Response &&response, from who) {
     ctx.timer.reset(); // first: an answered request leaves nothing armed (Huly QB-1246)
     if (ctx.batch_id != 0) {
         // A member of a batch has no callback of its own: its answer is recorded in the batch here, with its own text,
-        // and the batch's callback is the answer the program hears.
+        // and the batch's callback is the answer the program hears. No batch holds a request taken back (TAKEN_BACK).
         batch_member_answered(ctx.batch_id, ctx.batch_index, std::move(response), who);
+        if (ctx.callback) [[unlikely]] {
+            call_now([&] { ctx.callback = nullptr; }); // taken back: it ends unheard, out of the registry
+        }
         return;
     }
     if (given_now(who)) [[likely]] {
         try {
-            call_now([&] { ctx.callback(std::move(response)); });
+            call_now([&] { call_and_end(ctx.callback, std::move(response)); }); // its closure ends inside the call
         } catch (...) {
             escaped(who); // the loop's: contained; the program's own call: thrown on to it
         }
         return;
     }
-    // Behind what is owed: the request ends here, its callback and its answer wait for the client's turn.
-    owe([callback = std::move(ctx.callback), response = std::move(response)]() mutable { callback(std::move(response)); }, ctx.request_id);
+    // Behind what is owed: the request ends here, its callback and its answer wait for the client's turn. Kept inside a
+    // call: a copy of the closure that a move leaves behind ends here, and its end is the program's code.
+    call_now([&] {
+        owe([callback = std::exchange(ctx.callback, nullptr),
+             response = std::move(response)]() mutable { call_and_end(callback, std::move(response)); },
+            ctx.request_id);
+    });
 }
 
 void
-Client::batch_member_answered(std::uint64_t batch_id, std::size_t index, qb::http::Response response, from who) {
+Client::batch_member_answered(std::uint64_t batch_id, std::size_t index, qb::http::Response &&response, from who) {
     auto it = _active_batches.find(batch_id);
     if (it == _active_batches.end()) {
         return;
@@ -313,10 +357,10 @@ Client::batch_member_answered(std::uint64_t batch_id, std::size_t index, qb::htt
     batch.responses[index] = std::move(response);
     batch.completed[index] = true;
     if (++batch.completed_count == batch.responses.size()) {
-        auto done      = std::move(batch.callback);
-        auto responses = std::move(batch.responses);
+        // The entry is retired before the program hears: its callback, called or ended, can push another batch or disconnect.
+        const auto finished = std::move(it->second);
         _active_batches.erase(it);
-        tell_batch(std::move(done), std::move(responses), who, batch_id);
+        tell_batch(*finished, who, batch_id);
     }
 }
 
@@ -342,7 +386,9 @@ Client::connect(ConnectionCallback callback) {
 bool
 Client::connect_from(ConnectionCallback callback, std::chrono::steady_clock::time_point asked) {
     if (_destroying) {
-        return false; // refused, by the return value alone: the callback of a connect() that starts nothing is never called (QB-1246)
+        // Refused, by the return value alone: the callback of a connect() that starts nothing is never called (QB-1246)
+        _destroy_answers.refuse(callback);
+        return false;
     }
     pay_owed_end();
     if (_end_owed) {
@@ -402,12 +448,9 @@ Client::ended_in_flight() const noexcept {
 bool
 Client::dial(std::vector<qb::io::endpoint> candidates, ConnectionCallback callback, std::chrono::steady_clock::time_point began,
              std::error_code const &resolution) {
-    auto       owner             = weak_from_this().lock();
-    const bool heard_by_callback = static_cast<bool>(callback);
-    if (heard_by_callback) {
-        _connection_callbacks.push_back(std::move(callback));
-    }
-    const auto epoch           = ++_connect_epoch;
+    auto              owner    = weak_from_this().lock();
+    const auto *const waits    = callback ? _connection_callbacks.push_back(std::move(callback)) : nullptr;
+    const auto        epoch    = ++_connect_epoch;
     _is_connecting             = true;
     _h3_ready                  = false;
     _closed_for_protocol_error = false; // a new connection: what this one ends is judged anew (QB-1284)
@@ -439,9 +482,7 @@ Client::dial(std::vector<qb::io::endpoint> candidates, ConnectionCallback callba
     if (!owner) {
         // No shared owner to hear for on a later turn (a plain object, not make_client()'s): the return value alone, and
         // its own callback dropped unheard. What was already waiting hears.
-        if (heard_by_callback) {
-            _connection_callbacks.pop_back();
-        }
+        const auto unheard = _connection_callbacks.take(waits); // it ends last
         close_failed_transport(said);
         handle_connection_failure(said, qb::http::client_errc::unavailable); // nothing was in flight: no connection came up
         return false;
@@ -645,11 +686,9 @@ Client::complete_disconnect(from who) {
     };
     const auto fail_connects = [&] {
         while (!_connection_callbacks.empty()) {
-            auto callbacks = std::exchange(_connection_callbacks, {});
-            for (auto &callback : callbacks) {
-                if (callback) {
-                    capture([&] { notify(_destroying, "HTTP/3", [&] { tell_connect(callback, false, "HTTP/3 client disconnect", who); }); });
-                }
+            if (auto error = tell_connects(_connection_callbacks.take_all(), false, "HTTP/3 client disconnect", who);
+                error && !callback_error) {
+                callback_error = error;
             }
         }
     };
@@ -671,10 +710,7 @@ Client::complete_disconnect(from who) {
 
 void
 Client::give_up_deferred_connects() {
-    for (auto &callback : _deferred_connects) {
-        _connection_callbacks.push_back(std::move(callback)); // where the close, or the attempt, that answers them finds them
-    }
-    _deferred_connects.clear();
+    _connection_callbacks.splice_back(std::move(_deferred_connects)); // where the close, or the attempt, that answers them finds them
     _connect_after_close = false;
 }
 
@@ -826,36 +862,37 @@ Client::push_request(qb::http::Request request, ResponseCallback callback) {
     // the HTTP/1.1 and HTTP/2 clients answer; an invalid request, or one refused after GOAWAY, is
     // answered through its callback and returns true, as there (Huly QB-499).
     bool refused_by_bound = false;
-    (void) admit_request(std::move(request), std::move(callback), refused_by_bound);
+    (void) admit_request(std::move(request), callback, refused_by_bound);
     return !refused_by_bound;
 }
 
 request_id
 Client::push_request_with_id(qb::http::Request request, ResponseCallback callback) {
     bool refused_by_bound = false;
-    return admit_request(std::move(request), std::move(callback), refused_by_bound);
+    return admit_request(std::move(request), callback, refused_by_bound);
 }
 
 request_id
-Client::admit_request(qb::http::Request request, ResponseCallback callback, bool &refused_by_bound) {
+Client::admit_request(qb::http::Request request, ResponseCallback &callback, bool &refused_by_bound) {
     if (!callback) {
         return 0;
     }
     ++_total_requests;
     if (_destroying) { // pushed from a callback the destructor runs: answered here, never queued, nothing armed (Huly QB-1246)
         ++_failed_requests;
-        if (_destroy_answers != 0) {
+        if (_destroy_answers.answering()) {
             // Pushed from inside the answer of such a push: refused by the return value alone, as connect() is there, its
             // callback destroyed unheard. No later turn exists to hear it on, and answered here a callback that always pushes
-            // again was called from inside its own push without end.
+            // again was called from inside its own push without end. Put aside, it ends with the outermost answer.
+            _destroy_answers.refuse(callback);
             refused_by_bound = true;
             return 0;
         }
-        const DestroyAnswer answering{_destroy_answers};
+        const qb::http::detail::destruction_answers::answer answering{_destroy_answers};
         notify(_destroying, "HTTP/3", [&] {
             call_now([&] {
-                callback(create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/3 client disconnect",
-                                               qb::http::client_errc::unavailable));
+                call_and_end(callback, create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/3 client disconnect",
+                                                             qb::http::client_errc::unavailable));
             });
         });
         return 0;
@@ -863,7 +900,7 @@ Client::admit_request(qb::http::Request request, ResponseCallback callback, bool
     pay_owed_end(); // first, before anything of the request: an owed end of a replaced connection
     if (auto error = prepare_request(request)) {
         ++_failed_requests;
-        answer_by_itself([callback = std::move(callback), response = std::move(*error)]() mutable { callback(std::move(response)); });
+        answer_by_itself(callback, std::move(*error));
         return 0;
     }
     if (_remote_shutdown || _end_owed) { // owed: never queued behind an end that could not be scheduled twice
@@ -871,18 +908,14 @@ Client::admit_request(qb::http::Request request, ResponseCallback callback, bool
         const auto *reason = _end_owed                                     ? "HTTP/3 connection ended: its QUIC backend was replaced"
                              : _deferred_close && _deferred_close->empty() ? "HTTP/3 client disconnect"
                                                                            : "HTTP/3 server is shutting down";
-        answer_by_itself([callback = std::move(callback), response = create_error_response(qb::http::status::SERVICE_UNAVAILABLE, reason,
-                                                                                           qb::http::client_errc::unavailable)]() mutable {
-            callback(std::move(response));
-        });
+        answer_by_itself(callback, create_error_response(qb::http::status::SERVICE_UNAVAILABLE, reason, qb::http::client_errc::unavailable));
         return 0;
     }
     if (_pending_requests.size() + _active_requests.size() >= _max_pending_requests) {
         ++_failed_requests;
         refused_by_bound = true;
-        answer_by_itself([callback = std::move(callback),
-                          response = create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/3 client pending request limit reached",
-                                                           qb::http::client_errc::unavailable)]() mutable { callback(std::move(response)); });
+        answer_by_itself(callback, create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/3 client pending request limit reached",
+                                                         qb::http::client_errc::unavailable));
         return 0;
     }
     auto ctx              = std::make_unique<RequestContext>();
@@ -902,7 +935,7 @@ Client::admit_request(qb::http::Request request, ResponseCallback callback, bool
     // client once the pass has returned or thrown -- a callback under the pass may have dropped the last reference. Taken
     // back here, after the pass, the request was looked up in a client that such a callback had just destroyed.
     if (is_connected()) {
-        process_pending_requests(from::the_client, request_id);
+        process_pending_requests(from::the_client, request_id, 0, &callback);
         return request_id;
     }
     time_pending();
@@ -974,13 +1007,14 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
         if (callback && _destroying) {
             // As a request pushed from a callback the destructor runs: answered inside the push, and refused by the return
             // value alone from inside that answer -- an empty batch pushed back from its own callback had no end there.
-            if (_destroy_answers != 0) {
+            if (_destroy_answers.answering()) {
+                _destroy_answers.refuse(callback);
                 return false;
             }
-            const DestroyAnswer answering{_destroy_answers};
-            notify(_destroying, "HTTP/3", [&] { call_now([&] { callback({}); }); });
+            const qb::http::detail::destruction_answers::answer answering{_destroy_answers};
+            notify(_destroying, "HTTP/3", [&] { call_now([&] { call_and_end(callback, std::vector<qb::http::Response>{}); }); });
         } else if (callback) { // an answer the client gives by itself: now, or on its turn
-            answer_by_itself([callback = std::move(callback)] { callback({}); });
+            answer_by_itself(callback, std::vector<qb::http::Response>{});
         }
         return true;
     }
@@ -996,22 +1030,23 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
                                          : "HTTP/3 server is shutting down";
         _total_requests += requests.size();
         _failed_requests += requests.size();
-        if (_destroying && _destroy_answers != 0) {
-            return false; // as push_request() there: refused by the return value alone, the batch's callback unheard
+        if (_destroying && _destroy_answers.answering()) {
+            _destroy_answers.refuse(callback); // as push_request() there: refused by the return value alone, its callback unheard
+            return false;
         }
-        const auto answer = [this, count = requests.size(), reason](BatchResponseCallback const &heard) {
+        const auto refusals = [&] {
             std::vector<qb::http::Response> responses;
-            responses.reserve(count);
-            for (std::size_t i = 0; i < count; ++i) {
+            responses.reserve(requests.size());
+            for (std::size_t i = 0; i < requests.size(); ++i) {
                 responses.push_back(create_error_response(qb::http::status::SERVICE_UNAVAILABLE, reason, qb::http::client_errc::unavailable));
             }
-            heard(std::move(responses));
+            return responses;
         };
         if (_destroying) {
-            const DestroyAnswer answering{_destroy_answers};
-            notify(_destroying, "HTTP/3", [&] { call_now([&] { answer(callback); }); });
+            const qb::http::detail::destruction_answers::answer answering{_destroy_answers};
+            notify(_destroying, "HTTP/3", [&] { call_now([&] { call_and_end(callback, refusals()); }); });
         } else {
-            answer_by_itself([answer, callback = std::move(callback)] { answer(callback); });
+            answer_by_itself(callback, refusals());
         }
         return true;
     }
@@ -1061,7 +1096,10 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
         // single request's is: inside this push, or on the client's turn when a callback of this client is on the stack
         // or an answer is owed, where a callback that pushes its batch back was called without end (Huly QB-1246).
         // Through the batch's own callback: `callback` was moved into it above, and is empty here.
-        tell_batch(std::move(batch->callback), std::move(batch->responses), from::the_client, batch_id);
+        tell_batch(*batch, from::the_client, batch_id);
+        if (callback) {
+            call_now([&] { callback = nullptr; }); // a copy the move above left ends inside a call too, as push_request()'s
+        }
         return admitted_all;
     }
 
@@ -1099,6 +1137,30 @@ Client::time_pending() noexcept {
 
 void
 Client::withdraw(std::uint64_t request_id, std::uint64_t batch_id) noexcept {
+    const auto owner = weak_from_this().lock(); // the end of what is taken back may drop the last reference
+    taken_back taken;
+    take_back(taken, request_id, batch_id);
+    let_go(taken);
+}
+
+void
+Client::let_go(taken_back &taken) noexcept {
+    // The end of what those callbacks hold is the program's code: it may push, connect or disconnect. It runs here, once
+    // nothing of the client is being read and what is taken back is in none of its tables, inside a call, so that what
+    // it pushes is answered on the client's turn. It ran while the queue, the registry or the answers owed were read, on
+    // tables it had just changed (Huly QB-1284).
+    if (!taken.request && !taken.batch && !taken.owed) {
+        return;
+    }
+    call_now([&] {
+        taken.request.reset();
+        taken.batch.reset();
+        taken.owed = nullptr;
+    });
+}
+
+void
+Client::take_back(taken_back &taken, std::uint64_t request_id, std::uint64_t batch_id) noexcept {
     if (request_id == 0 && batch_id == 0) {
         return; // the pass ran for no push: nothing is taken back
     }
@@ -1115,10 +1177,14 @@ Client::withdraw(std::uint64_t request_id, std::uint64_t batch_id) noexcept {
             batch_told   = false;
         }
     }
-    const auto leaves_the_queue = [this](std::uint64_t const id) noexcept {
+    const auto leaves_the_queue = [&](std::uint64_t const id) noexcept {
         if (auto *const waits = _pending_requests.of(id, _step_reads.waiting)) {
             ++_failed_requests;
-            (void) _pending_requests.take(*waits); // its timer goes with it
+            auto context = _pending_requests.take(*waits);
+            if (request_id != 0) {
+                context->timer.reset();
+                taken.request = std::move(context);
+            }
             return true;
         }
         return false;
@@ -1128,15 +1194,18 @@ Client::withdraw(std::uint64_t request_id, std::uint64_t batch_id) noexcept {
         (void) leaves_the_queue(member);
     }
     if (batch_id != 0) {
-        _active_batches.erase(batch_id); // with its callback, unheard
+        if (const auto batch = _active_batches.find(batch_id); batch != _active_batches.end()) {
+            taken.batch = std::move(batch->second); // with its callback, unheard
+            _active_batches.erase(batch);
+        }
     }
     // It may have left the queue before the exception: a pass took it -- one a callback ran by pushing, before that
     // callback threw, or the pass of the push itself, before the callback of a request queued behind it threw. Refused
     // or failed there, its answer was kept for the client's turn, and is never heard (below). Submitted, it is given
     // up on the wire as well, as a cancellation is: it leaves the registry and its stream is reset with
     // H3_REQUEST_CANCELLED (RFC 9114 section 4.1), which frees that stream for what waits and tells the server that
-    // nobody does. Where no reset can be written -- a close is under way -- it stays, with a callback that hears
-    // nothing, and that close ends it. Left in flight, it was answered after its push had thrown, and held its stream
+    // nobody does. Where no reset can be written -- a close is under way -- it stays, marked: its answer is dropped
+    // (TAKEN_BACK), and that close ends it. Left in flight, it was answered after its push had thrown, and held its stream
     // until the server answered (Huly QB-1246).
     std::vector<std::uint64_t> submitted; // their streams, taken first: a reset may end the connection and the registry
     const auto                 given_up_in_flight = [&](std::uint64_t const id) noexcept {
@@ -1146,7 +1215,7 @@ Client::withdraw(std::uint64_t request_id, std::uint64_t batch_id) noexcept {
             return false;
         }
         if (held->second->batch_id == 0) {
-            held->second->callback = &dropped;
+            held->second->batch_id = RequestContext::TAKEN_BACK;
         }
         try {
             submitted.push_back(held->first);
@@ -1167,8 +1236,12 @@ Client::withdraw(std::uint64_t request_id, std::uint64_t batch_id) noexcept {
         if (held == _active_requests.end()) {
             continue; // ended under a reset before this one
         }
-        (void) _active_requests.release(held); // destroyed here, unanswered
+        auto context = _active_requests.release(held); // unanswered
+        context->timer.reset();
         ++_failed_requests;
+        if (context->batch_id == RequestContext::TAKEN_BACK) {
+            taken.request = std::move(context);
+        }
         try {
             reset_stream(0, stream, NGHTTP3_H3_REQUEST_CANCELLED);
         } catch (...) {
@@ -1184,14 +1257,15 @@ Client::withdraw(std::uint64_t request_id, std::uint64_t batch_id) noexcept {
     for (auto &kept : _owed) {
         ++_step_reads.owed;
         if ((request_id != 0 && kept.request == request_id) || (batch_id != 0 && kept.batch == batch_id)) {
-            kept.answer = &unheard; // its place is kept: a turn counts what it hears
+            taken.owed = std::exchange(kept.answer, &unheard); // its place is kept: a turn counts what it hears
         }
     }
 }
 
 void
-Client::process_pending_requests(from who, std::uint64_t own_request, std::uint64_t own_batch) {
-    auto owner = weak_from_this().lock();
+Client::process_pending_requests(from who, std::uint64_t own_request, std::uint64_t own_batch, ResponseCallback *moved_from) {
+    auto                  owner = weak_from_this().lock();
+    const EndsInsideACall left{*this, moved_from};
     // However this pass is left, what it leaves in the queue is timed: the requests pushed since the last one.
     struct TimesWhatWaits {
         Client &client;
@@ -1199,23 +1273,25 @@ Client::process_pending_requests(from who, std::uint64_t own_request, std::uint6
             client.time_pending();
         }
     } const timing{*this};
+    taken_back taken;
     try {
-        submit_pending(who, own_request, own_batch);
+        submit_pending(who, own_request, own_batch, taken);
     } catch (...) {
         // What the call that ran this pass pushed is taken back here, where the hold above is live: an exception is
         // leaving that call, and is its one outcome. The push did it after the pass, on a client that a callback under
         // the pass had destroyed as the pass let go of it -- the failure callback of another request, when a cut
         // submission ends the connection, or one that drops the last reference and throws (Huly QB-1246).
-        withdraw(own_request, own_batch);
+        take_back(taken, own_request, own_batch);
         // The others the pass carried go on: it runs again, to its end, whatever one more callback throws, and the
         // first exception goes on to the call once that is done -- the form of disconnect(). Thrown on at once, it
         // left the request behind the one whose callback threw unsubmitted until the next push (Huly QB-1246). After
         // a submission cut short there is nothing to go on with: the connection is ending.
         try {
-            submit_pending(who, 0, 0, true);
+            submit_pending(who, 0, 0, taken, true);
         } catch (...) {
             // what the client itself failed at (a submission cut short): the first exception is still the outcome
         }
+        let_go(taken); // last: the end of what its callback holds may push, connect or disconnect
         throw;
     }
 }
@@ -1256,7 +1332,7 @@ unsent_value(bool const submitted, bool const opened, bool const cut_short) noex
 } // namespace
 
 void
-Client::submit_pending(from who, std::uint64_t own_request, std::uint64_t own_batch, bool a_throw_is_kept) {
+Client::submit_pending(from who, std::uint64_t own_request, std::uint64_t own_batch, taken_back &taken, bool a_throw_is_kept) {
     if (!_h3 || !is_connected() || _remote_shutdown) {
         return;
     }
@@ -1366,14 +1442,15 @@ Client::submit_pending(from who, std::uint64_t own_request, std::uint64_t own_ba
         if (cut_short && (own_request != 0 || own_batch != 0)) {
             // The exception will leave the call of the program that ran this pass: what that call pushed goes out of the
             // registries now, before a close finished below can answer it -- whichever submission was cut short.
-            withdraw(own_request, own_batch);
+            take_back(taken, own_request, own_batch);
         }
         // The request this pass was writing: taken back, or refused -- an answer the client gives by itself, through the
         // queue of what is owed, as every refusal of a push.
         const auto settle = [&](std::string const &why, std::error_code const &failure) {
             ++_failed_requests;
             if (thrown_at_its_own_call) {
-                ctx.reset(); // unanswered: the exception is its outcome
+                ctx->timer.reset();
+                taken.request = std::move(ctx); // unanswered: the exception is its outcome
                 return;
             }
             // The answer is the client's own, made before any containment: what it fails to allocate is not something
@@ -1496,26 +1573,10 @@ Client::handle_connection_success(std::string const &alpn) {
     _h3              = std::make_unique<h3_connection>(*this, 0, h3_connection::role::client);
     _h3->bind_local_streams();
     _connect_candidates.clear(); // the addresses of the connect() that has ended: none is left to fall back to
-    _connect_next  = 0;
-    auto callbacks = std::move(_connection_callbacks);
-    _connection_callbacks.clear();
-    std::exception_ptr callback_error;
-    for (auto &cb : callbacks) {
-        if (cb) {
-            try {
-                tell_connect(cb, true, {}, from::the_loop);
-            } catch (...) {
-                if (!callback_error) {
-                    callback_error = std::current_exception();
-                }
-            }
-        }
-    }
+    _connect_next = 0;
+    tell_connects(_connection_callbacks.take_all(), true, {}, from::the_loop);
     process_pending_requests();
     LOG_HTTP_INFO_PA(_client_id, "HTTP/3 connected with ALPN " << alpn);
-    if (callback_error) {
-        std::rethrow_exception(callback_error);
-    }
 }
 
 void
@@ -1528,23 +1589,14 @@ Client::handle_connection_failure(std::string const &error, std::error_code cons
     _remote_shutdown = false;
     _h3.reset();
     _connect_candidates.clear(); // as on a connection: the connect() they were resolved for has ended
-    _connect_next  = 0;
-    auto callbacks = std::move(_connection_callbacks);
-    _connection_callbacks.clear();
+    _connect_next = 0;
+    auto waited   = _connection_callbacks.take_all();
     // Retire old requests before connection callbacks can enqueue a new attempt.
     // fail_all_requests swaps its registries first, so work started by any of
     // its callbacks belongs to the next connection.
     auto callback_error = fail_all_requests(error, in_flight, who);
-    for (auto &cb : callbacks) {
-        if (cb) {
-            try {
-                tell_connect(cb, false, error, who);
-            } catch (...) {
-                if (!callback_error) {
-                    callback_error = std::current_exception();
-                }
-            }
-        }
+    if (auto thrown = tell_connects(std::move(waited), false, error, who); thrown && !callback_error) {
+        callback_error = thrown;
     }
     if (callback_error) {
         std::rethrow_exception(callback_error);
@@ -1603,7 +1655,7 @@ Client::fail_all_requests(std::string const &error, std::error_code const &in_fl
     const std::error_code never_written = qb::http::client_errc::unavailable;
     for (auto &[id, ctx] : active) {
         (void) id;
-        if (ctx->batch_id != 0) {
+        if (ctx->batch_id != 0 && ctx->batch_id != RequestContext::TAKEN_BACK) { // the latter is told nothing: give()
             if (const auto batch = batches.find(ctx->batch_id);
                 batch != batches.end() && batch->second && ctx->batch_index < batch->second->responses.size()
                 && (ctx->batch_index >= batch->second->completed.size() || !batch->second->completed[ctx->batch_index])) {
@@ -1633,7 +1685,7 @@ Client::fail_all_requests(std::string const &error, std::error_code const &in_fl
                     batch->responses[i] = create_error_response(qb::http::status::SERVICE_UNAVAILABLE, error, never_written);
                 }
             }
-            tell_batch(std::move(batch->callback), std::move(batch->responses), who, id);
+            tell_batch(*batch, who, id);
         });
     }
     return callback_error;
@@ -1661,6 +1713,9 @@ Client::let_go_of_unanswered_requests() noexcept {
         (void) id;
         const auto batch = std::move(owned); // destroyed here, out of the table
     }
+    _connection_callbacks.splice_back(std::move(_deferred_connects));
+    _connection_callbacks.take_all().clear();
+    _destroy_answers.end_refused(); // what the client refused while its callbacks ran, or their ends
 }
 
 void
