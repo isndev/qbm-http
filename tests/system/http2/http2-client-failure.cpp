@@ -2009,3 +2009,86 @@ TEST(Http2RetryHookEnd, APolicyArmedByTheEndOfTheReplacedOneIsKept) {
     EXPECT_EQ(second, 0) << "the policy armed last was overwritten by the one before it";
     EXPECT_GT(third, 0);
 }
+
+// ---- detail::callable_place, where a callable is replaced with no memory asked for
+namespace closure_end_test {
+
+using Place = qb::http::detail::callable_place<std::function<void()>>;
+
+/// Calls what @p place holds now.
+inline void
+call(Place &place) {
+    place.use([](std::function<void()> &held) { held(); });
+}
+
+/// A callable that adds @p name to @p told when it is called, and runs @p at_its_end as the last copy of it ends.
+[[nodiscard]] inline std::function<void()>
+named(std::string &told, char const name, std::function<void()> at_its_end = {}) {
+    struct Ends {
+        std::function<void()> then;
+        ~Ends() {
+            if (then)
+                then();
+        }
+    };
+    return [&told, name, held = std::shared_ptr<Ends>(new Ends{std::move(at_its_end)})] {
+        told += name;
+    };
+}
+
+} // namespace closure_end_test
+
+// Each one's end sets the next: the last set is the one kept, and each ended once, out of a call of it.
+TEST(CallablePlace, WhatTheEndOfTheReplacedOneSetsIsKept) {
+    using namespace closure_end_test;
+    std::string told, ended;
+    Place       place;
+    call(place); // empty: nothing is called
+    place.set(named(told, 'a', [&] {
+        ended += 'a';
+        call(place); // the latest set, which waits for this end
+        place.set(named(told, 'c', [&] {
+            ended += 'c';
+            place.set(named(told, 'e'));
+        }));
+        place.set(named(told, 'd')); // ends c, whose end sets e: set last
+        call(place);
+    }));
+    call(place);
+    place.set(named(told, 'b', [&] { ended += 'b'; }));
+    call(place);
+    EXPECT_EQ(told, "abee");
+    EXPECT_EQ(ended, "abc");
+    place.set(nullptr);
+    call(place);
+    EXPECT_EQ(told, "abee");
+}
+
+// Replaced under its own call, it ends once that has returned; called again meanwhile, it is the latest set that is.
+TEST(CallablePlace, WhatACallSetsIsCalledAtOnceAndTheOneThatRunsEndsAfterItsCall) {
+    using namespace closure_end_test;
+    std::string told;
+    int         depth = 0, ended_in_its_call = 0, ends = 0;
+    Place       place;
+    place.set([&, held = named(told, 'a', [&] {
+                      ++ends;
+                      ended_in_its_call += depth;
+                  })] {
+        ++depth;
+        held();
+        if (told.size() == 1) {
+            call(place); // itself, again
+            place.set(named(told, 'b'));
+            call(place);
+            place.set(named(told, 'c'));
+            call(place);
+        }
+        --depth;
+    });
+    call(place);
+    EXPECT_EQ(told, "aabc");
+    EXPECT_EQ(ends, 1);
+    EXPECT_EQ(ended_in_its_call, 0);
+    call(place);
+    EXPECT_EQ(told, "aabcc");
+}
