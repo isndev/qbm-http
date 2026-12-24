@@ -412,3 +412,45 @@ TEST(DestructionAnswers, EndsWhatTheEndsRefuseOneAfterTheOther) {
     EXPECT_EQ(deepest, 1);
     EXPECT_FALSE(answers.answering());
 }
+
+// A small closure that holds by value what pushes at the end of each of its copies: how deep its ends nest is the affair of
+// the standard library that moves it and of the push's own argument. The client adds no level.
+TEST(DestructionAnswers, NestNoDeeperThanAPushThatKeepsNothing) {
+    struct EveryCopyPushes {
+        std::function<void()> const *push;
+        explicit EveryCopyPushes(std::function<void()> const *how) noexcept
+            : push(how) {}
+        EveryCopyPushes(EveryCopyPushes const &other) noexcept = default;
+        ~EveryCopyPushes() {
+            (*push)();
+        }
+    };
+    const auto deepest_with = [](bool const refuses) {
+        int                   left = 200, nested = 0, deepest = 0;
+        std::function<void()> push;
+        destruction_answers   answers;
+        const auto            pushed = [&](Fn given) {
+            if (refuses)
+                answers.refuse(given);
+        };
+        push = [&] {
+            if (left-- <= 0)
+                return;
+            deepest = std::max(deepest, ++nested);
+            pushed(Fn([every = EveryCopyPushes(&push)] {}));
+            --nested;
+        };
+        push();
+        answers.end_refused();
+        return deepest;
+    };
+    EXPECT_LE(deepest_with(true), deepest_with(false));
+}
+
+TEST(CallableSlot, TheEndOfTheOneReplacedFindsTheNewOneInItsPlace) {
+    Traced of;
+    Slot   slot;
+    slot.set([held = std::make_shared<AtItsEnd>([&] { slot(); })] {});
+    slot.set(of.says("the new one"));
+    EXPECT_EQ(of.trace, (Trace{"the new one"}));
+}
