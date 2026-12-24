@@ -264,8 +264,9 @@ TYPED_TEST(ClientAllocFailure, ARefusalKeptForTheClientsTurnIsHeardOrItsPushThro
             return;
         qb::http::Request elsewhere{qb::io::uri{TypeParam::another}};
         auto              callback = watched<TypeParam>(*client, run);
-        if (full)
+        if (full) {
             ASSERT_TRUE(fill_the_loops_queue());
+        }
         arm(nth);
         try {
             static_cast<void>(client->push_request(std::move(elsewhere), std::move(callback)));
@@ -296,8 +297,9 @@ TYPED_TEST(ClientAllocFailure, AQueuedRequestFailedBehindAKeptAnswerNeverEndsThe
         owe_one<TypeParam>(*client, run);
         if (::testing::Test::HasFatalFailure())
             return;
-        if (full)
+        if (full) {
             ASSERT_TRUE(fill_the_loops_queue());
+        }
         arm(nth);
         try {
             client->disconnect();
