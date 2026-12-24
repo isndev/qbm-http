@@ -789,6 +789,33 @@ TEST_F(ValidationRulesTest, PatternRuleReDoSInputSizeGuard) {
     EXPECT_EQ(result.errors()[0].rule_violated, "pattern");
 }
 
+// A value the engine gives up on is not judged, and its error must say that and not a mismatch: libc++ gives up on a
+// pattern that backtracks too much, Microsoft's library on a repeated group that nests too deep, a valid value included;
+// libstdc++ on neither (Huly QB-1284).
+TEST_F(ValidationRulesTest, AValueThePatternEngineGivesUpOnIsNotToldAsAMismatch) {
+    const auto message_of = [](const auto &rule, const std::string &value) -> std::string {
+        Result told;
+        if (rule.validate(qb::json(value), "field", told))
+            return "valid";
+        EXPECT_EQ(told.errors().size(), 1u);
+        EXPECT_EQ(told.errors().front().rule_violated, "pattern");
+        return told.errors().front().message;
+    };
+    const std::string valid(2 * 1024, 'a'); // the longest value the rule gives a pattern, and one this pattern accepts
+#ifdef _MSC_VER
+    for (const std::string &message : {message_of(PatternRule("^(a|b)*$"), valid), message_of(PatternRule("(a|b)*"), valid)})
+        EXPECT_TRUE(message == "valid" || message.starts_with("Pattern could not be evaluated")) << message;
+#else
+    EXPECT_EQ(message_of(PatternRule("^(a|b)*$"), valid), "valid");
+#endif
+#ifdef _LIBCPP_VERSION
+    EXPECT_EQ(message_of(PatternRule("^(a|aa)+$"), std::string(40, 'a') + "b"),
+              "Pattern could not be evaluated (regex complexity limit exceeded).");
+#endif
+    // What the engine does judge is told as before, by every library.
+    EXPECT_EQ(message_of(PatternRule("^(a|b)*$"), "aac"), "String does not match pattern: ^(a|b)*$");
+}
+
 // --- RequiredRule ------------------------------------------------------------
 
 // RequiredRule is a presence marker: presence is enforced by the validator
