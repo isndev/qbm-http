@@ -113,17 +113,17 @@
  * Informational levels are written to @c qb::io::cout(); @c ERROR and
  * @c CRITICAL are written to @c qb::io::cerr(). Each line is terminated with
  * @c std::endl. Unlike the nanolog backend, these macros are unconditional and
- * always evaluate @p X. Each is a statement that never throws: a line that cannot
- * be written -- the stream's construction allocates -- is lost, as with qb's own
- * fallback (qb/io.h; Huly QB-1283).
+ * always evaluate @p X. An exception derived from @c std::exception stays in the
+ * statement, which cuts the line; anything else leaves it, no handler of it
+ * entered, as with qb's own fallback (qb/io.h; Huly QB-1284).
  * @{
  */
-#define QBM_HTTP_STDOUT_LINE(STREAM, X) \
-    do {                                \
-        try {                           \
-            STREAM << X << std::endl;   \
-        } catch (...) {                 \
-        }                               \
+#define QBM_HTTP_STDOUT_LINE(STREAM, X)    \
+    do {                                   \
+        try {                              \
+            STREAM << X << std::endl;      \
+        } catch (std::exception const &) { \
+        }                                  \
     } while (false)
 #define LOG_HTTP_TRACE(X) QBM_HTTP_STDOUT_LINE(qb::io::cout(), QBM_HTTP_LOG_PREFIX << "TRACE: " << X)
 #define LOG_HTTP_DEBUG(X) QBM_HTTP_STDOUT_LINE(qb::io::cout(), QBM_HTTP_LOG_PREFIX << "DEBUG: " << X)
