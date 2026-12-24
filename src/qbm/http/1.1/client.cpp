@@ -416,9 +416,7 @@ Client::connect(ConnectionCallback callback) {
         }
         return false;
     }
-    if (callback) {
-        _connection_callbacks.push_back(std::move(callback));
-    }
+    const auto *const waits = callback ? _connection_callbacks.push_back(std::move(callback)) : nullptr;
     _intentional_disconnect = false;
     _is_connecting          = true;
     if (_deferred_connection_reset) {
@@ -426,10 +424,17 @@ Client::connect(ConnectionCallback callback) {
         // still be on the stack. Deferred cleanup starts this connection intent.
         return true;
     }
-    if (!_connection || !_connection->is_open()) {
-        create_connection();
+    try {
+        if (!_connection || !_connection->is_open()) {
+            create_connection();
+        }
+        _connection->connect(_base_uri, _connect_timeout, _verify_peer);
+    } catch (...) {
+        // Nothing connects: the next call dials, and this one's callback ends unheard (Huly QB-1284).
+        _is_connecting = false;
+        within_a_call([&] { static_cast<void>(_connection_callbacks.take(waits)); });
+        throw;
     }
-    _connection->connect(_base_uri, _connect_timeout, _verify_peer);
     return true;
 }
 
@@ -530,6 +535,26 @@ Client::prepare_request(qb::http::Request &request) {
     return std::nullopt;
 }
 
+std::optional<qb::http::Response>
+Client::refusal_of(qb::http::Request &request, bool &past_the_bound) {
+    if (auto error = prepare_request(request)) {
+        return error;
+    }
+    if (_pending_requests.size() + (_active_request ? 1u : 0u) >= _max_pending_requests) {
+        past_the_bound = true;
+        return create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/1.1 client pending request limit reached",
+                                     qb::http::client_errc::unavailable);
+    }
+    if (!_auto_reconnect && !_is_connecting && !can_send()) {
+        // Nothing will connect for it: refused here, before it is queued and before anything is armed for it. Queued first,
+        // it failed with the queue -- inside this push, or a turn later -- and left the timer of its wait behind, one for
+        // each push of a callback that pushes back at every failure (Huly QB-1246).
+        return create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/1.1 client is not connected",
+                                     qb::http::client_errc::unavailable);
+    }
+    return std::nullopt;
+}
+
 bool
 Client::push_request(qb::http::Request request, ResponseCallback callback) {
     if (!callback) {
@@ -552,25 +577,11 @@ Client::push_request(qb::http::Request request, ResponseCallback callback) {
         });
         return true;
     }
-    if (auto error = prepare_request(request)) {
+    bool past_the_bound = false;
+    if (auto error = refusal_of(request, past_the_bound)) {
         ++_failed_requests;
         answer_by_itself(callback, std::move(*error));
-        return true;
-    }
-    if (_pending_requests.size() + (_active_request ? 1u : 0u) >= _max_pending_requests) {
-        ++_failed_requests;
-        answer_by_itself(callback, create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/1.1 client pending request limit reached",
-                                                         qb::http::client_errc::unavailable));
-        return false;
-    }
-    if (!_auto_reconnect && !_is_connecting && !can_send()) {
-        // Nothing will connect for it: refused here, before it is queued and before anything is armed for it. Queued first,
-        // it failed with the queue -- inside this push, or a turn later -- and left the timer of its wait behind, one for
-        // each push of a callback that pushes back at every failure (Huly QB-1246).
-        ++_failed_requests;
-        answer_by_itself(callback, create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/1.1 client is not connected",
-                                                         qb::http::client_errc::unavailable));
-        return true;
+        return !past_the_bound;
     }
     // Moved, a callable of the program may run the program's code: a standard library copies a small closure, or ends the
     // one it moved from, inside the move. It may let go of the last owner of this client, which lives to the end of the
@@ -652,37 +663,100 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
         _destroy_answers.refuse(callback);
         return false; // as push_request() there: refused by the return value alone, the batch's callback unheard
     }
-    const auto owner    = weak_from_this().lock(); // as push_request()
-    const auto batch_id = _next_batch_id++;
-    auto       batch    = std::make_unique<BatchRequestContext>();
-    batch->callback     = std::move(callback);
+    const auto  owner    = weak_from_this().lock(); // as push_request()
+    const auto  batch_id = _next_batch_id++;
+    auto        created  = std::make_unique<BatchRequestContext>();
+    auto *const batch    = created.get();
+    batch->callback      = std::move(callback);
     batch->responses.resize(requests.size());
-    _active_batches.emplace(batch_id, std::move(batch));
-
-    bool queued_all = true;
-    for (std::size_t i = 0; i < requests.size(); ++i) {
-        queued_all = push_request(std::move(requests[i]),
-                                  [this, batch_id, index = i](qb::http::Response response) {
-                                      auto it = _active_batches.find(batch_id);
-                                      if (it == _active_batches.end()) {
-                                          return;
-                                      }
-                                      auto &batch_ref            = *it->second;
-                                      batch_ref.responses[index] = std::move(response);
-                                      if (++batch_ref.completed_count == batch_ref.responses.size()) {
-                                          // The entry is retired before the program hears: its callback, called or
-                                          // ended, can push another batch or disconnect (Huly QB-1284).
-                                          const auto done = std::move(it->second);
-                                          _active_batches.erase(it);
-                                          call_now([&] { call_and_end(done->callback, std::move(done->responses)); });
-                                      }
-                                  })
-                     && queued_all;
+    // Its members follow one another in the queue, under ids that do: nothing of the program runs until the last is there.
+    // What this call throws takes the batch back whole: a request of it no pass sends later, its callback ended unheard
+    // (withdraw_batch(), Huly QB-1284).
+    const auto first      = _next_request_id;
+    bool       queued_all = true;
+    _active_batches.emplace(batch_id, std::move(created));
+    try {
+        for (std::size_t i = 0; i < requests.size(); ++i) {
+            ++_total_requests;
+            bool past_the_bound = false;
+            if (auto error = refusal_of(requests[i], past_the_bound)) {
+                ++_failed_requests;
+                batch->responses[i] = std::move(*error);
+                ++batch->completed_count;
+                queued_all = queued_all && !past_the_bound;
+                continue;
+            }
+            _pending_requests.push_back(std::unique_ptr<RequestContext>(new RequestContext{
+                .request_id = _next_request_id,
+                .request    = std::move(requests[i]),
+                .callback   = [this, batch_id,
+                               index = i](qb::http::Response response) { batch_member_answered(batch_id, index, std::move(response)); },
+                .created_at = std::chrono::steady_clock::now(),
+                .timer      = {}
+            }));
+            ++_next_request_id;
+        }
+    } catch (...) {
+        withdraw_batch(batch_id, first, _next_request_id);
+        throw;
+    }
+    if (const auto end = _next_request_id; first != end) {
+        try {
+            process_pending_requests();
+            time_waiting(first, end); // as push_request() times its own: what has come to rest in the queue
+        } catch (...) {
+            withdraw_batch(batch_id, first, end);
+            throw;
+        }
+    } else { // every member refused where it is pushed: one refusal, answered as a single request's is
+        const auto registered = _active_batches.find(batch_id);
+        const auto refused    = std::move(registered->second); // out of the registry before the program hears
+        _active_batches.erase(registered);
+        answer_by_itself(refused->callback, std::move(refused->responses));
     }
     if (callback && _active_batches.find(batch_id) == _active_batches.end()) {
         within_a_call([&] { callback = nullptr; }); // answered inside this push, as push_request() there
     }
     return queued_all;
+}
+
+void
+Client::batch_member_answered(std::uint64_t batch_id, std::size_t index, qb::http::Response &&response) {
+    const auto it = _active_batches.find(batch_id);
+    if (it == _active_batches.end()) {
+        return; // withdrawn: a member that was sent already
+    }
+    auto &batch            = *it->second;
+    batch.responses[index] = std::move(response);
+    if (++batch.completed_count == batch.responses.size()) {
+        // The entry is retired before the program hears: its callback, called or ended, can push another batch or
+        // disconnect (Huly QB-1284).
+        const auto done = std::move(it->second);
+        _active_batches.erase(it);
+        call_now([&] { call_and_end(done->callback, std::move(done->responses)); });
+    }
+}
+
+void
+Client::withdraw_batch(std::uint64_t batch_id, std::uint64_t first, std::uint64_t end) noexcept {
+    const auto owner = weak_from_this().lock(); // the end of its callback may drop the last reference
+    // The queue is in the order of the ids: behind these waits only what a callback pushed since.
+    for (auto queued = _pending_requests.end(); queued != _pending_requests.begin();) {
+        --queued;
+        if (!*queued || (*queued)->request_id >= end) {
+            continue;
+        }
+        if ((*queued)->request_id < first) {
+            break;
+        }
+        ++_failed_requests;
+        queued = _pending_requests.erase(queued);
+    }
+    if (const auto registered = _active_batches.find(batch_id); registered != _active_batches.end()) {
+        auto batch = std::move(registered->second);
+        _active_batches.erase(registered);
+        within_a_call([&] { batch.reset(); }); // unheard: its closure's end is the program's code
+    }
 }
 
 qb::http::async::awaiter<std::vector<qb::http::Response>>
@@ -739,7 +813,11 @@ Client::process_pending_requests() {
     _active_request = std::move(_pending_requests.front());
     _pending_requests.pop_front();
     _active_request->timer.reset(); // its wait is over: the connection times it from here
-    _connection->send(_active_request->request, _request_timeout);
+    try {
+        _connection->send(_active_request->request, _request_timeout);
+    } catch (std::exception const &e) { // no memory for the copy it is sent from: a request it cannot write, as in send()
+        fail_active_request(e.what(), qb::http::status::BAD_REQUEST, qb::http::client_errc::refused);
+    }
     if (!_active_request) {
         process_pending_requests();
     }
@@ -998,16 +1076,34 @@ Client::arm_pending_timeout(std::uint64_t request_id) {
     if (queued == nullptr) {
         return false; // sent or answered already
     }
-    if (_destroying || _request_timeout <= qb::duration::zero()) {
-        return true; // nothing is armed for a client being destroyed: after its thread's loop a timer stops the process (Huly QB-1246)
+    time_waiting(*queued);
+    return true;
+}
+
+void
+Client::time_waiting(std::uint64_t first, std::uint64_t end) {
+    auto from = _pending_requests.end();
+    while (from != _pending_requests.begin() && (!*std::prev(from) || (*std::prev(from))->request_id >= first)) {
+        --from;
     }
-    if (queued->timer || weak_from_this().expired()) {
-        return true; // timed already; or no owner the timer could act for
+    for (; from != _pending_requests.end(); ++from) {
+        if (*from && (*from)->request_id < end) {
+            time_waiting(**from);
+        }
+    }
+}
+
+void
+Client::time_waiting(RequestContext &queued) {
+    if (_destroying || _request_timeout <= qb::duration::zero()) {
+        return; // nothing is armed for a client being destroyed: after its thread's loop a timer stops the process (Huly QB-1246)
+    }
+    if (queued.timer || weak_from_this().expired()) {
+        return; // timed already; or no owner the timer could act for
     }
     // Owned by the request: it goes with it, when it is sent or answered (give()). Armed through the loop it stayed armed
     // for the whole request timeout whatever became of the request -- one live watcher a request that waited.
-    queued->timer.emplace(*this, request_id, _request_timeout);
-    return true;
+    queued.timer.emplace(*this, queued.request_id, _request_timeout);
 }
 
 void

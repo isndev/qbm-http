@@ -392,6 +392,8 @@ private:
     void                                            create_connection();
     void                                            ensure_absolute_uri(qb::http::Request &request);
     [[nodiscard]] std::optional<qb::http::Response> prepare_request(qb::http::Request &request);
+    /// Prepares @p request; @return the answer of one refused where it is pushed. @p past_the_bound: by the pending bound.
+    [[nodiscard]] std::optional<qb::http::Response> refusal_of(qb::http::Request &request, bool &past_the_bound);
     void                                            hold_through_current_tick();
     enum class from : bool { the_client, the_loop }; ///< Who gives an answer: the client by itself, or the loop that brings it
     /// Whether an answer @p who gives is given now, or kept for the client's turn (the rule above `_owed`).
@@ -437,6 +439,12 @@ private:
     void process_pending_requests();
     /// For a request still queued; nothing otherwise. @return whether it is.
     bool arm_pending_timeout(std::uint64_t request_id);
+    void time_waiting(RequestContext &queued);
+    void time_waiting(std::uint64_t first, std::uint64_t end); ///< Those of ids in [@p first, @p end) still queued
+    void batch_member_answered(std::uint64_t batch_id, std::size_t index, qb::http::Response &&response);
+    /// What a push_requests() that throws leaves behind: its members still queued, ids in [@p first, @p end), and its batch,
+    /// the callback ended unheard. A member already sent stays: its answer finds no batch.
+    void withdraw_batch(std::uint64_t batch_id, std::uint64_t first, std::uint64_t end) noexcept;
     void pending_timed_out(std::uint64_t request_id) noexcept; ///< The timer of a queued request's wait fired
     /// The answer of one request -- its response, a failure --: its timer is stopped first, then its callback is called,
     /// or kept for the client's turn behind what is owed. Every answer of a request goes through here. @p make builds
