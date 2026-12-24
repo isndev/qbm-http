@@ -113,6 +113,9 @@ qb_register_module_test(MODULE_NAME http TIER unit TEST_NAME debug-macro
 # stdout-log-fallback (Huly QB-1284): what the QB_STDOUT_LOGGING fallback of the LOG_HTTP_* macros keeps of a field's
 # exceptions, and what it lets go -- the unit sees qbm/http/logger.h as such a program does (the fallback's one build).
 qhttp_test(unit stdout-log-fallback unit/utility/stdout-log-fallback.cpp EXTRA_LABELS utility)
+# The one-shot verbs have the types of 3.3.0, the overloads that take a tls_truncation beside them (Huly QB-1284): a
+# program that names one by its type compiles. The checks are the compiler's.
+qhttp_test(unit http1-verb-types unit/http1/http1-verb-types.cpp EXTRA_LABELS http1)
 # llhttp-link-names (Huly QB-1139): qbm-http's llhttp fork and Node's http_parser linked in one program each run their
 # own code. The fork links as qb_ + its upstream name; the stand-in defines the two C names the two parsers share
 # (http_should_keep_alive, http_errno_name) and is linked BEFORE qbm-http. Without the renaming the link holds two of

@@ -52,6 +52,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -1938,6 +1939,61 @@ TEST_P(CloseDelimitedTls, DeliversTheBodyAnEndWithoutCloseNotifyEndedOnceTheChec
     qb::io::async::init();
     Peer peer{true, End::bare};
     http1_unclean_end_test::expect_complete(fetch(GetParam(), peer, false, true));
+}
+
+namespace http1_unclean_end_test {
+
+/// One verb: its callback form and its awaiter, each with the policy (Huly QB-1284).
+struct Verb {
+    char const *name;
+    void (*heard)(qb::http::Request, std::function<void(qb::http::async::Reply &&)>, qb::http::tls_truncation);
+    qb::http::async::awaiter<qb::http::async::Reply> (*awaited)(qb::http::Request, qb::duration, bool, qb::http::tls_truncation);
+};
+
+#define QBM_HTTP_TEST_VERB(verb)                                                                                                       \
+    Verb {                                                                                                                             \
+        #verb,                                                                                                                         \
+            [](qb::http::Request request, std::function<void(qb::http::async::Reply &&)> heard, qb::http::tls_truncation truncation) { \
+                qb::http::verb(std::move(request), std::move(heard), 5s, false, truncation);                                           \
+            },                                                                                                                         \
+            &qb::http::verb                                                                                                            \
+    }
+
+/// Those whose response has a body to cut: a HEAD's ends at its head.
+inline constexpr Verb VERBS[] = {QBM_HTTP_TEST_VERB(REQUEST), QBM_HTTP_TEST_VERB(GET),     QBM_HTTP_TEST_VERB(POST), QBM_HTTP_TEST_VERB(PUT),
+                                 QBM_HTTP_TEST_VERB(DEL),     QBM_HTTP_TEST_VERB(OPTIONS), QBM_HTTP_TEST_VERB(PATCH)};
+#undef QBM_HTTP_TEST_VERB
+
+} // namespace http1_unclean_end_test
+
+// Each verb hands the policy it is given to its request, by its callback form and by its awaiter: overloads of their own.
+TEST(Http1UncleanEnd, EveryVerbGivesUpTheTruncationCheckWhenItIsAskedTo) {
+    ASSERT_TRUE(qb::http::test::certs_available());
+    qb::io::async::init();
+    for (auto const &verb : http1_unclean_end_test::VERBS) {
+        for (bool const awaited : {false, true}) {
+            SCOPED_TRACE(std::string(verb.name) + (awaited ? ", awaited" : ", by its callback"));
+            Peer                           peer{true, End::bare};
+            http1_unclean_end_test::Driver driver{peer, false};
+            auto                           outcome = std::make_shared<Outcome>();
+            auto const                     heard   = [outcome](qb::http::async::Reply &&reply) {
+                outcome->take(std::move(reply.response));
+            };
+            auto const scenario = [&]() -> qb::io::async::task<void> {
+                heard(co_await verb.awaited(qb::http::Request{qb::io::uri{peer.url()}}, 5s, false, qb::http::tls_truncation::ignore()));
+            };
+            std::optional<qb::io::async::task<void>> task;
+            if (awaited) {
+                task.emplace(scenario());
+                task->handle().resume();
+            } else {
+                verb.heard(qb::http::Request{qb::io::uri{peer.url()}}, heard, qb::http::tls_truncation::ignore());
+            }
+            EXPECT_TRUE(driver.run([&] { return outcome->count > 0; }));
+            http1_unclean_end_test::expect_premise(driver);
+            http1_unclean_end_test::expect_complete(*outcome);
+        }
+    }
 }
 
 // A fatal alert of the peer's session, then a FIN, no close_notify -- what a TLS server sends when it aborts: the body is
