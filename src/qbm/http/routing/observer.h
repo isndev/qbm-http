@@ -32,7 +32,9 @@ class Context;
 enum class RequestOutcome : std::uint8_t {
     RESPONDED,    ///< its response was decided and handed to the session that received the request
     SESSION_GONE, ///< its response was decided after its session had gone (a disconnect): nothing was sent
-    SUPPRESSED,   ///< finalized without a response: `Context::suppress_response()` (an upgrade handed over)
+    /// Ended with no response taken by its session: `Context::suppress_response()` (an upgrade handed over), a request whose
+    /// routing threw, or a session that threw as it was handed the response (logged).
+    SUPPRESSED,
 };
 
 /// The end of a routed request: how it ended and how long it took.
@@ -45,7 +47,7 @@ struct RequestEnd {
      *        it -- the `PRE_RESPONSE_SEND` hooks, and the protocol's serialization of the response into the
      *        connection's output (HTTP/1.1) or its frames (HTTP/2, HTTP/3). The transmission to the peer is not in
      *        it, and neither is the reading and parsing of the request before the router received it. For a
-     *        suppressed response, up to the context's destruction.
+     *        suppressed response, up to the context's destruction, or to the session's failure to take it.
      */
     qb::duration duration{};
 };
@@ -77,7 +79,7 @@ public:
         (void) ctx;
     }
 
-    /// The request's response was decided (see `RequestEnd` for what its duration covers). A `SUPPRESSED` end is
+    /// The request's response was decided (see `RequestEnd` for what its duration covers). A `SUPPRESSED` end may be
     /// told from the context's destructor: do not call `shared_from_this()` on it.
     virtual void on_response(Context<SessionType> const &ctx, RequestEnd const &end) noexcept = 0;
 };

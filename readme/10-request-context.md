@@ -18,7 +18,7 @@ Everything here is in the `qb::http` namespace and reachable through the umbrell
 
 `Session` is your server's per-connection session type (for the bundled servers, `qb::http::DefaultSession` or `qb::http::ssl::DefaultSecureSession`). You almost never spell `Context<Session>` out in full; handlers and middleware receive a `std::shared_ptr<Context<Session>>` and you write the session type once at the server declaration.
 
-<!-- src: qbm/http/src/qbm/http/routing/context.h:82-125, src/qbm/http/routing/types.h:38-59, src/qbm/http/routing/slot.h:78-98 -->
+<!-- src: qbm/http/src/qbm/http/routing/context.h:83-126, src/qbm/http/routing/types.h:38-59, src/qbm/http/routing/slot.h:78-98 -->
 
 ## Concepts
 
@@ -33,7 +33,7 @@ router.get("/users/:id", [](std::shared_ptr<qb::http::Context<MySession>> ctx) {
 });
 ```
 
-<!-- src: qbm/http/src/qbm/http/routing/context.h:82, 704 -->
+<!-- src: qbm/http/src/qbm/http/routing/context.h:83, 716 -->
 
 ### The session is held weakly
 
@@ -47,7 +47,7 @@ if (auto s = ctx->session()) {
 
 In normal request handling you rarely call `session()` directly — completing the context sends the response for you, and `ctx->begin_stream()` streams a body for you. You reach for it only in advanced flows (protocol upgrades, an ownership transfer) where you drive the transport by hand.
 
-<!-- src: qbm/http/src/qbm/http/routing/context.h:130-131, 668-680 -->
+<!-- src: qbm/http/src/qbm/http/routing/context.h:131-132, 680-692 -->
 
 ### Tasks are shared; per-request state lives on the context
 
@@ -74,7 +74,7 @@ After `router.compile()`, the task objects in a chain (`IAsyncTask`, middleware,
 | `query_param_or<T>(name, fallback)` | `T` | typed query-string value, or `fallback` on absent/empty/parse-fail |
 | `bind<T>()` | `std::optional<T>` | no-throw body deserializer; `nullopt` on failure (see below) |
 
-<!-- src: qbm/http/src/qbm/http/routing/context.h:668-825 -->
+<!-- src: qbm/http/src/qbm/http/routing/context.h:680-837 -->
 
 ### Path parameters
 
@@ -93,7 +93,7 @@ router.get("/orders/:order_id/items/:item_id", [](auto ctx) {
 
 A standalone `PathParameters` copy still borrows its key names. Keep the original context alive, or copy the names into owned strings before retaining them beyond that context. Retaining a context does not retain the router's global error handlers or keep a destroyed session available for sending.
 
-<!-- src: qbm/http/src/qbm/http/routing/path_parameters.h:32-57, 79; qbm/http/src/qbm/http/routing/context.h:133-145,668-677,684-706; qbm/http/src/qbm/http/routing/async_task.h:103-126; qbm/http/src/qbm/http/routing/router_core.h:92-98,476-486 -->
+<!-- src: qbm/http/src/qbm/http/routing/path_parameters.h:32-57, 79; qbm/http/src/qbm/http/routing/context.h:134-145,680-689,696-718; qbm/http/src/qbm/http/routing/async_task.h:103-126; qbm/http/src/qbm/http/routing/router_core.h:92-98,476-486 -->
 
 ### Query parameters and body binding
 
@@ -118,7 +118,7 @@ if (!dto) { ctx->bad_request("invalid body"); return; }
 use(*dto);
 ```
 
-<!-- src: qbm/http/src/qbm/http/routing/context.h:779-825 -->
+<!-- src: qbm/http/src/qbm/http/routing/context.h:791-837 -->
 
 ### Per-request custom data
 
@@ -171,7 +171,7 @@ The shipped `RequestIdMiddleware` does exactly this for every request, under the
 
 Why prefer slots: `ctx->set<int>("k", 1)` written one place and `ctx->get<std::size_t>("k")` read another **compiles and silently returns `std::nullopt`** at runtime. A slot makes that a compile error, documents at the declaration what gets stored under the key and by whom, and keeps the same `any_cast` read cost. Both APIs swallow `std::bad_any_cast` and return `nullopt` / `nullptr` on a type mismatch — a wrong-type read fails silently rather than throwing, which is exactly the footgun slots remove.
 
-<!-- src: qbm/http/src/qbm/http/routing/context.h:873-1142; qbm/http/src/qbm/http/routing/slot.h:56-104 -->
+<!-- src: qbm/http/src/qbm/http/routing/context.h:885-1154; qbm/http/src/qbm/http/routing/slot.h:56-104 -->
 
 ## Completing a response
 
@@ -193,7 +193,7 @@ void complete(AsyncTaskResult result = AsyncTaskResult::COMPLETE);
 
 `complete()` is **idempotent after finalization**: once the context is `Finalised` (or cancelled), further `complete()` calls are ignored — except `CANCELLED`, which is always honored. State only moves forward: `Ready → Running → Finalised`. This is what makes the late-arriving callback of an already-cancelled request harmless.
 
-<!-- src: qbm/http/src/qbm/http/routing/context.h:1355-1447 -->
+<!-- src: qbm/http/src/qbm/http/routing/context.h:1367-1459 -->
 
 ### Response helpers are terminal
 
@@ -228,17 +228,17 @@ router.post("/items", [](auto ctx) {
 
 Statuses are `qb::http::status` and JSON bodies are `qb::json` — see [Core HTTP concepts](./01-core-concepts.md).
 
-<!-- src: qbm/http/src/qbm/http/routing/context.h:1146-1292 -->
+<!-- src: qbm/http/src/qbm/http/routing/context.h:1158-1304 -->
 
 ### Suppressing the response on ownership transfer
 
 If you hand the request or response off to another subsystem — most commonly a **WebSocket upgrade**, where the connection stops being an HTTP request/response exchange — call `ctx->suppress_response()`. It marks the context finalized *without* invoking the send callback, so the destructor won't push a stale or moved-from HTTP response back over a transport you no longer own. After this, `is_completed()` is `true` and neither the finalization callback nor `POST_HANDLER_EXECUTION` hooks run.
 
-<!-- src: qbm/http/src/qbm/http/routing/context.h:1594-1598 -->
+<!-- src: qbm/http/src/qbm/http/routing/context.h:1606-1610 -->
 
 ### Streaming the body instead
 
-A handler that writes its body piece by piece calls `ctx->begin_stream()` instead of a terminal helper (`qbm/http/src/qbm/http/routing/context.h:1632`, Huly QB-86). From that call the stream owns the completion: `complete()` is ignored while it is open, and the stream completes the context at `end()`, at `abort()` or when it is dropped, so the handler never calls `complete()` itself and may hand the stream on and return. The handler owns the stream, and a stream dropped before `end()` closes the connection (a 500 when buffered). For a response that cannot be streamed, or on a session without the streaming hooks, the same calls gather the body and send it whole at `end()`. `is_streaming()` says the head already left at `begin_stream()` (`qbm/http/src/qbm/http/routing/context.h:1777`), and `streamed_bytes()` what the stream handed to the session, once it ended (`qbm/http/src/qbm/http/routing/context.h:1824`). Backpressure, framing, `HEAD` and cancellation are in [Advanced topics](./16-advanced-topics.md).
+A handler that writes its body piece by piece calls `ctx->begin_stream()` instead of a terminal helper (`qbm/http/src/qbm/http/routing/context.h:1644`, Huly QB-86). From that call the stream owns the completion: `complete()` is ignored while it is open, and the stream completes the context at `end()`, at `abort()` or when it is dropped, so the handler never calls `complete()` itself and may hand the stream on and return. The handler owns the stream, and a stream dropped before `end()` closes the connection (a 500 when buffered). For a response that cannot be streamed, or on a session without the streaming hooks, the same calls gather the body and send it whole at `end()`. `is_streaming()` says the head already left at `begin_stream()` (`qbm/http/src/qbm/http/routing/context.h:1789`), and `streamed_bytes()` what the stream handed to the session, once it ended (`qbm/http/src/qbm/http/routing/context.h:1836`). Backpressure, framing, `HEAD` and cancellation are in [Advanced topics](./16-advanced-topics.md).
 
 ## Cancellation
 
@@ -257,7 +257,7 @@ It sets the sticky cancellation flag, records the reason, calls `cancel()` on th
 Memory refused does not stop a cancellation: without a reason it allocates nothing, and a reason that cannot be copied reads as an empty one (Huly QB-1284).
 
 For conditional middleware, the context notifies the child selected for this request, including a pending leaf inside nested conditionals. Selection belongs to the context, so two requests may select different children on the same conditional instance. The `IMiddleware::cancel()` interface has no context argument: it is a notification to that instance, not a guarantee that a shared user middleware can identify or preempt one particular native operation. Async callbacks still check `is_cancelled()` before proceeding.
-<!-- src: qbm/http/src/qbm/http/middleware/conditional.h:87-111; qbm/http/src/qbm/http/routing/context.h:1462-1553; qbm/http/src/qbm/http/routing/middleware.h:58-61 -->
+<!-- src: qbm/http/src/qbm/http/middleware/conditional.h:87-111; qbm/http/src/qbm/http/routing/context.h:1474-1565; qbm/http/src/qbm/http/routing/middleware.h:58-61 -->
 
 The asymmetry to remember: a **handler or middleware** signals failure with `complete(AsyncTaskResult::ERROR)`; a task's own **`cancel()` override must not call `complete()`** — the context owns the cancellation-and-finalization sequence, and a second completion would double-finalize. For async work, check `is_cancelled()` in your completion callback before doing anything further; if it's set, clean up and return — the context is already finalizing.
 
@@ -271,7 +271,7 @@ qb::io::async::defer([ctx]() {
 });
 ```
 
-<!-- src: qbm/http/src/qbm/http/routing/context.h:1462-1576; qbm/http/src/qbm/http/routing/async_task.h:67-79 -->
+<!-- src: qbm/http/src/qbm/http/routing/context.h:1474-1588; qbm/http/src/qbm/http/routing/async_task.h:67-79 -->
 
 ## Lifecycle hooks
 
@@ -314,7 +314,7 @@ router.add_lifecycle_hook([](qb::http::Context<MySession>& c, qb::http::HookPoin
 });
 ```
 
-<!-- src: qbm/http/src/qbm/http/routing/context.h:250-288,373,622,841-854; qbm/http/src/qbm/http/routing/router_core.h:407-416,519; qbm/http/src/qbm/http/routing/router.h:376-377; src/qbm/http/2/http2.h:234-310,1130-1163 -->
+<!-- src: qbm/http/src/qbm/http/routing/context.h:251-289,374,634,853-866; qbm/http/src/qbm/http/routing/router_core.h:407-416,519; qbm/http/src/qbm/http/routing/router.h:376-377; src/qbm/http/2/http2.h:234-310,1130-1163 -->
 
 ## Lifecycle in order
 
@@ -335,13 +335,13 @@ When a route is not matched, or a task returns `ERROR`, the same machinery runs 
 
 A `PRE_HANDLER_EXECUTION` hook that completes or cancels the context owns that outcome; the router does not restart the normal chain afterward. An asynchronous error chain selected by the hook remains in flight. Calling `complete(CONTINUE)` at this hook point is terminal for the normal route, as before; use the hook as an observer when you intend the route chain to run normally.
 
-<!-- src: qbm/http/src/qbm/http/routing/context.h:93-112, 250-382, 599-622; qbm/http/src/qbm/http/routing/router_core.h:344-381, 519; qbm/http/src/qbm/http/routing/router.h:373-389 -->
+<!-- src: qbm/http/src/qbm/http/routing/context.h:94-113, 251-383, 611-634; qbm/http/src/qbm/http/routing/router_core.h:344-381, 519; qbm/http/src/qbm/http/routing/router.h:373-389 -->
 
 ### Introspection (advanced)
 
 These read-only queries exist mainly for instrumentation, coroutine adapters, and tests — the normal request path never needs them: `is_completed()`, `state()`, `get_processing_phase()`, `last_task_result()`, and `completion_count()` (the number of accepted `complete()` calls processed, including `CONTINUE`; ignored calls after finalization do not count). `defer_finalization_scope()` returns an RAII guard that holds back finalization until it leaves scope; it is the mechanism behind synchronous post-`next()` mutation in functional middleware, and you should not need it directly.
 
-<!-- src: qbm/http/src/qbm/http/routing/context.h:1355-1371,1567-1598,1959-2006, 578 -->
+<!-- src: qbm/http/src/qbm/http/routing/context.h:1367-1383,1579-1610,1971-2018, 590 -->
 
 ## Pitfalls
 

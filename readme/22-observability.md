@@ -28,7 +28,7 @@ router.get("/users/:id", [](auto ctx) {
     ctx->text(std::string(route));
 });
 ```
-<!-- src: qbm/http/src/qbm/http/routing/context.h:717 -->
+<!-- src: qbm/http/src/qbm/http/routing/context.h:729 -->
 
 The view is valid for the context's whole life, the router's destruction included: it points into the compiled route names, which the context's task chain retains (`qbm/http/src/qbm/http/routing/radix_tree.h:62`).
 
@@ -46,17 +46,17 @@ struct SlowRequests final : qb::http::IRequestObserver<qb::http::DefaultSession>
 };
 router().add_observer(std::make_shared<SlowRequests>());
 ```
-<!-- src: qbm/http/src/qbm/http/routing/observer.h:70; qbm/http/src/qbm/http/routing/router.h:301 -->
+<!-- src: qbm/http/src/qbm/http/routing/observer.h:72; qbm/http/src/qbm/http/routing/router.h:301 -->
 
-`RequestEnd` says how the request ended and how long it took (`qbm/http/src/qbm/http/routing/observer.h:39`):
+`RequestEnd` says how the request ended and how long it took (`qbm/http/src/qbm/http/routing/observer.h:41`):
 
 | `outcome` | when |
 |---|---|
 | `RESPONDED` | the response was decided and handed to the session that received the request |
 | `SESSION_GONE` | the response was decided after the session had gone -- the client left: nothing was sent, and the status is what the context ended with (503 for a cancellation) |
-| `SUPPRESSED` | the context was finalized without a response (`suppress_response()`, a WebSocket upgrade handed over, a request whose routing threw); told when the context is destroyed |
+| `SUPPRESSED` | the context was finalized without a response (`suppress_response()`, a WebSocket upgrade handed over, a request whose routing threw), told when the context is destroyed; or the session threw as it was handed the response, told then, the error logged |
 
-`duration` runs from the router receiving the request -- before the `PRE_ROUTING` hooks -- to the response handed to the session: the routing, the middleware, the handler however long an asynchronous one kept the request, the `PRE_RESPONSE_SEND` hooks and the protocol's serialization of the response (into the connection's output on HTTP/1.1, into frames on HTTP/2 and HTTP/3). The transmission to the peer is not in it, and neither are the reading and parsing of the request. For a suppressed response it runs to the context's destruction.
+`duration` runs from the router receiving the request -- before the `PRE_ROUTING` hooks -- to the response handed to the session: the routing, the middleware, the handler however long an asynchronous one kept the request, the `PRE_RESPONSE_SEND` hooks and the protocol's serialization of the response (into the connection's output on HTTP/1.1, into frames on HTTP/2 and HTTP/3). The transmission to the peer is not in it, and neither are the reading and parsing of the request. For a suppressed response it runs to the context's destruction, or to the session's failure to take it.
 
 Both functions run on the router's thread and are `noexcept`: an exception escaping one terminates. An observer is shared by every request of its router, like a middleware: per-request state goes in the context. A context keeps the observers registered when it was created; `router.clear()` removes them all; a null observer is ignored.
 
