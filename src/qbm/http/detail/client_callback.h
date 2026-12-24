@@ -87,14 +87,27 @@ using kept_callable_t =
                                || (std::is_polymorphic_v<std::remove_cvref_t<F>> && !std::is_final_v<std::remove_cvref_t<F>>) ),
                        F, std::decay_t<F>>;
 
-/// @p callable as a function that keeps it would, for one that calls it at once: a copy of a name, itself otherwise.
-template <typename Callable>
-[[nodiscard]] constexpr decltype(auto)
-keep(std::remove_reference_t<Callable> &callable) {
-    if constexpr (std::is_lvalue_reference_v<Callable> && !std::is_reference_v<kept_callable_t<Callable>>)
-        return kept_callable_t<Callable>(callable);
+/// @p kept, what a function keeps of a callable given as @p Callable, as a call of what was given sees it: an lvalue, const
+/// when that is.
+template <typename Callable, typename Kept>
+[[nodiscard]] constexpr auto &
+as_given(Kept &kept) noexcept {
+    if constexpr (std::is_function_v<std::remove_reference_t<Callable>>)
+        return kept; // a pointer to it
     else
-        return static_cast<Callable &&>(callable);
+        return static_cast<std::remove_reference_t<Callable> &>(kept);
+}
+
+/// Calls @p callable at once, for a function that would keep it: a copy of a name, called as the name is; a temporary itself.
+template <typename Callable, typename... Args>
+void
+call_at_once(std::remove_reference_t<Callable> &callable, Args &&...args) {
+    if constexpr (std::is_lvalue_reference_v<Callable>) {
+        kept_callable_t<Callable> kept(callable);
+        as_given<Callable>(kept)(std::forward<Args>(args)...);
+    } else {
+        static_cast<Callable &&>(callable)(std::forward<Args>(args)...);
+    }
 }
 
 } // namespace qb::http::detail
