@@ -285,16 +285,16 @@ Usage: `router.get("/a", [](auto ctx)->qb::io::async::task<void>{ co_return; });
 > All middleware are class templates over `SessionType`; each ships a `*_middleware<S>(...)` factory returning `std::shared_ptr<...>`. Register via `router.use(...)` / `group->use(...)`. Generic builder: `qb::http::middleware::make<Tag,S>(args...)` (`src/qbm/http/middleware/make.h`).
 
 ## CORS — `src/qbm/http/middleware/cors.h`
-### `qb::http::CorsOptions` — `cors.h:94`
+### `qb::http::CorsOptions` — `cors.h:95`
 Fluent config; setters return `CorsOptions&`:
 `CorsOptions(); explicit CorsOptions(std::vector<std::string> origins); origins(vector) / origin_patterns(vector) / origin_matcher(std::function<bool(const std::string&)>) ; methods(vector) / all_methods(); headers(vector) / common_headers(); expose_headers(vector); credentials(AllowCredentials); CorsOptions& max_age(qb::duration);`
 `enum class AllowCredentials{No,Yes}; enum class OriginMatchStrategy{Exact,Regex,Function};` Presets: `static CorsOptions permissive(); static CorsOptions secure(const std::vector<std::string>& origins);`. **`max_age` takes `qb::duration`** (serialized as integer seconds; default 86400s). Default methods `{GET,HEAD,POST}`, default credentials `No`.
 Usage: `auto opt = qb::http::CorsOptions::secure({"https://app"}).max_age(std::chrono::hours(1));`
 
-### `qb::http::CorsMiddleware<S>` — `cors.h:319`
+### `qb::http::CorsMiddleware<S>` — `cors.h:320`
 `CorsMiddleware(); explicit CorsMiddleware(const CorsOptions&, name="CorsMiddleware"); static std::shared_ptr<...> dev(name); static std::shared_ptr<...> secure(origins, name); const CorsOptions& get_cors_options() const; CorsMiddleware& update_options(const CorsOptions&);`
 Adds `Access-Control-*` headers; handles preflight OPTIONS. Default ctor = permissive.
-Factories (`cors.h:522`): `cors_middleware<S>(options=permissive(), name)`, `cors_dev_middleware<S>(name)`, `cors_secure_middleware<S>(origins, name)`.
+Factories (`cors.h:523`): `cors_middleware<S>(options=permissive(), name)`, `cors_dev_middleware<S>(name)`, `cors_secure_middleware<S>(origins, name)`.
 Usage: `router.use(qb::http::cors_secure_middleware<S>({"https://app"}));`
 
 ## JWT — `src/qbm/http/middleware/jwt.h` · **needs `QB_HAS_SSL`**
@@ -494,12 +494,12 @@ The `qb::json` overload (`src/qbm/http/validation/error.h:152-157`, Huly QB-1008
 `Preview` keeps the longest complete UTF-8 prefix within the byte budget for strings and serialized compound values.
 
 ### Rules — `src/qbm/http/validation/rule.h`
-- `enum class DataType{STRING,INTEGER,NUMBER,BOOLEAN,OBJECT,ARRAY,NUL,ANY}` (`rule.h:32`).
-- `class IRule { virtual bool validate(const qb::json&, const std::string& field_path, Result&) const=0; virtual std::string rule_name() const=0; }` (`rule.h:39`).
-- `PatternRule` matches the whole string. JSON Schema `pattern` searches for a substring unless explicitly anchored; both use ECMAScript syntax and preserve the pattern/input limits and regex-engine failure diagnostics.
+- `enum class DataType{STRING,INTEGER,NUMBER,BOOLEAN,OBJECT,ARRAY,NUL,ANY}` (`rule.h:33`).
+- `class IRule { virtual bool validate(const qb::json&, const std::string& field_path, Result&) const=0; virtual std::string rule_name() const=0; }` (`rule.h:40`).
+- `PatternRule` matches the whole string. JSON Schema `pattern` searches for a substring unless explicitly anchored; both use ECMAScript syntax and preserve the pattern/input limits. The match is the module's own (`std::regex` compiles the expression only): bounded in time and stack, the same on every standard library; a back-reference alone can be given up on, with its own message.
 - `TypeRule(DataType)` (+ `static std::string data_type_to_string(DataType) noexcept`), `RequiredRule`, `MinLengthRule(size_t)`, `MaxLengthRule(size_t)`, `PatternRule(std::string)` (ctor throws `std::invalid_argument` on >1024-char/invalid), `MinimumRule(double,exclusive=false)` / `MaximumRule(double,exclusive=false)` (also `qb::json` and integral bounds), `EnumRule(qb::json)` (ctor throws if not array), `UniqueItemsRule`, `MinItemsRule(size_t)`, `MaxItemsRule(size_t)`, `MinPropertiesRule(size_t)`, `MaxPropertiesRule(size_t)`, `PropertyNamesRule(const qb::json&)`, `ItemsRule(ItemsRuleLogic, additional_items_policy=true)`, `CustomRule(CustomValidateFn, std::string rule_name)`.
 - String lengths count Unicode code points in valid UTF-8; malformed programmatic strings fail without copying them into an error. Numeric bounds retain signed/unsigned integer precision, and `EnumRule` / `UniqueItemsRule` compare JSON numbers exactly at every nesting level. A numeric `exclusiveMinimum` / `exclusiveMaximum` stands alone; the earlier boolean form beside `minimum` / `maximum` remains supported.
-- `using ItemsRuleLogic=std::variant<std::shared_ptr<SchemaValidator>, std::vector<std::shared_ptr<SchemaValidator>>>` (`rule.h:373`); `using CustomValidateFn=std::function<bool(const qb::json&,const std::string&,Result&)>` (`rule.h:403`).
+- `using ItemsRuleLogic=std::variant<std::shared_ptr<SchemaValidator>, std::vector<std::shared_ptr<SchemaValidator>>>` (`rule.h:375`); `using CustomValidateFn=std::function<bool(const qb::json&,const std::string&,Result&)>` (`rule.h:405`).
 
 ### `qb::http::validation::SchemaValidator` — `src/qbm/http/validation/schema_validator.h:33`
 `explicit SchemaValidator(const qb::json& schema);` (throws `std::invalid_argument` if not an object) `bool validate(const qb::json& data, Result&) const; SchemaValidator& set_error_value_policy(ErrorValuePolicy, preview_bytes=256) noexcept; std::optional<qb::json> make_offending_value(const qb::json&) const;` `enum class ErrorValuePolicy{Full,Preview,None}`. Nesting bound: 64 sub-schemas per validation, one budget shared by every keyword that holds a sub-schema (`properties`, `items`, `additionalItems`, `additionalProperties`, `propertyNames`, `allOf`/`anyOf`/`oneOf`/`not`); past it, error `schemaTooDeep` (`src/qbm/http/validation/schema_validator.h:163-169`).

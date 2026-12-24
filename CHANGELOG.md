@@ -3659,10 +3659,17 @@ All notable changes to the qbm-http module are documented here. The format is ba
   `noexcept` members of `Context` that copy a string are held the same way: `cancellation_reason()` answers an empty text,
   `path_param<std::string>()` and `query_param<std::string>()` throw `std::bad_alloc`, and a `Slot` whose name is longer
   than the library's small buffer is found without the copy. Tests: `qbm-http-test-unit-context-cancel-alloc-failure`.
-- **A value the pattern engine gives up on for its length is refused with that reason (Huly QB-1284).** Microsoft's
-  `std::regex` throws `error_stack` where a repeated group nests past a limit of its own, under the 2 KiB the rule
-  allows; the error said "regex complexity limit exceeded" and says now "Pattern could not be evaluated on a value this
-  long (regex recursion limit exceeded)." The verdict is the same, and so is every other message.
+- **A validation pattern and a CORS origin pattern give one answer on every standard library (Huly QB-1284).**
+  `std::regex` matched them, and the libraries differed: a valid value of some hundreds of octets was refused by one
+  (Microsoft's, on a repeated group), a pattern that goes back often by another (`^(a|aa)+$`, libc++). `std::regex` reads
+  the expression as before, and the module matches it: at most the value's length times the expression's size in steps,
+  and under 16 KiB of stack whatever the length. A pattern with a back-reference (`(\w+) \1`) alone is still tried one
+  way after the other, and past a bound the value is refused with "Pattern could not be evaluated (regex complexity
+  limit exceeded).", for an Origin as one that does not match. The answers are the ECMAScript standard's, where a library
+  gave others: `\b`, `\B` and `^` in a look-ahead, `\B` at the end of the text (libc++), `\cJ` and a group left by a
+  turn of its loop (libstdc++); `\w` and the other classes hold ASCII alone, whatever the global locale. An expression
+  that spells out more than 100,000 states, `(?:a{1000}){1000}`, is refused when the rule is made, as libstdc++ did.
+  Tests: `qbm-http-test-unit-pattern`.
 
 - **The HTTP/1.1 server checks the `Host` field -- one, naming a host and an optional port, or the request is answered
   400 --, an absolute-form target's authority is the field's value, and a field value ends at its last octet that is no

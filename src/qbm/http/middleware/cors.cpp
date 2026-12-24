@@ -71,12 +71,13 @@ CorsOptions::is_origin_allowed(const std::string &origin) const {
             return std::find(_origins.begin(), _origins.end(), origin) != _origins.end();
         case OriginMatchStrategy::Regex:
             ensure_patterns_compiled();
-            for (const auto &pattern : _regex_patterns) {
-                if (regex_match_with_timeout(origin, pattern)) {
-                    return true;
-                }
+            try {
+                // A pattern given up on (a back-reference alone can be) has not matched: the next one is asked.
+                return std::any_of(_patterns.begin(), _patterns.end(),
+                                   [&](auto const &pattern) { return pattern.matches(origin) == detail::pattern_answer::yes; });
+            } catch (...) {
+                return false; // Fail closed: memory refused grants nothing.
             }
-            return false;
         case OriginMatchStrategy::Function:
             if (!_origin_matcher_fn) {
                 return false;
@@ -96,7 +97,7 @@ CorsOptions::is_origin_allowed(const std::string &origin) const {
 void
 CorsOptions::ensure_patterns_compiled() const {
     if (!_patterns_compiled && _match_strategy == OriginMatchStrategy::Regex) {
-        _regex_patterns.clear();
+        _patterns.clear();
 
         // Security: Limit number of patterns to prevent memory/compilation overhead
         std::size_t patterns_to_compile = std::min(_origins.size(), cors_security_limits::MAX_REGEX_PATTERNS);
@@ -110,8 +111,7 @@ CorsOptions::ensure_patterns_compiled() const {
             }
 
             try {
-                // Use optimized flag for better performance
-                _regex_patterns.emplace_back(pattern_str, std::regex_constants::ECMAScript | std::regex_constants::optimize);
+                _patterns.emplace_back(pattern_str);
             } catch (const std::regex_error & /*e*/) {
                 // Optionally log invalid regex patterns from config, but don't let it stop middleware.
             }

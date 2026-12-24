@@ -95,7 +95,7 @@ The concrete rules below map one-to-one onto JSON-Schema keywords. You rarely in
 | --- | --- | --- |
 | `TypeRule(DataType)` | `"type"` | any — checks the JSON kind |
 | `MinLengthRule(size_t)` / `MaxLengthRule(size_t)` | `"minLength"` / `"maxLength"` | strings (Unicode code-point count); arrays retain the module's historical element-count extension |
-| `PatternRule(std::string regex)` | `"pattern"` | strings — full `std::regex_match` |
+| `PatternRule(std::string regex)` | `"pattern"` | strings — the whole value matches |
 | `MinimumRule(double, bool exclusive=false)` | `"minimum"` / `"exclusiveMinimum"` | numbers; also accepts integral or `qb::json` bounds without rounding |
 | `MaximumRule(double, bool exclusive=false)` | `"maximum"` / `"exclusiveMaximum"` | numbers; also accepts integral or `qb::json` bounds without rounding |
 | `EnumRule(qb::json allowed_values)` | `"enum"` | any — exact JSON value membership, including mixed numeric kinds |
@@ -140,7 +140,7 @@ If a parameter rule returns `false` without adding an error, `ParameterValidator
 
 > **Some constructors throw at build time, not at `validate()` time.** `PatternRule` throws `std::invalid_argument` if the pattern exceeds 1024 characters or fails to compile as an ECMAScript regex. `EnumRule` throws if its argument is not a JSON array; `MinimumRule(qb::json)` and `MaximumRule(qb::json)` throw if their bounds are not numbers. `SchemaValidator`'s constructor (and therefore `RequestValidator::for_body`) throws if the schema is not a JSON object. Wrap construction in `try/catch` when the schema or pattern comes from untrusted input.
 
-> **`PatternRule` is a ReDoS surface.** It uses `std::regex_match` (full match, not search) and has no execution timeout. To bound cost it rejects inputs longer than 2 KiB (`MAX_REGEX_INPUT_LENGTH`) and caps pattern length at 1024 characters, but a pathological pattern can still be super-linear. Prefer linear-time patterns. The 2 KiB input cap is deliberately small: libstdc++'s `std::regex` executor recurses one stack frame per matched character, so a longer input against even a benign `.*` pattern overflows the stack (measured to crash above ~4 KiB on Linux) — the cap keeps matching below that limit. Microsoft's `std::regex` has a limit of its own under the cap: it gives up where a repeated group -- `^(a|b)*$`, `^([a-z]+-?)+$` -- nests past some hundreds of repetitions, and such a value is refused with "Pattern could not be evaluated on a value this long (regex recursion limit exceeded)." and not as a mismatch. Validate larger payloads by other means.
+> **What a pattern costs.** `std::regex` reads the expression, and the module matches it, so that every standard library gives the same answer: all the ways through the expression advance together, in at most the value's length times the expression's size in steps, and on under 16 KiB of stack whatever the length. `PatternRule` matches the whole value; a schema's `pattern` searches in it. A value longer than 2 KiB (`MAX_REGEX_INPUT_LENGTH`) is refused, and an expression longer than 1024 characters, or one that spells out more than 100,000 states (`(?:a{1000}){1000}`), is refused when the rule is made. A pattern with a back-reference (`(\w+) \1`) alone is tried one way after the other: past a bound of its own the value is refused with "Pattern could not be evaluated (regex complexity limit exceeded)." and not as a mismatch. `\w`, `\s` and the other classes hold ASCII alone, whatever the locale. Validate larger payloads by other means.
 
 > **`RequiredRule` and `ItemsRule` are placeholders.** Their `validate()` returns `true` unconditionally; the real `required` / `items` logic lives inside `SchemaValidator` (and, for presence, inside `ParameterValidator`). Do not attach them to a `ParameterRuleSet` expecting them to fire.
 
@@ -161,9 +161,9 @@ The schema `pattern` keyword searches for a match anywhere in a string, as requi
 `"es"` accepts `"expression"`. Supply `^...$` for a whole-field constraint. This differs
 from standalone `PatternRule`, which keeps full-string matching. Both use ECMAScript
 regular expressions, reject patterns above 1024 bytes and inputs above 2 KiB, and report
-a matching-engine `std::regex_error` as a validation failure. Patterns are compiled lazily
-with the cached rules; invalid or oversized definitions still throw `std::invalid_argument`
-when that node is first evaluated. The limits do not make arbitrary patterns linear-time.
+a value given up on (see above: a back-reference alone) as a validation failure. Patterns are
+compiled lazily with the cached rules; invalid or oversized definitions still throw
+`std::invalid_argument` when that node is first evaluated.
 
 ```cpp
 // <!-- src: qbm/http/tests/unit/validation/validation-schema.cpp (schema shape) -->

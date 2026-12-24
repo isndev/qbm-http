@@ -35,7 +35,7 @@ qb::http::Router<MySession> router;
 router.use(qb::http::cors_dev_middleware<MySession>());
 router.compile();
 ```
-<!-- src: qbm/http/src/qbm/http/middleware/cors.h:534 -->
+<!-- src: qbm/http/src/qbm/http/middleware/cors.h:535 -->
 
 `Router::use` accepts a `std::shared_ptr<IMiddleware<SessionType>>` (what every factory returns), a coroutine `(ctx) -> qb::io::async::task<void>` handler, a sync `(ctx, next)` lambda, or in-place constructor arguments. See [the middleware overview](./07-middleware.md) for the four overloads.
 
@@ -49,7 +49,7 @@ Configuration lives in `qb::http::CorsOptions`, a fluent builder. The full surfa
 | Option | Method | Type / default |
 |---|---|---|
 | Allowed origins (exact) | `origins(std::vector<std::string>)` | exact, case-sensitive; `"*"` matches all |
-| Allowed origins (regex) | `origin_patterns(std::vector<std::string>)` | ECMAScript regex, ReDoS-bounded |
+| Allowed origins (regex) | `origin_patterns(std::vector<std::string>)` | ECMAScript regex, the whole origin; bounded in time and stack |
 | Allowed origins (function) | `origin_matcher(std::function<bool(const std::string&)>)` | custom predicate; fails closed on throw |
 | Allowed methods | `methods(std::vector<std::string>)` / `all_methods()` | default `{"GET","HEAD","POST"}` |
 | Allowed request headers | `headers(std::vector<std::string>)` / `common_headers()` | empty by default |
@@ -75,7 +75,7 @@ opts.origins({"https://app.example.com"})
 
 router.use(qb::http::cors_middleware<MySession>(opts));
 ```
-<!-- src: qbm/http/src/qbm/http/middleware/cors.h:127,171,190,222,234,522 -->
+<!-- src: qbm/http/src/qbm/http/middleware/cors.h:128,172,191,223,235,523 -->
 
 **Presets and factories:**
 
@@ -94,7 +94,7 @@ site read a logged-in victim's authenticated responses. Do not restore `credenti
 permissive policy is for **public, non-credentialed** resources; if you need credentialed cross-origin
 requests, enumerate the origins explicitly with `CorsOptions::secure(...)` / `cors_secure_middleware`.
 
-> **ReDoS note.** With `origin_patterns` (regex matching), the middleware bounds origin length (`MAX_ORIGIN_LENGTH = 2048`), pattern count, and pattern length to mitigate catastrophic backtracking. Keep your patterns linear — no nested quantifiers — because qb's HTTP stack is single-threaded per listener and cannot interrupt a runaway `std::regex` match.
+> **What a pattern costs.** An `origin_patterns` expression matches the whole `Origin`, in at most the origin's length times the expression's size in steps and on under 16 KiB of stack, the same on every standard library (see [the validator's patterns](./12-validation.md)). An `Origin` longer than `MAX_ORIGIN_LENGTH` (2048) is refused, an expression longer than 1024 characters or that does not compile is skipped, and so are those past the hundredth. A back-reference (`\1`) alone is tried one way after the other, and given up on past a bound: that origin is not allowed by it.
 
 ## JWT
 
