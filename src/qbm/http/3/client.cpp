@@ -775,9 +775,11 @@ Client::dispatch(qb::io::async::quic::backend_replaced const &) noexcept {
     // From here, and until that turn: not connected -- a request pushed is queued, a connect() held as during a teardown
     // (connect_from()) --, and the old engine reached by no path: each tests `_h3` first.
     _ended_by_replacement = true;
-    _replaced_h3          = std::move(_h3);
-    _is_connected         = false;
-    _h3_ready             = false;
+    if (_h3)
+        _h3->mark_closing(); // nor by a turn it asked of the loop
+    _replaced_h3  = std::move(_h3);
+    _is_connected = false;
+    _h3_ready     = false;
 }
 
 bool

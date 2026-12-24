@@ -34,12 +34,14 @@
 #include <new>
 #include <optional>
 #include <random>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#include <qb/io/async.h>
 #include <qb/io/quic/types.h>
 #include <qbm/http/middleware/compression.h>
 
@@ -80,6 +82,11 @@ struct Transport {
     std::vector<std::uint64_t>      resets;
     std::vector<std::uint64_t>      drained;
     std::optional<std::string>      closed;
+    std::vector<std::uint64_t>      sends;             ///< the stream of each send taken, in their order
+    std::vector<std::size_t>        sizes;             ///< and its bytes
+    int                             refuse_resets = 0; ///< the resets to come that are refused
+    /// Called under each send, its chunk held: what the transport tells there, or a handler does.
+    std::function<void(std::uint64_t)> under_send;
 
     [[nodiscard]] qb::io::quic::settings const &
     settings() const noexcept {
@@ -106,11 +113,17 @@ struct Transport {
         bytes += data.size();
         most_frames = std::max(most_frames, frames);
         most_bytes  = std::max(most_bytes, bytes);
+        sends.push_back(id);
+        sizes.push_back(data.size());
+        if (const auto told = under_send) // a copy: what is told may take it back
+            told(id);
     }
     void
     extend_http3_stream_credit(std::uint64_t, std::uint64_t, std::uint64_t) {}
     void
     reset_http3_stream(std::uint64_t, std::uint64_t id, std::uint64_t) {
+        if (refuse_resets != 0 && --refuse_resets >= 0)
+            throw std::bad_alloc{};
         resets.push_back(id);
         drop(id);
     }
@@ -387,7 +400,7 @@ TEST(Http3OutputBounds, AnUploadLargerThanTheBytesQuicMayHoldArrivesWhole) {
 
 // The transport refuses a send an acknowledgement brought -- its memory --: nobody called who could ask again, and with
 // nothing of the stream on its way no acknowledgement would come to. An owner that settles, the server, asks on its own
-// turn; for the client's the connection asks once more.
+// turn; for one that does not, the connection asks once more.
 TEST(Http3OutputBounds, ASendRefusedAsRoomComesBackIsAskedAgain) {
     const auto body = pattern(300 * 1024);
     Pair       pair{bounds(16, 64 * 1024), bounds(16, 64 * 1024)};
@@ -650,6 +663,338 @@ TEST(Http3OutputBounds, AnyOrderOfWritesAcknowledgementsAndClosesKeepsTheBoundsA
         for (auto const &[id, body] : bodies) {
             ASSERT_EQ(pair.client_side.responses.count(id), 1u) << "seed " << seed << ", stream " << id << " never ended";
             ASSERT_TRUE(pair.client_side.responses.at(id).body().as<std::string>() == body) << "seed " << seed << ", stream " << id;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------- what is told under a send, and a drain's share
+
+/// Passes of the loop, none of which waits, until `done` or `at_most` of them: how many ran.
+template <typename Done>
+int
+passes_until(Done &&done, int at_most = 50) {
+    int passes = 0;
+    for (; passes < at_most && !done(); ++passes)
+        qb::io::async::run(EVRUN_NOWAIT);
+    return passes;
+}
+
+// The transport may give back all it holds of a stream before the send that handed it over returns: the native backend
+// writes its packets inside the send, and a handler under it may run the loop. The stream then waited for an
+// acknowledgement that had come already, and with nothing on its way no other would.
+TEST(Http3OutputBounds, AStreamAcknowledgedUnderItsOwnSendsLeavesWhole) {
+    const auto body = pattern(300 * 1024);
+    for (const bool upload : {false, true}) {
+        SCOPED_TRACE(upload ? "an upload" : "an answer");
+        Pair              pair{bounds(16, 64 * 1024), bounds(16, 64 * 1024)};
+        qb::http::Request request{upload ? qb::http::method::POST : qb::http::method::GET, qb::io::uri("https://example.test/")};
+        if (upload) {
+            request.body()              = body;
+            pair.client_side.under_send = [&](std::uint64_t id) {
+                pair.client->add_ack_offset(id, pair.client_side.acknowledge(id, ~std::uint64_t{0}));
+            };
+            ASSERT_TRUE(pair.client->submit_request(0, request));
+        } else {
+            pair.ask(0);
+            pair.server_side.under_send = [&](std::uint64_t id) {
+                (void) pair.acknowledge_server(id);
+            };
+            ASSERT_TRUE(pair.server->submit_response(0, answer(body)));
+        }
+        Transport &side = upload ? static_cast<Transport &>(pair.client_side) : pair.server_side;
+        EXPECT_TRUE(side.streams[0].fin) << side.streams[0].wire.size() << " bytes left, and nothing is on its way";
+        EXPECT_GT(side.sends.size(), 5u) << "one batch took it all: the case proves nothing";
+        pair.expect_within();
+        pair.settle();
+        ASSERT_EQ(upload ? pair.server_side.requests.count(0) : pair.client_side.responses.count(0), 1u);
+        EXPECT_TRUE((upload ? pair.server_side.requests.at(0).body() : pair.client_side.responses.at(0).body()).as<std::string>() == body);
+    }
+}
+
+// The same of the control and QPACK streams, on a transport that holds less than the SETTINGS take.
+TEST(Http3OutputBounds, TheConnectionsOwnStreamsAcknowledgedUnderTheirSendsLeaveWhole) {
+    ServerOwner whole;
+    whole.bounds = bounds(16, 1024);
+    ServerConnection reference{whole, 7, ServerConnection::role::server};
+    ASSERT_TRUE(reference.bind_local_streams());
+
+    ServerOwner side;
+    side.bounds = bounds(16, 1);
+    ServerConnection server{side, 7, ServerConnection::role::server};
+    side.under_send = [&](std::uint64_t id) {
+        server.add_ack_offset(id, side.acknowledge(id, ~std::uint64_t{0}));
+    };
+    ASSERT_TRUE(server.bind_local_streams());
+    EXPECT_FALSE(side.passed);
+    ASSERT_EQ(side.streams.size(), whole.streams.size());
+    for (auto const &[id, stream] : whole.streams)
+        EXPECT_EQ(side.streams[id].wire, stream.wire) << "stream " << id;
+
+    // and one whose peer acknowledges nothing yet waits: it asks for no turn of the loop, for there is nothing to do with it
+    ServerOwner idle;
+    idle.bounds = bounds(16, 1);
+    ServerConnection waiting{idle, 7, ServerConnection::role::server};
+    ASSERT_TRUE(waiting.bind_local_streams());
+    EXPECT_FALSE(waiting.owes_transport());
+}
+
+// A stream freed under its own sends goes on after those that have something to write, not before them.
+TEST(Http3OutputBounds, AStreamFreedUnderItsOwnSendsLetsTheOthersWriteFirst) {
+    Pair pair{bounds(16, 64 * 1024)};
+    for (std::uint64_t id = 0; id <= 40; id += 4)
+        pair.ask(id);
+    pair.server_side.sends.clear();
+    bool asked                  = false;
+    pair.server_side.under_send = [&](std::uint64_t id) {
+        if (id == 0)
+            (void) pair.acknowledge_server(0);
+        if (!std::exchange(asked, true)) {
+            for (std::uint64_t other = 4; other <= 40; other += 4)
+                ASSERT_TRUE(pair.server->submit_response(other, answer("small")));
+        }
+    };
+    ASSERT_TRUE(pair.server->submit_response(0, answer(pattern(300 * 1024))));
+    auto const &sends  = pair.server_side.sends;
+    const auto  second = std::find(std::find_if(sends.begin(), sends.end(), [](auto id) { return id != 0; }), sends.end(), 0u);
+    EXPECT_EQ(std::count_if(sends.begin(), second, [](auto id) { return id != 0; }), 10) << "the large answer went on before them";
+    EXPECT_TRUE(pair.server_side.streams[0].fin);
+}
+
+// One drain writes 256 batches at most, 3.3.0's bound: the loop, and what waits on it, has its turn. The rest goes on by
+// itself, at the end of this pass and then at each one -- a pass, no timer: a timer's resolution would be its pace.
+TEST(Http3OutputBounds, ADrainWritesItsShareAndTheLoopsNextPassesTheRest) {
+    static constexpr std::uint64_t answers = 1000;
+    Pair                           pair{bounds(4096, 16 * 1024 * 1024, answers)};
+    for (std::uint64_t n = 0; n < answers; ++n)
+        pair.ask(4 * n);
+    qb::io::async::run(EVRUN_NOWAIT); // whatever this thread's loop had to do
+    auto &sends                 = pair.server_side.sends;
+    pair.server_side.under_send = [&](std::uint64_t) {
+        pair.server_side.under_send = nullptr;
+        for (std::uint64_t n = 1; n < answers; ++n) // queued under a send, written by the drain under way
+            ASSERT_TRUE(pair.server->submit_response(4 * n, answer("answer " + std::to_string(n))));
+    };
+    sends.clear();
+    ASSERT_TRUE(pair.server->submit_response(0, answer("first")));
+    EXPECT_EQ(sends.size(), 256u) << "a drain wrote more, or less, than its share";
+    std::vector<std::size_t> shares;
+    while (sends.size() < answers && shares.size() < 10) {
+        const auto written = sends.size();
+        qb::io::async::run(EVRUN_NOWAIT);
+        shares.push_back(sends.size() - written);
+    }
+    EXPECT_EQ(shares, (std::vector<std::size_t>{256, 256, 232}));
+    EXPECT_FALSE(pair.server->owes_transport());
+    pair.settle();
+    pair.expect_within();
+    EXPECT_EQ(pair.client_side.responses.size(), answers);
+}
+
+// An owner whose loop is not qb's hears no such pass. The rest leaves at the next event, whichever: an acknowledgement of
+// what the drain wrote, which must come; what the peer sends, as in 3.3.0; a stream's close.
+TEST(Http3OutputBounds, TheRestOfADrainLeavesAtTheNextEventToo) {
+    static constexpr std::uint64_t answers = 1000;
+    for (const int event : {0, 1, 2}) {
+        SCOPED_TRACE(event == 0 ? "an acknowledgement" : event == 1 ? "bytes read" : "a close");
+        Pair pair{bounds(4096, 16 * 1024 * 1024, answers + 1)};
+        for (std::uint64_t n = 0; n < answers; ++n)
+            pair.ask(4 * n);
+        auto &sends                 = pair.server_side.sends;
+        pair.server_side.under_send = [&](std::uint64_t) {
+            pair.server_side.under_send = nullptr;
+            for (std::uint64_t n = 1; n < answers; ++n)
+                ASSERT_TRUE(pair.server->submit_response(4 * n, answer("answer")));
+        };
+        sends.clear();
+        ASSERT_TRUE(pair.server->submit_response(0, answer("answer")));
+        ASSERT_EQ(sends.size(), 256u);
+        if (event == 0)
+            ASSERT_TRUE(pair.acknowledge_server(0));
+        else if (event == 1)
+            pair.ask(4 * answers);
+        else {
+            pair.server_side.drop(0);
+            pair.server->close_stream(0, 0);
+        }
+        EXPECT_EQ(sends.size(), 512u) << "the rest did not go on";
+        qb::io::async::run(EVRUN_NOWAIT);
+        EXPECT_EQ(sends.size(), 768u) << "a pass of the loop is one share, however many drains left something";
+    }
+}
+
+// A connection that ends, or that its owner marks closing, with output left: the turn it asked of the loop does nothing.
+TEST(Http3OutputBounds, TheTurnOfAConnectionThatEndedWritesNothing) {
+    static constexpr std::uint64_t answers = 300;
+    for (const bool destroyed : {false, true}) {
+        SCOPED_TRACE(destroyed);
+        Pair pair{bounds(4096, 16 * 1024 * 1024, answers)};
+        for (std::uint64_t n = 0; n < answers; ++n)
+            pair.ask(4 * n);
+        pair.server_side.under_send = [&](std::uint64_t) {
+            pair.server_side.under_send = nullptr;
+            for (std::uint64_t n = 1; n < answers; ++n)
+                ASSERT_TRUE(pair.server->submit_response(4 * n, answer("answer")));
+        };
+        pair.server_side.sends.clear();
+        ASSERT_TRUE(pair.server->submit_response(0, answer("answer")));
+        ASSERT_EQ(pair.server_side.sends.size(), 256u);
+        if (destroyed)
+            pair.server.reset();
+        else
+            pair.server->mark_closing();
+        for (int pass = 0; pass < 3; ++pass)
+            qb::io::async::run(EVRUN_NOWAIT);
+        EXPECT_EQ(pair.server_side.sends.size(), 256u);
+    }
+}
+
+// The connection moved meanwhile: the turn it asked finds it where it is.
+TEST(Http3OutputBounds, TheTurnOfAConnectionMovedMeanwhileWritesTheRest) {
+    static constexpr std::uint64_t answers = 300;
+    Pair                           pair{bounds(4096, 16 * 1024 * 1024, answers)};
+    for (std::uint64_t n = 0; n < answers; ++n)
+        pair.ask(4 * n);
+    pair.server_side.under_send = [&](std::uint64_t) {
+        pair.server_side.under_send = nullptr;
+        for (std::uint64_t n = 1; n < answers; ++n)
+            ASSERT_TRUE(pair.server->submit_response(4 * n, answer("answer")));
+    };
+    pair.server_side.sends.clear();
+    ASSERT_TRUE(pair.server->submit_response(0, answer("answer")));
+    pair.server = std::make_unique<ServerConnection>(std::move(*pair.server));
+    EXPECT_TRUE(pair.server->owes_transport());
+    qb::io::async::run(EVRUN_NOWAIT);
+    EXPECT_EQ(pair.server_side.sends.size(), answers);
+    pair.settle();
+    EXPECT_EQ(pair.client_side.responses.size(), answers);
+}
+
+// An answer given up under its own send, larger than its room: by the client's STOP_SENDING, by the program, or with its
+// connection. nghttp3, told how much of it went, offered the rest again; the pump, which hands out nothing of such a
+// stream, asked for ever. The other answers leave, and the connection owes nothing more. (Red, the drain ends at its share.)
+TEST(Http3OutputBounds, AnAnswerGivenUpUnderItsOwnSendEndsThere) {
+    enum class by { a_stop, the_program, the_programs_stream, the_end_of_the_connection };
+    for (int each = 0; each < 16; ++each) {
+        const auto how          = static_cast<by>(each % 4);
+        const bool more_room    = each % 8 >= 4; // for its next chunk too
+        const bool acknowledged = each >= 8;     // under that send: it holds nothing any more
+        SCOPED_TRACE("by " + std::to_string(each % 4) + (more_room ? ", room for more" : "") + (acknowledged ? ", acknowledged" : ""));
+        Pair pair{bounds(16, more_room ? 200000 : 9000)};
+        for (const std::uint64_t id : {0u, 4u, 8u})
+            pair.ask(id);
+        if (how == by::the_programs_stream) {
+            ASSERT_TRUE(pair.server->begin_streamed_response(4, answer()));
+        }
+        pair.server_side.sends.clear();
+        pair.server_side.under_send = [&](std::uint64_t id) {
+            pair.server_side.under_send = nullptr;
+            ASSERT_EQ(id, 4u);
+            if (acknowledged) {
+                ASSERT_TRUE(pair.acknowledge_server(4));
+            }
+            switch (how) {
+                case by::a_stop:
+                    EXPECT_TRUE(pair.server->cancel_response(4));
+                    break;
+                case by::the_program:
+                    pair.server->shutdown_stream_write(4);
+                    pair.server_side.reset_http3_stream(7, 4, 0x10c);
+                    break;
+                case by::the_programs_stream:
+                    EXPECT_TRUE(pair.server->abandon_streamed_response(4));
+                    pair.server_side.reset_http3_stream(7, 4, 0x10c);
+                    break;
+                case by::the_end_of_the_connection:
+                    pair.server.reset();
+                    break;
+            }
+        };
+        if (how == by::the_programs_stream) {
+            ASSERT_TRUE(pair.server->write_streamed_body(4, pattern(more_room ? 300000 : 10247)));
+        } else
+            (void) pair.server->submit_response(4, answer(pattern(more_room ? 300000 : 10247)));
+        ASSERT_FALSE(pair.server_side.under_send) << "nothing left: the case proves nothing";
+        EXPECT_EQ(pair.server_side.sends.size(), 1u) << "more of it left after it was given up";
+        if (how == by::the_end_of_the_connection)
+            continue;
+        EXPECT_FALSE(pair.server->owes_transport()) << "the drain wrote its whole share of nothing, and goes on";
+        EXPECT_EQ(pair.server_side.resets, std::vector<std::uint64_t>{4});
+        pair.server->close_stream(4, 0x10c);
+        for (const std::uint64_t id : {0u, 8u}) {
+            ASSERT_TRUE(pair.server->submit_response(id, answer("small")));
+            EXPECT_TRUE(pair.server_side.streams[id].fin) << "stream " << id;
+        }
+        EXPECT_FALSE(pair.server->owes_transport());
+        pair.expect_within();
+    }
+}
+
+// The random worlds again, what the transport tells told under the sends: acknowledgements, stops, and closes. Every
+// answer not given up leaves whole, by itself, and arrives.
+TEST(Http3OutputBounds, AnyOrderOfWhatIsToldUnderTheSendsLeavesEveryAnswerWhole) {
+    for (std::uint32_t seed = 1; seed <= 300 && !::testing::Test::HasFailure(); ++seed) {
+        SCOPED_TRACE(seed);
+        std::mt19937 random{seed};
+        const auto   up_to = [&](std::uint64_t n) {
+            return static_cast<std::uint64_t>(random()) % n + 1;
+        };
+        Pair                                 pair{bounds(up_to(4) == 1 ? up_to(4) : 8 + up_to(30), 500 + up_to(30000), up_to(40))};
+        std::map<std::uint64_t, std::string> bodies;
+        static constexpr std::uint64_t       answers = 12;
+        for (std::uint64_t id = 0; id < 4 * answers; id += 4)
+            pair.ask(id);
+        bool within                 = false;
+        pair.server_side.under_send = [&](std::uint64_t id) {
+            if (std::exchange(within, true))
+                return; // under what this one told
+            if (up_to(2) == 1)
+                (void) pair.acknowledge_server(id, up_to(3) == 1 ? up_to(900) : ~std::uint64_t{0});
+            if (up_to(3) == 1)
+                (void) pair.acknowledge_server(4 * (up_to(answers) - 1));
+            if (up_to(12) == 1) {
+                const auto stopped = up_to(2) == 1 ? id : 4 * (up_to(answers) - 1);
+                if ((stopped & 0x3u) == 0 && bodies.erase(stopped) != 0) {
+                    EXPECT_TRUE(pair.server->cancel_response(stopped));
+                    pair.server->close_stream(stopped, 0x10c);
+                }
+            }
+            within = false;
+        };
+        for (std::uint64_t id = 0; id < 4 * answers; id += 4) {
+            const auto body = bodies[id] = pattern(up_to(up_to(3) == 1 ? 60000 : 3000) - 1, seed);
+            if (up_to(2) == 1) {
+                ASSERT_TRUE(pair.server->submit_response(id, answer(body)));
+            } else {
+                (void) pair.server->begin_streamed_response(id, answer()); // false once given up
+                (void) pair.server->write_streamed_body(id, body);
+                (void) pair.server->end_streamed_response(id, nullptr);
+            }
+        }
+        (void) passes_until([&] { return !pair.server->owes_transport(); });
+        EXPECT_FALSE(pair.server->owes_transport()) << "it writes for ever";
+        for (auto const &[id, body] : bodies) {
+            auto const &s = pair.server_side.streams[id];
+            EXPECT_TRUE(s.fin || pair.server_side.frames != 0) << "stream " << id << " waits, and nothing is on its way";
+        }
+        pair.server_side.under_send = nullptr;
+        // Everything is read and acknowledged, and a stream both sides ended closes: a FIN that left alone is held until then.
+        std::set<std::uint64_t> open;
+        for (auto const &[id, body] : bodies)
+            open.insert(id);
+        for (std::size_t were = open.size() + 1; open.size() < were;) {
+            were = open.size();
+            pair.settle();
+            for (auto const id : std::vector<std::uint64_t>(open.begin(), open.end())) {
+                if (pair.client_side.responses.count(id) == 1) {
+                    pair.close(id);
+                    open.erase(id);
+                }
+            }
+        }
+        pair.expect_within();
+        for (auto const &[id, body] : bodies) {
+            ASSERT_EQ(pair.client_side.responses.count(id), 1u) << "stream " << id;
+            EXPECT_TRUE(pair.client_side.responses.at(id).body().as<std::string>() == body) << "stream " << id;
         }
     }
 }
@@ -921,6 +1266,60 @@ TEST_F(Http3OutputBoundsLoopback, AnAnswerThatWaitsForRoomOutlivesTheResetOfTheR
     };
     EXPECT_TRUE(body_of(1) == body);
     EXPECT_FALSE(probe->after_first_send_on) << "the reset was never told: the case proves nothing";
+}
+
+// ---------------------------------------------------------------------------- what the transport refuses is asked again
+// Two connections. The first one's answer is refused under the turn that asks the transport again for the second's: that
+// turn had passed the first connection, nothing told of its answer again, and its client waited for ever.
+// A backend replaced, and started again, while the loop owes a turn to a connection of the former one: that turn writes
+// nothing, for the connection's id is another peer's by then.
+TEST_F(Http3OutputBoundsLoopback, TheTurnOfAReplacedBackendsConnectionWritesNothing) {
+    static constexpr int                  answers = 300;
+    std::vector<std::shared_ptr<Context>> waiting;
+    server->router().get("/", [&](std::shared_ptr<Context> ctx) { waiting.push_back(std::move(ctx)); });
+    auto  watched = std::make_unique<qb::http::test::HeldQuicBackend>();
+    auto *probe   = watched.get();
+    server->set_backend(std::move(watched));
+    auto  asking = std::make_unique<qb::http::test::HeldQuicBackend>();
+    auto *peer   = asking.get();
+    client->set_backend(std::move(asking));
+    qb::io::quic::settings settings;
+    settings.max_streams_bidi = answers;
+    client->set_max_concurrent_streams(answers);
+    listen(settings);
+    for (int tag = 0; tag < answers; ++tag)
+        ask(tag, "/");
+    ASSERT_TRUE(pump([&] { return waiting.size() == answers; }));
+    peer->hold = true; // it answers nothing to what follows
+
+    int  sends  = 0;
+    bool others = true;
+    // asked under the first answer's send: the others are written by the drain under way, which has its share and stops
+    probe->refuse_send = [&](std::uint64_t, std::uint64_t) {
+        ++sends;
+        if (std::exchange(others, false)) {
+            for (int tag = 1; tag < answers; ++tag)
+                waiting[tag]->text("an answer");
+        }
+        return false;
+    };
+    waiting[0]->text("the first");
+    ASSERT_EQ(sends, 256) << "the case proves nothing";
+
+    auto  fresh       = std::make_unique<qb::http::test::HeldQuicBackend>();
+    auto *next        = fresh.get();
+    int   strays      = 0;
+    next->refuse_send = [&](std::uint64_t, std::uint64_t) {
+        ++strays;
+        return false;
+    };
+    server->set_backend(std::move(fresh));
+    server->close();
+    listen(settings);
+    for (int pass = 0; pass < 3; ++pass)
+        qb::io::async::run(EVRUN_NOWAIT);
+    EXPECT_EQ(strays, 0) << "written to a connection the new backend never had";
+    waiting.clear();
 }
 
 } // namespace http3_output_bounds_test

@@ -1479,6 +1479,14 @@ All notable changes to the qbm-http module are documented here. The format is ba
 - **An HTTP date always has 29 characters (Huly QB-1284).** A year past 9999, which the clocks of macOS and Windows hold,
   was written with five digits; it is written as the last second of 9999. An `Expires` before 1601, which user agents
   ignore, keeping the cookie, is written as 1970. `format_timestamp()` no longer ends a Windows process on such a year.
+- **An HTTP/3 connection writes on by itself what one drain leaves (Huly QB-1284).** A drain hands QUIC 256 batches at
+  most, so that the loop and the other connections have their turn, and 3.3.0 left the rest to the next event of that
+  connection. The rest leaves at the loop's next pass now, 256 batches a pass, and so does what waits for the room the
+  transport gives back while a drain is sending: an acknowledgement, a stop, a reset or a close it tells under a send.
+  No timer paces it. An `Owner` of a program's own whose loop is not qb's hears no such turn: the rest leaves at its
+  connection's next event, as in 3.3.0. The system test `http3-output-bounds` counts the sends of each pass, and ends
+  a stream under the sends of its own answer.
+
 - **An HTTP/3 graceful shutdown waits for every request it accepted, an upload still under way included (Huly
   QB-1284).** The server dispatches a request -- and makes its session -- once its body is whole, and the shutdown
   closed the connection, H3_NO_ERROR, once no session was left: an upload the final GOAWAY had accepted (its stream

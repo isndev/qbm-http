@@ -1408,6 +1408,7 @@ protected:
         // silence a new connection that reuses its id (Huly QB-1287).
         _refused_connections.clear();
         for (auto &[connection_id, engine] : _connections) {
+            engine->mark_closing(); // a turn it asked of the loop writes nothing: its id may be another connection's by then
             _ended_engines.push_back(std::move(engine));
         }
         _connections.clear();

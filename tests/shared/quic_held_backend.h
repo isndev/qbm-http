@@ -8,7 +8,8 @@
  * to do. And it may end the connection under a send, `overfill_past`: the native backend closes a connection whose owner
  * hands it more than its bounds, inside the send that passes them -- what the HTTP/3 adapter does not do (Huly QB-1284),
  * and the one way to have a connection end there. And `drop_resets` keeps this side's resets of a stream from the wire,
- * so that its STOP_SENDING alone is what the peer reads.
+ * so that its STOP_SENDING alone is what the peer reads. It may refuse a send or a reset, as a backend without memory
+ * does: it throws, nothing of it taken.
  *
  * Platforms: every platform the HTTP/3 suites build on; nothing in it is platform-specific.
  *
@@ -27,6 +28,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <string>
@@ -57,6 +59,8 @@ public:
     /// Not 0: the send by which a stream was handed more bytes than this is followed by one past the connection's bound.
     std::uint64_t overfill_past = 0;
     int           overfilled    = 0; ///< the connections ended so
+    /// Asked before each send, and each reset -- the connection, the stream --: true refuses it.
+    std::function<bool(std::uint64_t, std::uint64_t)> refuse_send, refuse_reset;
 
 private:
     std::uint64_t                                                    _most_bytes = 0; ///< `max_pending_stream_bytes`
@@ -145,6 +149,8 @@ public:
     }
     void
     send_stream_data(std::uint64_t connection_id, std::uint64_t stream_id, std::span<const std::byte> data, bool fin) override {
+        if (refuse_send && refuse_send(connection_id, stream_id))
+            throw std::bad_alloc{};
         if (counted_stream && *counted_stream == stream_id)
             counted_bytes += data.size();
         _native->send_stream_data(connection_id, stream_id, data, fin);
@@ -159,6 +165,8 @@ public:
     }
     void
     reset_stream(std::uint64_t connection_id, std::uint64_t stream_id, std::uint64_t code) override {
+        if (refuse_reset && refuse_reset(connection_id, stream_id))
+            throw std::bad_alloc{};
         if (!drop_resets)
             _native->reset_stream(connection_id, stream_id, code);
     }
