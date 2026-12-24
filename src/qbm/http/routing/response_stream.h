@@ -55,8 +55,9 @@
 
 #include "../1.1/protocol/base.h" // qb::http::protocol_limits::MAX_BODY_SIZE (a buffered body's bound)
 #include "../chunk.h"
-#include "../types.h" // qb::http::status
-#include "./types.h"  // AsyncTaskResult
+#include "../response.h" // detail::reason_text
+#include "../types.h"    // qb::http::status
+#include "./types.h"     // AsyncTaskResult
 
 namespace qb::http {
 

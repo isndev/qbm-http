@@ -585,7 +585,7 @@ public:
             protocol->send_rst_stream(stream_id, error_code, reason);
             // The protocol raises no event for a NO_ERROR reset, and the stream has ended all the same (Huly QB-1284).
             if (error_code == qb::protocol::http2::ErrorCode::NO_ERROR && open && protocol->is_stream_closed(stream_id))
-                end_stream_context(stream_id, "HTTP/2 stream reset: " + reason);
+                end_stream_context(stream_id, qb::http::detail::reason_text("HTTP/2 stream reset: ", reason));
         }
         this->ready_to_write();
         this->updateTimeout();
@@ -795,7 +795,7 @@ public:
             } catch (...) {
                 // the first exception goes on
             }
-            ctx.cancel("the response head could not be sent");
+            ctx.cancel(qb::http::detail::reason_text("the response head could not be sent"));
             throw;
         }
     }
@@ -1041,7 +1041,8 @@ public:
         auto it           = _contexts.find(constants::HTTP11_STREAM_ID); // a previous context is cancelled, then replaced
         if (const auto previous = it != _contexts.end() ? std::move(it->second) : nullptr) {
             _contexts.erase(it); // detached before it is cancelled: a hook its cancellation runs may extract the session
-            previous->cancel("New HTTP/1.1 request replacing previous context"); // and empty this table (Huly QB-1246)
+            previous->cancel(
+                qb::http::detail::reason_text("New HTTP/1.1 request replacing previous context")); // and empty this table (Huly QB-1246)
         }
         if (_connection_left) // the hook extracted the session, or its connection ended: the request is no longer its own
             return;
@@ -1077,7 +1078,7 @@ public:
         } else if (_connection_left || (routed.stream_ended && !context->is_completed())) {
             // Its stream, or the connection, ended under its handler: the context leaves with it, cancelled as the
             // table's are (Huly QB-1284). One completed too waits below for the write that lets it go, as any other.
-            context->cancel(routed.stream_ended ? routed.reason : std::string("Session disconnected"));
+            context->cancel(routed.stream_ended ? std::move(routed.reason) : qb::http::detail::reason_text("Session disconnected"));
         } else {
             // Only store valid contexts
             _contexts[stream_id] = std::move(context);
@@ -1153,7 +1154,7 @@ public:
             auto contexts = std::exchange(_contexts, {});                                   // out of the session first: a hook a
             for (auto it = contexts.begin(); it != contexts.end(); it = contexts.erase(it)) // cancellation runs may extract the
                 if (it->second)                                                             // session again, and finds its table
-                    it->second->cancel("Session extracted");                                // empty (Huly QB-1246); one walk
+                    it->second->cancel(qb::http::detail::reason_text("Session extracted")); // empty (Huly QB-1246); one walk
         }
     }
 
@@ -1192,7 +1193,7 @@ public:
             auto contexts = std::exchange(_contexts, {});
             for (auto it = contexts.begin(); it != contexts.end(); it = contexts.erase(it))
                 if (it->second)
-                    it->second->cancel("Session disconnected");
+                    it->second->cancel(qb::http::detail::reason_text("Session disconnected"));
         }
     }
 
@@ -1216,7 +1217,7 @@ public:
     on(const qb::protocol::http2::Http2StreamErrorEvent &event) {
         LOG_HTTP_WARN_PA(this->id(), "HTTP/2 Stream Error on stream " << event.stream_id << ". Code: " << static_cast<int>(event.error_code)
                                                                       << ", Msg: " << event.message);
-        end_stream_context(event.stream_id, "HTTP/2 stream error: " + event.message);
+        end_stream_context(event.stream_id, qb::http::detail::reason_text("HTTP/2 stream error: ", event.message));
     }
 
     /**

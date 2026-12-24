@@ -18,123 +18,18 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <chrono>
 #include <functional>
 #include <memory>
 #include <string>
-#include <thread>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
-#include "../../shared/loopback_server.h"
-#include "../../shared/ssl_test_resource.h"
-
-#include <qbm/http/1.1/client.h>
-#include <qbm/http/2/client.h>
-#include <qbm/http/2/http2.h>
-#include <qbm/http/http.h>
-#if defined(QB_HAS_QUIC)
-#include <qbm/http/3/client.h>
-#include <qbm/http/3/http3.h>
-#endif
+#include "../../shared/context_server.h"
 
 namespace context_let_go_test {
 
-using namespace std::chrono_literals;
+using namespace qb::http::test::context_server;
 using qb::http::HookPoint;
-
-template <typename Done>
-[[nodiscard]] bool
-pump(Done const &done, std::chrono::milliseconds const budget = 5s) {
-    for (const auto end = std::chrono::steady_clock::now() + budget; !done();) {
-        if (std::chrono::steady_clock::now() >= end)
-            return false;
-        if (!qb::io::async::run(EVRUN_NOWAIT))
-            std::this_thread::sleep_for(1ms);
-    }
-    return true;
-}
-
-struct Http1 {
-    struct Server;
-    struct Session : qb::http::use<Session>::session<Server> {
-        explicit Session(Server &server)
-            : session(server) {}
-    };
-    struct Server : qb::http::use<Server>::server<Session> {};
-    using Client = qb::http1::Client;
-
-    static std::string
-    listen(Server &server) {
-        const auto origin = "http://127.0.0.1:" + std::to_string(qb::http::test::ephemeral_port());
-        EXPECT_TRUE(server.listen(qb::io::uri(origin)));
-        server.start();
-        return origin;
-    }
-    /// What a program has to take a context from its session: the transport leaves for another owner.
-    static void
-    let_go(Server &server, Session &session, std::uint64_t) {
-        static_cast<void>(server.extractSession(session.id()));
-    }
-    static void
-    disconnect(Server &, Session &session) {
-        session.disconnect();
-    }
-};
-
-struct Http2 {
-    struct Server;
-    struct Session : qb::http2::use<Session>::session<Server> {
-        explicit Session(Server &server)
-            : session(server) {}
-    };
-    struct Server : qb::http2::use<Server>::server<Session> {};
-    using Client = qb::http2::Client;
-
-    static std::string
-    listen(Server &server) {
-        const auto origin = "https://127.0.0.1:" + std::to_string(qb::http::test::ephemeral_port());
-        EXPECT_TRUE(server.listen(qb::io::uri(origin), qb::http::test::ssl_cert_path(), qb::http::test::ssl_key_path()));
-        server.start();
-        return origin;
-    }
-    static void
-    let_go(Server &, Session &session, std::uint64_t const stream) {
-        static_cast<void>(session.reset_stream(static_cast<std::uint32_t>(stream)));
-    }
-    static void
-    disconnect(Server &, Session &session) {
-        session.disconnect();
-    }
-};
-
-#if defined(QB_HAS_QUIC)
-struct Http3 {
-    struct Server;
-    struct Session : qb::http3::use<Session>::session<Server> {
-        explicit Session(Server &server)
-            : session(server) {}
-    };
-    struct Server : qb::http3::use<Server>::server<Session> {};
-    using Client = qb::http3::Client;
-
-    static std::string
-    listen(Server &server) {
-        const auto origin = "https://127.0.0.1:" + std::to_string(qb::http::test::ephemeral_udp_port());
-        EXPECT_TRUE(server.listen(qb::io::uri(origin), qb::http::test::ssl_cert_path(), qb::http::test::ssl_key_path()));
-        return origin;
-    }
-    static void
-    let_go(Server &, Session &session, std::uint64_t) {
-        session.cancel_context("the program's");
-    }
-    static void
-    disconnect(Server &server, Session &session) {
-        server.close_connection(session.connection_id());
-    }
-};
-#endif
 
 template <typename Protocol>
 class ContextLetGo : public ::testing::Test {
@@ -218,18 +113,6 @@ protected:
     }
 };
 
-struct Names {
-    template <typename Protocol>
-    static std::string
-    GetName(int) {
-        return std::is_same_v<Protocol, Http1> ? "Http1" : std::is_same_v<Protocol, Http2> ? "Http2" : "Http3";
-    }
-};
-#if defined(QB_HAS_QUIC)
-using Protocols = ::testing::Types<Http1, Http2, Http3>;
-#else
-using Protocols = ::testing::Types<Http1, Http2>;
-#endif
 TYPED_TEST_SUITE(ContextLetGo, Protocols, Names);
 
 } // namespace context_let_go_test

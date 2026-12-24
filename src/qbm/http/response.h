@@ -149,6 +149,20 @@ error_text(std::error_code const &error, std::string_view message) {
     return text.append(" (").append(message).append(")");
 }
 
+/// The reason of a cancellation, @p more behind @p what; empty when there is no memory for it: the request is cancelled
+/// all the same (Huly QB-1284).
+[[nodiscard]] inline std::string
+reason_text(std::string_view const what, std::string_view const more = {}) noexcept {
+    try {
+        std::string text(what);
+        if (!more.empty())
+            text.append(more);
+        return text;
+    } catch (...) {
+        return {};
+    }
+}
+
 /// What a connect that failed told its completion (Huly QB-1284, qb-io's connector since 3.4), to NAME it: the connect's
 /// own error, handed TYPED to a completion that takes `(Socket &&, std::error_code const &)` -- what TLS recorded, the
 /// resolver's answer for a name that resolved to no address (`qb::io::resolver_category()`), the system's error of the

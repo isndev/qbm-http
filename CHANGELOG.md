@@ -1242,6 +1242,14 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Fixed
 
+- **A cancellation cancels when there is no memory to keep its reason (Huly QB-1284).** `Context::cancel()` is
+  `noexcept` and copies its reason, and the sessions composed theirs in functions that are `noexcept` too: an allocation
+  refused there ended the process, for a cancellation of the program's, for the abort of a streamed response on HTTP/1.1
+  and HTTP/2, for an HTTP/3 request whose stream or connection ended. The request ends cancelled, its hooks and its
+  observers told once, as for any cancellation, and `cancellation_reason()` reads present and empty. A cancellation whose
+  reason is kept executes no instruction more. The system test `cancel-alloc-failure` refuses, in turn, each allocation
+  of a cancellation and of an abort on the three servers.
+
 - **What an HTTP/3 connection hands its QUIC transport stays within what the transport may hold (Huly QB-1284).**
   qb-io closes a connection on which it holds more than `settings::max_pending_stream_bytes` (16 MiB) or
   `settings::max_pending_stream_frames` (4096) that the peer has not acknowledged, and the HTTP/3 engine of both ends

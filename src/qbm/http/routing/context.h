@@ -1654,7 +1654,7 @@ private:
                 _pending_filter.reset();
                 _stream_completes = false;
                 if (!is_cancelled())
-                    cancel("the response head could not be prepared");
+                    cancel(detail::reason_text("the response head could not be prepared"));
             }
             throw;
         }
@@ -1742,7 +1742,7 @@ private:
                         stream->_written = preamble.size();
                         complete(AsyncTaskResult::COMPLETE);
                     } else
-                        cancel("the response head's send threw");
+                        cancel(detail::reason_text("the response head's send threw"));
                 }
                 throw;
             }
@@ -1750,7 +1750,7 @@ private:
                 // The head could not be written (the session closed the connection): the request is over.
                 stream->cancel();
                 _stream_completes = false;
-                cancel("the response head could not be sent");
+                cancel(detail::reason_text("the response head could not be sent"));
                 return stream;
             }
             if (head_only) {

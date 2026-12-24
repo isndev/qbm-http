@@ -314,7 +314,7 @@ router.add_lifecycle_hook([](qb::http::Context<MySession>& c, qb::http::HookPoin
 });
 ```
 
-<!-- src: qbm/http/src/qbm/http/routing/context.h:250-288,373,622,841-854; qbm/http/src/qbm/http/routing/router_core.h:388-397,498; qbm/http/src/qbm/http/routing/router.h:376-377; src/qbm/http/2/http2.h:234-310,1112-1145 -->
+<!-- src: qbm/http/src/qbm/http/routing/context.h:250-288,373,622,841-854; qbm/http/src/qbm/http/routing/router_core.h:388-397,498; qbm/http/src/qbm/http/routing/router.h:376-377; src/qbm/http/2/http2.h:234-310,1113-1146 -->
 
 ## Lifecycle in order
 
