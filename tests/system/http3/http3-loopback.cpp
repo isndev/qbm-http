@@ -2595,6 +2595,24 @@ TEST_F(Http3LoopbackTest, AConnectAwaitedForAnAttemptThatCannotStartCompletesFal
     EXPECT_FALSE(client->is_connecting());
 }
 
+// The same attempt on a client with no shared owner -- a plain object, not make_client()'s --: no later turn can be asked
+// for it, so its connect() returns `false` and its callback hears it, once, inside the call, as in 3.3.0 (Huly QB-1284).
+TEST_F(Http3LoopbackTest, AClientWithNoSharedOwnerIsToldOnceInsideTheCallOfAnAttemptThatCannotStart) {
+    qb::http3::Client        plain{"https://255.255.255.255:" + std::to_string(next_port())};
+    std::vector<std::string> told;
+    EXPECT_FALSE(plain.connect([&](bool ok, std::string const &error) {
+        EXPECT_FALSE(ok);
+        told.push_back(error);
+    }));
+    EXPECT_EQ(told, std::vector<std::string>{"Unable to start QUIC connection"});
+    EXPECT_FALSE(plain.is_connecting());
+    const auto settle = std::chrono::steady_clock::now() + 50ms;
+    while (std::chrono::steady_clock::now() < settle) {
+        qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT);
+    }
+    EXPECT_EQ(told.size(), 1u) << "told again by the loop";
+}
+
 // The awaiter of the coroutine connect() asks connect() when it is awaited. Awaited from a callback of a close -- a
 // coroutine resumed by a loop pumped there, or started by hand, as here -- it completes `false`, "HTTP/3 connection is
 // closing", without waiting for a connection, and nothing is queued for it: connect(callback) queues an attempt for the

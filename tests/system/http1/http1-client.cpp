@@ -2200,27 +2200,31 @@ TEST(Http1ClientTest, ACoroutineParkedOnConnectIsResumedWithFalseWhenItsClientIs
 }
 #endif
 
-// A client with no shared owner -- a plain object, not make_client()'s -- cannot connect. Its connect() says so by
-// its return value alone: the callback is never called. It was, inside the call, and one that dials again on `false`
-// recursed without end (Huly QB-1246).
-TEST(Http1ClientTest, AClientWithNoSharedOwnerRefusesConnectByItsReturnValueAlone) {
+// A client with no shared owner -- a plain object, not make_client()'s -- cannot connect. Its connect() says so by its
+// return value and through its callback, once, inside the call, as in 3.3.0 (Huly QB-1284): there is no owner to keep the
+// answer for. A callback that dials again on `false` is called under its own dial, so the program bounds its attempts.
+TEST(Http1ClientTest, AClientWithNoSharedOwnerRefusesEachConnectOnceInsideTheCall) {
     LoopbackHttp1Server server;
     qb::http1::Client   plain{server.url("/")};
 
     int                                            calls = 0, dials = 0;
     std::function<void(bool, std::string const &)> redial;
-    redial = [&](bool ok, std::string const &) {
-        ++calls;
-        if (!ok && dials < 64) {
+    redial = [&](bool ok, std::string const &error) {
+        EXPECT_FALSE(ok);
+        EXPECT_EQ(error, "HTTP/1.1 client no longer available");
+        if (++calls < 3) {
             ++dials;
-            static_cast<void>(plain.connect(redial));
+            EXPECT_FALSE(plain.connect(redial));
         }
     };
     ++dials;
     EXPECT_FALSE(plain.connect(redial));
-    EXPECT_EQ(calls, 0) << "the callback of a connect() that starts nothing is never called";
-    EXPECT_EQ(dials, 1);
+    EXPECT_EQ(calls, 3) << "each connect() that starts nothing is told of once";
+    EXPECT_EQ(dials, 3);
     EXPECT_FALSE(plain.is_connecting());
+    drain_client_callbacks();
+    EXPECT_EQ(calls, 3) << "told again by the loop";
+    EXPECT_FALSE(plain.connect(nullptr));
 }
 
 // Regression: a user response callback is invoked from the protocol's noexcept

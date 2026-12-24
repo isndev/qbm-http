@@ -783,18 +783,21 @@ TEST_F(Http3ClientAllocFailure, ASecondFailureAtABatchAnswersItAtOnceAndAThirdCa
     EXPECT_EQ(planted.in_flight.failure, client_errc::connection_closed) << planted.in_flight.text();
 }
 
-// The same at connect(): false, by the return value alone, its callback never called; a third call ends it once.
+// The same at connect(): false, its callback told so once (Huly QB-1284); a third call ends the connection once.
 TEST_F(Http3ClientAllocFailure, ASecondFailureAtAConnectIsFalseAndAThirdCallEndsOnce) {
     Planted planted;
     ASSERT_TRUE(planted.plant()) << planted.why;
     int told = 0;
     http3_client_alloc_failure_test::arm(1);
-    const bool started = planted.client->connect([&told](bool, std::string const &) { ++told; });
+    const bool started = planted.client->connect([&told](bool ok, std::string const &) {
+        EXPECT_FALSE(ok);
+        ++told;
+    });
     ASSERT_TRUE(http3_client_alloc_failure_test::disarm()) << "the case proves nothing: connect()'s scheduling made no allocation";
     EXPECT_FALSE(started);
     EXPECT_TRUE(ClientTestPeer::owes_an_end(*planted.client));
     static_cast<void>(pump([] { return false; }, 100ms));
-    EXPECT_EQ(told, 0) << "the callback of a connect that started nothing was called";
+    EXPECT_EQ(told, 1) << "the callback of a connect that started nothing is told so, once";
     EXPECT_EQ(planted.in_flight.count, 0);
     Answer third;
     ASSERT_TRUE(planted.client->push_request(qb::http::Request{qb::io::uri(http3_client_alloc_failure_test::origin(planted.port) + "/ok")},
