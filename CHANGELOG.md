@@ -1419,9 +1419,11 @@ All notable changes to the qbm-http module are documented here. The format is ba
   (AddressSanitizer: heap-use-after-free; 3.3.0 does the same). The rule is one for `execute_hook()`, `complete()`,
   `cancel()`, `begin_stream()` and the end of a finalization held back: every hook and observer behind the one that let
   go is heard, in order, the request is answered, and the context ends as that call returns, `REQUEST_COMPLETE` heard
-  once. A context the module's sessions hold, as they do until its answer has left, sees no difference. A request without
-  a hook or an observer costs no more than before; one with hooks counts one reference more. The unit test
-  `routing-lifetime` holds it, a case for each call.
+  once. The module's sessions are owners too, until its answer has left: a hook that extracts the HTTP/1.1 session it is
+  answered by, resets its HTTP/2 stream, or closes its HTTP/3 connection lets both go. An HTTP/3 session its hook outlived
+  -- the server destroyed under a `complete()` the program calls from a turn of its own -- writes on that server no more.
+  A request without a hook or an observer costs no more than before; one with hooks counts one reference more. The unit
+  test `routing-lifetime` holds it, a case for each call, and `context-let-go` on the three servers.
 
 - **A program may let go of its router under `Router::route()` (Huly QB-1284).** An application that owns a
   `qb::http::Router` and calls `route()` itself may drop the router from the code that call runs: a `PRE_ROUTING` or
