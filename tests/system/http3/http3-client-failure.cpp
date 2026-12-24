@@ -43,6 +43,7 @@
 #include <qbm/http/http.h>
 
 #include "../../shared/closure_end.h"
+#include "../../shared/closure_end_places.h"
 #include "../../shared/loopback_server.h"
 #include "../../shared/quic_held_backend.h"
 #include "../../shared/ssl_test_resource.h"
@@ -2575,11 +2576,78 @@ struct Http3 {
         if (auto session = ctx.session())
             server->close_connection(session->connection_id(), NGHTTP3_H3_NO_ERROR, "the server ends the connection");
     }
+    /// How many requests @p client has in flight at once.
+    template <typename Client>
+    static void
+    carries(Client &client, std::size_t const count) {
+        client.set_max_concurrent_streams(count);
+    }
 };
 
 INSTANTIATE_TYPED_TEST_SUITE_P(Http3, ClosureEnd, Http3);
+INSTANTIATE_TYPED_TEST_SUITE_P(Http3, TakenBackClosureEnd, Http3);
+INSTANTIATE_TYPED_TEST_SUITE_P(Http3, ConnectClosureEnd, Http3);
+INSTANTIATE_TYPED_TEST_SUITE_P(Http3, PushedBackClosureEnd, Http3);
+INSTANTIATE_TYPED_TEST_SUITE_P(Http3, DrainClosureEnd, Http3);
 
 } // namespace closure_end_test
+
+namespace closure_end_test {
+/// connect() calls made while a close is under way, which wait for its end: they start together there, or are given up by a
+/// second disconnect(). Each closure holds its object by value, and every end asks for another connection, four times at
+/// most: every callback of a connect() the client accepted is heard once.
+void
+connects_behind_a_close(bool const given_up) {
+    ASSERT_TRUE(Http3::ready());
+    qb::io::async::init();
+    constexpr int asked = 3;
+    Seen          seen;
+    Plan          plan(seen);
+    int           more = 4, extra = 0, extra_accepted = 0;
+    bool          over = false;
+    Http3         kit;
+    kit.server->router().get("/ok", [](auto ctx) { ctx->text("ok"); });
+    kit.server->router().compile();
+    ASSERT_TRUE(kit.listen());
+    auto        client = kit.client();
+    auto *const raw    = client.get();
+    client->set_connect_timeout(30s);
+    plan.then = [&, raw] {
+        if (over || more == 0)
+            return;
+        --more;
+        if (raw->connect([&extra](bool, std::string const &) { ++extra; }))
+            ++extra_accepted;
+    };
+    ASSERT_TRUE(client->push_request(get("/ok"), [&, raw](qb::http::Response) {
+        ++seen.first;
+        raw->disconnect(); // under the read of the response: the close waits for its end, and so does what connects now
+        for (int i = 0; i < asked; ++i)
+            EXPECT_TRUE(raw->connect([acts = Acts{plan}](bool, std::string const &) { ++acts.seen().connects; }));
+        plan.armed = true; // every connect() has returned: from here the client alone ends copies
+        if (given_up)
+            raw->disconnect();
+    }));
+    EXPECT_TRUE(pump([&] { return seen.first == 1 && seen.connects == asked && extra == extra_accepted; }))
+        << "heard " << seen.connects << " of " << asked << ", and " << extra << " of " << extra_accepted;
+    turns();
+    over = true;
+    EXPECT_GE(plan.acted, asked);
+    client.reset();
+    turns();
+    kit.server.reset();
+    turns();
+    EXPECT_EQ(seen.connects, asked);
+    EXPECT_EQ(extra, extra_accepted);
+}
+} // namespace closure_end_test
+
+TEST(Http3ConnectClosureEnd, BehindACloseEveryEndConnectsAndEachCallbackIsHeardOnce) {
+    closure_end_test::connects_behind_a_close(false);
+}
+TEST(Http3ConnectClosureEnd, GivenUpBehindACloseEveryEndConnectsAndEachCallbackIsHeardOnce) {
+    closure_end_test::connects_behind_a_close(true);
+}
 
 // A request the client accepts: what its push ends of the copies of a closure held by value, as it keeps the callback in
 // its request, does what a callback may do (closure_end.h).

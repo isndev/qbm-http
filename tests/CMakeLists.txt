@@ -360,6 +360,8 @@ if (NOT (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT APPLE
     # HTTP/1.1 allocation failures (Huly QB-1186): the binary replaces the global operator new to fail one allocation
     # of a parse at a time, so it shares its binary with no other test.
     qhttp_test(unit http1-parse-alloc-failure unit/http1/http1-parse-alloc-failure.cpp EXTRA_LABELS http1)
+    # An answer a client keeps for its turn while an allocation fails (Huly QB-1284): the same, for the three clients.
+    qhttp_test(system client-alloc-failure system/client/client-alloc-failure.cpp REQUIRES live EXTRA_LABELS http1)
 
     # A streamed response's head whose own work fails to allocate (QB-1283): the binary replaces the
     # global operator new to fail one server-thread allocation at a time, so it shares its binary with no other test.
@@ -381,7 +383,7 @@ if (NOT (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT APPLE
     endif()
 else ()
     # Not silent: what this runtime's strong new/delete keeps out, by name.
-    qb_status_message("qbm-http tests not built under QB_SANITIZE=${QB_SANITIZE} (clang off Apple): http1-parse-alloc-failure, http2-head-alloc-failure, http2-protocol-identity, http3-client-alloc-failure, http3-generation-alloc-failure")
+    qb_status_message("qbm-http tests not built under QB_SANITIZE=${QB_SANITIZE} (clang off Apple): http1-parse-alloc-failure, client-alloc-failure, http2-head-alloc-failure, http2-protocol-identity, http3-client-alloc-failure, http3-generation-alloc-failure")
 endif ()
 
 # SSL resources are copied by qb_setup_test_resources() (qb/CMakeLists.txt); tests find them in CWD.

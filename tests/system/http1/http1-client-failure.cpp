@@ -43,6 +43,7 @@
 #include <qbm/http/redirect.h>
 
 #include "../../shared/closure_end.h"
+#include "../../shared/closure_end_places.h"
 #include "../../shared/loopback_server.h"
 
 #if QB_HAS_SSL
@@ -1420,6 +1421,9 @@ struct Http1 {
 };
 
 INSTANTIATE_TYPED_TEST_SUITE_P(Http1, ClosureEnd, Http1);
+INSTANTIATE_TYPED_TEST_SUITE_P(Http1, ConnectClosureEnd, Http1);
+INSTANTIATE_TYPED_TEST_SUITE_P(Http1, PushedBackClosureEnd, Http1);
+INSTANTIATE_TYPED_TEST_SUITE_P(Http1, DrainClosureEnd, Http1);
 
 } // namespace closure_end_test
 
@@ -1478,6 +1482,36 @@ TEST(Http1ClientFailure, AtASwitchTheRequestDidNotOfferTheClosuresEndDisconnects
     closure_end_test::turns();
     EXPECT_EQ(seen.answered, 1);
     EXPECT_EQ(seen.ends, 1);
+}
+
+// The session of a one-shot verb deletes itself once its callback has heard, and the callback's closure ends there. That end
+// tears the thread's loop down, as a program that is done with it does: the session is the loop's, through its timer, and it
+// is destroyed once.
+TEST(Http1OneShotClosureEnd, TearsItsLoopDown) {
+    int  heard = 0, status = 0, ends = 0;
+    auto program = std::thread([&] { // a thread of its own: the loop torn down is this one's
+        qb::io::async::init();
+        struct TearsDown {
+            int &ends;
+            ~TearsDown() {
+                ++ends;
+                qb::io::async::listener::current.clear();
+            }
+        };
+        std::shared_ptr<TearsDown> held(new TearsDown{ends});
+        qb::http::GET(
+            qb::http::Request{qb::io::uri{"http://127.0.0.1:1/f"}},
+            [held = std::move(held), &heard, &status](qb::http::async::Reply &&reply) {
+                ++heard;
+                status = static_cast<int>(reply.response.status());
+            },
+            5s);
+        EXPECT_TRUE(closure_end_test::pump([&ends] { return ends == 1; }));
+    });
+    program.join();
+    EXPECT_EQ(heard, 1);
+    EXPECT_EQ(status, 503);
+    EXPECT_EQ(ends, 1);
 }
 
 // A request refused where it is pushed -- a client that is not connected, automatic reconnection off --, pushed back by
