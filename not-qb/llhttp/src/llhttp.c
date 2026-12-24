@@ -29,6 +29,7 @@
  * OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
  * USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
+#include "link_names.h"
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>

@@ -6,8 +6,8 @@
  * same prefix and two of its functions carry the fork's exact names, with other signatures:
  * `http_should_keep_alive` and `http_errno_name`. A program that linked both held two definitions
  * of each, and the link line chose between them. The fork now links as `qb_` + its upstream name
- * (`qb_llhttp_should_keep_alive`), through the `#define`s of src/qbm/http/vendor/llhttp.h; source
- * keeps writing `http_should_keep_alive`. This test links the stand-in of foreign-http-parser.cpp
+ * (`qb_llhttp_should_keep_alive`); source keeps writing `http_should_keep_alive`, an inline function
+ * of src/qbm/http/vendor/llhttp.h that calls it. This test links the stand-in of foreign-http-parser.cpp
  * BEFORE qbm-http and asserts both sides:
  *
  *   - the stand-in's two functions are in the program and are what a translation unit that

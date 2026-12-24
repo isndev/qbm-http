@@ -34,143 +34,23 @@
 #define INCLUDE_http_H_
 
 /*
- * Link names (qbm-http local change, Huly QB-1139).
+ * Link names (qbm-http local change, Huly QB-1139, QB-1284).
  *
  * The `http_` prefix keeps this fork from colliding with a system llhttp, but it is the prefix of
  * Node's older http_parser too, and two names are shared outright: http_should_keep_alive and
  * http_errno_name, with other signatures. A program that linked qbm-http and anything carrying
  * http_parser held two definitions of each, and the link line chose between them. So every
- * function this fork defines links as `qb_` + its UPSTREAM name -- http_execute is
- * qb_llhttp_execute in the archive -- through the `#define`s below, read before any declaration
- * by every translation unit that includes this header, the fork's own sources included. Source
- * keeps the fork's spelling. The list is every function the fork defines, the two wasm-only
- * allocators included; qbm-http's qbm-http-test-unit-llhttp-symbols reads the built archive
- * and fails on any exported http_* this list misses.
+ * function this fork defines links as `qb_` + its UPSTREAM name, and is declared here under that
+ * name: qb_llhttp_execute. Its `http_` spelling, http_execute, stands at the end of this header as
+ * an inline function that calls it.
+ *
+ * No macro does it here: this header reaches every program that includes qbm-http, and a macro
+ * would rewrite the same word wherever that program writes it, a member of its own included. The
+ * fork's own sources keep upstream's text; not-qb/llhttp/src/link_names.h, which is installed
+ * nowhere, renames what they define. qbm-http-test-unit-llhttp-symbols reads the built archive and
+ * fails on any exported http_* that list misses, qbm-http-test-unit-llhttp-identifiers holds the
+ * program's side.
  */
-#define http__after_headers_complete qb_llhttp__after_headers_complete
-#define http__after_message_complete qb_llhttp__after_message_complete
-#define http__before_headers_complete qb_llhttp__before_headers_complete
-#define http__debug qb_llhttp__debug
-#define http__internal__c_and_flags qb_llhttp__internal__c_and_flags
-#define http__internal__c_is_equal_content_length qb_llhttp__internal__c_is_equal_content_length
-#define http__internal__c_is_equal_method qb_llhttp__internal__c_is_equal_method
-#define http__internal__c_is_equal_upgrade qb_llhttp__internal__c_is_equal_upgrade
-#define http__internal__c_load_header_state qb_llhttp__internal__c_load_header_state
-#define http__internal__c_load_http_major qb_llhttp__internal__c_load_http_major
-#define http__internal__c_load_http_minor qb_llhttp__internal__c_load_http_minor
-#define http__internal__c_load_initial_message_completed qb_llhttp__internal__c_load_initial_message_completed
-#define http__internal__c_load_method qb_llhttp__internal__c_load_method
-#define http__internal__c_load_type qb_llhttp__internal__c_load_type
-#define http__internal__c_mul_add_content_length qb_llhttp__internal__c_mul_add_content_length
-#define http__internal__c_mul_add_content_length_1 qb_llhttp__internal__c_mul_add_content_length_1
-#define http__internal__c_mul_add_status_code qb_llhttp__internal__c_mul_add_status_code
-#define http__internal__c_or_flags qb_llhttp__internal__c_or_flags
-#define http__internal__c_or_flags_1 qb_llhttp__internal__c_or_flags_1
-#define http__internal__c_or_flags_17 qb_llhttp__internal__c_or_flags_17
-#define http__internal__c_or_flags_18 qb_llhttp__internal__c_or_flags_18
-#define http__internal__c_or_flags_20 qb_llhttp__internal__c_or_flags_20
-#define http__internal__c_or_flags_5 qb_llhttp__internal__c_or_flags_5
-#define http__internal__c_or_flags_6 qb_llhttp__internal__c_or_flags_6
-#define http__internal__c_or_flags_7 qb_llhttp__internal__c_or_flags_7
-#define http__internal__c_or_flags_8 qb_llhttp__internal__c_or_flags_8
-#define http__internal__c_store_header_state qb_llhttp__internal__c_store_header_state
-#define http__internal__c_store_http_major qb_llhttp__internal__c_store_http_major
-#define http__internal__c_store_http_minor qb_llhttp__internal__c_store_http_minor
-#define http__internal__c_store_method qb_llhttp__internal__c_store_method
-#define http__internal__c_test_flags qb_llhttp__internal__c_test_flags
-#define http__internal__c_test_flags_2 qb_llhttp__internal__c_test_flags_2
-#define http__internal__c_test_flags_3 qb_llhttp__internal__c_test_flags_3
-#define http__internal__c_test_flags_4 qb_llhttp__internal__c_test_flags_4
-#define http__internal__c_test_lenient_flags qb_llhttp__internal__c_test_lenient_flags
-#define http__internal__c_test_lenient_flags_1 qb_llhttp__internal__c_test_lenient_flags_1
-#define http__internal__c_test_lenient_flags_2 qb_llhttp__internal__c_test_lenient_flags_2
-#define http__internal__c_test_lenient_flags_20 qb_llhttp__internal__c_test_lenient_flags_20
-#define http__internal__c_test_lenient_flags_22 qb_llhttp__internal__c_test_lenient_flags_22
-#define http__internal__c_test_lenient_flags_24 qb_llhttp__internal__c_test_lenient_flags_24
-#define http__internal__c_test_lenient_flags_3 qb_llhttp__internal__c_test_lenient_flags_3
-#define http__internal__c_test_lenient_flags_4 qb_llhttp__internal__c_test_lenient_flags_4
-#define http__internal__c_test_lenient_flags_7 qb_llhttp__internal__c_test_lenient_flags_7
-#define http__internal__c_test_lenient_flags_8 qb_llhttp__internal__c_test_lenient_flags_8
-#define http__internal__c_update_content_length qb_llhttp__internal__c_update_content_length
-#define http__internal__c_update_finish qb_llhttp__internal__c_update_finish
-#define http__internal__c_update_finish_1 qb_llhttp__internal__c_update_finish_1
-#define http__internal__c_update_finish_3 qb_llhttp__internal__c_update_finish_3
-#define http__internal__c_update_header_state qb_llhttp__internal__c_update_header_state
-#define http__internal__c_update_header_state_1 qb_llhttp__internal__c_update_header_state_1
-#define http__internal__c_update_header_state_3 qb_llhttp__internal__c_update_header_state_3
-#define http__internal__c_update_header_state_6 qb_llhttp__internal__c_update_header_state_6
-#define http__internal__c_update_header_state_7 qb_llhttp__internal__c_update_header_state_7
-#define http__internal__c_update_header_state_8 qb_llhttp__internal__c_update_header_state_8
-#define http__internal__c_update_http_major qb_llhttp__internal__c_update_http_major
-#define http__internal__c_update_http_minor qb_llhttp__internal__c_update_http_minor
-#define http__internal__c_update_initial_message_completed qb_llhttp__internal__c_update_initial_message_completed
-#define http__internal__c_update_status_code qb_llhttp__internal__c_update_status_code
-#define http__internal__c_update_type qb_llhttp__internal__c_update_type
-#define http__internal__c_update_type_1 qb_llhttp__internal__c_update_type_1
-#define http__internal__c_update_upgrade qb_llhttp__internal__c_update_upgrade
-#define http__internal_execute qb_llhttp__internal_execute
-#define http__internal_init qb_llhttp__internal_init
-#define http__on_body qb_llhttp__on_body
-#define http__on_chunk_complete qb_llhttp__on_chunk_complete
-#define http__on_chunk_extension_name qb_llhttp__on_chunk_extension_name
-#define http__on_chunk_extension_name_complete qb_llhttp__on_chunk_extension_name_complete
-#define http__on_chunk_extension_value qb_llhttp__on_chunk_extension_value
-#define http__on_chunk_extension_value_complete qb_llhttp__on_chunk_extension_value_complete
-#define http__on_chunk_header qb_llhttp__on_chunk_header
-#define http__on_header_field qb_llhttp__on_header_field
-#define http__on_header_field_complete qb_llhttp__on_header_field_complete
-#define http__on_header_value qb_llhttp__on_header_value
-#define http__on_header_value_complete qb_llhttp__on_header_value_complete
-#define http__on_headers_complete qb_llhttp__on_headers_complete
-#define http__on_message_begin qb_llhttp__on_message_begin
-#define http__on_message_complete qb_llhttp__on_message_complete
-#define http__on_method qb_llhttp__on_method
-#define http__on_method_complete qb_llhttp__on_method_complete
-#define http__on_protocol qb_llhttp__on_protocol
-#define http__on_protocol_complete qb_llhttp__on_protocol_complete
-#define http__on_reset qb_llhttp__on_reset
-#define http__on_status qb_llhttp__on_status
-#define http__on_status_complete qb_llhttp__on_status_complete
-#define http__on_url qb_llhttp__on_url
-#define http__on_url_complete qb_llhttp__on_url_complete
-#define http__on_version qb_llhttp__on_version
-#define http__on_version_complete qb_llhttp__on_version_complete
-#define http_alloc qb_llhttp_alloc
-#define http_errno_name qb_llhttp_errno_name
-#define http_execute qb_llhttp_execute
-#define http_finish qb_llhttp_finish
-#define http_free qb_llhttp_free
-#define http_get_errno qb_llhttp_get_errno
-#define http_get_error_pos qb_llhttp_get_error_pos
-#define http_get_error_reason qb_llhttp_get_error_reason
-#define http_get_http_major qb_llhttp_get_http_major
-#define http_get_http_minor qb_llhttp_get_http_minor
-#define http_get_method qb_llhttp_get_method
-#define http_get_status_code qb_llhttp_get_status_code
-#define http_get_type qb_llhttp_get_type
-#define http_get_upgrade qb_llhttp_get_upgrade
-#define http_init qb_llhttp_init
-#define http_message_needs_eof qb_llhttp_message_needs_eof
-#define http_method_name qb_llhttp_method_name
-#define http_pause qb_llhttp_pause
-#define http_reset qb_llhttp_reset
-#define http_resume qb_llhttp_resume
-#define http_resume_after_upgrade qb_llhttp_resume_after_upgrade
-#define http_set_error_reason qb_llhttp_set_error_reason
-#define http_set_lenient_chunked_length qb_llhttp_set_lenient_chunked_length
-#define http_set_lenient_data_after_close qb_llhttp_set_lenient_data_after_close
-#define http_set_lenient_headers qb_llhttp_set_lenient_headers
-#define http_set_lenient_keep_alive qb_llhttp_set_lenient_keep_alive
-#define http_set_lenient_optional_cr_before_lf qb_llhttp_set_lenient_optional_cr_before_lf
-#define http_set_lenient_optional_crlf_after_chunk qb_llhttp_set_lenient_optional_crlf_after_chunk
-#define http_set_lenient_optional_lf_after_cr qb_llhttp_set_lenient_optional_lf_after_cr
-#define http_set_lenient_spaces_after_chunk_size qb_llhttp_set_lenient_spaces_after_chunk_size
-#define http_set_lenient_transfer_encoding qb_llhttp_set_lenient_transfer_encoding
-#define http_set_lenient_version qb_llhttp_set_lenient_version
-#define http_settings_init qb_llhttp_settings_init
-#define http_should_keep_alive qb_llhttp_should_keep_alive
-#define http_status_name qb_llhttp_status_name
-
 #define http_VERSION_MAJOR 9
 #define http_VERSION_MINOR 2
 #define http_VERSION_PATCH 1
@@ -208,8 +88,8 @@ struct http__internal_s {
   void* settings;
 };
 
-int http__internal_init(http__internal_t* s);
-int http__internal_execute(http__internal_t* s, const char* p, const char* endp);
+int qb_llhttp__internal_init(http__internal_t* s);
+int qb_llhttp__internal_execute(http__internal_t* s, const char* p, const char* endp);
 
 #ifdef __cplusplus
 }  /* extern "C" */
@@ -791,42 +671,42 @@ struct http_settings_s {
  * variable or be allocated with `malloc`, `new`, etc.
  */
 http_EXPORT
-void http_init(http_t* parser, http_type_t type,
-                 const http_settings_t* settings);
+void qb_llhttp_init(http_t* parser, http_type_t type,
+                    const http_settings_t* settings);
 
 http_EXPORT
-http_t* http_alloc(http_type_t type);
+http_t* qb_llhttp_alloc(http_type_t type);
 
 http_EXPORT
-void http_free(http_t* parser);
+void qb_llhttp_free(http_t* parser);
 
 http_EXPORT
-uint8_t http_get_type(http_t* parser);
+uint8_t qb_llhttp_get_type(http_t* parser);
 
 http_EXPORT
-uint8_t http_get_http_major(http_t* parser);
+uint8_t qb_llhttp_get_http_major(http_t* parser);
 
 http_EXPORT
-uint8_t http_get_http_minor(http_t* parser);
+uint8_t qb_llhttp_get_http_minor(http_t* parser);
 
 http_EXPORT
-uint8_t http_get_method(http_t* parser);
+uint8_t qb_llhttp_get_method(http_t* parser);
 
 http_EXPORT
-int http_get_status_code(http_t* parser);
+int qb_llhttp_get_status_code(http_t* parser);
 
 http_EXPORT
-uint8_t http_get_upgrade(http_t* parser);
+uint8_t qb_llhttp_get_upgrade(http_t* parser);
 
 /* Reset an already initialized parser back to the start state, preserving the
  * existing parser type, callback settings, user data, and lenient flags.
  */
 http_EXPORT
-void http_reset(http_t* parser);
+void qb_llhttp_reset(http_t* parser);
 
 /* Initialize the settings object */
 http_EXPORT
-void http_settings_init(http_settings_t* settings);
+void qb_llhttp_settings_init(http_settings_t* settings);
 
 /* Parse full or partial request/response, invoking user callbacks along the
  * way.
@@ -845,7 +725,7 @@ void http_settings_init(http_settings_t* settings);
  * is called.
  */
 http_EXPORT
-http_errno_t http_execute(http_t* parser, const char* data, size_t len);
+http_errno_t qb_llhttp_execute(http_t* parser, const char* data, size_t len);
 
 /* This method should be called when the other side has no further bytes to
  * send (e.g. shutdown of readable side of the TCP connection.)
@@ -856,19 +736,19 @@ http_errno_t http_execute(http_t* parser, const char* data, size_t len);
  * request was terminated safely. Otherwise a error code would be returned.
  */
 http_EXPORT
-http_errno_t http_finish(http_t* parser);
+http_errno_t qb_llhttp_finish(http_t* parser);
 
 /* Returns `1` if the incoming message is parsed until the last byte, and has
  * to be completed by calling `http_finish()` on EOF
  */
 http_EXPORT
-int http_message_needs_eof(const http_t* parser);
+int qb_llhttp_message_needs_eof(const http_t* parser);
 
 /* Returns `1` if there might be any other messages following the last that was
  * successfully parsed.
  */
 http_EXPORT
-int http_should_keep_alive(const http_t* parser);
+int qb_llhttp_should_keep_alive(const http_t* parser);
 
 /* Make further calls of `http_execute()` return `HPE_PAUSED` and set
  * appropriate error reason.
@@ -877,7 +757,7 @@ int http_should_keep_alive(const http_t* parser);
  * `HPE_PAUSED` if pausing is required.
  */
 http_EXPORT
-void http_pause(http_t* parser);
+void qb_llhttp_pause(http_t* parser);
 
 /* Might be called to resume the execution after the pause in user's callback.
  * See `http_execute()` above for details.
@@ -885,7 +765,7 @@ void http_pause(http_t* parser);
  * Call this only if `http_execute()` returns `HPE_PAUSED`.
  */
 http_EXPORT
-void http_resume(http_t* parser);
+void qb_llhttp_resume(http_t* parser);
 
 /* Might be called to resume the execution after the pause in user's callback.
  * See `http_execute()` above for details.
@@ -893,11 +773,11 @@ void http_resume(http_t* parser);
  * Call this only if `http_execute()` returns `HPE_PAUSED_UPGRADE`
  */
 http_EXPORT
-void http_resume_after_upgrade(http_t* parser);
+void qb_llhttp_resume_after_upgrade(http_t* parser);
 
 /* Returns the latest return error */
 http_EXPORT
-http_errno_t http_get_errno(const http_t* parser);
+http_errno_t qb_llhttp_get_errno(const http_t* parser);
 
 /* Returns the verbal explanation of the latest returned error.
  *
@@ -905,7 +785,7 @@ http_errno_t http_get_errno(const http_t* parser);
  * `http_set_error_reason()` for details.
  */
 http_EXPORT
-const char* http_get_error_reason(const http_t* parser);
+const char* qb_llhttp_get_error_reason(const http_t* parser);
 
 /* Assign verbal description to the returned error. Must be called in user
  * callbacks right before returning the errno.
@@ -913,7 +793,7 @@ const char* http_get_error_reason(const http_t* parser);
  * Note: `HPE_USER` error code might be useful in user callbacks.
  */
 http_EXPORT
-void http_set_error_reason(http_t* parser, const char* reason);
+void qb_llhttp_set_error_reason(http_t* parser, const char* reason);
 
 /* Returns the pointer to the last parsed byte before the returned error. The
  * pointer is relative to the `data` argument of `http_execute()`.
@@ -921,19 +801,19 @@ void http_set_error_reason(http_t* parser, const char* reason);
  * Note: this method might be useful for counting the number of parsed bytes.
  */
 http_EXPORT
-const char* http_get_error_pos(const http_t* parser);
+const char* qb_llhttp_get_error_pos(const http_t* parser);
 
 /* Returns textual name of error code */
 http_EXPORT
-const char* http_errno_name(http_errno_t err);
+const char* qb_llhttp_errno_name(http_errno_t err);
 
 /* Returns textual name of HTTP method */
 http_EXPORT
-const char* http_method_name(http_method_t method);
+const char* qb_llhttp_method_name(http_method_t method);
 
 /* Returns textual name of HTTP status */
 http_EXPORT
-const char* http_status_name(http_status_t status);
+const char* qb_llhttp_status_name(http_status_t status);
 
 /* Enables/disables lenient header value parsing (disabled by default).
  *
@@ -946,7 +826,7 @@ const char* http_status_name(http_status_t status);
  * request smuggling attacks. USE WITH CAUTION!**
  */
 http_EXPORT
-void http_set_lenient_headers(http_t* parser, int enabled);
+void qb_llhttp_set_lenient_headers(http_t* parser, int enabled);
 
 
 /* Enables/disables lenient handling of conflicting `Transfer-Encoding` and
@@ -961,7 +841,7 @@ void http_set_lenient_headers(http_t* parser, int enabled);
  * request smuggling attacks. USE WITH CAUTION!**
  */
 http_EXPORT
-void http_set_lenient_chunked_length(http_t* parser, int enabled);
+void qb_llhttp_set_lenient_chunked_length(http_t* parser, int enabled);
 
 
 /* Enables/disables lenient handling of `Connection: close` and HTTP/1.0
@@ -977,7 +857,7 @@ void http_set_lenient_chunked_length(http_t* parser, int enabled);
  * poisoning attacks. USE WITH CAUTION!**
  */
 http_EXPORT
-void http_set_lenient_keep_alive(http_t* parser, int enabled);
+void qb_llhttp_set_lenient_keep_alive(http_t* parser, int enabled);
 
 /* Enables/disables lenient handling of `Transfer-Encoding` header.
  *
@@ -992,7 +872,7 @@ void http_set_lenient_keep_alive(http_t* parser, int enabled);
  * request smuggling attacks. USE WITH CAUTION!**
  */
 http_EXPORT
-void http_set_lenient_transfer_encoding(http_t* parser, int enabled);
+void qb_llhttp_set_lenient_transfer_encoding(http_t* parser, int enabled);
 
 /* Enables/disables lenient handling of HTTP version.
  *
@@ -1004,7 +884,7 @@ void http_set_lenient_transfer_encoding(http_t* parser, int enabled);
  * HTTP versions. USE WITH CAUTION!**
  */
 http_EXPORT
-void http_set_lenient_version(http_t* parser, int enabled);
+void qb_llhttp_set_lenient_version(http_t* parser, int enabled);
 
 /* Enables/disables lenient handling of additional data received after a message ends
  * and keep-alive is disabled.
@@ -1017,7 +897,7 @@ void http_set_lenient_version(http_t* parser, int enabled);
  * poisoning attacks. USE WITH CAUTION!**
  */
 http_EXPORT
-void http_set_lenient_data_after_close(http_t* parser, int enabled);
+void qb_llhttp_set_lenient_data_after_close(http_t* parser, int enabled);
 
 /* Enables/disables lenient handling of incomplete CRLF sequences.
  *
@@ -1029,7 +909,7 @@ void http_set_lenient_data_after_close(http_t* parser, int enabled);
  * request smuggling attacks. USE WITH CAUTION!**
  */
 http_EXPORT
-void http_set_lenient_optional_lf_after_cr(http_t* parser, int enabled);
+void qb_llhttp_set_lenient_optional_lf_after_cr(http_t* parser, int enabled);
 
 /*
  * Enables/disables lenient handling of line separators.
@@ -1042,7 +922,7 @@ void http_set_lenient_optional_lf_after_cr(http_t* parser, int enabled);
  * request smuggling attacks. USE WITH CAUTION!**
  */
 http_EXPORT
-void http_set_lenient_optional_cr_before_lf(http_t* parser, int enabled);
+void qb_llhttp_set_lenient_optional_cr_before_lf(http_t* parser, int enabled);
 
 /* Enables/disables lenient handling of chunks not separated via CRLF.
  *
@@ -1054,7 +934,7 @@ void http_set_lenient_optional_cr_before_lf(http_t* parser, int enabled);
  * request smuggling attacks. USE WITH CAUTION!**
  */
 http_EXPORT
-void http_set_lenient_optional_crlf_after_chunk(http_t* parser, int enabled);
+void qb_llhttp_set_lenient_optional_crlf_after_chunk(http_t* parser, int enabled);
 
 /* Enables/disables lenient handling of spaces after chunk size.
  *
@@ -1066,12 +946,64 @@ void http_set_lenient_optional_crlf_after_chunk(http_t* parser, int enabled);
  * request smuggling attacks. USE WITH CAUTION!**
  */
 http_EXPORT
-void http_set_lenient_spaces_after_chunk_size(http_t* parser, int enabled);
+void qb_llhttp_set_lenient_spaces_after_chunk_size(http_t* parser, int enabled);
 
 #ifdef __cplusplus
 }  /* extern "C" */
 #endif
 #endif  /* INCLUDE_http_API_H_ */
 
+/*
+ * The `http_` spelling of the functions above (qbm-http local change, Huly QB-1284): what a program writes, as it
+ * did in 3.3.0. An inline C++ function has a mangled name and a C one here none, so neither meets the http_parser of
+ * the same program. http_alloc and http_free are defined for WebAssembly alone, as upstream.
+ */
+#ifndef QB_LLHTTP_LINK_NAMES /* the fork's own sources define these names themselves */
+#ifdef __cplusplus
+#define QB_LLHTTP_SPELLING inline
+#else
+#define QB_LLHTTP_SPELLING static inline
+#endif
+QB_LLHTTP_SPELLING int http__internal_init(http__internal_t* s) { return qb_llhttp__internal_init(s); }
+QB_LLHTTP_SPELLING int http__internal_execute(http__internal_t* s, const char* p, const char* endp) { return qb_llhttp__internal_execute(s, p, endp); }
+QB_LLHTTP_SPELLING void http_init(http_t* parser, http_type_t type, const http_settings_t* settings) { qb_llhttp_init(parser, type, settings); }
+QB_LLHTTP_SPELLING uint8_t http_get_type(http_t* parser) { return qb_llhttp_get_type(parser); }
+QB_LLHTTP_SPELLING uint8_t http_get_http_major(http_t* parser) { return qb_llhttp_get_http_major(parser); }
+QB_LLHTTP_SPELLING uint8_t http_get_http_minor(http_t* parser) { return qb_llhttp_get_http_minor(parser); }
+QB_LLHTTP_SPELLING uint8_t http_get_method(http_t* parser) { return qb_llhttp_get_method(parser); }
+QB_LLHTTP_SPELLING int http_get_status_code(http_t* parser) { return qb_llhttp_get_status_code(parser); }
+QB_LLHTTP_SPELLING uint8_t http_get_upgrade(http_t* parser) { return qb_llhttp_get_upgrade(parser); }
+QB_LLHTTP_SPELLING void http_reset(http_t* parser) { qb_llhttp_reset(parser); }
+QB_LLHTTP_SPELLING void http_settings_init(http_settings_t* settings) { qb_llhttp_settings_init(settings); }
+QB_LLHTTP_SPELLING http_errno_t http_execute(http_t* parser, const char* data, size_t len) { return qb_llhttp_execute(parser, data, len); }
+QB_LLHTTP_SPELLING http_errno_t http_finish(http_t* parser) { return qb_llhttp_finish(parser); }
+QB_LLHTTP_SPELLING int http_message_needs_eof(const http_t* parser) { return qb_llhttp_message_needs_eof(parser); }
+QB_LLHTTP_SPELLING int http_should_keep_alive(const http_t* parser) { return qb_llhttp_should_keep_alive(parser); }
+QB_LLHTTP_SPELLING void http_pause(http_t* parser) { qb_llhttp_pause(parser); }
+QB_LLHTTP_SPELLING void http_resume(http_t* parser) { qb_llhttp_resume(parser); }
+QB_LLHTTP_SPELLING void http_resume_after_upgrade(http_t* parser) { qb_llhttp_resume_after_upgrade(parser); }
+QB_LLHTTP_SPELLING http_errno_t http_get_errno(const http_t* parser) { return qb_llhttp_get_errno(parser); }
+QB_LLHTTP_SPELLING const char* http_get_error_reason(const http_t* parser) { return qb_llhttp_get_error_reason(parser); }
+QB_LLHTTP_SPELLING void http_set_error_reason(http_t* parser, const char* reason) { qb_llhttp_set_error_reason(parser, reason); }
+QB_LLHTTP_SPELLING const char* http_get_error_pos(const http_t* parser) { return qb_llhttp_get_error_pos(parser); }
+QB_LLHTTP_SPELLING const char* http_errno_name(http_errno_t err) { return qb_llhttp_errno_name(err); }
+QB_LLHTTP_SPELLING const char* http_method_name(http_method_t method) { return qb_llhttp_method_name(method); }
+QB_LLHTTP_SPELLING const char* http_status_name(http_status_t status) { return qb_llhttp_status_name(status); }
+QB_LLHTTP_SPELLING void http_set_lenient_headers(http_t* parser, int enabled) { qb_llhttp_set_lenient_headers(parser, enabled); }
+QB_LLHTTP_SPELLING void http_set_lenient_chunked_length(http_t* parser, int enabled) { qb_llhttp_set_lenient_chunked_length(parser, enabled); }
+QB_LLHTTP_SPELLING void http_set_lenient_keep_alive(http_t* parser, int enabled) { qb_llhttp_set_lenient_keep_alive(parser, enabled); }
+QB_LLHTTP_SPELLING void http_set_lenient_transfer_encoding(http_t* parser, int enabled) { qb_llhttp_set_lenient_transfer_encoding(parser, enabled); }
+QB_LLHTTP_SPELLING void http_set_lenient_version(http_t* parser, int enabled) { qb_llhttp_set_lenient_version(parser, enabled); }
+QB_LLHTTP_SPELLING void http_set_lenient_data_after_close(http_t* parser, int enabled) { qb_llhttp_set_lenient_data_after_close(parser, enabled); }
+QB_LLHTTP_SPELLING void http_set_lenient_optional_lf_after_cr(http_t* parser, int enabled) { qb_llhttp_set_lenient_optional_lf_after_cr(parser, enabled); }
+QB_LLHTTP_SPELLING void http_set_lenient_optional_cr_before_lf(http_t* parser, int enabled) { qb_llhttp_set_lenient_optional_cr_before_lf(parser, enabled); }
+QB_LLHTTP_SPELLING void http_set_lenient_optional_crlf_after_chunk(http_t* parser, int enabled) { qb_llhttp_set_lenient_optional_crlf_after_chunk(parser, enabled); }
+QB_LLHTTP_SPELLING void http_set_lenient_spaces_after_chunk_size(http_t* parser, int enabled) { qb_llhttp_set_lenient_spaces_after_chunk_size(parser, enabled); }
+#if defined(__wasm__)
+QB_LLHTTP_SPELLING http_t* http_alloc(http_type_t type) { return qb_llhttp_alloc(type); }
+QB_LLHTTP_SPELLING void http_free(http_t* parser) { qb_llhttp_free(parser); }
+#endif
+#undef QB_LLHTTP_SPELLING
+#endif  /* QB_LLHTTP_LINK_NAMES */
 
 #endif  /* INCLUDE_http_H_ */

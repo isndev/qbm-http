@@ -62,11 +62,14 @@ installed tree alone, without going back to the source repository.
        `keep-alive`, `upgrade`) is optional whitespace too, as a SP already was --
        without it `Connection: close<HTAB>` set no close flag (RFC 9110 §5.6.3,
        Huly QB-1248) -- one `case 9:` branch, marked "qb local patch (Huly QB-1248)";
-     - src/qbm/http/vendor/llhttp.h: the link names (Huly QB-1139) -- one `#define`
-       per function the fork defines, mapping its http_ spelling to `qb_` + the
-       upstream name (http_execute -> qb_llhttp_execute), read before any
-       declaration. The http_ prefix is Node's older http_parser's too, and two
-       names are shared outright (http_should_keep_alive, http_errno_name).
+     - the link names (Huly QB-1139, QB-1284): every function the fork defines links
+       as `qb_` + the upstream name (http_execute -> qb_llhttp_execute). The http_
+       prefix is Node's older http_parser's too, and two names are shared outright
+       (http_should_keep_alive, http_errno_name). src/qbm/http/vendor/llhttp.h
+       declares the functions under these names, says so in a block at its top, and
+       gives each its http_ spelling as an inline function at its end; the three
+       sources include not-qb/llhttp/src/link_names.h first, one `#define` per
+       function they define, a file of qbm-http's own that is installed nowhere.
 
    What the commit adds over the v9.2.1 release: the `on_protocol` and
    `on_protocol_complete` callbacks, HPE_CB_PROTOCOL_COMPLETE (38) and the RTSP/ICE
@@ -76,11 +79,11 @@ installed tree alone, without going back to the source repository.
    Regenerating: in a checkout of nodejs/llhttp at that commit, `npm ci`, then
    `make build/c/llhttp.c build/llhttp.h`, then the prefix rename above. The result
    equals not-qb/llhttp/src/llhttp.c byte for byte apart from the MIT notice, the
-   QB-555 branches (verified 2026-10-15) and the QB-1248 branch (the file's one
-   change since), and build/llhttp.h equals the public header apart from the notice,
-   the comment wording, HTTP_UNINITIALIZED and the link-name block; re-apply the
-   local changes listed above. Output generated at a later commit does not compare
-   line for line: dc5dc9a also changed upstream's code generator.
+   QB-555 branches (verified 2026-10-15), and the two changes made since: the QB-1248
+   branch and the include of link_names.h. build/llhttp.h equals the public header
+   apart from the notice, the comment wording, HTTP_UNINITIALIZED and the link names;
+   re-apply the local changes listed above. Output generated at a later commit does
+   not compare line for line: dc5dc9a also changed upstream's code generator.
 
    Both the compiled parser (inside libqbm-http) and the public header reach the
    consumer, so the MIT permission notice is distributed two ways: inside every
