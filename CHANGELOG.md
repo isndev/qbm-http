@@ -1581,10 +1581,12 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 - **A `LOG_HTTP_*` statement throws nothing of its own (Huly QB-1283).** The macros write through qb's
   logger, which builds and queues a line without a throw since this release (qb's CHANGELOG); their `QB_STDOUT_LOGGING`
-  fallback now puts each statement in a `try`, as qb's own does -- a line that cannot be written is lost: the stream's
-  construction can allocate. With nanolog, only the evaluation of a field's own expression is the caller's. So the
-  HTTP/3 server's and the clients' contained-exception lines -- literals, `what()` -- need no guard of their own in
-  their `noexcept` frames.
+  fallback now puts each statement in a `try`, as qb's own does: an exception derived from `std::exception` -- the
+  stream's construction can allocate -- stays in the statement, which cuts the line. Anything else a field throws, and
+  the end of its thread inside it, leave the statement, no handler of it entered, with either (Huly QB-1284); with
+  nanolog, so does whatever the evaluation of a field's own expression throws. So the HTTP/3 server's and the clients'
+  contained-exception lines -- literals, `what()` -- need no guard of their own in their `noexcept` frames.
+  Witnessed in `qbm-http-test-unit-stdout-log-fallback`.
 
 - **The HTTP/3 connection's output pump counts the bytes it sent before an exception goes on (Huly QB-1283).**
   `drain()` hands nghttp3's frames to the QUIC endpoint, then tells nghttp3 how many bytes went
