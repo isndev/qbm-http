@@ -24,6 +24,11 @@
  * chunked POST whole, apart from the corpus: its header section swaps the parser's
  * callback table, which the corpus probe does not follow (Huly QB-1248).
  *
+ * BM_Http1Connection_Request is the layer above: requests read one after the other by the server protocol of ONE
+ * connection, its framing, its `Host` rule and the cookies' jar with the parser, fed from memory (Huly QB-1284).
+ * The four shapes above make a parser for each message and stop at it: none of them sees what the protocol adds, nor
+ * what a connection keeps from one request to the next.
+ *
  * @author qb - C++ Actor Framework
  * @copyright Copyright (c) 2011-2026 qb - isndev (cpp.actor)
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -44,14 +49,19 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
-#include <qbm/http/1.1/protocol/base.h> // qb::http::Parser, HPE_* codes
-#include <qbm/http/http.h>              // qb::http::Request
+#include <qb/system/allocator/pipe.h>
+
+#include <qbm/http/1.1/protocol/base.h>   // qb::http::Parser, HPE_* codes
+#include <qbm/http/1.1/protocol/server.h> // qb::protocol::http::server
+#include <qbm/http/http.h>                // qb::http::Request
 
 namespace {
 
@@ -452,6 +462,74 @@ BM_Http1Parse_Chunked(benchmark::State &state) {
     state.SetItemsProcessed(state.iterations());
 }
 
+/// What the server protocol asks of its connection: its input, and a place for each request.
+struct ConnectionIo {
+    using base_io_t = ConnectionIo;
+
+    qb::allocator::pipe<char> input;
+    std::size_t               requests = 0;
+    std::optional<Request>    last; ///< kept by the preflight alone
+    bool                      keep = false;
+
+    qb::allocator::pipe<char> &
+    in() noexcept {
+        return input;
+    }
+
+    void
+    on(Request request) {
+        ++requests;
+        benchmark::DoNotOptimize(request.header_count());
+        if (keep)
+            last = std::move(request);
+    }
+};
+
+/// One read that holds one request, as the session's loop hands it to the protocol.
+bool
+read_request(ConnectionIo &io, qb::protocol::http::server<ConnectionIo> &protocol, std::string const &wire) {
+    std::memcpy(io.input.allocate_back(wire.size()), wire.data(), wire.size());
+    std::size_t const size = protocol.getMessageSize();
+    if (size == 0)
+        return false;
+    protocol.onMessage(size);
+    io.input.free_front(size);
+    io.input.reset();
+    return size == wire.size();
+}
+
+// A connection's next request (Huly QB-1284): what a server pays for each one it reads, whose cost no other subject counts.
+void
+BM_Http1Connection_Request(benchmark::State &state) {
+    static const std::array<std::pair<const char *, std::string>, 3> shapes{
+        {{"six fields, two cookies", "GET /a/b?x=1 HTTP/1.1\r\nHost: example.test\r\nUser-Agent: u\r\nAccept: */*\r\nAccept-Encoding: gzip\r\n"
+                                     "X-Request-Id: 1\r\nCookie: a=b; c=d\r\n\r\n"},
+         {"an IPv6 host", "GET / HTTP/1.1\r\nHost: [2001:db8::1]:8080\r\n\r\n"},
+         {"a body of 1 KiB",
+          "POST /a HTTP/1.1\r\nHost: example.test\r\nContent-Type: application/json\r\nContent-Length: 1024\r\n\r\n" + std::string(1024, 'x')}}
+    };
+    auto const &[label, wire] = shapes[static_cast<std::size_t>(state.range(0))];
+    ConnectionIo                             io;
+    qb::protocol::http::server<ConnectionIo> protocol(io);
+
+    io.keep         = true;
+    bool const read = read_request(io, protocol, wire) && read_request(io, protocol, wire) && protocol.ok();
+    if (!read || io.requests != 2 || io.last->header("Host") != (state.range(0) == 1 ? "[2001:db8::1]:8080" : "example.test")
+        || io.last->cookies().size() != (state.range(0) == 0 ? 2u : 0u) || io.last->body().size() != (state.range(0) == 2 ? 1024u : 0u)) {
+        state.SkipWithError("connection preflight failed: framing, host, cookies or body");
+        return;
+    }
+    io.keep = false;
+    for (auto _ : state)
+        if (!read_request(io, protocol, wire)) {
+            state.SkipWithError("a request was not read");
+            break;
+        }
+    state.SetLabel(label);
+    state.SetBytesProcessed(state.iterations() * static_cast<std::int64_t>(wire.size()));
+    state.SetItemsProcessed(state.iterations());
+}
+
 } // namespace
 
 // corpus: 0=header-only GET, 1=multi-header GET (keep-alive/upgrade), 2=POST+body.
@@ -459,5 +537,7 @@ BENCHMARK(BM_Http1Parse_WholeBuffer)->Arg(0)->Arg(1)->Arg(2)->ArgNames({"corpus"
 BENCHMARK(BM_Http1Parse_ByteAtATime)->Arg(0)->Arg(1)->Arg(2)->ArgNames({"corpus"})->Unit(benchmark::kNanosecond);
 BENCHMARK(BM_Http1Parse_Fragmented)->Arg(0)->Arg(1)->Arg(2)->ArgNames({"corpus"})->Unit(benchmark::kNanosecond);
 BENCHMARK(BM_Http1Parse_Chunked)->Unit(benchmark::kNanosecond);
+// request: 0=GET with six fields and two cookies, 1=an IPv6 host, 2=POST+1 KiB.
+BENCHMARK(BM_Http1Connection_Request)->Arg(0)->Arg(1)->Arg(2)->ArgNames({"request"})->Unit(benchmark::kNanosecond);
 
 BENCHMARK_MAIN();
