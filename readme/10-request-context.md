@@ -93,7 +93,7 @@ router.get("/orders/:order_id/items/:item_id", [](auto ctx) {
 
 A standalone `PathParameters` copy still borrows its key names. Keep the original context alive, or copy the names into owned strings before retaining them beyond that context. Retaining a context does not retain the router's global error handlers or keep a destroyed session available for sending.
 
-<!-- src: qbm/http/src/qbm/http/routing/path_parameters.h:32-57, 79; qbm/http/src/qbm/http/routing/context.h:133-145,668-677,684-706; qbm/http/src/qbm/http/routing/async_task.h:92-115; qbm/http/src/qbm/http/routing/router_core.h:92-98,457-467 -->
+<!-- src: qbm/http/src/qbm/http/routing/path_parameters.h:32-57, 79; qbm/http/src/qbm/http/routing/context.h:133-145,668-677,684-706; qbm/http/src/qbm/http/routing/async_task.h:92-115; qbm/http/src/qbm/http/routing/router_core.h:92-98,465-475 -->
 
 ### Query parameters and body binding
 
@@ -314,7 +314,7 @@ router.add_lifecycle_hook([](qb::http::Context<MySession>& c, qb::http::HookPoin
 });
 ```
 
-<!-- src: qbm/http/src/qbm/http/routing/context.h:250-288,373,622,841-854; qbm/http/src/qbm/http/routing/router_core.h:389-398,499; qbm/http/src/qbm/http/routing/router.h:376-377; src/qbm/http/2/http2.h:234-310,1113-1146 -->
+<!-- src: qbm/http/src/qbm/http/routing/context.h:250-288,373,622,841-854; qbm/http/src/qbm/http/routing/router_core.h:396-405,508; qbm/http/src/qbm/http/routing/router.h:376-377; src/qbm/http/2/http2.h:234-310,1130-1163 -->
 
 ## Lifecycle in order
 
@@ -335,7 +335,7 @@ When a route is not matched, or a task returns `ERROR`, the same machinery runs 
 
 A `PRE_HANDLER_EXECUTION` hook that completes or cancels the context owns that outcome; the router does not restart the normal chain afterward. An asynchronous error chain selected by the hook remains in flight. Calling `complete(CONTINUE)` at this hook point is terminal for the normal route, as before; use the hook as an observer when you intend the route chain to run normally.
 
-<!-- src: qbm/http/src/qbm/http/routing/context.h:93-112, 250-382, 599-622; qbm/http/src/qbm/http/routing/router_core.h:333-370, 499; qbm/http/src/qbm/http/routing/router.h:373-389 -->
+<!-- src: qbm/http/src/qbm/http/routing/context.h:93-112, 250-382, 599-622; qbm/http/src/qbm/http/routing/router_core.h:333-370, 508; qbm/http/src/qbm/http/routing/router.h:373-389 -->
 
 ### Introspection (advanced)
 

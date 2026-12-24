@@ -398,7 +398,13 @@ private:
                 end_session(DisconnectedReason::ByProtocolError);
                 return;
             }
-            _pending_requests.emplace_back(std::move(request));
+            try { // from the protocol's noexcept onMessage, as start_request()
+                _pending_requests.emplace_back(std::move(request));
+            } catch (...) {
+                LOG_HTTP_ERROR_PA(this->id(), "HTTP/1.1 request handling threw: no memory for a pipelined request");
+                end_session(DisconnectedReason::Undefined);
+                return;
+            }
             LOG_HTTP_DEBUG_PA(this->id(), "HTTP/1.1 request queued behind active response.");
             return;
         }

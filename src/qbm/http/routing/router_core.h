@@ -386,6 +386,13 @@ public:
                                                           _on_request_finalized_callback,
                                                           this->weak_from_this() // Pass weak_ptr of RouterCore to Context
         );
+        struct unserved { // an exception ends the context, whose end answered 200, the default, before the request failed (QB-1284)
+            Context<SessionType> *ctx;
+            ~unserved() {
+                if (ctx) [[unlikely]]
+                    ctx->suppress_response();
+            }
+        } failed{ctx.get()};
         if (const auto hooks = _router_lifecycle_hooks) { // held: the copy of one is the program's code, which may clear the router
             hooks->each([&](const typename Context<SessionType>::LifecycleHook &hook) {
                 ctx->_lifecycle_hooks.push_back(detail::copied_where_it_stays{}, hook);
@@ -414,6 +421,7 @@ public:
             ctx->response().body()   = "Path too long";
             ctx->response().set_header("Content-Type", "text/plain; charset=utf-8");
             ctx->complete(AsyncTaskResult::COMPLETE);
+            failed.ctx = nullptr;
             return ctx;
         }
 
@@ -486,6 +494,7 @@ public:
             ctx->response().body()   = "Router critical error: No task chain available.";
             ctx->response().set_header("Content-Type", "text/plain; charset=utf-8");
             ctx->complete(AsyncTaskResult::FATAL_SPECIAL_HANDLER_ERROR); // Use FATAL to bypass normal error chain.
+            failed.ctx = nullptr;
             return ctx;
         }
 
@@ -502,6 +511,7 @@ public:
             if (ctx->completion_count() == before_hooks)
                 ctx->start_adopted_task_chain();
         }
+        failed.ctx = nullptr;
         return ctx;
     }
 

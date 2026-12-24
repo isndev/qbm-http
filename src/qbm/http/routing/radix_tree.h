@@ -310,7 +310,7 @@ private:
      * @return A `std::vector<std::string_view>` of path segments.
      */
     [[nodiscard]] static std::vector<std::string_view>
-    split_path_to_segments(std::string_view path_sv) noexcept {
+    split_path_to_segments(std::string_view path_sv) {
         bool percent = false;
         return split_path_to_segments(path_sv, percent);
     }
@@ -593,7 +593,7 @@ private:
      * @param percent Set to whether @p path_sv holds a `%`.
      */
     [[nodiscard]] QB_GNU_ALWAYS_INLINE static std::vector<std::string_view>
-    split_path_to_segments(std::string_view path_sv, bool &percent) noexcept {
+    split_path_to_segments(std::string_view path_sv, bool &percent) {
         std::vector<std::string_view> segments;
         percent            = false;
         const size_t n     = path_sv.length();

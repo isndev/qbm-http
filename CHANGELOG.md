@@ -1473,6 +1473,16 @@ All notable changes to the qbm-http module are documented here. The format is ba
   the client's next turn. It is one of them now. The test `http2-client-failure` holds it, and a hook that lets go of
   the last reference to its client, whichever way the attempt before ended.
 
+- **What the program's code throws while its request is routed ends that request alone (Huly QB-1284).** Before a
+  handler runs, the router copies its hooks into the request's context and matches the path: the copy constructor of a
+  hook may throw, and an allocation may be refused. On an HTTP/1.1 connection served by the HTTP/2 server that ended the
+  process, as did a refused allocation of the path's split on the three protocols, in functions that are `noexcept`; on
+  HTTP/3 it ended the connection with its every request; on HTTP/2 the request was answered `200` with an empty body.
+  The rule is one: it is logged and the request is answered by nothing -- its observers hear `SUPPRESSED` --, the
+  HTTP/1.1 connection closes, the HTTP/2 or HTTP/3 stream is reset, and the other requests of the connection go on. A
+  pipelined request there is no memory to queue closes its HTTP/1.1 connection the same way. The system test
+  `routing-throws` refuses each allocation of a routing in turn on the three servers.
+
 - **An HTTP/2 context leaves with its stream, whoever ended the stream (Huly QB-1284).** The session keeps a request's
   context once the routing has returned it, cancels it when its stream is reset, and lets it go once its response has
   left. A context whose own handler had reset the stream, and returned without `complete()` or `cancel()`, was kept
