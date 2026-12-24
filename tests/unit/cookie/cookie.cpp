@@ -846,9 +846,9 @@ TEST_F(CookieTest, ExpiresInPastTheClockIsItsLastInstant) {
 }
 
 TEST_F(CookieTest, ExpiresPastTheClockLivesAndBeforeItIsExpired) {
-    const auto far = parse_set_cookie("a=b; Expires=Fri, 31 Dec 9999 23:59:59 GMT");
-    ASSERT_TRUE(far.has_value() && far->expires().has_value());
-    EXPECT_GT(*far->expires(), std::chrono::system_clock::now());
+    const auto ahead = parse_set_cookie("a=b; Expires=Fri, 31 Dec 9999 23:59:59 GMT");
+    ASSERT_TRUE(ahead.has_value() && ahead->expires().has_value());
+    EXPECT_GT(*ahead->expires(), std::chrono::system_clock::now());
     const auto old = parse_set_cookie("a=b; Expires=Mon, 01 Jan 0001 00:00:00 GMT");
     ASSERT_TRUE(old.has_value() && old->expires().has_value());
     EXPECT_LT(*old->expires(), std::chrono::system_clock::time_point{});
