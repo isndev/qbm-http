@@ -332,7 +332,7 @@ Client::give(RequestContext &ctx, qb::http::Response &&response, from who) {
     }
     if (given_now(who)) [[likely]] {
         try {
-            call_now([&] { call_and_end(ctx.callback, std::move(response)); }); // its closure ends inside the call
+            call_now([&] { std::exchange(ctx.callback, nullptr)(std::move(response)); }); // its closure ends inside the call
         } catch (...) {
             escaped(who); // the loop's: contained; the program's own call: thrown on to it
         }
