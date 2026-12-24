@@ -366,20 +366,22 @@ TYPED_TEST(ClientAllocFailure, AClientDestroyedWithNoMemoryLeftEndsEveryCallback
     struct Asks {
         client_type &client;
         int         &ends;
+        int         &refused; ///< Ends of the callbacks the client refused under these ends
         ~Asks() {
             const Admitted own;
             ++ends;
             static_cast<void>(client.push_request(qb::http::Request{qb::io::uri{TypeParam::another}}, [](qb::http::Response) {}));
-            static_cast<void>(client.connect([](bool, std::string const &) {}));
+            const std::shared_ptr<int> other(&refused, [](int *const at) { ++*at; });
+            EXPECT_FALSE(client.connect([other](bool, std::string const &) {}));
             client.disconnect();
         }
     };
     int unheard = 0;
     for (std::size_t nth = 1;; ++nth) {
-        int        ends = 0, heard = 0;
+        int        ends = 0, heard = 0, refused = 0;
         auto       client = make_client<TypeParam>();
         const auto held   = [&] {
-            return std::shared_ptr<Asks>(new Asks{*client, ends});
+            return std::shared_ptr<Asks>(new Asks{*client, ends, refused});
         };
         const qb::http::Request request{qb::io::uri{std::string(TypeParam::origin) + "/f"}};
         for (int i = 0; i < 2; ++i) {
@@ -392,6 +394,7 @@ TYPED_TEST(ClientAllocFailure, AClientDestroyedWithNoMemoryLeftEndsEveryCallback
         client.reset();
         const bool fired = disarm();
         EXPECT_EQ(ends, 4) << "no memory from allocation " << nth << " on";
+        EXPECT_EQ(refused, 4) << "no memory from allocation " << nth << " on: a refused callback never ended";
         EXPECT_LE(heard, 4);
         unheard += 4 - heard;
         turns();

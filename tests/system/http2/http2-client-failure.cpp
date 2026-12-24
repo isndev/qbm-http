@@ -2049,7 +2049,7 @@ TEST(Http2RetryHookEnd, TheHookOfADestroyedClientEndsWhileTheClientIsWhole) {
     qb::io::async::init();
     auto        client = Http2{}.client();
     auto *const raw    = client.get();
-    Seen        seen, armed_there;
+    Seen        seen, armed_there, refused_there;
     int         answered = 0;
     {
         auto held  = std::make_shared<Held>(seen);
@@ -2060,12 +2060,14 @@ TEST(Http2RetryHookEnd, TheHookOfADestroyedClientEndsWhileTheClientIsWhole) {
             }));
             raw->enable_auto_reconnect(soon([other = std::make_shared<Held>(armed_there)](int, qb::duration) {}));
             EXPECT_EQ(armed_there.ends, 1);
+            EXPECT_FALSE(raw->connect([other = std::make_shared<Held>(refused_there)](bool, std::string const &) {}));
         };
         raw->enable_auto_reconnect(soon([held = std::move(held)](int, qb::duration) {}));
     }
     client.reset();
     EXPECT_EQ(seen.ends, 1);
     EXPECT_EQ(answered, 1);
+    EXPECT_EQ(refused_there.ends, 1); // put aside by the client, which has yet to end what it put aside
 }
 
 // ---- detail::callable_place, where a callable is replaced with no memory asked for
@@ -2120,6 +2122,37 @@ TEST(CallablePlace, WhatTheEndOfTheReplacedOneSetsIsKept) {
     place.set(nullptr);
     call(place);
     EXPECT_EQ(told, "abee");
+}
+
+// A std::function may move a small closure by copying it, and end the copy left behind while the place is being filled.
+TEST(CallablePlace, WhatTheEndOfACopyLeftBehindSetsIsKept) {
+    using namespace closure_end_test;
+    struct Told {
+        Place       place;
+        std::string told;
+        bool        armed = false;
+    } told;
+    struct Small {
+        Told *at;
+        explicit Small(Told &to) noexcept
+            : at(&to) {}
+        Small(Small const &) noexcept = default;
+        ~Small() {
+            if (std::exchange(at->armed, false))
+                at->place.set([to = at] { to->told += 'c'; });
+        }
+        void
+        operator()() const {
+            at->told += 'a';
+        }
+    };
+    told.place.set(Small{told});
+    call(told.place);
+    told.armed = true;
+    told.place.set([&told] { told.told += 'b'; });
+    EXPECT_FALSE(told.armed);
+    call(told.place);
+    EXPECT_EQ(told.told, "ac");
 }
 
 // Replaced under its own call, it ends once that has returned; called again meanwhile, it is the latest set that is.
