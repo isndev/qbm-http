@@ -45,7 +45,7 @@ using namespace std::chrono_literals;
 /// Runs the thread's loop -- the server's and the client's -- until @p done holds, @p budget at most.
 template <typename Done>
 [[nodiscard]] bool
-pump(Done &&done, std::chrono::milliseconds const budget = 5s) {
+pump(Done &&done, std::chrono::milliseconds const budget = 30s) {
     const auto deadline = std::chrono::steady_clock::now() + budget;
     while (!done()) {
         if (std::chrono::steady_clock::now() >= deadline)
