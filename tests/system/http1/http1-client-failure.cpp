@@ -1668,6 +1668,16 @@ struct MovedCounter : Counter {
 };
 static_assert(!std::is_copy_constructible_v<MovedCounter>);
 
+/// The same, which a constant can be called as.
+struct ConstantCounter : Counter {
+    using Counter::Counter;
+    void
+    operator()(qb::http::async::Reply &&reply) const {
+        ++tally->answers;
+        tally->status = reply.response.status().code();
+    }
+};
+
 // What a door keeps, for each way to give it a callable.
 template <typename Given, typename Kept>
 inline constexpr bool keeps = std::is_same_v<qb::http::detail::kept_callable_t<Given>, Kept>;
@@ -1682,12 +1692,33 @@ static_assert(keeps<std::reference_wrapper<Counter> &, std::reference_wrapper<Co
 static_assert(keeps<void (&)(qb::http::async::Reply &&), void (*)(qb::http::async::Reply &&)>);
 static_assert(keeps<AbstractCallable &, AbstractCallable &>); // no object of its type exists: the caller's is the one
 
+/// A class others derive from: a copy made through a reference to it keeps this part alone.
+struct Base : Counter {
+    using Counter::Counter;
+    Base(Base const &) = default;
+    virtual ~Base()    = default;
+    virtual void
+    operator()(qb::http::async::Reply &&reply) {
+        Counter::operator()(std::move(reply));
+        tally->status = -1; // the base answered
+    }
+};
+struct Derived final : Base {
+    using Base::Base;
+    void
+    operator()(qb::http::async::Reply &&reply) override {
+        Counter::operator()(std::move(reply));
+    }
+};
+static_assert(keeps<Base &, Base &> && keeps<Base const &, Base const &> && keeps<Base, Base>);
+static_assert(keeps<Derived &, Derived> && keeps<Derived const &, Derived>);
+
 class OneShotDoors : public ::testing::TestWithParam<std::tuple<std::size_t, int, bool>> {
 protected:
     OneShotDoors() {
         qb::io::async::init();
         door = Door{std::get<0>(GetParam()), std::get<1>(GetParam()) == 1, std::get<2>(GetParam())};
-        peer.emplace(door.tls, 3, [](int, Conn &conn) {
+        peer.emplace(door.tls, 4, [](int, Conn &conn) {
             static_cast<void>(conn.read_request());
             static_cast<void>(conn.write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
             conn.disconnect();
@@ -1749,20 +1780,28 @@ TEST_P(OneShotDoors, ACallableGivenByNameIsCopiedOnceAndATemporaryIsMoved) {
     Counter callable{named};
     door.send(request(), callable);
     EXPECT_EQ(named.copies, 1);
+    EXPECT_EQ(named.moves, 0) << "a type with no move is copied again there";
     answered(named, 1);
     EXPECT_EQ(callable.heard, 0) << "the caller's own object heard the answer";
+
+    Tally                                            constant;
+    http1_client_failure_test::ConstantCounter const unchanging{constant}; // copied as a plain object: once, and moved from there on
+    door.send(request(), unchanging);
+    EXPECT_EQ(constant.copies, 1);
+    answered(constant, 1);
+    EXPECT_EQ(constant.copies, 1) << "the answer copied it";
 
     Tally temporary;
     door.send(request(), Counter{temporary});
     answered(temporary, 0);
     EXPECT_EQ(temporary.copies, 0);
-    EXPECT_LE(temporary.moves, door.follows ? 2 : 1);
+    EXPECT_LE(temporary.moves, 1);
 
     Tally        moved;
     MovedCounter handed_over{moved};
     door.send(request(), std::move(handed_over));
     answered(moved, 1);
-    EXPECT_LE(moved.moves, door.follows ? 2 : 1);
+    EXPECT_LE(moved.moves, 1);
 }
 
 TEST_P(OneShotDoors, StdRefSharesTheCallersCallable) {
@@ -1786,6 +1825,26 @@ TEST_P(OneShotDoors, ANamedCallableThatCannotBeCopiedIsTheOneCalled) {
     answered(tally, 1);
     EXPECT_EQ(callable.heard, 1);
     EXPECT_EQ(tally.moves, 0) << "the caller's object was moved from";
+}
+
+// A copy made through a reference to a base would answer as the base: the caller's object is the one called.
+TEST_P(OneShotDoors, ABaseReferenceGivenByNameIsAnsweredByTheDerivedClass) {
+    using http1_client_failure_test::Base;
+    using http1_client_failure_test::Derived;
+    Tally   tally;
+    Derived callable{tally};
+    Base   &base = callable;
+    door.send(request(), base);
+    answered(tally, 1);
+    EXPECT_EQ(callable.heard, 1);
+    EXPECT_EQ(tally.copies, 0);
+
+    Tally   named;
+    Derived whole{named}; // nothing derives from it: its copy is whole
+    door.send(request(), whole);
+    answered(named, 1);
+    EXPECT_EQ(whole.heard, 0);
+    EXPECT_EQ(named.copies, 1);
 }
 
 INSTANTIATE_TEST_SUITE_P(Http1ClientFailure, OneShotDoors,

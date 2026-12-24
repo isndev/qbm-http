@@ -128,9 +128,9 @@ For an HTTP/1.1 one-shot or persistent client built with `QB_HAS_COMPRESSION`, a
 
 ## One-shot callback client (HTTP/1.1)
 
-The callback form is the native non-blocking API. You provide a callable taking `qb::http::async::Reply&&`. Network responses and failures invoke it on the I/O thread; a locally rejected scheme or missing SSL capability invokes it on the calling thread before the helper returns. The callable is kept until it has been called: a temporary is moved in, one given by name is copied, and `std::ref(callable)` shares it. One given by name whose type cannot be copied is kept by reference: keep it alive until it has been called, or move it.
+The callback form is the native non-blocking API. You provide a callable taking `qb::http::async::Reply&&`. Network responses and failures invoke it on the I/O thread; a locally rejected scheme or missing SSL capability invokes it on the calling thread before the helper returns. The callable is kept until it has been called: a temporary is moved in, one given by name is copied, and `std::ref(callable)` shares it. One given by name whose type cannot be copied, or whose class is polymorphic and not `final` (a copy could be its base alone), is kept by reference: keep it alive until it has been called, or move it.
 
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:1645-1667,1757-1774,1817-1823 -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:1645-1667,1757-1774,1818-1824 -->
 ```cpp
 template <typename _Func>
 std::enable_if_t<std::is_invocable_v<_Func, async::Reply&&>, void>
@@ -175,7 +175,7 @@ For `REQUEST`, set `request.method()` yourself; the verb-named functions set it 
 
 Every verb is also overloaded to return an awaiter. These overloads are thin wrappers over the callback API — they allocate no extra thread or event loop, they only bridge the callback into `co_await`. Overload resolution distinguishes them by arity: the 3-argument form (`request, func, timeout`) is callback-style; the 2-argument form (`request, timeout`) is coroutine-style.
 
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:1965-1972 -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:1966-1973 -->
 ```cpp
 namespace qb::http {
     [[nodiscard]] async::awaiter<async::Reply>
@@ -228,7 +228,7 @@ int main() {
 
 To skip TLS verification for a self-signed endpoint, pass the third argument:
 
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:1965-1972 -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:1966-1973 -->
 ```cpp
 auto reply = qb::http::run_sync(
     qb::http::GET(std::move(req), qb::duration::zero(), /*verify_peer=*/false));
