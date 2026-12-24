@@ -375,7 +375,7 @@ llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:1997-2042	fc4b256caffb	void
 llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:2045-2055	8d961451c197	Client::dispatch(qb::io::async::quic::event::stream_data const &ev) {
 llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:2045-2108	3967fce15990	Client::dispatch(qb::io::async::quic::event::stream_data const &ev) {
 llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:2111-2162	eca0cb6946ae	Client::dispatch(qb::io::async::quic::event::stream_data_acked const ...
-llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:258-348	7363826a7882	void
+llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:258-348	2d504230c076	void
 llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:36-84	b948d8c8f3be	namespace {
 llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:382-415	70785c52728f	Client::connect(ConnectionCallback callback) {
 llm/qbm-http.llm.api.md	src/qbm/http/3/client.cpp:449-480	42bde047f2e0	Client::dial(std::vector<qb::io::endpoint> candidates, ConnectionCall...
@@ -619,7 +619,7 @@ llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:1920-1972	b6ef131aae1a	Client::on_
 llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:1987-2042	d897960826ca	Client::dispatch(qb::io::async::quic::event::connected const &ev) {
 llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:2045-2108	3967fce15990	Client::dispatch(qb::io::async::quic::event::stream_data const &ev) {
 llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:2111-2162	eca0cb6946ae	Client::dispatch(qb::io::async::quic::event::stream_data_acked const ...
-llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:258-348	7363826a7882	void
+llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:258-348	2d504230c076	void
 llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:36-84	b948d8c8f3be	namespace {
 llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:382-415	70785c52728f	Client::connect(ConnectionCallback callback) {
 llm/qbm-http.llm.md	src/qbm/http/3/client.cpp:449-480	42bde047f2e0	Client::dial(std::vector<qb::io::endpoint> candidates, ConnectionCall...
