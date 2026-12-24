@@ -13,6 +13,10 @@
  * run makes fewer than n allocations, twice: the task a client asks of the loop allocates only where the loop's queue has no
  * room left, with a standard library that keeps a small closure in place, so the second time that queue is filled first.
  *
+ * A client destroyed with no memory left -- the n-th allocation fails, and every one after it -- gives the answers it can and
+ * ends the other callbacks unheard: the process goes on here too, whatever the standard library allocates to make an empty
+ * container (a std::deque, with libstdc++).
+ *
  * MSVC's debug STL allocates a container proxy in operations the standard makes noexcept: an injected failure there ends
  * the process inside the library, so the cases skip under _ITERATOR_DEBUG_LEVEL > 0.
  *
@@ -30,6 +34,7 @@
 #include <new>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -54,11 +59,14 @@ using closure_end_test::turns;
 thread_local std::size_t t_fail_in = 0;
 /// The armed allocation was reached, and failed.
 thread_local bool t_fired = false;
+/// Once it failed, every one after it fails too.
+thread_local bool t_all_after = false;
 
 void
-arm(std::size_t const nth) noexcept {
-    t_fired   = false;
-    t_fail_in = nth;
+arm(std::size_t const nth, bool const all_after = false) noexcept {
+    t_fired     = false;
+    t_fail_in   = nth;
+    t_all_after = all_after;
 }
 
 /// Disarms, and tells whether the armed allocation failed.
@@ -68,11 +76,23 @@ disarm() noexcept {
     return t_fired;
 }
 
+/// The program's own allocations, admitted while this stands.
+struct Admitted {
+    std::size_t const fail_in             = std::exchange(t_fail_in, 0);
+    Admitted()                            = default;
+    Admitted(Admitted const &)            = delete;
+    Admitted &operator=(Admitted const &) = delete;
+    ~Admitted() {
+        t_fail_in = fail_in;
+    }
+};
+
 /// Whether the allocation this thread is about to make is made: false for the armed one.
 bool
 admits() noexcept {
     if (t_fail_in != 0 && --t_fail_in == 0) {
-        t_fired = true;
+        t_fired   = true;
+        t_fail_in = t_all_after ? 1 : 0;
         return false;
     }
     return true;
@@ -314,3 +334,82 @@ TYPED_TEST(ClientAllocFailure, AQueuedRequestFailedBehindAKeptAnswerNeverEndsThe
         EXPECT_LE(run.heard, 1) << "allocation " << nth;
     });
 }
+
+// A client destroyed with no memory left, whichever allocation of its destructor is the first to fail. Two requests queued, a
+// batch and a connect(): each callback ends once, heard or not, and what its end asks finds the client whole.
+TYPED_TEST(ClientAllocFailure, AClientDestroyedWithNoMemoryLeftEndsEveryCallbackOnce) {
+    QBM_CLIENT_ALLOC_SKIP_IN_MSVC_DEBUG();
+    qb::io::async::init();
+    using client_type = typename TypeParam::client_type;
+    struct Asks {
+        client_type &client;
+        int         &ends;
+        ~Asks() {
+            const Admitted own;
+            ++ends;
+            static_cast<void>(client.push_request(qb::http::Request{qb::io::uri{TypeParam::another}}, [](qb::http::Response) {}));
+            static_cast<void>(client.connect([](bool, std::string const &) {}));
+            client.disconnect();
+        }
+    };
+    int unheard = 0;
+    for (std::size_t nth = 1;; ++nth) {
+        int        ends = 0, heard = 0;
+        auto       client = make_client<TypeParam>();
+        const auto held   = [&] {
+            return std::shared_ptr<Asks>(new Asks{*client, ends});
+        };
+        const qb::http::Request request{qb::io::uri{std::string(TypeParam::origin) + "/f"}};
+        for (int i = 0; i < 2; ++i) {
+            ASSERT_TRUE(client->push_request(request, [&heard, held = held()](qb::http::Response) { ++heard; }));
+        }
+        ASSERT_TRUE(client->push_requests({request, request}, [&heard, held = held()](std::vector<qb::http::Response>) { ++heard; }));
+        ASSERT_TRUE(client->connect([&heard, held = held()](bool, std::string const &) { ++heard; }));
+        ASSERT_EQ(heard + ends, 0);
+        arm(nth, true);
+        client.reset();
+        const bool fired = disarm();
+        EXPECT_EQ(ends, 4) << "no memory from allocation " << nth << " on";
+        EXPECT_LE(heard, 4);
+        unheard += 4 - heard;
+        turns();
+        if (!fired) {
+            EXPECT_EQ(heard, 4) << "with no failure";
+            break;
+        }
+        ASSERT_LT(nth, 4000u) << "the destructor never ends";
+    }
+    EXPECT_GT(unheard, 0) << "no failure left a callback unheard: the case reads nothing";
+}
+
+#if QB_HAS_SSL
+// Arming the reconnection cannot fail: with no memory left, the policy asked for is the one the client follows.
+TEST(ClientAllocFailureHttp2, AReconnectionPolicyIsArmedWithNoMemoryLeft) {
+    QBM_CLIENT_ALLOC_SKIP_IN_MSVC_DEBUG();
+    using namespace std::chrono_literals;
+    qb::io::async::init();
+    auto       client = make_client<Http2>();
+    int        first = 0, second = 0;
+    const auto soon = [](int &told) {
+        return qb::http2::RetryPolicy{}.with_initial_delay(1ms).with_multiplier(1.0).with_jitter(false).with_max_attempts(3).with_on_retry(
+            [&told, apart = std::array<char, 96>{}](int, qb::duration) { told += 1 + apart[0]; });
+    };
+    for (int *const told : {&first, &second}) {
+        auto policy = soon(*told);
+        arm(1, true);
+        client->enable_auto_reconnect(std::move(policy));
+        EXPECT_FALSE(disarm()) << "an allocation was asked for";
+    }
+    // Pushed back as it fails: the client waits between two attempts, and tells the hook before each wait.
+    std::function<void(qb::http::Response const &)> again = [&](qb::http::Response const &) {
+        if (first + second == 0)
+            static_cast<void>(client->push_request(qb::http::Request{qb::io::uri{std::string(Http2::origin) + "/f"}}, again));
+    };
+    ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri{std::string(Http2::origin) + "/f"}}, again));
+    ASSERT_TRUE(pump([&] { return first + second > 0; }, 30s)) << "no hook was told of a wait";
+    client->disconnect();
+    turns();
+    EXPECT_EQ(first, 0);
+    EXPECT_GT(second, 0) << "the policy armed with no memory left was dropped";
+}
+#endif

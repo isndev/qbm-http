@@ -337,13 +337,28 @@ Client::~Client() {
     } catch (...) {
         // An allocation the close makes for itself failed -- its callbacks are contained --: nothing leaves a destructor.
     }
-    // What the close could not answer -- an allocation failed -- leaves the tables and ends unheard, and so does every
-    // callback refused meanwhile, while the client is whole: the end of what one holds may still push or connect (Huly
-    // QB-1284).
+    let_go_of_unanswered_requests(); // what the close could not answer: out of the tables, the client still whole
+}
+
+void
+Client::let_go_of_unanswered_requests() noexcept {
+    // An allocation failed: each request, each batch, each connect() still held ends unheard, out of its table, and so does
+    // every callback refused meanwhile. The end of what one holds may still push or connect (Huly QB-1284). Nothing here
+    // asks for memory: the queue is emptied where it stands, since even an empty std::deque may allocate as it is made.
     {
-        const auto cohort  = detach_failure_cohort(true);
-        const auto batches = std::exchange(_active_batches, {});
+        const auto request = std::move(_active_request);
     }
+    while (!_pending_requests.empty()) {
+        const auto request = std::move(_pending_requests.front());
+        _pending_requests.pop_front();
+    }
+    qb::unordered_map<std::uint64_t, std::unique_ptr<BatchRequestContext>> batches;
+    batches.swap(_active_batches);
+    for (auto &[id, owned] : batches) {
+        (void) id;
+        const auto batch = std::move(owned);
+    }
+    _connection_callbacks.take_all().clear();
     _destroy_answers.end_refused();
 }
 
@@ -926,7 +941,6 @@ Client::retire_connection(bool defer_cleanup) {
 Client::failure_cohort
 Client::detach_failure_cohort(bool fail_pending) {
     failure_cohort cohort;
-    cohort.active = std::move(_active_request);
     if (fail_pending && !_pending_requests.empty()) {
         cohort.pending.emplace(std::move(_pending_requests));
         _pending_requests.clear();
@@ -936,6 +950,7 @@ Client::detach_failure_cohort(bool fail_pending) {
             }
         }
     }
+    cohort.active = std::move(_active_request); // after what may allocate: a failure leaves the client all it had
     cohort.callbacks.splice_back(std::move(_connection_callbacks));
     return cohort;
 }

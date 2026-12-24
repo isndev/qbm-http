@@ -11,6 +11,7 @@
  * assigned over, cleared, erased, or left by a container that grew. So here:
  *
  * - a callable is kept in a node of its own, which never moves: callable_list, callable_slot, or the context of a request;
+ *   or, where setting one may not fail, in a place it is replaced in: callable_place;
  * - it leaves its table by that node, before anything of it runs or ends: taking it out ends nothing;
  * - it ends inside the call that hears it (call_and_end()), or last, once the function that took it out reads nothing more.
  *
@@ -26,6 +27,8 @@
 #include <any>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <type_traits>
 #include <utility>
 
 namespace qb::http::detail {
@@ -193,6 +196,63 @@ public:
 
 private:
     std::shared_ptr<std::function<R(Args...)>> _held;
+};
+
+/**
+ * @brief One callable of the program that another may replace, kept where it stands: setting one asks for no memory, so it
+ *        cannot fail.
+ *
+ * As with a callable_slot, one set by the end of the one it replaces is the one kept, and one replaced while it runs ends
+ * once its call has returned. Where that one stands is taken meanwhile: what is set waits on the stack of what took it, the
+ * latest alone, and what is called meanwhile is the latest set.
+ */
+template <typename Fn>
+class callable_place {
+    static_assert(std::is_nothrow_move_constructible_v<Fn>);
+
+    struct place {
+        std::optional<Fn> callable;
+        place            *under = nullptr; ///< The one whose callable runs, while this one waits for what it sets
+    };
+    place  _own;
+    place *_latest = &_own; ///< Where one set now goes
+
+public:
+    callable_place() noexcept                         = default;
+    callable_place(callable_place const &)            = delete;
+    callable_place &operator=(callable_place const &) = delete;
+
+    void
+    set(Fn &&fn) noexcept {
+        if (!_latest->callable) {
+            _latest->callable.emplace(std::move(fn));
+            return;
+        }
+        place waiting;
+        waiting.callable.emplace(std::move(fn));
+        place *const at = std::exchange(_latest, &waiting);
+        at->callable.reset(); // the program's code: one it sets replaces the one that waits, in this same way
+        at->callable.emplace(std::move(*waiting.callable));
+        _latest = at; // whole again, before what a move left behind ends
+    }
+
+    /// Has @p caller call the callable, given by reference, if there is one. @p caller throws nothing.
+    template <typename Caller>
+    void
+    use(Caller &&caller) noexcept {
+        place *const called = _latest->callable ? _latest : _latest->under;
+        if (!called || !called->callable || !*called->callable) {
+            return;
+        }
+        place waiting;
+        waiting.under       = called;
+        place *const before = std::exchange(_latest, &waiting);
+        std::forward<Caller>(caller)(*called->callable);
+        _latest = before;
+        if (waiting.callable) {
+            set(std::move(*waiting.callable));
+        }
+    }
 };
 
 /**

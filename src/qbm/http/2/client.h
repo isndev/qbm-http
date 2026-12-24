@@ -364,13 +364,14 @@ private:
     // `connect()` made BY the run, which keeps its count; `_in_failure_pass` marks a failure
     // handler failing the outstanding work, during which a request pushed from a callback queues
     // and the handler decides once, through the policy, instead of the push connecting on its own.
-    // The policy is never changed in place: another replaces it, and its `on_retry`, the program's, ends once no call of it
-    // is under way (Huly QB-1284). Null: the default one.
-    std::shared_ptr<RetryPolicy const> _reconnect_policy;
-    int                                _reconnect_attempts  = 0;
-    bool                               _reconnect_scheduled = false;
-    bool                               _reconnect_firing    = false;
-    bool                               _in_failure_pass     = false;
+    // The policy's `on_retry`, the program's, is kept apart from it: replaced, it ends once no call of it is under way, and
+    // the client reads the policy whole whatever that end does (Huly QB-1284).
+    RetryPolicy                                                                      _reconnect_policy;
+    qb::http::detail::callable_place<std::function<void(int attempt, qb::duration)>> _on_retry;
+    int                                                                              _reconnect_attempts  = 0;
+    bool                                                                             _reconnect_scheduled = false;
+    bool                                                                             _reconnect_firing    = false;
+    bool                                                                             _in_failure_pass     = false;
     bool _intentional_disconnect = false; ///< disconnect() was asked: the disconnected that follows starts no run (as http1)
     bool _destroying             = false; ///< The destructor runs: nothing is accepted, armed or connected (Huly QB-1246)
     // An explicit disconnect() of a live connection delivers GOAWAY(NO_ERROR) before the socket closes (Huly QB-1059):
@@ -683,7 +684,13 @@ public:
      * of connecting on its own. Until 3.2 both were otherwise: the reconnection was immediate,
      * unbounded, and started from inside the failing handler.
      */
-    void enable_auto_reconnect(RetryPolicy policy = RetryPolicy{}) noexcept;
+    void
+    enable_auto_reconnect(RetryPolicy policy = RetryPolicy{}) noexcept {
+        auto on_retry     = std::exchange(policy.on_retry, nullptr);
+        _auto_reconnect   = true;
+        _reconnect_policy = std::move(policy);
+        _on_retry.set(std::move(on_retry)); // last: the end of the one replaced may arm another policy
+    }
     /**
      * @brief Disarm the automatic reconnection; an attempt already scheduled still fires (the
      *        same rule as redis: in-flight reconnects finish). Keeps the policy.
@@ -838,6 +845,8 @@ private:
     /// Takes every request and every batch the client holds: from here on a push is new work, which the failure of what
     /// was taken does not answer.
     [[nodiscard]] DetachedRequests detach_requests();
+    /// For the destructor: ends, unheard, what no pass could answer. Allocates nothing.
+    void let_go_of_unanswered_requests() noexcept;
     /// Answers what detach_requests() took, each with @p error_message. fail_all_requests() is the two, one after the other.
     /// Every one is answered whatever a callback throws; under a call of the program the first exception goes on last.
     /// A request in flight -- written on its stream -- fails with @p in_flight, a queued one, never written, with

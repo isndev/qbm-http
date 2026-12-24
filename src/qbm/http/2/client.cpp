@@ -196,14 +196,32 @@ Client::~Client() {
     } catch (...) {
         // An allocation these passes make for themselves failed: nothing leaves a destructor.
     }
-    // What no pass could answer -- an allocation failed -- leaves the tables and ends unheard, and so does every callback
-    // refused meanwhile, while the client is whole: the end of what one holds may still push or connect (Huly QB-1284).
-    {
-        const auto unanswered = detach_requests();
-        const auto waited     = _connection_callbacks.take_all();
-    }
-    _destroy_answers.end_refused();
+    let_go_of_unanswered_requests(); // what no pass could answer: out of the tables, the client still whole
     LOG_HTTP_INFO_PA(_client_id, "HTTP/2 Client destroyed");
+}
+
+void
+Client::let_go_of_unanswered_requests() noexcept {
+    // An allocation failed: each request, each batch, each connect() still held ends unheard, out of its table, and so does
+    // every callback refused meanwhile. The end of what one holds may still push or connect (Huly QB-1284). Nothing here
+    // asks for memory: the queue is emptied where it stands, since even an empty std::deque may allocate as it is made.
+    in_flight_requests::map_type active = _active_requests.release_all();
+    for (auto &[stream_id, owned] : active) {
+        (void) stream_id;
+        const auto request = std::move(owned);
+    }
+    while (!_pending_requests.empty()) {
+        const auto request = std::move(_pending_requests.front());
+        _pending_requests.pop_front();
+    }
+    qb::unordered_map<uint64_t, std::unique_ptr<BatchRequestContext>> batches;
+    batches.swap(_active_batches);
+    for (auto &[id, owned] : batches) {
+        (void) id;
+        const auto batch = std::move(owned);
+    }
+    _connection_callbacks.take_all().clear();
+    _destroy_answers.end_refused();
 }
 
 /// One callback of this client on the stack, however it is left.
@@ -1660,31 +1678,15 @@ Client::connect_deadline_expired(std::chrono::steady_clock::time_point now) cons
 }
 
 void
-Client::enable_auto_reconnect(RetryPolicy policy) noexcept {
-    _auto_reconnect = true;
-    qb::http::detail::contained(
-        "HTTP/2",
-        [&] {
-            std::shared_ptr<RetryPolicy const> replaced = std::make_shared<RetryPolicy>(std::move(policy));
-            _reconnect_policy.swap(replaced); // the one replaced ends last: what its hook holds is the program's
-        },
-        "reconnection policy"); // no room for it (an allocation): logged, and the client keeps the policy it had
-}
-
-void
 Client::attempt_reconnection() {
     if (_is_connecting || _is_connected || _reconnect_scheduled) {
         return;
     }
-    static const RetryPolicy by_default;
-    const auto               held   = _reconnect_policy; // to the end of this call: the hook below may arm another
-    const RetryPolicy       &policy = held ? *held : by_default;
-
     // The run is bounded: past `max_attempts` the pending work is failed with a message that
     // says why, and nothing is scheduled until the next connect() -- explicit, or the auto-connect
     // of a request pushed afterwards, which starts a fresh run (Huly QB-103).
-    if (policy.max_attempts >= 0 && _reconnect_attempts >= policy.max_attempts) {
-        LOG_HTTP_WARN_PA(_client_id, "Reconnection attempts exhausted (" << _reconnect_attempts << " of " << policy.max_attempts
+    if (_reconnect_policy.max_attempts >= 0 && _reconnect_attempts >= _reconnect_policy.max_attempts) {
+        LOG_HTTP_WARN_PA(_client_id, "Reconnection attempts exhausted (" << _reconnect_attempts << " of " << _reconnect_policy.max_attempts
                                                                          << "); giving up until the next connect()");
         // Not connected: no request is in flight, the in-flight value has no reader -- what this fails was never
         // written, `unavailable` (Huly QB-1284).
@@ -1698,7 +1700,7 @@ Client::attempt_reconnection() {
     static thread_local std::mt19937 rng{std::random_device{}()};
 
     const int          failed = _reconnect_attempts++;
-    const qb::duration delay  = policy.next_delay(failed, &rng);
+    const qb::duration delay  = _reconnect_policy.next_delay(failed, &rng);
     LOG_HTTP_INFO_PA(_client_id, "Reconnection attempt " << _reconnect_attempts << " scheduled in "
                                                          << std::chrono::duration_cast<std::chrono::milliseconds>(delay).count() << " ms");
     // Even the immediate attempt fires from the timer, on the next pass: never from inside the
@@ -1707,9 +1709,9 @@ Client::attempt_reconnection() {
     _reconnect_started_at = std::chrono::steady_clock::now();
     _reconnect_delay      = delay;
     arm_request_timeout();
-    if (failed > 0 && policy.on_retry) {
+    if (failed > 0) {
         // A hook of the program, brought by the loop as a callback is: what it throws is logged and goes no further.
-        qb::http::detail::contained("HTTP/2", [&] { policy.on_retry(failed, delay); }, "retry hook");
+        _on_retry.use([&](auto &on_retry) { qb::http::detail::contained("HTTP/2", [&] { on_retry(failed, delay); }, "retry hook"); });
     }
 }
 

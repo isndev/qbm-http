@@ -427,6 +427,8 @@ private:
     void           reset_deferred_connection_if_ready();
     void           retire_connection(bool defer_cleanup = true);
     failure_cohort detach_failure_cohort(bool fail_pending);
+    /// For the destructor: ends, unheard, what no close could answer. Allocates nothing.
+    void let_go_of_unanswered_requests() noexcept;
     void fail_retired_requests(failure_cohort &cohort, std::string const &error, qb::http::status active_status,
                                std::string const &pending_error, qb::http::status pending_status, from who, std::error_code const &failure,
                                std::error_code const &pending_failure);
