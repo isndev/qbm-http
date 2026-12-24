@@ -23,6 +23,13 @@
 
 #include "qb_test_global_allocation.h" // qb's tests/shared: the twenty global allocation forms, replaced
 
+// MSVC's debug STL allocates a container proxy in noexcept moves: an injected failure there terminates in the library.
+#if defined(_ITERATOR_DEBUG_LEVEL) && _ITERATOR_DEBUG_LEVEL > 0
+#define QBM_CALLABLE_ALLOC_SKIP_IN_MSVC_DEBUG() GTEST_SKIP() << "MSVC's debug STL allocates in its noexcept moves"
+#else
+#define QBM_CALLABLE_ALLOC_SKIP_IN_MSVC_DEBUG() static_cast<void>(0)
+#endif
+
 namespace callable_alloc_failure_test {
 
 using Fn = std::function<int()>;
@@ -64,6 +71,7 @@ qb::test::global_allocation::admit(std::size_t) noexcept {
 using namespace callable_alloc_failure_test;
 
 TEST(CallableAllocFailure, AListThatCannotGrowIsAsItWasAndTheCallableIsTheCallers) {
+    QBM_CALLABLE_ALLOC_SKIP_IN_MSVC_DEBUG();
     qb::http::detail::callable_list<Fn> list;
     std::weak_ptr<int>                  first, second;
     static_cast<void>(list.push_back(returning(1, first)));
@@ -83,6 +91,7 @@ TEST(CallableAllocFailure, AListThatCannotGrowIsAsItWasAndTheCallableIsTheCaller
 }
 
 TEST(CallableAllocFailure, ASlotKeepsTheOneItHasAndIsEmptiedWithNoMemory) {
+    QBM_CALLABLE_ALLOC_SKIP_IN_MSVC_DEBUG();
     qb::http::detail::callable_slot<Fn> slot;
     std::weak_ptr<int>                  first, second;
     slot.set(returning(1, first));
@@ -99,6 +108,7 @@ TEST(CallableAllocFailure, ASlotKeepsTheOneItHasAndIsEmptiedWithNoMemory) {
 }
 
 TEST(CallableAllocFailure, APlaceIsSetWithNoMemory) {
+    QBM_CALLABLE_ALLOC_SKIP_IN_MSVC_DEBUG();
     qb::http::detail::callable_place<Fn> place;
     std::weak_ptr<int>                   first, second;
     Fn                                   one = returning(1, first), two = returning(2, second);
@@ -119,6 +129,7 @@ TEST(CallableAllocFailure, APlaceIsSetWithNoMemory) {
 
 // Whichever allocation fails: the callback is put aside whole, or left whole to its caller, and ends once.
 TEST(CallableAllocFailure, ARefusedCallbackThereIsNoMemoryToPutAsideIsLeftToItsCaller) {
+    QBM_CALLABLE_ALLOC_SKIP_IN_MSVC_DEBUG();
     int left = 0;
     for (std::size_t nth = 1; nth < 10; ++nth) {
         SCOPED_TRACE(nth);

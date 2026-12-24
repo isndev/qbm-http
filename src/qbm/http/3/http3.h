@@ -299,7 +299,7 @@ public:
     attach_context(std::shared_ptr<ContextType> context) noexcept {
         _context = std::move(context);
         if (_cancelled_while_routed && _context) {
-            _context->cancel("HTTP/3 connection closed"); // its connection's generation ended under its handler
+            _context->cancel(qb::http::detail::reason_text("HTTP/3 connection closed")); // its connection's generation ended under its handler
             _context.reset();
             return;
         }
@@ -505,7 +505,7 @@ public:
                 // the first exception goes on
             }
         }
-        ctx.cancel("the response head could not be sent");
+        ctx.cancel(qb::http::detail::reason_text("the response head could not be sent"));
     }
 
     /// Append a piece of a streamed body: handed to nghttp3 now, sent as the QUIC stream's credit allows.
@@ -564,7 +564,7 @@ public:
         }
         if (!ended) {
             if (ctx && !ctx->is_completed() && !ctx->is_cancelled())
-                ctx->cancel("the streamed response could not be ended: the stream was reset");
+                ctx->cancel(qb::http::detail::reason_text("the streamed response could not be ended: the stream was reset"));
         } else
             finish_streamed_response_sent();
         call.finish();
@@ -928,7 +928,7 @@ protected:
             _sessions.erase(own);
             for (auto const &[stream_id, session] : sessions) {
                 ++_step_reads.sessions_at_close;
-                session->cancel_context("HTTP/3 connection closed");
+                session->cancel_context(qb::http::detail::reason_text("HTTP/3 connection closed"));
             }
         }
         if (auto *conn = connection(ev.connection_id); conn && !closing(*conn)) {
@@ -992,7 +992,7 @@ protected:
         }
         if (auto const *found = find_session(ev.connection_id, ev.id)) {
             const auto session = *found; // the cancellation runs the program's code
-            session->cancel_context("HTTP/3 stream closed");
+            session->cancel_context(qb::http::detail::reason_text("HTTP/3 stream closed"));
             erase_session(ev.connection_id, ev.id);
         }
         // Left open, our half waited for a response nobody would finish -- an incomplete request nobody answers, a
@@ -1025,7 +1025,7 @@ protected:
         if ((ev.id & 0x3u) == 0) { // a client-initiated bidirectional stream: a request
             if (auto const *found = find_session(ev.connection_id, ev.id)) {
                 const auto session = *found; // the cancellation runs the program's code
-                session->cancel_context("HTTP/3 request stopped by the client");
+                session->cancel_context(qb::http::detail::reason_text("HTTP/3 request stopped by the client"));
                 erase_session(ev.connection_id, ev.id);
             }
             if (connection(ev.connection_id))

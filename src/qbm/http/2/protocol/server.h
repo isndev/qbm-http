@@ -1003,7 +1003,9 @@ public:
                 auto &io_handler = this->_io;
                 try {
                     if (error_code != ErrorCode::NO_ERROR) {
-                        Http2StreamErrorEvent stream_error_event{stream_id, error_code, "RST_STREAM received from client"};
+                        Http2StreamErrorEvent stream_error_event{
+                            stream_id, error_code, qb::http::detail::reason_text("RST_STREAM received from client")
+                        };
                         io_handler.on(stream_error_event);
                     } else if constexpr (requires(IO_Handler &io) { io.on_peer_stream_reset(stream_id); }) {
                         io_handler.on_peer_stream_reset(stream_id);
@@ -1113,9 +1115,9 @@ public:
             }
             Http2StreamErrorEvent stream_event{
                 sid, stream_error,
-                cancelled ? "Promised stream cancelled by the client's GOAWAY"
-                : pushed  ? "Pushed stream not processed by the client (GOAWAY)"
-                          : "Stream closed by the client's GOAWAY"
+                qb::http::detail::reason_text(cancelled ? "Promised stream cancelled by the client's GOAWAY"
+                                              : pushed  ? "Pushed stream not processed by the client (GOAWAY)"
+                                                        : "Stream closed by the client's GOAWAY")
             };
             if constexpr (qb::has_on<IO_Handler, Http2StreamErrorEvent>) {
                 this->get_io_handler().on(stream_event);
@@ -1633,7 +1635,7 @@ public:
         stream.streamed.reset();
         stream.streaming                = false;
         stream.has_pending_data_to_send = false;
-        send_rst_stream(stream_id, ErrorCode::INTERNAL_ERROR, "streamed response aborted");
+        send_rst_stream(stream_id, ErrorCode::INTERNAL_ERROR, qb::http::detail::reason_text("streamed response aborted"));
         return true;
     }
 
@@ -2100,7 +2102,9 @@ public:
 
             // Notify IO_Handler if request wasn't dispatched or response wasn't fully sent
             if ((!it->second.request_dispatched || !it->second.end_stream_sent) && error_code != ErrorCode::NO_ERROR) {
-                Http2StreamErrorEvent stream_error_event{stream_id, error_code, "RST_STREAM sent by server: " + context_msg, true};
+                Http2StreamErrorEvent stream_error_event{
+                    stream_id, error_code, qb::http::detail::reason_text("RST_STREAM sent by server: ", context_msg), true
+                };
                 if constexpr (qb::has_on<IO_Handler, Http2StreamErrorEvent>) {
                     this->get_io_handler().on(stream_error_event);
                 }

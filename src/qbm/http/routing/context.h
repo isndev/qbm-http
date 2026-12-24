@@ -1422,15 +1422,20 @@ public:
      * unless its answer was already decided (a buffered stream that ended): what a middleware writes after it on the
      * cancelled request is kept (Huly QB-101).
      *
-     * @param reason The reason for cancellation. Defaults to "Cancelled by application".
+     * @param reason The reason for cancellation. Defaults to "Cancelled by application". It reads empty when there is no
+     *               memory to keep it: the request is cancelled all the same (Huly QB-1284).
      */
     void
-    cancel(const std::string &reason = "Cancelled by application") noexcept {
+    cancel(const std::string &reason = detail::reason_text("Cancelled by application")) noexcept {
         if (is_cancelled_or_done_internal()) {
             return;
         }
-        _lc.is_cancelled              = true;
-        _cancellation_reason_internal = reason;
+        _lc.is_cancelled = true;
+        try {
+            _cancellation_reason_internal = reason;
+        } catch (...) {
+            _cancellation_reason_internal.emplace(); // no memory for it: cancelled all the same (Huly QB-1284)
+        }
         tell_stream_cancelled_internal(); // a producer is told; a streamed head on the wire closes the connection
 
         if (_lc.task_in_flight != InFlightTask::None && _task_chain && _current_task_index < _task_chain->size()) {
@@ -1575,7 +1580,7 @@ private:
                 _pending_filter.reset();
                 _stream_completes = false;
                 if (!is_cancelled())
-                    cancel("the response head could not be prepared");
+                    cancel(detail::reason_text("the response head could not be prepared"));
             }
             throw;
         }
@@ -1663,7 +1668,7 @@ private:
                         stream->_written = preamble.size();
                         complete(AsyncTaskResult::COMPLETE);
                     } else
-                        cancel("the response head's send threw");
+                        cancel(detail::reason_text("the response head's send threw"));
                 }
                 throw;
             }
@@ -1671,7 +1676,7 @@ private:
                 // The head could not be written (the session closed the connection): the request is over.
                 stream->cancel();
                 _stream_completes = false;
-                cancel("the response head could not be sent");
+                cancel(detail::reason_text("the response head could not be sent"));
                 return stream;
             }
             if (head_only) {

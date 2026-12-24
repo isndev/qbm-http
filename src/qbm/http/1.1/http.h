@@ -585,7 +585,7 @@ private:
             // reason -- the message can no longer be completed (Huly QB-86).
             cancel_live_stream();
             if (const auto context = _context; context && !context->is_completed()) // held across it: a hook may extract
-                context->cancel("the connection ended during a streamed response"); // the session (Huly QB-1246)
+                context->cancel(qb::http::detail::reason_text("the connection ended during a streamed response")); // the session (Huly QB-1246)
         }
         if (const auto context = _context; e.reason == DisconnectedReason::ByUser && context && !context->is_completed()) {
             LOG_HTTP_DEBUG_PA(this->id(), "Cancelling incomplete context due to user disconnection.");
@@ -909,7 +909,7 @@ public:
         _stream_live = false;
         _stream.reset();
         if (_context && !_context->is_completed())
-            _context->cancel("the streamed response was aborted");
+            _context->cancel(qb::http::detail::reason_text("the streamed response was aborted"));
         end_session(DisconnectedReason::ServerError);
     }
 

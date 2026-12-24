@@ -53,8 +53,9 @@
 
 #include "../1.1/protocol/base.h" // qb::http::protocol_limits::MAX_BODY_SIZE (a buffered body's bound)
 #include "../chunk.h"
-#include "../types.h" // qb::http::status
-#include "./types.h"  // AsyncTaskResult
+#include "../response.h" // detail::reason_text
+#include "../types.h"    // qb::http::status
+#include "./types.h"     // AsyncTaskResult
 
 namespace qb::http {
 
@@ -498,7 +499,7 @@ public:
                 session->stream_abort(*this); // cancels the context, then ends the exchange
         }
         if (ctx && !ctx->is_completed())
-            ctx->cancel("the streamed response was aborted"); // the session was already gone
+            ctx->cancel(detail::reason_text("the streamed response was aborted")); // the session was already gone
     }
 
     /// Whether the producer should wait for `drain()` before writing on.
