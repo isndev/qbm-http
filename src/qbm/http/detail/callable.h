@@ -24,7 +24,6 @@
  */
 #pragma once
 
-#include <any>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -284,9 +283,15 @@ public:
  * @brief The callbacks a client refuses while its destructor runs, and the depth of the pushes answered there.
  *
  * A client being destroyed answers a push inside that push: no later turn exists. A push made from inside such an answer,
- * the end of its closure included, is refused by the return value alone, and its callback is put aside: ended where it was
- * refused, a closure whose end pushes again was one more level on the stack for each. The outermost answer ends what was put
- * aside, one after the other, before it returns.
+ * the end of its closure included, is refused by the return value alone, and its callback is put aside. The outermost answer
+ * ends what was put aside, one after the other, before it returns: a chain of closures, each pushing the next as what it
+ * holds ends, is one level deep whatever its length.
+ *
+ * That is so of what ends with the last copy of a closure, a captured shared_ptr's object, and of every closure the library
+ * that moves it keeps on the heap. A small closure that holds by value an object which pushes at the end of EACH of its
+ * copies nests for each link, with libc++ and Microsoft's library: the copy their move leaves, or ends, is the argument of
+ * the program's own push, and ends there, whatever the push does with what it was given. So does a closure there is no
+ * memory to put aside. The client adds no level of its own in either.
  */
 class destruction_answers {
 public:
@@ -296,18 +301,19 @@ public:
         return _depth != 0;
     }
 
-    /// Keeps @p callback, refused, to be ended by the outermost answer, or by end_refused().
+    /// Keeps @p callback, refused, to be ended by the outermost answer, or by end_refused(). With no memory to keep it, it is
+    /// left where it is, whole, to end with the call it was refused by.
     template <typename Fn>
     void
     refuse(Fn &callback) noexcept {
-        if (!callback) {
+        std::shared_ptr<Fn> kept;
+        try {
+            kept = std::make_shared<Fn>();
+            _refused.push_back(std::shared_ptr<void>(kept));
+        } catch (...) {
             return;
         }
-        try {
-            _refused.push_back(std::any(std::move(callback)));
-        } catch (...) {
-            // no room to keep it (an allocation): it ends with the call it was refused by
-        }
+        *kept = std::move(callback); // last: the program's code may run in the move, a push refused in its turn
     }
 
     /// Ends every callback put aside, and those their ends make the client refuse.
@@ -336,8 +342,8 @@ public:
     };
 
 private:
-    int                     _depth = 0;
-    callable_list<std::any> _refused;
+    int                                  _depth = 0;
+    callable_list<std::shared_ptr<void>> _refused;
 };
 
 } // namespace qb::http::detail

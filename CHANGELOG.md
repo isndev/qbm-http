@@ -1326,7 +1326,10 @@ All notable changes to the qbm-http module are documented here. The format is ba
     3.3.0 loses them too. A callback accepted is heard once;
   - a push made by a closure's end while its client was being destroyed was answered one call deeper each time, without a
     bound: 20 000 of them ended the process, on the three clients. The first is answered inside its push, those its end
-    makes are refused by the return value alone, and their callbacks end one after the other;
+    makes are refused by the return value alone, and their callbacks end one after the other, at one level whatever their
+    number. A closure small enough to stand inside its `std::function`, which holds by value an object that pushes at the
+    end of each of its copies, still nests where the standard library leaves or ends a copy as it moves one (libc++,
+    Microsoft's): that copy is the argument of the program's own push. So does one there is no memory to put aside;
   - a refused request pushed back from a closure's end was heard inside that push on HTTP/2 and HTTP/3, one call deeper
     each time, and on HTTP/1.1 where the closure was kept inside the callback object. It is heard on the client's turn on
     the three;
