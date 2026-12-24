@@ -1500,7 +1500,7 @@ private:
     keep_reason_internal(const Text &reason) noexcept {
         try {
             _cancellation_reason_internal.emplace(reason);
-        } catch (...) {
+        } catch (std::exception const &) {
             _cancellation_reason_internal.emplace();
         }
     }

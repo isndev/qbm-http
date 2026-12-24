@@ -1249,7 +1249,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
   and HTTP/2, for an HTTP/3 request whose stream or connection ended. The request ends cancelled, its hooks and its
   observers told once, as for any cancellation, and `cancellation_reason()` reads present and empty. A cancellation whose
   reason is kept executes no instruction more. The system test `cancel-alloc-failure` refuses, in turn, each allocation
-  of a cancellation and of an abort on the three servers.
+  of a cancellation and of an abort on the three servers, and of what they make of a peer that leaves, resets its connection
+  or, on HTTP/3, gives its request up (STOP_SENDING).
 
 - **What an HTTP/3 connection hands its QUIC transport stays within what the transport may hold (Huly QB-1284).**
   qb-io closes a connection on which it holds more than `settings::max_pending_stream_bytes` (16 MiB) or

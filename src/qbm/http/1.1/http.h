@@ -583,9 +583,12 @@ private:
                 }
             };
             // A connection that ended with an error is told by it, never "by user" (Huly QB-1284).
-            LOG_HTTP_INFO_PA(this->id(), "HTTP/1.1 session disconnected -> "
-                                             << (e.error_code ? "connection error: " + qb::http::detail::error_text(e.error_code, e.message)
-                                                              : std::string(reason(e.reason))));
+            // Neither line allocates past its logger: the context is cancelled below (Huly QB-1284).
+            if (e.error_code)
+                LOG_HTTP_INFO_PA(this->id(), "HTTP/1.1 session disconnected -> connection error: "
+                                                 << qb::http::detail::logged_error_text(e.error_code, e.message));
+            else
+                LOG_HTTP_INFO_PA(this->id(), "HTTP/1.1 session disconnected -> " << reason(e.reason));
         }
         if (_stream_live) {
             // The connection ended under a streamed response: the producer is told and the context ends, whatever the

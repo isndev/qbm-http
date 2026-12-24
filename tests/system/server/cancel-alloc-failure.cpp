@@ -14,7 +14,9 @@
  */
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
@@ -49,6 +51,87 @@ fired_in(std::size_t const nth, Call const &call) {
     return t_fired;
 }
 
+/// @p Protocol, met by a client that asks in HTTP/1.1 and resets its connection as it ends: an end told with its error.
+template <typename Protocol, typename Socket>
+struct ResetBy : Protocol {
+    class Client {
+        Socket _socket;
+
+    public:
+        explicit Client(std::string const &origin) {
+            if constexpr (requires { _socket.set_insecure(); })
+                _socket.set_insecure();
+            static_cast<void>(_socket.n_connect_v4("127.0.0.1", qb::io::uri(origin).u_port()));
+            static_cast<void>(_socket.set_nonblocking(true));
+        }
+        ~Client() {
+            struct linger hard{};
+            hard.l_onoff  = 1;
+            hard.l_linger = 0;
+            static_cast<void>(_socket.set_optval(SOL_SOCKET, SO_LINGER, hard));
+            _socket.close(QB_SD_NONE);
+        }
+        template <typename Heard>
+        [[nodiscard]] bool
+        push_request(qb::http::Request const &request, Heard const &) {
+            const auto asked = "GET " + std::string(request.uri().path()) + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+            return pump([&] {
+                if constexpr (requires { _socket.handshake_complete(); })
+                    if (!_socket.handshake_complete()) {
+                        static_cast<void>(_socket.handshake_status());
+                        return false;
+                    }
+                return _socket.write(asked.data(), asked.size()) == static_cast<int>(asked.size());
+            });
+        }
+    };
+};
+
+#if defined(QB_HAS_QUIC)
+/// An HTTP/3 server whose own handling of what QUIC tells of a peer's end is refused its allocations: the event was told.
+struct TellsItsEnds : Http3 {
+    struct Server;
+    struct Session : qb::http3::use<Session>::session<Server> {
+        explicit Session(Server &server)
+            : session(server) {}
+    };
+    struct Server : qb::http3::use<Server>::server<Session> {
+        std::size_t refused = 0; ///< the allocation to refuse, of the next of these events that finds the request
+
+    protected:
+        using Base = qb::http3::use<Server>::server<Session>;
+        using Base::dispatch;
+        void
+        dispatch(qb::io::async::quic::event::peer_stop_sending const &ev) override {
+            told(ev);
+        }
+        void
+        dispatch(qb::io::async::quic::event::stream_closed const &ev) override {
+            told(ev);
+        }
+        void
+        dispatch(qb::io::async::quic::event::connection_closed const &ev) override {
+            told(ev);
+        }
+
+    private:
+        template <typename Event>
+        void
+        told(Event const &ev) {
+            t_fail_in = std::exchange(refused, 0);
+            Base::dispatch(ev);
+            t_fail_in = 0;
+        }
+    };
+    static std::string
+    listen(Server &server) {
+        const auto origin = "https://127.0.0.1:" + std::to_string(qb::http::test::ephemeral_udp_port());
+        EXPECT_TRUE(server.listen(qb::io::uri(origin), qb::http::test::ssl_cert_path(), qb::http::test::ssl_key_path()));
+        return origin;
+    }
+};
+#endif
+
 template <typename Protocol>
 class CancelAllocFailure : public ::testing::Test {
 protected:
@@ -56,6 +139,7 @@ protected:
     using Ctx     = qb::http::Context<Session>;
 
     int                                        ends = 0, told = 0;
+    std::uint64_t                              request = 0; ///< its id in the client, of one that names its requests
     std::unique_ptr<typename Protocol::Server> server;
     std::shared_ptr<typename Protocol::Client> client;
     std::shared_ptr<Ctx>                       kept;
@@ -106,8 +190,13 @@ protected:
             client            = std::make_shared<typename Protocol::Client>(origin);
             if constexpr (requires { client->set_verify_peer(false); })
                 client->set_verify_peer(false);
-            ASSERT_TRUE(client->push_request(qb::http::Request{qb::http::method::GET, qb::io::uri(origin + "/hold")},
-                                             [](qb::http::Response const &) {}));
+            qb::http::Request hold{qb::http::method::GET, qb::io::uri(origin + "/hold")};
+            if constexpr (requires { client->push_request_with_id(std::move(hold), [](qb::http::Response const &) {}); }) {
+                request = client->push_request_with_id(std::move(hold), [](qb::http::Response const &) {});
+                ASSERT_NE(request, 0u);
+            } else {
+                ASSERT_TRUE(client->push_request(std::move(hold), [](qb::http::Response const &) {}));
+            }
             ASSERT_TRUE(pump([this] { return kept != nullptr; }));
             for (int turn = 0; turn < 20; ++turn)
                 qb::io::async::run(EVRUN_NOWAIT); // the route has returned: the session holds its context
@@ -159,3 +248,48 @@ TYPED_TEST(CancelAllocFailure, ByTheAbortOfItsStream) {
         stream->abort();
     });
 }
+
+// The client leaves, or resets its connection: what the loop makes of the end is refused each of its allocations, to the
+// context's end.
+using CutShort = ::testing::Types<Http1, Http2, ResetBy<Http1, qb::io::tcp::socket>, ResetBy<Http1OnHttp2, qb::io::tcp::ssl::socket>>;
+struct CutShortNames {
+    template <typename Protocol>
+    static std::string
+    GetName(int const which) {
+        return std::array<const char *, 4>{"Http1", "Http2", "Http1Reset", "Http1OnHttp2Reset"}[static_cast<std::size_t>(which)];
+    }
+};
+template <typename Protocol>
+class CancelAllocFailureAtTheEnd : public CancelAllocFailure<Protocol> {};
+TYPED_TEST_SUITE(CancelAllocFailureAtTheEnd, CutShort, CutShortNames);
+TYPED_TEST(CancelAllocFailureAtTheEnd, OfItsConnection) {
+    QBM_CANCEL_ALLOC_SKIP_IN_MSVC_DEBUG();
+    this->each_allocation_refused([&](auto &ctx) {
+        const auto nth = std::exchange(t_fail_in, 0);
+        this->client.reset();
+        t_fail_in = nth;
+        static_cast<void>(pump([&] { return ctx.is_completed(); }));
+    });
+}
+
+#if defined(QB_HAS_QUIC)
+// The same of an HTTP/3 connection, and of a request the client gives up: STOP_SENDING and a reset. 3.3.0 allocated nothing
+// at the second.
+using CancelAllocFailureHttp3 = CancelAllocFailure<TellsItsEnds>;
+TEST_F(CancelAllocFailureHttp3, ByTheEndOfItsConnection) {
+    QBM_CANCEL_ALLOC_SKIP_IN_MSVC_DEBUG();
+    each_allocation_refused([&](auto &ctx) {
+        server->refused = std::exchange(t_fail_in, 0);
+        client.reset();
+        static_cast<void>(pump([&] { return ctx.is_completed(); }));
+    });
+}
+TEST_F(CancelAllocFailureHttp3, ByTheEndOfItsStream) {
+    QBM_CANCEL_ALLOC_SKIP_IN_MSVC_DEBUG();
+    each_allocation_refused([&](auto &ctx) {
+        server->refused = std::exchange(t_fail_in, 0);
+        ASSERT_TRUE(client->cancel_request(request));
+        static_cast<void>(pump([&] { return ctx.is_completed(); }));
+    });
+}
+#endif
