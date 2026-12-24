@@ -306,6 +306,8 @@ private:
     /// Every response stream of this connection is cancelled (disconnect, extraction, destruction).
     void
     cancel_all_streams() noexcept {
+        if (_streams.empty())
+            return;
         for (auto &[stream_id, weak] : std::exchange(_streams, {})) { // the session's own table is not walked
             if (auto stream = weak.lock())
                 stream->cancel();
