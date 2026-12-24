@@ -103,6 +103,11 @@ struct Http2 {
     }
 };
 
+/// The HTTP/2 server, met by a client that speaks HTTP/1.1 alone.
+struct Http1OnHttp2 : Http2 {
+    using Client = qb::http1::Client;
+};
+
 #if defined(QB_HAS_QUIC)
 struct Http3 {
     struct Server;
@@ -134,7 +139,10 @@ struct Names {
     template <typename Protocol>
     static std::string
     GetName(int) {
-        return std::is_same_v<Protocol, Http1> ? "Http1" : std::is_same_v<Protocol, Http2> ? "Http2" : "Http3";
+        return std::is_same_v<Protocol, Http1>          ? "Http1"
+               : std::is_same_v<Protocol, Http2>        ? "Http2"
+               : std::is_same_v<Protocol, Http1OnHttp2> ? "Http1OnHttp2"
+                                                        : "Http3";
     }
 };
 #if defined(QB_HAS_QUIC)

@@ -1480,7 +1480,18 @@ public:
         } catch (...) {
             LOG_HTTP_WARN("Failed to parse Cookie header: unknown exception");
         }
-        auto context = _router.route(session, std::move(request));
+        std::shared_ptr<ContextType> context;
+        try { // the stream alone: left to nghttp3's callback, it ended the connection with its every request (Huly QB-1284)
+            context = _router.route(session, std::move(request));
+        } catch (const std::exception &e) {
+            LOG_HTTP_ERROR("HTTP/3 request handling threw on stream " << stream_id << ": " << e.what());
+            cancel_http3_response(connection_id, stream_id); // its session ends as the stream closes
+            return;
+        } catch (...) {
+            LOG_HTTP_ERROR("HTTP/3 request handling threw an unknown exception on stream " << stream_id);
+            cancel_http3_response(connection_id, stream_id);
+            return;
+        }
         if (!context) {
             qb::http::Response not_found(qb::http::status::NOT_FOUND);
             not_found.stream_id = stream_id;

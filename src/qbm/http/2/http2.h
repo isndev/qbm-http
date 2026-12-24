@@ -1036,6 +1036,22 @@ public:
      */
     void
     on(qb::http::Request &&request) {
+        // From the protocol's noexcept onMessage: what routing throws -- an allocation, the copy of a hook -- fails the
+        // connection, as a native HTTP/1.1 session's start_request() does (Huly QB-1284).
+        try {
+            serve_http1(std::move(request));
+        } catch (const std::exception &e) {
+            LOG_HTTP_ERROR_PA(this->id(), "HTTP/1.1 request handling threw: " << e.what());
+            end_session(qb::http::DisconnectedReason::Undefined);
+        } catch (...) {
+            LOG_HTTP_ERROR_PA(this->id(), "HTTP/1.1 request handling threw an unknown exception");
+            end_session(qb::http::DisconnectedReason::Undefined);
+        }
+    }
+
+private:
+    void
+    serve_http1(qb::http::Request &&request) {
         LOG_HTTP_INFO_PA(this->id(), "Received HTTP/1.1 request: " << request.method() << " " << request.uri().source());
         request.stream_id = constants::HTTP11_STREAM_ID;                 // HTTP/1.1 uses stream_id 0 (not a valid HTTP/2 stream ID)
         auto it           = _contexts.find(constants::HTTP11_STREAM_ID); // a previous context is cancelled, then replaced
@@ -1053,6 +1069,7 @@ public:
         }
     }
 
+public:
     /**
      * @brief Handle HTTP/2 request
      * @param req HTTP request

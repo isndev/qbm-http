@@ -110,12 +110,12 @@ Calling `compile()` again recompiles from scratch — it is idempotent and safe 
 
 Path parameters are URI-decoded exactly once, at match time, and only when a parameterized route matches — static routes never allocate decoded strings (a path holding `%5B`, `%5D` or `%7C` is matched through one copy with those three decoded, below). In path components `+` stays literal (only query/form decoding maps `+` to a space).
 
-<!-- src: qbm/http/src/qbm/http/routing/router_core.h:380-505 -->
+<!-- src: qbm/http/src/qbm/http/routing/router_core.h:380-515 -->
 
 The `Context` returned by `route()` manages its own asynchronous lifecycle. When the chain finishes, the context invokes the router's finalization callback, which (if the session is still alive) fires `PRE_RESPONSE_SEND` and writes the response back over the session. See [Request context](./10-request-context.md) for the full lifecycle.
 
 The selected compiled chain also keeps its route-parameter names alive. A retained context can finish or run its destructor hooks after the router and session are gone; session access remains weak. Parameter names stay tied to the matching compilation through a 405 or error-chain transition. A copied standalone `PathParameters` remains a borrowed-key container, so retain the context or copy those names when keeping them separately.
-<!-- src: qbm/http/src/qbm/http/routing/async_task.h:92-115; qbm/http/src/qbm/http/routing/router_core.h:92-98,457-467; qbm/http/src/qbm/http/routing/path_parameters.h:32-57 -->
+<!-- src: qbm/http/src/qbm/http/routing/async_task.h:92-115; qbm/http/src/qbm/http/routing/router_core.h:92-98,465-475; qbm/http/src/qbm/http/routing/path_parameters.h:32-57 -->
 
 ### Compiled chains are shared and immutable
 
@@ -183,7 +183,7 @@ Values arrive URI-decoded: a request to `/notes/My%20Note` matched by `/notes/:t
 
 <!-- src: qbm/http/src/qbm/http/utility.h:162; qbm/http/src/qbm/http/routing/radix_tree.h:441-446,512-516,611-617,670-672 -->
 
-<!-- src: qbm/http/src/qbm/http/routing/router_core.h:432-444; qbm/http/src/qbm/http/routing/path_parameters.h:36-39,77-83 -->
+<!-- src: qbm/http/src/qbm/http/routing/router_core.h:440-452; qbm/http/src/qbm/http/routing/path_parameters.h:36-39,77-83 -->
 
 ### Customize the not-found and error behavior
 

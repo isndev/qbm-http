@@ -310,7 +310,7 @@ private:
      * @return A `std::vector<std::string_view>` of path segments.
      */
     [[nodiscard]] static std::vector<std::string_view>
-    split_path_to_segments(std::string_view path_sv) noexcept {
+    split_path_to_segments(std::string_view path_sv) {
         std::vector<std::string_view> segments;
         if (path_sv.empty()) {
             return segments;
@@ -624,7 +624,7 @@ private:
      * @param percent Set to whether @p path_sv holds a `%` at any position the split reads (every byte but a leading `/`).
      */
     [[nodiscard]] static std::vector<std::string_view>
-    split_path_to_segments(std::string_view path_sv, bool &percent) noexcept {
+    split_path_to_segments(std::string_view path_sv, bool &percent) {
         std::vector<std::string_view> segments;
         percent = false;
         if (path_sv.empty()) {
