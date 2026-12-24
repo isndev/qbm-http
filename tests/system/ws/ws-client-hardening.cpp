@@ -1458,6 +1458,112 @@ TEST(WebSocketClientHardening, ADisconnectFromAMessageThatWaitedDeliversNoneOfTh
         << "a frame that was waiting was delivered after the client's own disconnect()";
 }
 
+// What a handler throws is its own: the events behind it are delivered, and the end of the connection, or a protocol
+// error, is said once. A throw left the rest waiting for a delivery that nothing asked for (Huly QB-1284).
+TEST(WebSocketClientHardening, WhatConnectedThrowsHoldsBackNoneOfTheMessagesThatWaited) {
+    qb::io::async::init();
+    qb::http::test::WsServerThread<ExtensionResponseServer> server(0, [](ExtensionResponseServer &s) {
+        s.send_message_after_upgrade        = true;
+        s.send_second_message_after_upgrade = true;
+    });
+    const int                                               port = bound_port(server);
+    ASSERT_NE(port, 0) << "the adversarial server is not listening";
+
+    for (const bool standard : {true, false}) {
+        std::vector<std::string> events;
+        qb::http::ws::client     client;
+        client.on_connected([&](auto &) {
+            events.emplace_back("connected");
+            if (standard)
+                throw std::runtime_error("from connected");
+            throw 1;
+        });
+        client.on_message([&](auto &event) { events.emplace_back(event.data, event.size); });
+        client.connect(qb::io::uri("ws://127.0.0.1:" + std::to_string(port) + "/path"), 2s);
+        static_cast<void>(pump_until([&] { return events.size() >= 3; }));
+        EXPECT_EQ(events, (std::vector<std::string>{"connected", "switch", "retired"}));
+        client.disconnect();
+    }
+}
+
+TEST(WebSocketClientHardening, WhatAMessageThatWaitedThrowsHoldsBackNoneOfThoseBehindIt) {
+    qb::io::async::init();
+    qb::http::test::WsServerThread<ExtensionResponseServer> server(0, [](ExtensionResponseServer &s) {
+        s.send_message_after_upgrade        = true;
+        s.send_second_message_after_upgrade = true;
+        s.reply_to_message                  = true;
+    });
+    const int                                               port = bound_port(server);
+    ASSERT_NE(port, 0) << "the adversarial server is not listening";
+
+    std::vector<std::string> events;
+    qb::http::ws::client     client;
+    client.on_connected([&](auto &) { events.emplace_back("connected"); });
+    client.on_message([&](auto &event) {
+        events.emplace_back(event.data, event.size);
+        if (events.back() == "switch")
+            throw std::runtime_error("from the first of the two that waited");
+    });
+    client.connect(qb::io::uri("ws://127.0.0.1:" + std::to_string(port) + "/path"), 2s);
+    static_cast<void>(pump_until([&] { return events.size() >= 3; }));
+    EXPECT_EQ(events, (std::vector<std::string>{"connected", "switch", "retired"}));
+    // Nothing waits any more: the next message is delivered as it comes.
+    qb::http::ws::MessageText hello;
+    hello << "hello";
+    client << hello;
+    static_cast<void>(pump_until([&] { return events.size() >= 4; }));
+    EXPECT_EQ(events, (std::vector<std::string>{"connected", "switch", "retired", "reply"}));
+    client.disconnect();
+}
+
+TEST(WebSocketClientHardening, WhatAMessageThatWaitedThrowsLeavesTheEndOfTheConnectionToBeSaidOnce) {
+    // "connected" pumps; the server hangs up, or sends a frame of a reserved opcode; what is said of it first delivers the
+    // frame that waited, whose handler throws.
+    qb::io::async::init();
+    for (const bool error : {false, true}) {
+        SCOPED_TRACE(error ? "a protocol error" : "the end of the connection");
+        qb::http::test::WsServerThread<ExtensionResponseServer> server(0, [error](ExtensionResponseServer &s) {
+            s.send_message_after_upgrade    = true;
+            s.answer_with_a_reserved_opcode = error;
+            s.disconnect_on_message         = !error;
+        });
+        const int                                               port = bound_port(server);
+        ASSERT_NE(port, 0) << "the adversarial server is not listening";
+
+        std::vector<std::string> events;
+        const auto               count = [&](char const *e) {
+            return std::count(events.begin(), events.end(), e);
+        };
+        const char *const    said = error ? "error" : "disconnected";
+        qb::http::ws::client client;
+        client.on_connected([&](auto &) {
+            events.emplace_back("connected");
+            qb::http::ws::MessageText hello;
+            hello << "hello";
+            client << hello;
+            ws_connected_pumps_test::pump_inside_the_callback([&] { return count(said) != 0; });
+        });
+        client.on_message([&](auto &event) {
+            events.emplace_back(event.data, event.size);
+            throw std::runtime_error("from the message that waited");
+        });
+        client.on_error([&](auto &) { events.emplace_back("error"); });
+        client.on_disconnected([&](auto &) { events.emplace_back("disconnected"); });
+        client.connect(qb::io::uri("ws://127.0.0.1:" + std::to_string(port) + "/path"), 2s);
+        static_cast<void>(pump_until([&] { return count("disconnected") != 0; }, 6000ms));
+        for (int turn = 0; turn < 50; ++turn) {
+            qb::io::async::run(EVRUN_NOWAIT);
+            std::this_thread::sleep_for(1ms);
+        }
+        EXPECT_EQ(count("switch"), 1);
+        EXPECT_EQ(count("error"), error ? 1 : 0);
+        EXPECT_EQ(count("disconnected"), 1);
+        ASSERT_GE(events.size(), 3u);
+        EXPECT_EQ(events[1], "switch") << "said ahead of a message received before it";
+        client.disconnect();
+    }
+}
+
 TEST(WebSocketClientHardening, ADisconnectFromAMessageThatWaitedOnAConnectionThePeerEndedIsStillToldItEnded) {
     // "connected" pumps; the server hangs up; the end, before it is said, delivers the frame that waited -- and that
     // frame's handler disconnects. The connection had ended already: its user is told so, once.

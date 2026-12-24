@@ -620,7 +620,7 @@ A client kept in static storage is destroyed at process exit AFTER its thread's 
   `1001 Going Away` and counts until it closes or the deadline aborts it (QB-1097); an extracted session belongs
   to its new owner and remains outside this drain. Close observers still run; a custom observer checks the
   protocol's `server_draining()` before echoing an already initiated Close. _(1.1/http.h:1117-1158,1197-1218,1249-1263;
-  ws/ws.h:510-563,655-674)_
+  ws/ws.h:511-564,656-675)_
 - HTTP/2 and HTTP/3 drain connections in two GOAWAYs (Huly QB-91). The notice names the largest stream id.
   HTTP/2 sends its final GOAWAY on the notice PING's ACK and names the last stream opened; HTTP/3 names the first
   request not read and rejects one at or above it, after two of that peer's smoothed RTTs (minimum 1 ms).
