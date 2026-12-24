@@ -32,7 +32,7 @@
 
 #include <qb/system/container/unordered_map.h> // For qb::unordered_map
 #include <qb/system/time.h>                    // For qb::mono_time, qb::mono_now (observed contexts)
-#include <qb/utility/branch_hints.h>           // For QB_NOINLINE
+#include <qb/utility/branch_hints.h>           // For QB_NOINLINE, QB_GNU_ALWAYS_INLINE
 #include "../detail/callable.h"                // For callable_list (lifecycle hooks)
 #include "../request.h"                        // For qb::http::Request
 #include "../response.h"                       // For qb::http::Response
@@ -136,7 +136,8 @@ private:
     detail::callable_list<LifecycleHook> _deferred_lifecycle_hooks; ///< Those registered during a hook dispatch, until it returns.
     CustomDataMap                        _custom_data;              ///< Map for storing arbitrary custom data.
     std::optional<std::string>           _cancellation_reason_internal;
-    ///< Stores the reason if context processing is cancelled.
+    ///< Stores the reason given if context processing is cancelled.
+    static constexpr std::string_view no_reason_text = "Cancelled by application"; ///< The reason of a `cancel()` given none.
 
     /// The current chain of tasks to be executed. Held by `shared_ptr<const ...>` so the immutable,
     /// shared compiled chain is referenced — not deep-copied — per request (a route's task list is
@@ -205,6 +206,7 @@ private:
         bool            is_cancelled        = false;
         InFlightTask    task_in_flight      = InFlightTask::None;
         bool            observers_told_end  = false; ///< `IRequestObserver::on_response` ran (exactly once)
+        bool            no_reason_given     = false; ///< cancelled by `cancel()`: the reason is `no_reason_text`, built when it is read
         std::uint32_t   hook_dispatch_depth = 0;
     };
     Lifecycle _lc;
@@ -358,7 +360,7 @@ private:
         _lc.task_in_flight    = InFlightTask::None;
         _finalization_pending = false;
 
-        execute_hook_internal(HookPoint::POST_HANDLER_EXECUTION);
+        execute_hook(HookPoint::POST_HANDLER_EXECUTION);
 
         if (_observers) [[unlikely]] {
             finalize_observed_internal();
@@ -705,11 +707,11 @@ public:
 
     /**
      * @brief Parse a raw captured value into `T` (no throw). Used by the typed
-     *        `path_param<T>` / `query_param<T>` accessors.
+     *        `path_param<T>` / `query_param<T>` accessors. A `std::string` is a copy: memory refused is thrown.
      */
     template <typename T>
     [[nodiscard]] static std::optional<T>
-    parse_value(std::string_view sv) noexcept {
+    parse_value(std::string_view sv) noexcept(!std::is_same_v<T, std::string>) {
         if constexpr (std::is_same_v<T, std::string>) {
             return std::string(sv);
         } else if constexpr (std::is_same_v<T, std::string_view>) {
@@ -827,7 +829,8 @@ public:
      */
     void
     execute_hook(HookPoint point) {
-        execute_hook_internal(point);
+        if (!_lifecycle_hooks.empty()) // most requests have none: no call for them
+            execute_hook_internal(point);
     }
 
     // --- Custom Data Management ---
@@ -937,6 +940,30 @@ public:
         return _custom_data.erase(key) > 0;
     }
 
+private:
+    /// The entry of a slot's name, looked for one entry after the other: it takes no memory.
+    template <typename Map>
+    [[nodiscard]] QB_NOINLINE static auto
+    walk_to_slot_internal(Map &data, std::string_view name) noexcept {
+        auto it = data.begin();
+        while (it != data.end() && it->first != name)
+            ++it;
+        return it;
+    }
+
+    /// The entry of a slot's name. The accessors that ask are `noexcept`, and the key a long name needs is an allocation:
+    /// refused, the entry is walked to (Huly QB-1284). In line: a middleware asks for a slot at every request.
+    template <typename Map>
+    [[nodiscard]] QB_GNU_ALWAYS_INLINE static auto
+    find_slot_internal(Map &data, std::string_view name) noexcept {
+        try {
+            return data.find(detail::slot_key_to_string(name));
+        } catch (...) {
+            return walk_to_slot_internal(data, name);
+        }
+    }
+
+public:
     // --- Typed slot API -------------------------------------------------
     //
     // Overloads of the string-keyed API that accept a strongly-typed `Slot<T>`
@@ -1004,7 +1031,7 @@ public:
     template <typename T>
     [[nodiscard]] std::optional<T>
     get(const Slot<T> &slot) const {
-        auto it = _custom_data.find(detail::slot_key_to_string(slot.name));
+        const auto it = find_slot_internal(_custom_data, slot.name);
         if (it != _custom_data.end()) {
             if (const T *ptr = std::any_cast<T>(&(it->second))) {
                 return *ptr;
@@ -1023,7 +1050,7 @@ public:
     template <typename T>
     [[nodiscard]] T *
     get_if(const Slot<T> &slot) noexcept {
-        auto it = _custom_data.find(detail::slot_key_to_string(slot.name));
+        const auto it = find_slot_internal(_custom_data, slot.name);
         if (it != _custom_data.end()) {
             return std::any_cast<T>(&(it->second));
         }
@@ -1036,7 +1063,7 @@ public:
     template <typename T>
     [[nodiscard]] const T *
     get_if(const Slot<T> &slot) const noexcept {
-        auto it = _custom_data.find(detail::slot_key_to_string(slot.name));
+        const auto it = find_slot_internal(_custom_data, slot.name);
         if (it != _custom_data.end()) {
             return std::any_cast<const T>(&(it->second));
         }
@@ -1069,9 +1096,9 @@ public:
      * so this remains a cheap map lookup.
      */
     template <typename T>
-    [[nodiscard]] bool
+    [[nodiscard]] QB_GNU_ALWAYS_INLINE bool
     contains(const Slot<T> &slot) const noexcept {
-        return _custom_data.find(detail::slot_key_to_string(slot.name)) != _custom_data.end();
+        return find_slot_internal(_custom_data, slot.name) != _custom_data.end();
     }
 
     /**
@@ -1081,7 +1108,11 @@ public:
     template <typename T>
     bool
     remove(const Slot<T> &slot) noexcept {
-        return _custom_data.erase(detail::slot_key_to_string(slot.name)) > 0;
+        const auto it = find_slot_internal(_custom_data, slot.name);
+        if (it == _custom_data.end())
+            return false;
+        _custom_data.erase(it);
+        return true;
     }
 
     // --- Response Helpers ---
@@ -1333,13 +1364,15 @@ public:
                     // cancelled already, its stream told (Huly QB-101).
                     const bool first = !_lc.is_cancelled && !is_finalised_internal();
                     _lc.is_cancelled = true;
-                    if (first)
-                        tell_stream_cancelled_internal();
-                    // At the first cancellation, not at the finalisation a middleware's deferral scope may hold back,
-                    // nor again at a later one: what the middleware writes after next() on the cancelled request stays
-                    // its own (Huly QB-101).
-                    if (_stream_begun && !_streamed && !is_finalised_internal() && !_finalization_pending) [[unlikely]]
-                        answer_unsent_stream_cancelled_internal();
+                    if (_stream_begun) [[unlikely]] {
+                        if (first)
+                            tell_stream_cancelled_internal();
+                        // At the first cancellation, not at the finalisation a middleware's deferral scope may hold back,
+                        // nor again at a later one: what the middleware writes after next() on the cancelled request
+                        // stays its own (Huly QB-101).
+                        if (!_streamed && !is_finalised_internal() && !_finalization_pending)
+                            answer_unsent_stream_cancelled_internal();
+                    }
                     finalize_processing_internal();
                     break;
                 }
@@ -1396,16 +1429,63 @@ public:
      * unless its answer was already decided (a buffered stream that ended): what a middleware writes after it on the
      * cancelled request is kept (Huly QB-101).
      *
-     * @param reason The reason for cancellation. Defaults to "Cancelled by application".
+     * Memory refused stops none of it (Huly QB-1284): a reason that cannot be copied is told as an empty one. Without a
+     * reason nothing is allocated, and `cancellation_reason()` answers "Cancelled by application".
      */
     void
-    cancel(const std::string &reason = "Cancelled by application") noexcept {
-        if (is_cancelled_or_done_internal()) {
+    cancel() noexcept {
+        if (is_cancelled_or_done_internal())
             return;
+        _lc.no_reason_given = true;
+        cancel_internal();
+    }
+
+    /**
+     * @brief Cancels the current request processing for the reason given; the rest is `cancel()`'s.
+     * @param reason The reason for cancellation, copied.
+     */
+    void
+    cancel(const std::string &reason) noexcept {
+        if (is_cancelled_or_done_internal())
+            return;
+        keep_reason_internal(reason);
+        cancel_internal();
+    }
+
+    /**
+     * @brief Cancels the current request processing for the reason given, a literal or a C string.
+     * @param reason The reason for cancellation, copied. No `std::string` is built of it in the caller: memory refused
+     *               there would leave the request running -- or, in a `noexcept` caller, end the process. In line, for the
+     *               compiler to count a literal's length, as it did for the string built in the caller.
+     */
+    template <typename Text>
+    requires(std::is_pointer_v<std::decay_t<Text>> && std::is_convertible_v<const Text &, const char *>)
+    QB_GNU_ALWAYS_INLINE void
+    cancel(const Text &reason) noexcept {
+        if (is_cancelled_or_done_internal())
+            return;
+        keep_reason_internal(static_cast<const char *>(reason));
+        cancel_internal();
+    }
+
+private:
+    /// Copies the reason of a cancellation. Memory refused leaves an empty one: the request is cancelled all the same.
+    template <typename Text>
+    QB_GNU_ALWAYS_INLINE void
+    keep_reason_internal(const Text &reason) noexcept {
+        try {
+            _cancellation_reason_internal.emplace(reason);
+        } catch (...) {
+            _cancellation_reason_internal.emplace();
         }
-        _lc.is_cancelled              = true;
-        _cancellation_reason_internal = reason;
-        tell_stream_cancelled_internal(); // a producer is told; a streamed head on the wire closes the connection
+    }
+
+    /// What every `cancel()` of a live context does, its reason told.
+    void
+    cancel_internal() noexcept {
+        _lc.is_cancelled = true;
+        if (_stream_begun)
+            tell_stream_cancelled_internal(); // a producer is told; a streamed head on the wire closes the connection
 
         if (_lc.task_in_flight != InFlightTask::None && _task_chain && _current_task_index < _task_chain->size()) {
             const auto in_flight = std::exchange(_lc.task_in_flight, InFlightTask::None);
@@ -1435,6 +1515,7 @@ public:
         this->complete(cancel_result);
     }
 
+public:
     /**
      * @brief Checks if the request processing has been cancelled.
      * @return `true` if `cancel()` has been called on this context, `false` otherwise.
@@ -1831,12 +1912,19 @@ private:
 public:
     /**
      * @brief Retrieves the reason for cancellation, if the context was cancelled.
-     * @return An `std::optional<std::string>` containing the cancellation reason if `is_cancelled()` is true.
-     *         Returns `std::nullopt` if the context has not been cancelled.
+     * @return An `std::optional<std::string>` containing the cancellation reason if `cancel()` was called: the text it was
+     *         given, "Cancelled by application" when it was given none, and an empty one where memory for a copy is refused.
+     *         Returns `std::nullopt` if the context has not been cancelled, or was by `complete(AsyncTaskResult::CANCELLED)`.
      */
     [[nodiscard]] std::optional<std::string>
     cancellation_reason() const noexcept {
-        return _cancellation_reason_internal;
+        try {
+            if (_lc.no_reason_given)
+                return std::optional<std::string>(std::in_place, no_reason_text);
+            return _cancellation_reason_internal;
+        } catch (...) {
+            return std::optional<std::string>(std::in_place);
+        }
     }
 
     /**
