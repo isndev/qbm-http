@@ -721,6 +721,16 @@ All notable changes to the qbm-http module are documented here. The format is ba
   chunked one allocated a buffer it never wrote (8 KiB in 3.3.0; one allocation more than after a declared one, server
   and client alike).
 
+- **A request no route answers costs less than in 3.3.0, and one a route answers does too (Huly QB-1284).** A 404 asks
+  the router two questions, which route and which methods; each split the path into a vector that grew as it filled, and
+  the second went through a `std::function` and copied the captures of every route it passed. The segments take one
+  allocation a question now, the root none, and a path is decoded only where it holds a `%`. `Router::route()` counted
+  over 1 to 1 000 routes on arm64 Linux (g++ 14, clang 22): a 404 on the first segment 16 allocations before and 10 now,
+  instructions -15 to -19 %; on the last, 12 and 10, -9 to -11 %; a 405, 15 and 13, -13 %; a route found, one or more
+  allocations fewer, -7 to -20 %, but for a path that spells `%5B`, `%5D` or `%7C`, which 3.3.0 did not decode: +0.3 % at
+  most, and +9 % with Apple's clang and libc++, the allocator's instructions apart. Answers, `Allow`, path parameters and
+  what a middleware sees are unchanged. `qbm-http-test-unit-router-match` counts the allocations.
+
 - **The HTTP/1.1 parser checks a `Transfer-Encoding` field without an allocation (Huly QB-1248).** The check --
   exactly one non-empty token across the field lines, `chunked` in any case, HTTP whitespace trimmed -- split the
   field into a vector of strings, two allocations or more for every message that named a coding, chunked bodies
@@ -3659,6 +3669,28 @@ All notable changes to the qbm-http module are documented here. The format is ba
   and the one after it never read, `OPTIONS *` reaching the router), a target split over two reads, both readers'
   accepted and refused targets and fields, the authority grammar, HTTP/2 and HTTP/3 servers fed them -- each refusal
   on the layer that makes it --, the listing's links.
+
+- **A static file left alone keeps its `ETag` and its `Last-Modified` (Huly QB-1284).** `StaticFilesMiddleware` turned a
+  file's time into a date with two clock readings, one after the other, and added to it what passed between them: a file
+  whose time ends near a second was told at its own second by some answers and at the next by others, and a client that
+  held it was answered a 200 with the whole file where a 304 is due. The time is converted by arithmetic, with no clock
+  read, on the three standard libraries, and both validators come from that one second: the same for every answer, and
+  after a restart. A time no HTTP date can hold (past the year 9999, or past what the platform's clock counts) leaves the
+  file served without `Last-Modified`. Tests: `qbm-http-test-unit-middleware-static-files`.
+- **An entry a directory listing cannot read hides no other (Huly QB-1284).** The loop kept one entry's error where it
+  reads the directory's: after a link that leads nowhere, `StaticFilesMiddleware`'s page left out every entry that
+  followed and ended on "Error reading directory contents.". Such a link is left out alone.
+- **On Windows the static files reach a file by its UTF-8 name (Huly QB-1284).** A URL's octets were read in the ANSI
+  code page: `/caf%C3%A9.txt` named no file and was answered 404, and a directory holding one name that code page lacks
+  had no listing, a 500. The octets name the file whatever the machine, a listing tells every name in UTF-8 and leaves
+  out one that has none (an unpaired surrogate), and octets that are not UTF-8 are refused. Nothing changes elsewhere.
+- **On Windows `StaticFilesOptions::reject_symlinks` refuses a junction (Huly QB-1284).** `std::filesystem::is_symlink()`
+  answers no for one, so a path through it was served; what it leads to had to be under the root, and still has. A file
+  a filter keeps elsewhere (deduplicated, in a cloud) is no link and is served.
+- **A value the pattern engine gives up on for its length is refused with that reason (Huly QB-1284).** Microsoft's
+  `std::regex` throws `error_stack` where a repeated group nests past a limit of its own, under the 2 KiB the rule
+  allows; the error said "regex complexity limit exceeded" and says now "Pattern could not be evaluated on a value this
+  long (regex recursion limit exceeded)." The verdict is the same, and so is every other message.
 
 - **The HTTP/1.1 server checks the `Host` field -- one, naming a host and an optional port, or the request is answered
   400 --, an absolute-form target's authority is the field's value, and a field value ends at its last octet that is no
