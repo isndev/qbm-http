@@ -1208,7 +1208,9 @@ All notable changes to the qbm-http module are documented here. The format is ba
   in their turn. A stream takes no more of the common room than it leaves free -- alone, a little over a quarter of it
   all --, each that the connection allows at once keeps a part of its own, and the streams HTTP/3 itself needs keep a
   reserve, so none waits on another whose peer takes nothing. Small writes are gathered before they are handed
-  over. A producer that streams reads it as before: `pending()` counts what waits in the engine too. The system test
+  over. A producer that streams reads it as before -- `pending()` counts what waits in the engine too --, and while its
+  stream waits for room `needs_drain()` says so, however little it wrote: `drain()` and `on_drain()` resume once the
+  transport took what waited. The system test
   `http3-response-stream` holds it (`http3-output-bounds.cpp`: the engine at both ends over a transport that counts, in
   any order of writes, acknowledgements and closes; then a server and a client over loopback).
 

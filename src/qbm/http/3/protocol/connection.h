@@ -1123,6 +1123,8 @@ private:
         /// of the stream until an acknowledgement brings room (resume_output(), Huly QB-1284).
         detail::output_ledger::stream output;
         bool                          held_back = false;
+        /// Set with `held_back`, until QUIC took all this stream had to write: a streamed response's producer waits meanwhile.
+        bool short_of_room = false;
         /// Its place among the streams held back that have nothing in QUIC, whose acknowledgement would resume them
         /// (`_waiting_first`): null, and `waiting` false, for any other.
         bool          waiting         = false;
@@ -2766,6 +2768,14 @@ public:
         call.finish();
     }
 
+    /// Whether part of what `stream_id` has to write waits for room in QUIC, whatever little it is (Huly QB-1284): the
+    /// owner is told once all of it went, on_http3_stream_has_room().
+    [[nodiscard]] bool
+    held_back(std::uint64_t stream_id) const noexcept {
+        const auto it = _streams.find(stream_id);
+        return it != _streams.end() && it->second->short_of_room && !it->second->given_up;
+    }
+
     /// Whether a request stream of the peer's is still open here (server role): its state is kept from its first byte to
     /// its close (close_stream()), its request read whole or not, answered or not. A graceful shutdown waits for every
     /// one it accepted -- an upload under way has no session yet (Huly QB-1284). A count, kept where such a state enters
@@ -2959,6 +2969,11 @@ private:
             return false;
         if ((sent != offered || (ends != 0 && st && !st->output_drained)) && !(st && st->given_up))
             hold_back(stream_id, st);
+        else if (st && std::exchange(st->short_of_room, false)) {
+            // Its producer waits for this, not for an acknowledgement alone: a head tells none.
+            if constexpr (requires(Owner &owner, std::uint64_t id) { owner.on_http3_stream_has_room(id, id); })
+                _owner.on_http3_stream_has_room(_connection_id, stream_id);
+        }
         return true;
     }
     static constexpr std::size_t kGathered     = 4096;
@@ -2990,7 +3005,7 @@ private:
             _local_held_back = true;
             return;
         }
-        st->held_back = true;
+        st->held_back = st->short_of_room = true;
         if (st->output.empty())
             wait_for_room(*st);
     }

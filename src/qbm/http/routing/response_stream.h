@@ -139,6 +139,14 @@ concept counts_taken_bytes = requires(S &s, ResponseStream<S> const &stream) {
     { s.stream_taken(stream) } -> std::convertible_to<std::uint64_t>;
 };
 
+/// A session whose transport has a bound of its own, which small pieces reach long before the watermark's bytes (HTTP/3:
+/// the chunks of all the streams of a connection): while it takes no more of a stream, the producer is told to wait (Huly
+/// QB-1284). It notifies the stream (`notify_drain()`) once it took more of it.
+template <typename S>
+concept holds_streams_back = requires(S const &s, ResponseStream<S> const &stream) {
+    { s.stream_held_back(stream) } -> std::convertible_to<bool>;
+};
+
 /**
  * @brief A content coding applied to a stream's pieces as they are written (Huly QB-1208): `code()` appends to `out`
  *        what `piece` becomes, `finish()` the coding's tail at `end()`; either answering `false` ends the exchange as
@@ -203,8 +211,10 @@ public:
  *    or one the content coding consumed and the session did not take, leaves nothing to go on from: the stream is
  *    aborted before the exception leaves, and the next `write()` answers `closed`.
  * 2. Backpressure: when `needs_drain()` -- the session holds `high_watermark()` bytes or more that the peer has not
- *    taken yet -- the producer waits: `co_await drain()` in a coroutine, `on_drain(fn)` otherwise. Both resume
- *    once the session's output falls to `low_watermark()` (half the high one by default), or when the stream is
+ *    taken yet, or its transport has no room for more of this stream, however little it wrote (HTTP/3, where the
+ *    streams of a connection share what QUIC may hold: Huly QB-1284) -- the producer waits: `co_await drain()` in a
+ *    coroutine, `on_drain(fn)` otherwise. Both resume once the session's output falls to `low_watermark()` (half the
+ *    high one by default) and the transport took what waited for room, or when the stream is
  *    cancelled or ended -- the coroutine form says which through its `bool`, the callback reads `cancelled()` /
  *    `ended()`. The callback always runs at the end of an event-loop turn (`qb::io::async::defer`), never inside the
  *    session's own I/O handlers and never recursively; a callback still registered when the stream dies is released
@@ -282,7 +292,7 @@ public:
 
         [[nodiscard]] bool
         await_ready() const noexcept {
-            return stream->_cancelled || stream->_ended || stream->pending() <= stream->_low_watermark;
+            return stream->_cancelled || stream->_ended || stream->has_room();
         }
 
         void
@@ -524,7 +534,7 @@ public:
     /// Whether the producer should wait for `drain()` before writing on.
     [[nodiscard]] bool
     needs_drain() const noexcept {
-        return pending() >= _high_watermark;
+        return pending() >= _high_watermark || held_back();
     }
 
     /// Wait (in a coroutine) until the output falls to `low_watermark()`, the stream is cancelled or ended.
@@ -546,7 +556,7 @@ public:
             return;
         auto       held     = std::make_shared<std::function<void()>>(std::move(fn));
         const auto replaced = std::exchange(_on_drain, nullptr); // it ends last: its end may register another
-        if (_cancelled || _ended || pending() <= _low_watermark) {
+        if (_cancelled || _ended || has_room()) {
             qb::io::async::defer([held] { (*held)(); });
             return;
         }
@@ -726,7 +736,7 @@ public:
             }
             _last_pending = waiting;
         }
-        if (remaining <= _low_watermark)
+        if (remaining <= _low_watermark && (_waiter || _on_drain) && !held_back())
             drop_waiters();
     }
 
@@ -762,6 +772,23 @@ public:
     }
 
 private:
+    /// Whether the session says it takes no more of this stream now, whatever little of it waits (holds_streams_back).
+    [[nodiscard]] bool
+    held_back() const noexcept {
+        if constexpr (holds_streams_back<SessionType>) {
+            if (_framing == stream_framing::buffered || _head_only)
+                return false;
+            const auto session = _session.lock();
+            return session && session->stream_held_back(*this);
+        }
+        return false;
+    }
+    /// What a producer that waits is resumed by.
+    [[nodiscard]] bool
+    has_room() const noexcept {
+        return pending() <= _low_watermark && !held_back();
+    }
+
     /// A high mark as the stream keeps it: 0 is the default, and no more than half the hard output cap.
     [[nodiscard]] std::size_t
     clamped_high(std::size_t high) const noexcept {
