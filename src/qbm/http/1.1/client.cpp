@@ -302,9 +302,9 @@ Client::give(RequestContext &ctx, Make &&make, from who) noexcept {
         return;
     }
     // Behind what is owed: the request ends here, its callback and its answer wait for the client's turn. Kept inside a
-    // call: a copy of the closure that a move of the callback leaves behind ends here, and its end is the program's code.
+    // call, the callback taken before its response is made: what ends of the closure ends here, the program's code.
     within_a_call([&] {
-        owe([response = std::forward<Make>(make)(), callback = std::exchange(ctx.callback, nullptr)]() mutable {
+        owe([callback = std::exchange(ctx.callback, nullptr), response = std::forward<Make>(make)()]() mutable {
             call_and_end(callback, std::move(response));
         });
     });
