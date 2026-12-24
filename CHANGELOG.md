@@ -1406,8 +1406,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
   A closure whose end does not call the module sees no difference, and neither does the order in which callbacks are
   heard. The system tests `http1-client-failure`, `http2-client-failure` and `http3-client-failure` hold the clients
   and their response streams (24, 41 and 37 cases, most of them shared: `tests/shared/closure_end_places.h`),
-  `client-alloc-failure` an answer kept under each allocation that can fail, a client destroyed when none is granted
-  (three cases a client) and a policy armed then (one),
+  `client-alloc-failure` an answer kept, or given at once, under each allocation that can fail, a client destroyed when
+  none is granted (four cases a client) and a policy armed then (one),
   `ws-client-hardening` and `ws-coro-server` the WebSocket callbacks (three), and the unit test `routing-compile`
   the router (`RouterClosureEndTest`, eight). Under ASan+UBSan, with libc++, 80 of these cases at least fail on the code
   as it was.
