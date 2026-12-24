@@ -1510,6 +1510,30 @@ TEST_F(StaticFilesMiddlewareTest, SecurityLongInBoundsPathYieldsNotFound) {
     EXPECT_FALSE(_session->_final_handler_called);
 }
 
+#ifdef _WIN32
+// A junction is a link that `is_symlink()` does not tell of, and it takes no privilege to make (Huly QB-1284).
+TEST_F(StaticFilesMiddlewareTest, RejectSymlinksOptionBlocksJunctions) {
+    const auto  junction = _test_root_dir / "junction";
+    std::string make     = "cmd /c mklink /J \"" + junction.string() + "\" \"" + (_test_root_dir / "subdir").string() + "\" >NUL";
+    ASSERT_EQ(std::system(make.c_str()), 0) << make;
+    qb::http::StaticFilesOptions options(_test_root_dir);
+    EXPECT_FALSE(options.reject_symlinks);
+    configure_router_and_run(make_mw(options), create_request(qb::http::method::GET, "/junction/file2.css"));
+    EXPECT_EQ(_session->_response.status(), qb::http::status::OK); // it stays under the root
+
+    options.with_reject_symlinks(true);
+    for (const char *url : {"/junction/file2.css", "/junction/", "/junction"}) {
+        configure_router_and_run(make_mw(options), create_request(qb::http::method::GET, url));
+        EXPECT_EQ(_session->_response.status(), qb::http::status::FORBIDDEN) << url;
+    }
+    options.with_index_file_name("junction/index.html"); // a configured index name goes through the same question
+    configure_router_and_run(make_mw(options), create_request(qb::http::method::GET, "/"));
+    EXPECT_EQ(_session->_response.status(), qb::http::status::FORBIDDEN);
+    configure_router_and_run(make_mw(options), create_request(qb::http::method::GET, "/subdir/file2.css"));
+    EXPECT_EQ(_session->_response.status(), qb::http::status::OK);
+}
+#endif
+
 // --- Security: symlinks (capability-gated, never silently green) ------------
 
 TEST_F(StaticFilesMiddlewareTest, SecuritySymlinkToOutsideRootIsForbidden) {

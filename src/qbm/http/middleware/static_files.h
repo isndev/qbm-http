@@ -94,9 +94,9 @@ public:
     std::size_t stream_min_rate = 0;
     /// The sliding window `stream_min_rate` is read over, sampled at every eighth of it; 10 ms at least.
     qb::duration stream_min_rate_window = std::chrono::seconds(10);
-    /// If `true`, requests whose final path component is a symbolic link
-    /// are rejected with `403 Forbidden`, even when the link resolves
-    /// inside the root directory. Matches `O_NOFOLLOW` semantics for
+    /// If `true`, requests whose path goes through a link -- a symbolic one,
+    /// or a junction on Windows -- are rejected with `403 Forbidden`, even
+    /// when it resolves inside the root directory. Matches `O_NOFOLLOW` semantics for
     /// deployments that do not intentionally publish a symlink graph. The
     /// default is `false` to preserve historical behaviour and to align
     /// with mainstream static servers; symlinks that escape the base
@@ -255,6 +255,13 @@ format_static_file_etag(StaticFileETagBuffer &buffer, std::uintmax_t size, std::
  *        surrogates, on Windows -- where `path::string()` throws, for that name and for each the code page lacks.
  */
 [[nodiscard]] std::optional<std::string> utf8_from_path(const std::filesystem::path &path);
+
+/**
+ * @brief Whether @p path is itself a link, whatever it leads to; false where that cannot be read, as for a name nothing
+ *        bears. On Windows a junction is one: `std::filesystem::is_symlink()` says no of it, and any user may make one,
+ *        where a symbolic link takes a privilege (Huly QB-1284).
+ */
+[[nodiscard]] bool is_link(const std::filesystem::path &path) noexcept;
 
 /**
  * @brief The second a file's time falls in, on the system clock: converted with no reading of a clock, so that a file left
@@ -635,9 +642,7 @@ public:
                     if (segment.empty() || segment == std::filesystem::path("."))
                         continue;
                     walker /= segment;
-                    std::error_code st_ec;
-                    const auto      st = std::filesystem::symlink_status(walker, st_ec);
-                    if (!st_ec && std::filesystem::is_symlink(st)) {
+                    if (internal::is_link(walker)) {
                         symlink_seen = true;
                         break;
                     }
@@ -720,9 +725,7 @@ public:
                         if (part.empty() || part == std::filesystem::path("."))
                             continue;
                         walker /= part;
-                        std::error_code symlink_ec;
-                        const auto      entry = std::filesystem::symlink_status(walker, symlink_ec);
-                        if (!symlink_ec && std::filesystem::is_symlink(entry)) {
+                        if (internal::is_link(walker)) {
                             send_error_response(ctx, qb::http::status::FORBIDDEN, "Symlinks are not served");
                             return;
                         }
