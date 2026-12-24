@@ -131,12 +131,13 @@ private:
     // Weak pointer to break the circular reference:
     //   HttpSession._context (shared_ptr<Context>) <-> Context._session (originally shared_ptr<Session>).
     // Using weak_ptr here prevents both objects from keeping each other alive indefinitely.
-    std::weak_ptr<SessionType>           _session;                  ///< Weak pointer to the client session object.
-    PathParameters                       _path_parameters;          ///< Path parameters extracted from the route match.
-    detail::callable_list<LifecycleHook> _lifecycle_hooks;          ///< List of registered lifecycle hook functions.
-    detail::callable_list<LifecycleHook> _deferred_lifecycle_hooks; ///< Those registered during a hook dispatch, until it returns.
-    CustomDataMap                        _custom_data;              ///< Map for storing arbitrary custom data.
-    std::optional<std::string>           _cancellation_reason_internal;
+    std::weak_ptr<SessionType>             _session;         ///< Weak pointer to the client session object.
+    PathParameters                         _path_parameters; ///< Path parameters extracted from the route match.
+    detail::callable_copies<LifecycleHook> _routed_hooks;    ///< The router's lifecycle hooks, copied before anything runs; called first.
+    detail::callable_list<LifecycleHook>   _lifecycle_hooks; ///< Those registered on this context.
+    detail::callable_list<LifecycleHook>   _deferred_lifecycle_hooks; ///< Those registered during a hook dispatch, until it returns.
+    CustomDataMap                          _custom_data;              ///< Map for storing arbitrary custom data.
+    std::optional<std::string>             _cancellation_reason_internal;
     ///< Stores the reason if context processing is cancelled.
 
     /// The current chain of tasks to be executed. Held by `shared_ptr<const ...>` so the immutable,
@@ -206,6 +207,8 @@ private:
         bool            is_cancelled        = false;
         InFlightTask    task_in_flight      = InFlightTask::None;
         bool            observers_told_end  = false; ///< `IRequestObserver::on_response` ran (exactly once)
+        bool            has_hooks           = false; ///< A lifecycle hook was given to this context
+        bool            held_by_route       = false; ///< Under `RouterCore::route_request()`, which owns the context to its end
         std::uint32_t   hook_dispatch_depth = 0;
     };
     Lifecycle _lc;
@@ -247,8 +250,22 @@ private:
      */
     void
     execute_hook_internal(HookPoint point) {
-        if (!_lifecycle_hooks.empty())
+        if (_lc.has_hooks)
             run_hooks_internal(point);
+    }
+
+    /// (Private) Copies the hooks of the router, each into the place it stays in: one allocation, whatever their number (Huly QB-1284).
+    void
+    copy_hooks_internal(detail::callable_list<LifecycleHook> const &hooks) {
+        _lc.has_hooks = true; // those copied before one that throws are told of the end
+        _routed_hooks.copy(hooks);
+    }
+
+    /// (Private) An owner for a call that runs the program's code, which may let go of the last one. Null where none is needed:
+    /// under route(), whose own outlives the call, and while the context is being destroyed.
+    [[nodiscard]] std::shared_ptr<Context<SessionType>>
+    hold_internal() noexcept {
+        return _lc.held_by_route ? nullptr : this->weak_from_this().lock();
     }
 
     /// The hooks, of which there is one at least, called for @p point; the caller holds the context, or is its destructor.
@@ -267,7 +284,7 @@ private:
                     context._lifecycle_hooks.splice_back(std::move(context._deferred_lifecycle_hooks));
             }
         } guard{*this};
-        _lifecycle_hooks.each([&](const LifecycleHook &hook) {
+        const auto call = [&](const LifecycleHook &hook) {
             if (hook) {
                 try {
                     hook(*this, point);
@@ -275,14 +292,17 @@ private:
                     // Log: Context::execute_hook_internal: Exception in lifecycle hook for point [point].
                 }
             }
-        });
+        };
+        for (const auto &hook : _routed_hooks)
+            call(hook);
+        _lifecycle_hooks.each(call);
     }
 
     /// The same for a caller that holds nothing: a hook may let go of the last owner of the context, which ends here then,
     /// once every hook has returned. Null while the context is being destroyed: its destructor reads it to the end.
     QB_NOINLINE void
     run_hooks_held_internal(HookPoint point) {
-        const auto self = this->weak_from_this().lock();
+        const auto self = hold_internal();
         run_hooks_internal(point);
     }
 
@@ -357,7 +377,7 @@ private:
         _lc.task_in_flight    = InFlightTask::None;
         _finalization_pending = false;
 
-        if (!_lifecycle_hooks.empty() || _observers) {
+        if (_lc.has_hooks || _observers) {
             answer_watched_internal();
             return;
         }
@@ -368,7 +388,7 @@ private:
     /// and its request answered.
     QB_NOINLINE void
     answer_watched_internal() {
-        const auto self = this->weak_from_this().lock(); // as run_hooks_held_internal(), to the last observer
+        const auto self = hold_internal(); // as run_hooks_held_internal(), to the last observer
         execute_hook_internal(HookPoint::POST_HANDLER_EXECUTION);
         if (!_observers) {
             answer_finalized_internal();
@@ -850,8 +870,9 @@ public:
     void
     add_lifecycle_hook(LifecycleHook hook_fn) {
         if (hook_fn) {
-            const auto self = this->weak_from_this().lock(); // the move of the hook is the program's: it may let go of the last owner
+            const auto self = hold_internal(); // the move of the hook is the program's: it may let go of the last owner
             (_lc.hook_dispatch_depth != 0 ? _deferred_lifecycle_hooks : _lifecycle_hooks).push_back(std::move(hook_fn));
+            _lc.has_hooks = true;
         }
     }
 
@@ -864,7 +885,7 @@ public:
      */
     void
     execute_hook(HookPoint point) {
-        if (!_lifecycle_hooks.empty())
+        if (_lc.has_hooks)
             run_hooks_held_internal(point);
     }
 
@@ -1451,7 +1472,7 @@ public:
         tell_stream_cancelled_internal(); // a producer is told; a streamed head on the wire closes the connection
 
         if (_lc.task_in_flight != InFlightTask::None && _task_chain && _current_task_index < _task_chain->size()) {
-            const auto self      = this->weak_from_this().lock(); // its cancel() is the program's: it may let go of the last owner
+            const auto self      = hold_internal(); // its cancel() is the program's: it may let go of the last owner
             const auto in_flight = std::exchange(_lc.task_in_flight, InFlightTask::None);
             if (in_flight == InFlightTask::SelectedChild) {
                 try {
@@ -1572,9 +1593,9 @@ public:
             return nullptr;
         _stream_begun     = true;
         _stream_completes = true; // from here only the stream, or a cancellation, completes this context
-        if (_lifecycle_hooks.empty() && !_observers)
+        if (!_lc.has_hooks && !_observers)
             return begin_stream_settled_internal();
-        const auto self = this->weak_from_this().lock(); // as run_hooks_held_internal(), until the stream is begun
+        const auto self = hold_internal(); // as run_hooks_held_internal(), until the stream is begun
         return begin_stream_settled_internal();
     }
 

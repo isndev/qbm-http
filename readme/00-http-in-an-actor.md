@@ -262,7 +262,7 @@ It is set in exactly the places the session knows the response can no longer be 
 | Your own code | `ctx->cancel()`; under a streamed head, the connection closes too |
 
 <!-- src: qbm/http/src/qbm/http/1.1/http.h:600-603 (disconnected: cancel only when ByUser and incomplete), :541 (extracted: the watcher stops), :545-548 (extracted: cancel then reset), :182-183 (the detector befriended whole, for the probe on the concrete session), :1253-1267 (the server runs it when a session class's own on() hides it); qbm/http/src/qbm/http/2/http2.h:1165-1176 (HTTP/2 extracted: the watcher stops, every stream's context cancelled), :1527-1542 (the HTTP/2 server runs it when a session class's own on() hides it) -->
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:593-599 (disconnected under a live stream: cancel whatever the reason), :544 (extracted: a live stream cancelled), :915-924 (stream_abort: cancel, then disconnect); qbm/http/src/qbm/http/routing/context.h:1687-1693 (begin_stream: a head the session cannot write cancels), :1484-1485 (cancel: a streamed head keeps its status) -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:593-599 (disconnected under a live stream: cancel whatever the reason), :544 (extracted: a live stream cancelled), :915-924 (stream_abort: cancel, then disconnect); qbm/http/src/qbm/http/routing/context.h:1708-1714 (begin_stream: a head the session cannot write cancels), :1505-1506 (cancel: a streamed head keeps its status) -->
 
 Note what is **not** in that table, outside a streamed response: an explicit local `disconnect()` and a session
 inactivity timeout. qb-io's default local reason, `disconnect_reason::user_initiated`, has integer value `1`; an

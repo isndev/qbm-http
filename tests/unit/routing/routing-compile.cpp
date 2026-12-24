@@ -312,8 +312,6 @@ private:
 // What a program builds it with is what 3.3.0 gave: the router's own constructor takes a key only the router names.
 static_assert(std::is_constructible_v<qb::http::RouteLambdaTask<MockSession>, qb::http::RouteHandlerFn<MockSession>>);
 static_assert(std::is_constructible_v<qb::http::RouteLambdaTask<MockSession>, qb::http::RouteHandlerFn<MockSession>, std::string>);
-static_assert(!std::is_constructible_v<qb::http::RouteLambdaTask<MockSession>, qb::http::detail::copied_where_it_stays,
-                                       qb::http::RouteHandlerFn<MockSession> const &, std::string>);
 
 TEST(RouteAdapters, RouteLambdaTaskNullHandlerThrows) {
     qb::http::RouteHandlerFn<MockSession> null_fn;

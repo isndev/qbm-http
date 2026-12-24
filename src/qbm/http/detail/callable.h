@@ -24,8 +24,10 @@
  */
 #pragma once
 
+#include <cstddef>
 #include <functional>
 #include <memory>
+#include <new>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -39,9 +41,6 @@ void
 call_and_end(Fn &callable, Args &&...args) {
     std::exchange(callable, nullptr)(std::forward<Args>(args)...);
 }
-
-/// Tag: the callable given by reference is copied into the place it stays in, with no copy between the two.
-struct copied_where_it_stays {};
 
 /**
  * @brief Callables of the program, in the order they were added, each in a node that never moves.
@@ -62,8 +61,6 @@ public:
     public:
         explicit node(Fn &&fn)
             : callable(std::move(fn)) {}
-        node(copied_where_it_stays, Fn const &fn)
-            : callable(fn) {}
     };
 
     callable_list() noexcept = default;
@@ -87,12 +84,6 @@ public:
     node *
     push_back(Fn &&fn) {
         return link(std::make_unique<node>(std::move(fn)));
-    }
-
-    /// Adds a copy of @p fn behind the others, made in its node; @return the node. Throws as above, and what the copy throws.
-    node *
-    push_back(copied_where_it_stays where, Fn const &fn) {
-        return link(std::make_unique<node>(where, fn));
     }
 
     /// Takes the first one out: null when there is none. Nothing runs, nothing ends.
@@ -171,6 +162,48 @@ private:
 
     node *_first = nullptr; ///< Owned, and every one behind it
     node *_last  = nullptr;
+};
+
+/// The callables of a callable_list, copied each into the place it stays in: one allocation, whatever their number, and those
+/// copied before one that throws end with this.
+template <typename Fn>
+class callable_copies {
+    static_assert(alignof(Fn) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__);
+
+    Fn *_first = nullptr;
+    Fn *_end   = nullptr;
+
+public:
+    callable_copies() noexcept                          = default;
+    callable_copies(callable_copies const &)            = delete;
+    callable_copies &operator=(callable_copies const &) = delete;
+    ~callable_copies() {
+        for (auto *at = _first; at != _end; ++at) {
+            std::destroy_at(at);
+        }
+        ::operator delete(static_cast<void *>(_first));
+    }
+
+    /// Copies those of @p from, once: this is empty before. Throws what the allocation and the copies throw.
+    void
+    copy(callable_list<Fn> const &from) {
+        std::size_t count = 0;
+        from.each([&](Fn const &) { ++count; });
+        _first = _end = static_cast<Fn *>(::operator new(count * sizeof(Fn)));
+        from.each([&](Fn const &callable) {
+            std::construct_at(_end, callable);
+            ++_end;
+        });
+    }
+
+    [[nodiscard]] Fn const *
+    begin() const noexcept {
+        return _first;
+    }
+    [[nodiscard]] Fn const *
+    end() const noexcept {
+        return _end;
+    }
 };
 
 template <typename Fn>

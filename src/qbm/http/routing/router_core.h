@@ -24,7 +24,7 @@
 #include <utility>    // For std::move
 #include <vector>     // For std::vector (used for _top_level_nodes and task chains)
 
-#include "../detail/callable.h" // For callable_list (lifecycle hooks), copied_where_it_stays
+#include "../detail/callable.h" // For callable_list (lifecycle hooks)
 #include "../logger.h"          // For LOG_HTTP_DEBUG, LOG_HTTP_ERROR, LOG_HTTP_TRACE
 #include "../request.h"         // For qb::http::Request
 #include "../response.h"        // For qb::http::Response
@@ -404,10 +404,18 @@ public:
                     ctx->suppress_response();
             }
         } failed{ctx.get()};
+        struct owned { // `ctx` owns the context to the end of this call: what runs in it takes no owner of its own (Context::hold_internal())
+            typename Context<SessionType>::Lifecycle &lc;
+            explicit owned(typename Context<SessionType>::Lifecycle &lifecycle) noexcept
+                : lc(lifecycle) {
+                lc.held_by_route = true;
+            }
+            ~owned() {
+                lc.held_by_route = false;
+            }
+        } const held{ctx->_lc};
         if (const auto hooks = _router_lifecycle_hooks) { // held: the copy of one is the program's code, which may clear the router
-            hooks->each([&](const typename Context<SessionType>::LifecycleHook &hook) {
-                ctx->_lifecycle_hooks.push_back(detail::copied_where_it_stays{}, hook);
-            });
+            ctx->copy_hooks_internal(*hooks);
         }
         if (_observers) [[unlikely]] {
             ctx->observe_internal(_observers);
@@ -511,7 +519,7 @@ public:
 
         // Context<SessionType>::log_task_chain_snapshot(*tasks_to_execute, "Initial routing decision", 0); // Removed debug log
 
-        if (ctx->_lifecycle_hooks.empty()) {
+        if (!ctx->_lc.has_hooks) {
             ctx->set_task_chain_and_start(std::move(tasks_to_execute));
         } else {
             ctx->adopt_task_chain_for_hooks(std::move(tasks_to_execute));
