@@ -2147,4 +2147,49 @@ TEST(WebSocketClientHardening, ExplicitDisconnectFromConnectedStillNotifiesOnce)
     EXPECT_EQ(disconnected, 1);
 }
 
+/// What a callback's closure holds: its end is the program's code (Huly QB-1284).
+struct EndsBy {
+    std::function<void()> then;
+    ~EndsBy() {
+        then();
+    }
+};
+
+// A callback set over another ends the one before, whose closure's end sets a third: the third is the one kept.
+TEST(WebSocketClientHardening, ACallbackSetByTheEndOfTheReplacedOneIsKept) {
+    qb::io::async::init();
+    qb::http::ws::client    client;
+    int                     first = 0, second = 0, third = 0;
+    std::shared_ptr<EndsBy> held(new EndsBy{[&] { client.on_connected([&third](auto &) { ++third; }); }});
+    client.on_connected([held = std::move(held), &first](auto &) { ++first; });
+    client.on_connected([&second](auto &) { ++second; });
+    client.on(qb::http::ws::client::connected{});
+    EXPECT_EQ(first, 0);
+    EXPECT_EQ(second, 0);
+    EXPECT_EQ(third, 1);
+}
+
+// A callback that sets another in its own place ends once its call has returned: what it holds is whole until then.
+TEST(WebSocketClientHardening, ACallbackThatReplacesItselfEndsAfterItsCall) {
+    qb::io::async::init();
+    qb::http::ws::client    client;
+    int                     ends = 0, ends_under_the_call = -1, calls = 0, next = 0;
+    std::string             read;
+    std::shared_ptr<EndsBy> held(new EndsBy{[&ends] { ++ends; }});
+    client.on_connected([&, held = std::move(held), kept = std::string(64, 'k')](auto &) {
+        ++calls;
+        client.on_connected([&next](auto &) { ++next; });
+        ends_under_the_call = ends;
+        read                = kept;
+    });
+    client.on(qb::http::ws::client::connected{});
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(ends_under_the_call, 0) << "the closure ended under its own call";
+    EXPECT_EQ(ends, 1);
+    EXPECT_EQ(read, std::string(64, 'k'));
+    client.on(qb::http::ws::client::connected{});
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(next, 1);
+}
+
 } // namespace

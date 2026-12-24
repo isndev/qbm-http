@@ -9,8 +9,7 @@
  * - Built-in security mechanisms for frame validation
  * - Support for secure WebSockets over TLS/SSL
  *
- * The implementation relies on the HTTP module for the initial handshake
- * and requires OpenSSL for security features.
+ * The implementation relies on the HTTP module for the initial handshake and requires OpenSSL for security features.
  *
  * @author qb - C++ Actor Framework
  * @copyright Copyright (c) 2011-2026 qb - isndev (cpp.actor)
@@ -36,6 +35,7 @@
 #include <qb/io/crypto.h>
 #include <qb/system/time.h>
 #include <qb/utility/branch_hints.h>
+#include "../detail/callable.h"
 #include "../http.h"
 #include "../logger.h"
 
@@ -1988,14 +1988,14 @@ public:
     using disconnected_callback_t         = std::function<void(typename base_type::disconnected &)>;
 
 private:
-    sending_http_request_callback_t _on_sending_http_request;
-    connected_callback_t            _on_connected;
-    error_callback_t                _on_error;
-    closed_callback_t               _on_closed;
-    ping_callback_t                 _on_ping;
-    pong_callback_t                 _on_pong;
-    message_callback_t              _on_message;
-    disconnected_callback_t         _on_disconnected;
+    qb::http::detail::callable_slot<sending_http_request_callback_t> _on_sending_http_request;
+    qb::http::detail::callable_slot<connected_callback_t>            _on_connected;
+    qb::http::detail::callable_slot<error_callback_t>                _on_error;
+    qb::http::detail::callable_slot<closed_callback_t>               _on_closed;
+    qb::http::detail::callable_slot<ping_callback_t>                 _on_ping;
+    qb::http::detail::callable_slot<pong_callback_t>                 _on_pong;
+    qb::http::detail::callable_slot<message_callback_t>              _on_message;
+    qb::http::detail::callable_slot<disconnected_callback_t>         _on_disconnected;
 
 public:
     /**
@@ -2011,7 +2011,7 @@ public:
      */
     Client &
     on_sending_http_request(sending_http_request_callback_t callback) {
-        _on_sending_http_request = std::move(callback);
+        _on_sending_http_request.set(std::move(callback));
         return *this;
     }
 
@@ -2022,7 +2022,7 @@ public:
      */
     Client &
     on_connected(connected_callback_t callback) {
-        _on_connected = std::move(callback);
+        _on_connected.set(std::move(callback));
         return *this;
     }
 
@@ -2033,7 +2033,7 @@ public:
      */
     Client &
     on_error(error_callback_t callback) {
-        _on_error = std::move(callback);
+        _on_error.set(std::move(callback));
         return *this;
     }
 
@@ -2044,7 +2044,7 @@ public:
      */
     Client &
     on_closed(closed_callback_t callback) {
-        _on_closed = std::move(callback);
+        _on_closed.set(std::move(callback));
         return *this;
     }
 
@@ -2055,7 +2055,7 @@ public:
      */
     Client &
     on_ping(ping_callback_t callback) {
-        _on_ping = std::move(callback);
+        _on_ping.set(std::move(callback));
         return *this;
     }
 
@@ -2066,7 +2066,7 @@ public:
      */
     Client &
     on_pong(pong_callback_t callback) {
-        _on_pong = std::move(callback);
+        _on_pong.set(std::move(callback));
         return *this;
     }
 
@@ -2077,7 +2077,7 @@ public:
      */
     Client &
     on_message(message_callback_t callback) {
-        _on_message = std::move(callback);
+        _on_message.set(std::move(callback));
         return *this;
     }
 
@@ -2088,7 +2088,7 @@ public:
      */
     Client &
     on_disconnected(disconnected_callback_t callback) {
-        _on_disconnected = std::move(callback);
+        _on_disconnected.set(std::move(callback));
         return *this;
     }
 
