@@ -224,10 +224,10 @@ fill_the_loops_queue() {
 }
 
 /// Runs @p once with the n-th allocation of its armed part failing, for every n that part reaches: with the loop's queue as
-/// it is, then with a queue whose next task asks for memory first.
+/// it is, then with a queue whose next task asks for memory first. @p owed answers are heard before the watched one.
 template <typename Once>
 void
-every_allocation(Once &&once) {
+every_allocation(Once &&once, int const owed = 2) {
     for (bool const full : {false, true}) {
         int runs = 0, heard = 0;
         for (std::size_t nth = 1;; ++nth) {
@@ -237,8 +237,11 @@ every_allocation(Once &&once) {
                 return;
             const auto which = "allocation " + std::to_string(nth) + (full ? ", the loop's queue full" : "");
             EXPECT_EQ(run.ends, 1) << which;
-            EXPECT_EQ(run.before, 2) << which << ": an answer owed before was lost";
-            EXPECT_EQ(run.again_under_an_end, 0) << which << ": a refusal was heard from inside the end of a closure";
+            EXPECT_EQ(run.before, owed) << which << ": an answer owed before was lost";
+            // An answer whose response cannot be made ends unheard, once the client reads nothing of its own: with nothing owed,
+            // what that end pushes is answered inside its push, as the program's own pushes are, and no deeper.
+            EXPECT_LE(run.again_under_an_end, owed == 0 && run.heard == 0 ? 1 : 0)
+                << which << ": a refusal was heard from inside the end of a closure";
             if (!run.fired) {
                 EXPECT_EQ(run.heard, 1) << "with no failure";
                 break;
@@ -249,8 +252,42 @@ every_allocation(Once &&once) {
         }
         std::cout << "[allocations failed in turn" << (full ? ", the loop's queue full" : "") << "] " << runs << ", the callback heard in "
                   << heard << std::endl;
-        EXPECT_GT(heard, 0) << "no failure reached the place where the answer is kept";
+        if (owed != 0 || full) // with room in the loop's queue, an answer given at once may ask for its response alone
+            EXPECT_GT(heard, 0) << "no failure reached the place where the answer is kept, or given";
     }
+}
+
+/// A queued request that disconnect() fails, every allocation of that call failing in turn: behind an answer the client owes
+/// when @p owed, or with none, where it is given inside the call.
+template <typename Kit>
+void
+failed_by_its_disconnect(bool const owed) {
+    every_allocation(
+        [owed](std::size_t const nth, Told &run, bool const full) {
+            auto client = make_client<Kit>();
+            ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri{std::string(Kit::origin) + "/f"}}, watched<Kit>(*client, run)));
+            ASSERT_EQ(run.heard, 0);
+            if (owed)
+                owe_one<Kit>(*client, run);
+            if (::testing::Test::HasFatalFailure())
+                return;
+            if (full) {
+                ASSERT_TRUE(fill_the_loops_queue());
+            }
+            arm(nth);
+            try {
+                client->disconnect();
+            } catch (std::bad_alloc const &) {
+                run.threw = true; // the client is as it was, or part of the way: its destructor answers the rest
+            }
+            run.fired = disarm();
+            turns(4);
+            run.destroying = true; // no turn is left to hear a refusal on: the first is answered inside its push
+            client.reset();
+            turns();
+            EXPECT_LE(run.heard, 1) << "allocation " << nth;
+        },
+        owed ? 2 : 0);
 }
 
 } // namespace client_alloc_failure_test
@@ -309,30 +346,15 @@ TYPED_TEST(ClientAllocFailure, ARefusalKeptForTheClientsTurnIsHeardOrItsPushThro
 TYPED_TEST(ClientAllocFailure, AQueuedRequestFailedBehindAKeptAnswerNeverEndsTheProcess) {
     QBM_CLIENT_ALLOC_SKIP_IN_MSVC_DEBUG();
     qb::io::async::init();
-    every_allocation([](std::size_t const nth, Told &run, bool const full) {
-        auto client = make_client<TypeParam>();
-        ASSERT_TRUE(
-            client->push_request(qb::http::Request{qb::io::uri{std::string(TypeParam::origin) + "/f"}}, watched<TypeParam>(*client, run)));
-        ASSERT_EQ(run.heard, 0);
-        owe_one<TypeParam>(*client, run);
-        if (::testing::Test::HasFatalFailure())
-            return;
-        if (full) {
-            ASSERT_TRUE(fill_the_loops_queue());
-        }
-        arm(nth);
-        try {
-            client->disconnect();
-        } catch (std::bad_alloc const &) {
-            run.threw = true; // the client is as it was, or part of the way: its destructor answers the rest
-        }
-        run.fired = disarm();
-        turns(4);
-        run.destroying = true; // no turn is left to hear a refusal on: the first is answered inside its push
-        client.reset();
-        turns();
-        EXPECT_LE(run.heard, 1) << "allocation " << nth;
-    });
+    failed_by_its_disconnect<TypeParam>(true);
+}
+
+// The same with nothing owed: the answer is given inside the disconnect(), and what the client asks of the loop to outlive
+// the callback may be refused too.
+TYPED_TEST(ClientAllocFailure, AQueuedRequestAnsweredAtOnceNeverEndsTheProcess) {
+    QBM_CLIENT_ALLOC_SKIP_IN_MSVC_DEBUG();
+    qb::io::async::init();
+    failed_by_its_disconnect<TypeParam>(false);
 }
 
 // A client destroyed with no memory left, whichever allocation of its destructor is the first to fail. Two requests queued, a
