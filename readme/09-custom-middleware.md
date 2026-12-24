@@ -277,7 +277,7 @@ Middleware communicates with downstream middleware and the route handler through
 
 **String-keyed** access — quick, untyped:
 
-<!-- src: qbm/http/src/qbm/http/routing/context.h:889-977 -->
+<!-- src: qbm/http/src/qbm/http/routing/context.h:910-998 -->
 
 ```cpp
 ctx->set("request_id", std::string("abc-123"));        // store
@@ -294,7 +294,7 @@ bool present = ctx->has("payload");                    // contains() is an alias
 
 **Typed slots** — compile-time keys, the safer choice for state that crosses module boundaries:
 
-<!-- src: qbm/http/src/qbm/http/routing/slot.h:79-95, qbm/http/src/qbm/http/routing/context.h:1036-1148 -->
+<!-- src: qbm/http/src/qbm/http/routing/slot.h:79-95, qbm/http/src/qbm/http/routing/context.h:1057-1169 -->
 
 ```cpp
 // Declare once, in a shared header.

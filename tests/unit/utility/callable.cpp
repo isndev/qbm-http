@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -24,10 +25,11 @@
 
 namespace callable_test {
 
-using Fn    = std::function<void()>;
-using List  = qb::http::detail::callable_list<Fn>;
-using Slot  = qb::http::detail::callable_slot<Fn>;
-using Place = qb::http::detail::callable_place<Fn>;
+using Fn     = std::function<void()>;
+using List   = qb::http::detail::callable_list<Fn>;
+using Slot   = qb::http::detail::callable_slot<Fn>;
+using Place  = qb::http::detail::callable_place<Fn>;
+using Copies = qb::http::detail::callable_copies<Fn>;
 using qb::http::detail::destruction_answers;
 using Trace = std::vector<std::string>;
 
@@ -95,6 +97,27 @@ struct Held {
     ~Held() {
         --events->alive;
         events->one();
+    }
+};
+/// Its copy may throw, its move and its end say nothing.
+struct ThrowsAsItIsCopied {
+    Events *events;
+    explicit ThrowsAsItIsCopied(Events *of) noexcept
+        : events(of) {
+        ++events->alive;
+    }
+    ThrowsAsItIsCopied(ThrowsAsItIsCopied const &other)
+        : events(other.events) {
+        events->one();
+        ++events->alive;
+    }
+    ThrowsAsItIsCopied(ThrowsAsItIsCopied &&other) noexcept
+        : events(other.events) {
+        ++events->alive;
+    }
+    ThrowsAsItIsCopied &operator=(ThrowsAsItIsCopied const &) = delete;
+    ~ThrowsAsItIsCopied() {
+        --events->alive;
     }
 };
 /// Small enough to stand inside a std::function.
@@ -216,6 +239,48 @@ TEST(CallableList, OneAddedDuringAVisitIsHeardFromTheNext) {
     }));
     list.each([](Fn const &fn) { fn(); });
     EXPECT_EQ(of.trace, (Trace{"a"}));
+}
+
+TEST(CallableCopies, AreTheOnesOfTheListInItsOrderAndEndWithTheirPlace) {
+    Events events;
+    Trace  trace;
+    List   list;
+    for (int i = 0; i != 3; ++i)
+        static_cast<void>(list.push_back(Small{Held(&events), &trace}));
+    static_cast<void>(list.push_back([&] { trace.emplace_back("last"); }));
+    ASSERT_EQ(events.alive, 3);
+    {
+        Copies copies;
+        EXPECT_EQ(copies.begin(), copies.end());
+        copies.copy(list);
+        EXPECT_EQ(events.alive, 6);
+        for (auto const &fn : copies)
+            fn();
+        EXPECT_EQ(trace, (Trace{"outer", "outer", "outer", "last"}));
+    }
+    EXPECT_EQ(events.alive, 3) << "the list keeps its own";
+}
+
+TEST(CallableCopies, OneThatThrowsLeavesThoseBeforeItAndEachEndsOnce) {
+    Events events;
+    Trace  trace;
+    List   list;
+    for (int i = 0; i != 3; ++i)
+        static_cast<void>(list.push_back([held = ThrowsAsItIsCopied(&events), &trace] { trace.emplace_back("called"); }));
+    ASSERT_EQ(events.alive, 3);
+    {
+        Copies copies;
+        events.at  = events.seen + 2;
+        events.act = [] {
+            throw std::runtime_error("the second copy");
+        };
+        EXPECT_THROW(copies.copy(list), std::runtime_error);
+        EXPECT_EQ(events.alive, 4) << "the first copy";
+        for (auto const &fn : copies)
+            fn();
+        EXPECT_EQ(trace, (Trace{"called"}));
+    }
+    EXPECT_EQ(events.alive, 3);
 }
 
 TEST(CallableSlot, SetFromInsideItsOwnCallTheOneReplacedEndsOnceItHasReturned) {

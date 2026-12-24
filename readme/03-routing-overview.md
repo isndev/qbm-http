@@ -110,12 +110,12 @@ Calling `compile()` again recompiles from scratch — it is idempotent and safe 
 
 Path parameters are URI-decoded exactly once, at match time, and only when a parameterized route matches — static routes never allocate decoded strings (a path holding `%5B`, `%5D` or `%7C` is matched through one copy with those three decoded, below). In path components `+` stays literal (only query/form decoding maps `+` to a space).
 
-<!-- src: qbm/http/src/qbm/http/routing/router_core.h:391-526 -->
+<!-- src: qbm/http/src/qbm/http/routing/router_core.h:391-534 -->
 
 The `Context` returned by `route()` manages its own asynchronous lifecycle. When the chain finishes, the context invokes the router's finalization callback, which (if the session is still alive) fires `PRE_RESPONSE_SEND` and writes the response back over the session. See [Request context](./10-request-context.md) for the full lifecycle.
 
 The selected compiled chain also keeps its route-parameter names alive. A retained context can finish or run its destructor hooks after the router and session are gone; session access remains weak. Parameter names stay tied to the matching compilation through a 405 or error-chain transition. A copied standalone `PathParameters` remains a borrowed-key container, so retain the context or copy those names when keeping them separately.
-<!-- src: qbm/http/src/qbm/http/routing/async_task.h:103-126; qbm/http/src/qbm/http/routing/router_core.h:92-98,476-486; qbm/http/src/qbm/http/routing/path_parameters.h:32-57 -->
+<!-- src: qbm/http/src/qbm/http/routing/async_task.h:103-126; qbm/http/src/qbm/http/routing/router_core.h:92-98,484-494; qbm/http/src/qbm/http/routing/path_parameters.h:32-57 -->
 
 ### Compiled chains are shared and immutable
 
@@ -155,7 +155,7 @@ server->listen(qb::io::uri("http://0.0.0.0:8080"));         // begin accepting c
 
 Every handler **must** eventually call a terminal: `ctx->complete(AsyncTaskResult)` (default `AsyncTaskResult::COMPLETE`) or one of the terminal response helpers (`json`, `text`, `html`, `redirect`, `no_content`, `bad_request`, …) — each of those ends in `complete(AsyncTaskResult::COMPLETE)` for you. Forget it and the request hangs. The `Context::status(code)` setter is the exception: it sets the status, returns `Context&`, and does **not** terminate, so you can chain it ahead of a terminal call.
 
-<!-- src: qbm/http/src/qbm/http/routing/async_task.h:65-79; qbm/http/src/qbm/http/routing/context.h:1163-1367 -->
+<!-- src: qbm/http/src/qbm/http/routing/async_task.h:65-79; qbm/http/src/qbm/http/routing/context.h:1184-1388 -->
 
 ### Read captured parameters
 
@@ -183,7 +183,7 @@ Values arrive URI-decoded: a request to `/notes/My%20Note` matched by `/notes/:t
 
 <!-- src: qbm/http/src/qbm/http/utility.h:162; qbm/http/src/qbm/http/routing/radix_tree.h:411-416,482-486,582-587,649-655 -->
 
-<!-- src: qbm/http/src/qbm/http/routing/router_core.h:451-463; qbm/http/src/qbm/http/routing/path_parameters.h:36-39,77-83 -->
+<!-- src: qbm/http/src/qbm/http/routing/router_core.h:459-471; qbm/http/src/qbm/http/routing/path_parameters.h:36-39,77-83 -->
 
 ### Customize the not-found and error behavior
 

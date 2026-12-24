@@ -1501,6 +1501,12 @@ All notable changes to the qbm-http module are documented here. The format is ba
   "unnamed" in that line and for a caller of `IAsyncTask::name()`. A route nobody logs executes nothing more. The unit
   test `router-error-handling` holds it.
 
+- **The lifecycle hooks a router gives each request cost it one allocation, whatever their number (Huly QB-1284).** A
+  request copied the router's hooks into a list that grew: one allocation for the first hook, two for two, three for four,
+  four for eight, the earlier ones moved each time. They are copied side by side now, once. Measured with AppleClang 21,
+  release, on a request that matches a route: with four hooks 3 allocations where 3.3.0 made 6 and 13 % fewer instructions,
+  with eight 3 for 7 and 18 % fewer, what else changed on that path included.
+
 - **A `set_not_found_handler()` that throws changes nothing (Huly QB-1284).** The router recorded the new handler, and
   emptied the chain of the old one, before it copied the handler and built the new chain. When that copy or an allocation
   threw, the exception reached the caller and the router was left without a 404 chain, the new handler to appear at the next

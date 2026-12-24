@@ -63,29 +63,29 @@ llm/qbm-http.llm.api.md	compression.h:501-501	10bd76332ff6	code_streamed_respons
 llm/qbm-http.llm.api.md	compression.h:701-701	0c5e06cc94a3	compression_middleware(CompressionOptions options = CompressionOption...
 llm/qbm-http.llm.api.md	conditional.h:154-154	36cc9178c5f7	conditional_middleware(typename ConditionalMiddleware<SessionType>::P...
 llm/qbm-http.llm.api.md	conditional.h:42-42	c19422f76c02	class ConditionalMiddleware final : public IMiddleware<SessionType> {
-llm/qbm-http.llm.api.md	context.h:1176-1176	33a3d55f8489	json(qb::json json_data, qb::http::status status_code = qb::http::sta...
-llm/qbm-http.llm.api.md	context.h:1355-1355	6154b20691c3	complete(AsyncTaskResult result = AsyncTaskResult::COMPLETE) {
-llm/qbm-http.llm.api.md	context.h:1462-1462	87a28301506f	cancel() noexcept {
-llm/qbm-http.llm.api.md	context.h:1561-1561	26d4e2a87ebb	is_cancelled() const noexcept {
-llm/qbm-http.llm.api.md	context.h:1594-1594	deaf345cb492	suppress_response() noexcept {
-llm/qbm-http.llm.api.md	context.h:1632-1632	1cb1402a3eb0	begin_stream() {
-llm/qbm-http.llm.api.md	context.h:1777-1777	f67cd8a68cc2	is_streaming() const noexcept {
-llm/qbm-http.llm.api.md	context.h:1785-1785	f8560ce68a31	stream_beginning() const noexcept {
-llm/qbm-http.llm.api.md	context.h:1803-1803	ac11fc0c7995	set_stream_coding(std::unique_ptr<stream_filter> filter) noexcept {
-llm/qbm-http.llm.api.md	context.h:1810-1810	17b122ebc9ea	[[nodiscard]] std::shared_ptr<sse::Stream<SessionType>> begin_sse();
-llm/qbm-http.llm.api.md	context.h:1811-1811	e559de7d444d	[[nodiscard]] std::shared_ptr<sse::Stream<SessionType>> begin_sse(sse...
-llm/qbm-http.llm.api.md	context.h:1815-1815	a50dd3235e81	stream() const noexcept {
-llm/qbm-http.llm.api.md	context.h:1824-1824	b37328078d4b	streamed_bytes() const noexcept {
-llm/qbm-http.llm.api.md	context.h:635-635	2dcb7c7500f1	request() noexcept {
-llm/qbm-http.llm.api.md	context.h:717-717	8b64ffe0c86d	route_pattern() const noexcept {
-llm/qbm-http.llm.api.md	context.h:841-841	ffba101443fd	add_lifecycle_hook(LifecycleHook hook_fn) {
-llm/qbm-http.llm.api.md	context.h:877-877	f5161d5431e3	set(const std::string &key, T value) {
-llm/qbm-http.llm.api.md	context.h:891-891	2d1782b02852	get(const std::string &key) const {
-llm/qbm-http.llm.api.md	context.h:913-913	9d7fe82af049	get_if(const std::string &key) noexcept {
-llm/qbm-http.llm.api.md	context.h:931-931	cecfdf313bd2	get_if(const std::string &key) const noexcept {
-llm/qbm-http.llm.api.md	context.h:945-945	bd8a29cb8c69	has(const std::string &key) const noexcept {
-llm/qbm-http.llm.api.md	context.h:965-965	01618fd7b393	remove(const std::string &key) noexcept {
-llm/qbm-http.llm.api.md	context.h:1024-1024	c5dcd56683b7	set(const Slot<T> &slot, T value) {
+llm/qbm-http.llm.api.md	context.h:1197-1197	33a3d55f8489	json(qb::json json_data, qb::http::status status_code = qb::http::sta...
+llm/qbm-http.llm.api.md	context.h:1376-1376	6154b20691c3	complete(AsyncTaskResult result = AsyncTaskResult::COMPLETE) {
+llm/qbm-http.llm.api.md	context.h:1483-1483	87a28301506f	cancel() noexcept {
+llm/qbm-http.llm.api.md	context.h:1582-1582	26d4e2a87ebb	is_cancelled() const noexcept {
+llm/qbm-http.llm.api.md	context.h:1615-1615	deaf345cb492	suppress_response() noexcept {
+llm/qbm-http.llm.api.md	context.h:1653-1653	1cb1402a3eb0	begin_stream() {
+llm/qbm-http.llm.api.md	context.h:1798-1798	f67cd8a68cc2	is_streaming() const noexcept {
+llm/qbm-http.llm.api.md	context.h:1806-1806	f8560ce68a31	stream_beginning() const noexcept {
+llm/qbm-http.llm.api.md	context.h:1824-1824	ac11fc0c7995	set_stream_coding(std::unique_ptr<stream_filter> filter) noexcept {
+llm/qbm-http.llm.api.md	context.h:1831-1831	17b122ebc9ea	[[nodiscard]] std::shared_ptr<sse::Stream<SessionType>> begin_sse();
+llm/qbm-http.llm.api.md	context.h:1832-1832	e559de7d444d	[[nodiscard]] std::shared_ptr<sse::Stream<SessionType>> begin_sse(sse...
+llm/qbm-http.llm.api.md	context.h:1836-1836	a50dd3235e81	stream() const noexcept {
+llm/qbm-http.llm.api.md	context.h:1845-1845	b37328078d4b	streamed_bytes() const noexcept {
+llm/qbm-http.llm.api.md	context.h:656-656	2dcb7c7500f1	request() noexcept {
+llm/qbm-http.llm.api.md	context.h:737-737	8b64ffe0c86d	route_pattern() const noexcept {
+llm/qbm-http.llm.api.md	context.h:861-861	ffba101443fd	add_lifecycle_hook(LifecycleHook hook_fn) {
+llm/qbm-http.llm.api.md	context.h:897-897	f5161d5431e3	set(const std::string &key, T value) {
+llm/qbm-http.llm.api.md	context.h:912-912	2d1782b02852	get(const std::string &key) const {
+llm/qbm-http.llm.api.md	context.h:934-934	9d7fe82af049	get_if(const std::string &key) noexcept {
+llm/qbm-http.llm.api.md	context.h:952-952	cecfdf313bd2	get_if(const std::string &key) const noexcept {
+llm/qbm-http.llm.api.md	context.h:966-966	bd8a29cb8c69	has(const std::string &key) const noexcept {
+llm/qbm-http.llm.api.md	context.h:986-986	01618fd7b393	remove(const std::string &key) noexcept {
+llm/qbm-http.llm.api.md	context.h:1045-1045	c5dcd56683b7	set(const Slot<T> &slot, T value) {
 llm/qbm-http.llm.api.md	controller.h:136-136	23fb4595e77b	set_base_path_segment(std::string path_segment) noexcept {
 llm/qbm-http.llm.api.md	controller.h:169-169	02be97746240	virtual void initialize_routes() = 0;
 llm/qbm-http.llm.api.md	controller.h:220-220	6fc21ea46c61	use(H &&handler, std::string name = "UnnamedCoroMiddleware") {
@@ -439,7 +439,7 @@ llm/qbm-http.llm.api.md	src/qbm/http/routing/response_stream.h:68-68	8262d7ec598
 llm/qbm-http.llm.api.md	src/qbm/http/routing/route.h:254-254	f405f34feaa5	class Route : public IHandlerNode<SessionType> {
 llm/qbm-http.llm.api.md	src/qbm/http/routing/route_group.h:50-50	ed616d0a03dc	class RouteGroup : public IHandlerNode<Session> {
 llm/qbm-http.llm.api.md	src/qbm/http/routing/router.h:54-54	45a1c2f12876	class Router {
-llm/qbm-http.llm.api.md	src/qbm/http/routing/router_core.h:476-486	13eb14e65fc7	}
+llm/qbm-http.llm.api.md	src/qbm/http/routing/router_core.h:484-494	13eb14e65fc7	}
 llm/qbm-http.llm.api.md	src/qbm/http/routing/router_core.h:92-98	49e409b4133c	get_retained_error_tasks(std::shared_ptr<const std::vector<std::share...
 llm/qbm-http.llm.api.md	src/qbm/http/routing/slot.h:79-79	01ae5fee1288	struct Slot {
 llm/qbm-http.llm.api.md	src/qbm/http/routing/types.h:108-108	c14ef1fc37ab	using MiddlewareHandlerFn = std::function<void(std::shared_ptr<Contex...
@@ -674,7 +674,7 @@ llm/qbm-http.llm.md	src/qbm/http/routing/response_stream.h:146-146	2f39ed42e048	
 llm/qbm-http.llm.md	src/qbm/http/routing/response_stream.h:229-229	9ab91a7a91d8	class ResponseStream : public std::enable_shared_from_this<ResponseSt...
 llm/qbm-http.llm.md	src/qbm/http/routing/response_stream.h:619-669	e053b929d52d	set_idle_deadline(qb::duration deadline) noexcept {
 llm/qbm-http.llm.md	src/qbm/http/routing/router.h:301-301	13269e8ed1eb	Router<SessionType> &add_observer(std::shared_ptr<IRequestObserver<Se...
-llm/qbm-http.llm.md	src/qbm/http/routing/router_core.h:476-486	13eb14e65fc7	}
+llm/qbm-http.llm.md	src/qbm/http/routing/router_core.h:484-494	13eb14e65fc7	}
 llm/qbm-http.llm.md	src/qbm/http/routing/router_core.h:92-98	49e409b4133c	get_retained_error_tasks(std::shared_ptr<const std::vector<std::share...
 llm/qbm-http.llm.md	src/qbm/http/sse.h:120-120	8f5ddd80377d	class Stream : public std::enable_shared_from_this<Stream<SessionType...
 llm/qbm-http.llm.md	src/qbm/http/sse.h:308-308	0aba32e37933	begin(std::shared_ptr<Context<SessionType>> const &ctx, Options const...
