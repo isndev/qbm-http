@@ -499,6 +499,31 @@ TEST_F(Http3AnswerAllocFailure, AProducerIsToldToGoOnThoughItsCallIsRefusedOnce)
     EXPECT_TRUE(told);
 }
 
+// A callback given while there is room goes to the loop's queue as it is: it takes no memory but the queue's own.
+TEST_F(Http3AnswerAllocFailure, ACallbackGivenWhileThereIsRoomTakesNoMemoryOfItsOwn) {
+    constexpr std::size_t kCalls = 8, kPlenty = 1000;
+    std::size_t           queue = kPlenty, given = kPlenty, told = 0;
+    server->router().get("/room", [&](std::shared_ptr<Context> ctx) {
+        watch(ctx);
+        ctx->response().status() = qb::http::status::OK;
+        const auto stream        = ctx->begin_stream();
+        ASSERT_NE(stream, nullptr);
+        for (std::size_t i = 0; i < kCalls; ++i) { // what the queue takes for as many calls
+            const Window window(queue);
+            qb::io::async::defer([&told] { ++told; });
+        }
+        for (std::size_t i = 0; i < kCalls; ++i) {
+            const Window window(given);
+            stream->on_drain([&told] { ++told; });
+        }
+        stream->end();
+    });
+    listen();
+    ASSERT_TRUE(ask(qb::http::method::GET, "/room").has_value());
+    EXPECT_EQ(told, 2 * kCalls) << "each runs once";
+    EXPECT_LE(kPlenty - given, kPlenty - queue + 1); // one more at most: where the queue grows is not the case's
+}
+
 // The answer is larger than what its connection may hold: acknowledgements write the rest of it, and let its producer,
 // a callback, go on. Both allocate.
 TEST_F(Http3AnswerAllocFailure, AnAnswerThatWaitsForItsPeerGoesOn) {
