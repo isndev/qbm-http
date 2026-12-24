@@ -566,6 +566,61 @@ TEST_F(RouterClosureEndTest, OfAReplacedNotFoundHandlerSetsAnother) {
     EXPECT_EQ(asks("/nowhere"), "the last one set");
 }
 
+/// A 404 handler whose copy is the program's code: it runs what the plan says, then reads the handler it copies.
+struct CopiedNotFound {
+    std::function<void()> const *as_it_is_copied;
+    std::string                  said = std::string(64, 's');
+    explicit CopiedNotFound(std::function<void()> const &plan)
+        : as_it_is_copied(&plan) {}
+    CopiedNotFound(CopiedNotFound &&) noexcept = default;
+    CopiedNotFound(CopiedNotFound const &other)
+        : as_it_is_copied(other.as_it_is_copied) {
+        if (*as_it_is_copied)
+            (*as_it_is_copied)();
+        said = other.said;
+    }
+    void
+    operator()(std::shared_ptr<qb::http::Context<MockSession>> ctx) const {
+        ctx->response().body() = said;
+        ctx->complete();
+    }
+};
+
+// A set_not_found_handler() that throws -- the copy of the handler does, here -- changes nothing: neither the answer to the
+// next request nor the one after the next compilation, which took the handler of the call that had failed (Huly QB-1284).
+TEST_F(RouterClosureEndTest, OfNoHandlerWhenTheSetterOfTheNotFoundOneThrows) {
+    std::function<void()> as_it_is_copied;
+    router.set_not_found_handler(says("the first"));
+    router.compile();
+    qb::http::RouteHandlerFn<MockSession> next = CopiedNotFound{as_it_is_copied};
+    as_it_is_copied                            = [] {
+        throw std::runtime_error("the copy of the handler");
+    };
+    EXPECT_THROW(router.set_not_found_handler(std::move(next)), std::runtime_error);
+    as_it_is_copied = nullptr;
+    EXPECT_EQ(asks("/nowhere"), "the first");
+    router.compile();
+    EXPECT_EQ(asks("/nowhere"), "the first") << "the handler of the call that threw";
+    router.set_not_found_handler(says("the second"));
+    EXPECT_EQ(asks("/nowhere"), "the second");
+}
+
+// The compilation copies the handler the router has: a copy that sets another leaves the one it is made from alive to its end.
+TEST_F(RouterClosureEndTest, OfANotFoundHandlerReplacedUnderItsOwnCopyComesAfterIt) {
+    std::function<void()> as_it_is_copied;
+    router.set_not_found_handler(CopiedNotFound{as_it_is_copied});
+    int copies      = 0;
+    as_it_is_copied = [&] {
+        if (++copies == 1)
+            router.set_not_found_handler(says("the last one set"));
+    };
+    router.compile();
+    EXPECT_GT(copies, 0);
+    as_it_is_copied = nullptr;
+    router.compile();
+    EXPECT_EQ(asks("/nowhere"), "the last one set");
+}
+
 TEST_F(RouterClosureEndTest, OfAReplacedErrorChainSetsAnother) {
     using Task = qb::http::RouteLambdaTask<MockSession>;
     bool once  = false;

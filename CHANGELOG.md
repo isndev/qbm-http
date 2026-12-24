@@ -1496,6 +1496,13 @@ All notable changes to the qbm-http module are documented here. The format is ba
   "unnamed" in that line and for a caller of `IAsyncTask::name()`. A route nobody logs executes nothing more. The unit
   test `router-error-handling` holds it.
 
+- **A `set_not_found_handler()` that throws changes nothing (Huly QB-1284).** The router recorded the new handler, and
+  emptied the chain of the old one, before it copied the handler and built the new chain. When that copy or an allocation
+  threw, the exception reached the caller and the router was left without a 404 chain, the new handler to appear at the next
+  `compile()`. Both are now built first and put in place together: the handler before the call answers, until another call
+  succeeds. A handler whose own copy sets another one, or ends the router's, is held while it is copied. The unit test
+  `routing-compile` holds it.
+
 - **A `push_requests()` or a `connect()` that throws leaves nothing of itself in the client (Huly QB-1284).** When an
   allocation was refused inside `push_requests()`, the exception reached the caller and the members already queued
   stayed: the next connection sent them, for a batch whose callback was never to be called, and on HTTP/1.1 the batch

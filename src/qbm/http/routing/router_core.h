@@ -130,13 +130,15 @@ private:
     }
 
     /**
-     * @brief (Private) Compiles the task chain for the "404 Not Found" handler.
+     * @brief (Private) Builds the task chain for the "404 Not Found" handler, and changes nothing of the router.
      * It prepends any specified `global_prefix_tasks` (typically global middleware)
      * to the actual 404 handler task (which is either user-defined or a default one).
      * @param global_prefix_tasks A vector of tasks (usually global middleware) to execute before the 404 handler.
+     * @param handler The user's handler, held while it is copied -- the copy is the program's code --; null for the default one.
      */
-    void
-    compile_default_not_found_handler(const std::vector<std::shared_ptr<IAsyncTask<SessionType>>> &global_prefix_tasks) {
+    [[nodiscard]] static std::vector<std::shared_ptr<IAsyncTask<SessionType>>>
+    not_found_chain(const std::vector<std::shared_ptr<IAsyncTask<SessionType>>> &global_prefix_tasks,
+                    std::shared_ptr<const RouteHandlerFn<SessionType>>           handler) {
         // A very basic 404 handler, if none was provided by the user.
         static const RouteHandlerFn<SessionType> default_handler = [](std::shared_ptr<Context<SessionType>> ctx) {
             ctx->response().status() = qb::http::status::NOT_FOUND;
@@ -147,9 +149,15 @@ private:
         std::vector<std::shared_ptr<IAsyncTask<SessionType>>> compiled;
         compiled.reserve(global_prefix_tasks.size() + 1);
         compiled.insert(compiled.end(), global_prefix_tasks.begin(), global_prefix_tasks.end());
-        compiled.push_back(std::make_shared<RouteLambdaTask<SessionType>>(typename RouteLambdaTask<SessionType>::from_a_table{},
-                                                                          _not_found_handler ? *_not_found_handler : default_handler,
-                                                                          "DefaultOrCustomNotFoundHandler"));
+        compiled.push_back(std::make_shared<RouteLambdaTask<SessionType>>(
+            typename RouteLambdaTask<SessionType>::from_a_table{}, handler ? *handler : default_handler, "DefaultOrCustomNotFoundHandler"));
+        return compiled;
+    }
+
+    /** @brief (Private) Compiles the 404 chain behind @p global_prefix_tasks, from the handler the router has. */
+    void
+    compile_default_not_found_handler(const std::vector<std::shared_ptr<IAsyncTask<SessionType>>> &global_prefix_tasks) {
+        auto compiled = not_found_chain(global_prefix_tasks, _not_found_handler);
         _compiled_not_found_tasks.swap(compiled); // the chain replaced ends here, last
     }
 
@@ -265,15 +273,18 @@ public:
     /**
      * @brief Sets a custom handler function for "404 Not Found" responses.
      * If set, this handler will be used instead of the default 404 response logic.
-     * Global middleware (from the root group) will still be prepended to this custom handler.
+     * Global middleware (from the root group) will still be prepended to this custom handler. A call that throws -- the
+     * copy of the handler, an allocation -- changes nothing: the handler before it answers, after the next compilation too.
      * @param handler_fn A `RouteHandlerFn` that will process the 404 case.
      */
     void
     set_not_found_handler(RouteHandlerFn<SessionType> handler_fn) {
-        auto       next     = handler_fn ? std::make_shared<const RouteHandlerFn<SessionType>>(std::move(handler_fn)) : nullptr;
-        const auto replaced = std::exchange(_not_found_handler, std::move(next)); // it ends last: one its end sets is the one kept
-        // Recompile 404 handler with current global prefix tasks.
-        compile_default_not_found_handler(_global_prefix_tasks_for_special_handlers);
+        auto next = handler_fn ? std::make_shared<const RouteHandlerFn<SessionType>>(std::move(handler_fn)) : nullptr;
+        // Built whole with the current global prefix tasks before either is replaced; what is replaced ends last: one its end
+        // sets is the one kept.
+        auto compiled = not_found_chain(_global_prefix_tasks_for_special_handlers, next);
+        _not_found_handler.swap(next);
+        _compiled_not_found_tasks.swap(compiled);
     }
 
     /**
