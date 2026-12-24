@@ -31,6 +31,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <new>
 #include <optional>
 #include <random>
 #include <string>
@@ -72,9 +73,10 @@ struct Transport {
     qb::io::quic::settings          bounds;
     std::map<std::uint64_t, stream> streams;
     std::uint64_t                   frames = 0, bytes = 0, most_frames = 0, most_bytes = 0;
-    bool                            passed   = false; ///< a send passed a bound: the connection would be closed
-    int                             refuse   = 0;     ///< the sends still to refuse, each `refuse_every`-th one
-    std::uint64_t                   next_uni = 0;
+    bool                            passed      = false; ///< a send passed a bound: the connection would be closed
+    std::uint64_t                   refuse      = 0;     ///< the sends to come whose last is refused: it throws, nothing of it taken
+    bool                            refuse_stop = false; ///< the next STOP_SENDING is refused
+    std::uint64_t                   next_uni    = 0;
     std::vector<std::uint64_t>      resets;
     std::vector<std::uint64_t>      drained;
     std::optional<std::string>      closed;
@@ -89,6 +91,8 @@ struct Transport {
     }
     void
     send_http3_stream_data(std::uint64_t, std::uint64_t id, std::string_view data, bool fin) {
+        if (refuse != 0 && --refuse == 0)
+            throw std::bad_alloc{};
         if (frames >= bounds.max_pending_stream_frames || data.size() > bounds.max_pending_stream_bytes - bytes) {
             passed = true;
             return;
@@ -111,7 +115,10 @@ struct Transport {
         drop(id);
     }
     void
-    stop_http3_stream(std::uint64_t, std::uint64_t, std::uint64_t) {}
+    stop_http3_stream(std::uint64_t, std::uint64_t, std::uint64_t) {
+        if (std::exchange(refuse_stop, false))
+            throw std::bad_alloc{};
+    }
     void
     close_http3_connection(std::uint64_t, std::uint64_t, std::string_view reason) {
         closed = std::string(reason);
@@ -149,7 +156,9 @@ struct Transport {
 
 struct ServerOwner : Transport {
     std::map<std::uint64_t, qb::http::Request> requests;
-    std::uint64_t                              acked = 0;
+    std::uint64_t                              acked    = 0;
+    int                                        refusals = 0; ///< told, not settled yet
+    std::size_t                                max_body = 0; ///< of a request, 0 for none
 
     ServerOwner() {
         next_uni = 3;
@@ -163,6 +172,14 @@ struct ServerOwner : Transport {
     void
     on_http3_stream_acked(std::uint64_t, std::uint64_t, std::uint64_t bytes) {
         acked += bytes;
+    }
+    void
+    on_http3_transport_refused() noexcept {
+        ++refusals;
+    }
+    [[nodiscard]] std::size_t
+    max_http3_body_size() const noexcept {
+        return max_body;
     }
 };
 struct ClientOwner : Transport {
@@ -366,6 +383,80 @@ TEST(Http3OutputBounds, AnUploadLargerThanTheBytesQuicMayHoldArrivesWhole) {
     pair.expect_within();
     ASSERT_EQ(pair.server_side.requests.count(0), 1u);
     EXPECT_TRUE(pair.server_side.requests.at(0).body().as<std::string>() == body);
+}
+
+// The transport refuses a send an acknowledgement brought -- its memory --: nobody called who could ask again, and with
+// nothing of the stream on its way no acknowledgement would come to. An owner that settles, the server, asks on its own
+// turn; for the client's the connection asks once more.
+TEST(Http3OutputBounds, ASendRefusedAsRoomComesBackIsAskedAgain) {
+    const auto body = pattern(300 * 1024);
+    Pair       pair{bounds(16, 64 * 1024), bounds(16, 64 * 1024)};
+    pair.ask(0);
+    ASSERT_TRUE(pair.server->submit_response(0, answer(body)));
+    qb::http::Request upload{qb::http::method::POST, qb::io::uri("https://example.test/upload")};
+    upload.body() = body;
+    ASSERT_TRUE(pair.client->submit_request(4, upload));
+    std::size_t refused = 0;
+    for (bool moved = true; moved;) {
+        moved = Pair::carry(pair.client_side, *pair.server);
+        moved = Pair::carry(pair.server_side, *pair.client) || moved;
+        // Everything of the two streams is acknowledged at once, and the first send that follows is refused.
+        for (Transport *side : {static_cast<Transport *>(&pair.server_side), static_cast<Transport *>(&pair.client_side)}) {
+            const std::uint64_t id  = side == &pair.server_side ? 0 : 4;
+            const auto          out = side->streams[id].wire.size();
+            const auto          n   = side->acknowledge(id, ~std::uint64_t{0});
+            if (n == 0)
+                continue;
+            moved        = true;
+            side->refuse = 1;
+            if (id == 0)
+                pair.server->add_ack_offset(id, n);
+            else
+                pair.client->add_ack_offset(id, n);
+            if (std::exchange(side->refuse, 0) == 0) {
+                ++refused;
+                if (id == 0) {
+                    EXPECT_EQ(pair.server_side.refusals, 1) << "the server was not told once";
+                    EXPECT_TRUE(pair.server->owes_transport());
+                    EXPECT_EQ(side->streams[id].wire.size(), out);
+                    pair.server_side.refusals = 0;
+                    pair.server->settle();
+                    EXPECT_FALSE(pair.server->owes_transport());
+                }
+                EXPECT_GT(side->streams[id].wire.size(), out) << "nothing follows the send refused on stream " << id;
+            }
+        }
+    }
+    EXPECT_GT(refused, 4u);
+    pair.expect_within();
+    ASSERT_EQ(pair.client_side.responses.count(0), 1u);
+    EXPECT_TRUE(pair.client_side.responses.at(0).body().as<std::string>() == body);
+    ASSERT_EQ(pair.server_side.requests.count(4), 1u);
+    EXPECT_TRUE(pair.server_side.requests.at(4).body().as<std::string>() == body);
+}
+
+// A request past the server's bound is answered under the read that brings it. What the transport refuses of that answer
+// follows it, and is no failure of the read, which would be the connection's; nor is a STOP_SENDING it refuses.
+TEST(Http3OutputBounds, TheAnswerOfARequestRefusedForItsSizeFollowsASendRefused) {
+    for (const bool stop : {false, true}) {
+        SCOPED_TRACE(stop);
+        Pair pair{bounds(64, 1024 * 1024)};
+        pair.server_side.max_body = 10;
+        qb::http::Request upload{qb::http::method::POST, qb::io::uri("https://example.test/upload")};
+        upload.body() = std::string(100, 'x');
+        ASSERT_TRUE(pair.client->submit_request(0, upload));
+        pair.server_side.refuse      = stop ? 0 : 1;
+        pair.server_side.refuse_stop = stop;
+        EXPECT_TRUE(Pair::carry(pair.client_side, *pair.server)); // each read is expected to be taken
+        EXPECT_EQ(pair.server_side.refuse, 0u) << "no send was refused: the case proves nothing";
+        EXPECT_FALSE(pair.server_side.refuse_stop) << "no stop was refused: the case proves nothing";
+        pair.server->settle();
+        pair.settle();
+        pair.expect_within();
+        EXPECT_TRUE(pair.server_side.requests.empty());
+        ASSERT_EQ(pair.client_side.responses.count(0), 1u) << "the client was never answered";
+        EXPECT_EQ(pair.client_side.responses.at(0).status(), qb::http::status::PAYLOAD_TOO_LARGE);
+    }
 }
 
 // More answers than QUIC may hold chunks, none acknowledged before the last is submitted: those that found no room, and

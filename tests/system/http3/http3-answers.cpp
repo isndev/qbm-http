@@ -236,6 +236,41 @@ TEST_F(Http3Answers, ABodyAHookLeavesMakesNoLengthOfAStreamedAnswer) {
     EXPECT_EQ(sent_hooks, 1u);
 }
 
+// One stream has one answer (RFC 9114 section 4.1): the second its program writes is refused, and takes nothing back of the
+// first, which may have left.
+TEST_F(Http3Answers, ASecondAnswerIsRefusedAndTheFirstGoesOn) {
+    for (const bool ends_first : {true, false}) { // the first whole in the transport's hands, or most of it still to come
+        SCOPED_TRACE(ends_first);
+        const std::string first(ends_first ? 100 : 1024 * 1024, 'a');
+        const auto        got = answered([&](Context &ctx) {
+            const auto session = ctx.session();
+            for (auto const &body : {first, std::string{"the second"}}) {
+                qb::http::Response response{qb::http::status::OK};
+                response.body() = body;
+                *session << response;
+            }
+        });
+        EXPECT_EQ(got.status(), qb::http::status::OK) << got.body().as<std::string>();
+        EXPECT_TRUE(got.body().as<std::string>() == first);
+        EXPECT_FALSE(cancelled);
+        EXPECT_EQ(sent_hooks, 1u);
+    }
+}
+
+// A stream given up is reset, and stays so: its program hears that nothing of a later answer leaves.
+TEST_F(Http3Answers, AnAnswerOnAStreamGivenUpIsRefused) {
+    bool       first = true, later = true;
+    const auto got = answered([&](Context &ctx) {
+        const auto session = ctx.session();
+        first = session->server().send_response(session->connection_id(), session->id(), qb::http::Response{qb::http::status::EARLY_HINTS});
+        later = session->server().send_response(session->connection_id(), session->id(), qb::http::Response{qb::http::status::OK});
+    });
+    EXPECT_FALSE(first) << "an informational status answers no request";
+    EXPECT_FALSE(later);
+    EXPECT_EQ(got.status(), qb::http::status::BAD_GATEWAY) << "the stream is reset, its request alone failed";
+    EXPECT_EQ(sent_hooks, 0u);
+}
+
 TEST_F(Http3Answers, AStreamedAnswerWhoseHeadIsRefusedIsCancelledForAHeadToo) {
     for (const qb::http::Method method : {qb::http::method::GET, qb::http::method::HEAD}) {
         SCOPED_TRACE(std::string(method));

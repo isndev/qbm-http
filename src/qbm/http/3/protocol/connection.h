@@ -1127,6 +1127,7 @@ private:
         /// never be reassigned afterwards (see @c read_data_cb).
         bool body_submitted = false;
         bool given_up       = false; ///< our half was shut before its end (shutdown_stream_write()): nothing more of it leaves
+        bool reset_refused  = false; ///< the transport refused its reset: settle() asks again
         /// A streamed response's body (Huly QB-86), made by begin_streamed_response(): any other stream holds none.
         /// `read_data_cb` answers WOULDBLOCK with nothing to hand out; write_streamed_body() and end_streamed_response()
         /// resume the stream.
@@ -1231,7 +1232,9 @@ private:
     /// ends the connection, which would wait for ever.
     int _schedule_error = 0;
     /// The state add_ack_offset() found, for acked_stream_data_cb, which nghttp3 calls under it.
-    stream_state *_acked_state = nullptr;
+    stream_state *_acked_state    = nullptr;
+    bool          _output_refused = false; ///< the transport refused a send of the last drain: owes_transport()
+    bool          _reset_refused  = false; ///< and a reset of cancel_response()'s, its stream's state says which
 
     // RAII over one engine call. Holds its own copy of the alive flag: the owner can destroy this
     // connection from inside the call, and the scope must then touch nothing.
@@ -1297,10 +1300,38 @@ private:
         if (!*alive || !std::exchange(_resumed_by_a_close, false)) [[likely]]
             return;
         try {
-            drain();
+            drain_after_an_event(alive);
         } catch (...) {
             LOG_HTTP_WARN("HTTP/3 connection: the output a closed stream made room for could not be handed out yet");
         }
+    }
+
+    /// drain() at the end of what the transport told. A send it refused has no caller here to hear it, and nothing may come
+    /// to write it: an owner that settles was told, and asks again on its own turn; for another it is asked here (Huly
+    /// QB-1284).
+    void
+    drain_after_an_event(std::shared_ptr<bool> const &alive) {
+        try {
+            drain();
+        } catch (...) {
+            if (!*alive || !_output_refused)
+                throw;
+            LOG_HTTP_WARN("HTTP/3 connection: the transport refused output; it is asked again");
+            if (!owner_settles())
+                drain(); // here, once: nothing else may come to ask
+        }
+    }
+
+    /// The transport refused a call -- it threw, nothing of it taken --: an owner that settles later is told.
+    void
+    transport_refused() noexcept {
+        if constexpr (requires(Owner &owner) { owner.on_http3_transport_refused(); })
+            _owner.on_http3_transport_refused();
+    }
+    /// Whether the owner calls settle() on its own turn, for every refusal it is told: the server, by a timer.
+    [[nodiscard]] static constexpr bool
+    owner_settles() noexcept {
+        return requires(Owner &owner) { owner.on_http3_transport_refused(); };
     }
 
     static nghttp3_tstamp
@@ -1416,10 +1447,22 @@ private:
         st.request.body().clear();
         qb::http::Response response{status};
         response.stream_id = stream_id;
-        if (!submit_response(stream_id, response)) {
-            _owner.reset_http3_stream(_connection_id, stream_id, NGHTTP3_H3_REQUEST_CANCELLED);
+        bool submitted     = false;
+        try {
+            submitted = submit_response(stream_id, response);
+        } catch (...) {
+            // Its own memory, and nothing was submitted; or a send the transport refused, of an answer nghttp3 holds: the
+            // drain that ends this read writes it. Thrown on, it failed nghttp3's read, and the connection (Huly QB-1284).
+            submitted = st.body_submitted;
+        }
+        if (!submitted) {
+            (void) cancel_response(stream_id);
         } else {
-            _owner.stop_http3_stream(_connection_id, stream_id, NGHTTP3_H3_NO_ERROR);
+            try {
+                _owner.stop_http3_stream(_connection_id, stream_id, NGHTTP3_H3_NO_ERROR);
+            } catch (...) {
+                LOG_HTTP_WARN("HTTP/3 connection: a request answered before its end could not be stopped; the rest of it is read and dropped");
+            }
         }
         shut_refused_read(stream_id); // the reset too: an answer past the client's field-section bound falls back to it
     }
@@ -2174,6 +2217,8 @@ public:
         , _drained_last(std::exchange(rhs._drained_last, nullptr))
         , _resumed_by_a_close(std::exchange(rhs._resumed_by_a_close, false))
         , _schedule_error(std::exchange(rhs._schedule_error, 0))
+        , _output_refused(rhs._output_refused)
+        , _reset_refused(rhs._reset_refused)
         , _open_request_streams(std::exchange(rhs._open_request_streams, 0))
         , _closing(std::exchange(rhs._closing, false)) {
         if (_anchor) {
@@ -2254,7 +2299,7 @@ public:
         _owner.extend_http3_stream_credit(_connection_id, stream_id, static_cast<std::uint64_t>(rv));
         if (!*alive)
             return false;
-        drain();
+        drain_after_an_event(alive);
         return true;
     }
 
@@ -2280,7 +2325,7 @@ public:
         (void) nghttp3_conn_add_ack_offset(_conn, static_cast<int64_t>(stream_id), bytes);
         _acked_state = nullptr;
         if (resume_output(st))
-            drain();
+            drain_after_an_event(std::shared_ptr<bool>{_alive});
     }
 
     /**
@@ -2308,7 +2353,7 @@ public:
         const auto alive = _alive;
         (void) nghttp3_conn_add_ack_offset(_conn, static_cast<int64_t>(stream_id), bytes);
         if (resume_output(nullptr))
-            drain();
+            drain_after_an_event(alive);
         if (*alive && stream_id == _control_stream_id)
             control_stream_acked(bytes);
     }
@@ -2475,7 +2520,7 @@ public:
         // handed out by `read_data_cb` — a raw pointer into that buffer — until the
         // data is acknowledged, so reassigning it here would free memory the library
         // is still scheduled to put on the wire.
-        if (st.body_submitted) {
+        if (st.body_submitted || st.given_up) {
             return false;
         }
         if (response.status().code() < 200) {
@@ -2511,7 +2556,7 @@ public:
             return false; // past the client's SETTINGS_MAX_FIELD_SECTION_SIZE (Huly QB-1204)
         }
         if (content) {
-            st.tx_body = response.body().template as<std::string>();
+            st.tx_body.assign(response.body().template as<std::string_view>()); // may throw: as<std::string>() ends the process instead
         }
         st.tx_offset = 0;
         // The trailers follow the body, an empty one included: without a reader nghttp3 ends the
@@ -2546,7 +2591,7 @@ public:
     bool
     begin_streamed_response(std::uint64_t stream_id, qb::http::Response const &response) {
         auto &st = state_for(stream_id);
-        if (st.body_submitted) {
+        if (st.body_submitted || st.given_up) {
             return false; // a second response on one stream (RFC 9114 section 4.1)
         }
         if (detail::status_carries_no_content(response) || !detail::declared_content_length(response).ok) {
@@ -2741,10 +2786,10 @@ public:
         auto &headers  = prepared.headers;
         auto &trailers = prepared.trailers;
         st.request     = request;
-        st.tx_body     = request.body().template as<std::string>();
-        st.tx_offset   = 0;
-        const auto rv  = nghttp3_conn_submit_request(_conn, static_cast<int64_t>(stream_id), headers->nva.data(), headers->nva.size(),
-                                                     st.tx_body.empty() && !trailers ? nullptr : &st.reader, &st);
+        st.tx_body.assign(request.body().template as<std::string_view>()); // may throw: as<std::string>() ends the process instead
+        st.tx_offset  = 0;
+        const auto rv = nghttp3_conn_submit_request(_conn, static_cast<int64_t>(stream_id), headers->nva.data(), headers->nva.size(),
+                                                    st.tx_body.empty() && !trailers ? nullptr : &st.reader, &st);
         if (rv != 0) {
             return false;
         }
@@ -2800,12 +2845,83 @@ public:
         call.finish();
     }
 
+    /// Whether something the owner's transport refused still waits here: output, which nghttp3 offers again to any drain,
+    /// or the reset of a response given up. On a connection with nothing on its way no event may ever come to ask again,
+    /// and the peer waits: settle() does (Huly QB-1284).
+    [[nodiscard]] bool
+    owes_transport() const noexcept {
+        return _output_refused || _reset_refused;
+    }
+
+    /// Ask the transport once more for all it refused. What it refuses again is owed still.
+    void
+    settle() {
+        const auto alive = _alive;
+        while (std::exchange(_reset_refused, false)) {
+            const auto it = std::find_if(_streams.begin(), _streams.end(), [](auto const &each) { return each.second->reset_refused; });
+            if (it == _streams.end())
+                break;
+            if (!cancel_response(it->first))
+                return; // the memory is still refused: the others wait too
+            if (!*alive)
+                return;
+            _reset_refused = true; // there may be another
+        }
+        drain();
+    }
+
+    /**
+     * @brief Give up our half of a request stream (server role), whatever its response reached: nghttp3 writes nothing more
+     *        of it, and the transport resets it, H3_REQUEST_CANCELLED.
+     * @return Whether the reset left. One the transport refuses is owed (owes_transport()): the peer has no other word of
+     *         its request's end.
+     */
+    bool
+    cancel_response(std::uint64_t stream_id) noexcept {
+        shutdown_stream_write(stream_id);
+        const auto alive = _alive;
+        bool       left  = false;
+        try {
+            typename detail::owner_call_scope<Owner>::type call{_owner}; // what a handler throws under the reset is not its refusal
+            _owner.reset_http3_stream(_connection_id, stream_id, NGHTTP3_H3_REQUEST_CANCELLED);
+            left = true;
+            call.finish();
+        } catch (...) {
+            LOG_HTTP_WARN("HTTP/3 connection: the reset of a response given up "
+                          << (left ? "left; a handler under it threw, contained" : "was refused; it is asked again"));
+        }
+        if (*alive) {
+            if (const auto it = _streams.find(stream_id); it != _streams.end()) {
+                it->second->reset_refused = !left;
+                if (!left) {
+                    _reset_refused = true;
+                    transport_refused();
+                }
+            }
+        }
+        return left;
+    }
+
     /// Whether part of what `stream_id` has to write waits for room in QUIC, whatever little it is (Huly QB-1284): the
     /// owner is told once all of it went, on_http3_stream_has_room().
     [[nodiscard]] bool
     held_back(std::uint64_t stream_id) const noexcept {
         const auto it = _streams.find(stream_id);
         return it != _streams.end() && it->second->short_of_room && !it->second->given_up;
+    }
+
+    /// Whether a response was submitted on `stream_id`: nghttp3 has it, or had, and writes it.
+    [[nodiscard]] bool
+    response_submitted(std::uint64_t stream_id) const noexcept {
+        const auto it = _streams.find(stream_id);
+        return it != _streams.end() && it->second->body_submitted;
+    }
+
+    /// Whether end_streamed_response() ended the body of `stream_id`: its FIN follows what was written.
+    [[nodiscard]] bool
+    streamed_response_ended(std::uint64_t stream_id) const noexcept {
+        const auto it = _streams.find(stream_id);
+        return it != _streams.end() && it->second->streamed && it->second->streamed->ended && !it->second->given_up;
     }
 
     /// Whether a request stream of the peer's is still open here (server role): its state is kept from its first byte to
@@ -2864,6 +2980,7 @@ private:
     drain_output() {
         if (_pumping)
             return; // asked from under one of the pump's own sends: that pump goes on with what was queued since
+        _output_refused = false;
         // An engine call: a stream close the transport delivers while the loop below is forwarding
         // bytes is parked, and replayed by this scope's destructor — after the body has returned,
         // when nothing here reads a vector nghttp3 handed out any more.
@@ -2949,8 +3066,11 @@ private:
             try {
                 _owner.send_http3_stream_data(_connection_id, stream_id, std::string_view(data, size), fin);
             } catch (...) {
-                if (*alive)
+                if (*alive) {
                     _ledger.take_back(output, size);
+                    _output_refused = true;
+                    transport_refused();
+                }
                 throw;
             }
             gone = !*alive;
