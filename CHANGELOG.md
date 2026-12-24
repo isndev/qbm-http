@@ -1438,6 +1438,13 @@ All notable changes to the qbm-http module are documented here. The format is ba
   as any request the client cannot write, and the ones behind it go on. The system test `batch-alloc-failure` refuses
   each allocation of the calls in turn on the three clients.
 
+- **What a handler of a WebSocket client throws holds back nothing of what waited for "connected" (Huly QB-1284).** The
+  frames a server sends with its `101` wait until the client has been told it is connected. When the "connected"
+  callback threw, or the handler of one of those frames, the ones behind it were dropped: the exception went to the
+  loop, which logged it, and the application never saw those messages. Each callback is contained by itself now, and
+  logged at `WARN`: the frames behind are delivered, oldest first, then the error or the end of the connection, once.
+  The system test `ws-client-hardening` holds it (three cases).
+
 - **An HTTP/2 context leaves with its stream, whoever ended the stream (Huly QB-1284).** The session keeps a request's
   context once the routing has returned it, cancels it when its stream is reset, and lets it go once its response has
   left. A context whose own handler had reset the stream, and returned without `complete()` or `cancel()`, was kept

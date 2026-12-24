@@ -807,8 +807,8 @@ Usage: `auto s = qb::http::make_dual_stack_server(); s->router().get("/", h); s-
 - `template<typename IO_> class qb::protocol::ws_server` — server handshake (validates GET + Upgrade/Connection + key + Version 13; emits 101 with `Sec-WebSocket-Accept`; rejects with 400 + `not_ok()`); `struct sending_http_response { qb::http::Response& response; }`.
 - `template<typename IO_> class qb::protocol::ws_client` — client handshake validator (checks 101, tokens, `Sec-WebSocket-Accept` in constant time; `not_ok()` on mismatch).
 - `template<typename IO_> using qb::http::ws::protocol = ...` — selects `ws_server` when `IO_::has_server` else `ws_client`.
-- `server_draining()` (`src/qbm/http/ws/ws.h:655`) reports the server-initiated close. A custom Close observer must not echo when it is true. This does not transfer ownership of an extracted session back to its former HTTP server.
-- In a retained in-place upgrade, `begin_server_drain` queues Close 1001 (`src/qbm/http/ws/ws.h:660-674`). During drain, `processDataFrame` suppresses application data dispatch (`src/qbm/http/ws/ws.h:583-585`); `processControlFrame` suppresses application Ping/Pong callbacks but still sends the required protocol Pong before the peer Close arrives; it preserves the peer Close callback while finishing queued output (`src/qbm/http/ws/ws.h:510-580`).
+- `server_draining()` (`src/qbm/http/ws/ws.h:656`) reports the server-initiated close. A custom Close observer must not echo when it is true. This does not transfer ownership of an extracted session back to its former HTTP server.
+- In a retained in-place upgrade, `begin_server_drain` queues Close 1001 (`src/qbm/http/ws/ws.h:661-675`). During drain, `processDataFrame` suppresses application data dispatch (`src/qbm/http/ws/ws.h:584-586`); `processControlFrame` suppresses application Ping/Pong callbacks but still sends the required protocol Pong before the peer Close arrives; it preserves the peer Close callback while finishing queued output (`src/qbm/http/ws/ws.h:511-581`).
 
 ### CRTP client — `src/qbm/http/ws/ws.h`
 `template<typename T, typename Transport=qb::io::transport::tcp> class WebSocket : public qb::io::async::tcp::client<WebSocket<T,Transport>,Transport>, public qb::io::use<WebSocket<T,Transport>>::timeout`
@@ -848,7 +848,7 @@ Usage (coro client): `qb::http::ws::coro_client ws; auto r = co_await ws.connect
 
 The `http_awaiter` returned by `receive()` / `next_frame()` / `close_async()` now has a lifetime-aware concrete deduced operation type. Keep `auto`/`co_await` at call sites and rebuild consumers sharing these template definitions consistently. Public ordinary HTTP `async::awaiter<T>` / `make_awaiter` keep their existing callback path; actor cancellation is unchanged. (`src/qbm/http/coro.h:182-218,232-259`; `src/qbm/http/ws/coro.h:476-529,964-984,994-1022`.)
 
-### WS pipe serialization — `src/qbm/http/ws/ws.h:2170`
+### WS pipe serialization — `src/qbm/http/ws/ws.h:2175`
 `template<> pipe<char>& pipe<char>::put<Message>(const Message&);` (and `MessagePing/MessagePong/MessageText/MessageBinary/MessageClose/WebSocketRequest`) — frame onto the outbound pipe (masks when `msg.masked`); invoked indirectly via `operator<<`.
 
 ---

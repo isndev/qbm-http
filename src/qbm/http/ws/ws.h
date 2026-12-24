@@ -36,6 +36,7 @@
 #include <qb/system/time.h>
 #include <qb/utility/branch_hints.h>
 #include "../detail/callable.h"
+#include "../detail/client_callback.h"
 #include "../http.h"
 #include "../logger.h"
 
@@ -1253,14 +1254,17 @@ private:
      * ends THERE: what the queue holds from then on is another connection's, waiting for a "connected" of its own --
      * a handler that begins a connection and pumps until its first frames are in must not have them delivered by the
      * delivery it was called from.
+     *
+     * What a handler throws is logged and stops nothing: the events behind its own are delivered, and so is what the
+     * caller has to say after them -- a protocol error, the end of the connection (Huly QB-1284).
      */
     void
-    flush_early_events() {
+    flush_early_events() noexcept {
         const auto weak  = std::weak_ptr<int>(_object_lifetime);
         const auto epoch = _connection_epoch;
         while (_early_head < _early_events.size()) {
             auto deliver = std::move(_early_events[_early_head++]);
-            deliver();
+            ::qb::http::detail::contained("HTTP WebSocket", deliver);
             if (weak.expired())
                 return;
             if (epoch != _connection_epoch)
@@ -1743,8 +1747,9 @@ public:
                 // deferred callbacks under a nested turn (Huly QB-1246).
                 _connected_said = true;
                 // Run after the HTTP parser and qb-io dispatch have returned.
-                // The user may delete this client in the callback.
-                derived().on(connected{});
+                // The user may delete this client in the callback. What it throws stops nothing: "connected" is said,
+                // and the events that waited for it follow (Huly QB-1284).
+                ::qb::http::detail::contained("HTTP WebSocket", [this] { derived().on(connected{}); });
                 if (weak.expired())
                     return;
                 if (epoch != _connection_epoch)
