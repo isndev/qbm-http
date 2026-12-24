@@ -1,5 +1,6 @@
 #include <chrono>
 #include <gtest/gtest.h>
+#include <limits>
 #include <optional>
 #include <string>
 #include <qbm/http/date.h> // qb::http::date::format_http_date (expiry ground-truth asserts)
@@ -791,6 +792,42 @@ TEST_F(CookieTest, MaxAgeParsingEdgeCases) {
         EXPECT_EQ(3600, result->max_age().value());
         EXPECT_TRUE(result->expires().has_value());
     }
+}
+
+// More seconds than an int holds is a long life, not a wrong attribute: it is the longest the cookie keeps (Huly QB-1284).
+// RFC 6265 5.2.2 reads the digits and asks for no size.
+TEST_F(CookieTest, MaxAgePastAnIntIsTheLongestItHolds) {
+    for (const char *digits : {"2147483648", "99999999999", "9223372036854775808", "999999999999999999999999999999"}) {
+        const auto cookie = parse_set_cookie(std::string("test=value; Max-Age=") + digits);
+        ASSERT_TRUE(cookie.has_value());
+        EXPECT_EQ(cookie->max_age(), std::optional<int>(2147483647)) << digits;
+        const auto deleted = parse_set_cookie(std::string("test=value; Max-Age=-") + digits);
+        ASSERT_TRUE(deleted.has_value());
+        ASSERT_TRUE(deleted->max_age().has_value());
+        EXPECT_LT(*deleted->max_age(), 0) << digits;
+    }
+    for (const char *wrong : {"-", "+2147483648", "99999999999x", "9999999999 9", "--99999999999", "1e10"})
+        EXPECT_FALSE(parse_set_cookie(std::string("test=value; Max-Age=") + wrong)->max_age().has_value()) << wrong;
+}
+
+// max_age() takes a qb::duration, which holds 292 years of seconds: past the 68 of an int, it was another lifetime.
+TEST_F(CookieTest, MaxAgeOfADurationNeverNarrows) {
+    const auto max_age = [](qb::duration ttl) {
+        return Cookie("a", "b").max_age(ttl).max_age();
+    };
+    using std::chrono::seconds;
+    EXPECT_EQ(max_age(seconds(2147483647)), 2147483647);
+    EXPECT_EQ(max_age(seconds(2147483648)), 2147483647); // was -2147483648: delete at once
+    EXPECT_EQ(max_age(seconds(4294967296)), 2147483647); // was 0: the same
+    EXPECT_EQ(max_age(qb::duration::max()), 2147483647);
+    EXPECT_EQ(max_age(qb::duration::min()), std::numeric_limits<int>::min());
+    EXPECT_EQ(max_age(-seconds(1)), -1);
+    EXPECT_EQ(max_age(qb::duration::zero()), 0);
+    // 0 is the order to delete the cookie, and half a second of life is not that order.
+    EXPECT_EQ(max_age(std::chrono::milliseconds(500)), 1);
+    EXPECT_EQ(max_age(qb::duration(1)), 1);
+    EXPECT_EQ(max_age(std::chrono::milliseconds(1500)), 1);
+    EXPECT_EQ(max_age(-std::chrono::milliseconds(500)), 0);
 }
 
 // A lifetime that ends past the clock ends with it: the sum overflowed, and a cookie of 292 years was expired.

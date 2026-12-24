@@ -15,6 +15,7 @@
 #pragma once
 
 #include <chrono>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -174,11 +175,17 @@ public:
 
     /**
      * @brief Set the max-age attribute (serialized as RFC 6265 integer seconds)
-     * @param ttl Max age as a `qb::duration`
+     * @param ttl Max age as a `qb::duration`. A longer one than the `int` counts, 68 years, gives the longest; one above zero
+     *            and under a second gives 1, since 0 is the order to delete the cookie.
      */
     Cookie &
     max_age(qb::duration ttl) {
-        _max_age = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(ttl).count());
+        using limits    = std::numeric_limits<int>;
+        const auto secs = std::chrono::duration_cast<std::chrono::seconds>(ttl).count();
+        if (secs == 0 && ttl > qb::duration::zero())
+            _max_age = 1;
+        else
+            _max_age = secs > limits::max() ? limits::max() : secs < limits::min() ? limits::min() : static_cast<int>(secs);
         return *this;
     }
 
