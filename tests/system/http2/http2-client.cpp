@@ -9835,8 +9835,10 @@ public:
         router().get(path, [this, handler = std::move(handler)](ContextPtr ctx) {
             contexts.push_back(ctx);
             ctx->add_lifecycle_hook([this](Context &context, qb::http::HookPoint point) {
-                if (point == qb::http::HookPoint::POST_RESPONSE_SEND)
+                if (point == qb::http::HookPoint::POST_RESPONSE_SEND) {
+                    EXPECT_TRUE(context.is_completed()) << "a hook of the sent response runs on a request still open";
                     ++heard->sent;
+                }
                 if (point != qb::http::HookPoint::REQUEST_COMPLETE)
                     return;
                 heard->cancelled += context.is_cancelled() ? 1 : 0;
