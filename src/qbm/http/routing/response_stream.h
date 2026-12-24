@@ -554,13 +554,13 @@ public:
     on_drain(std::function<void()> fn) {
         if (!fn)
             return;
-        auto       held     = std::make_shared<std::function<void()>>(std::move(fn));
-        const auto replaced = std::exchange(_on_drain, nullptr); // it ends last: its end may register another
         if (_cancelled || _ended || has_room()) {
-            qb::io::async::defer([held] { (*held)(); });
+            const auto replaced = std::exchange(_on_drain, nullptr); // it ends last: its end may register another
+            qb::io::async::defer(std::move(fn));
             return;
         }
-        _on_drain = std::move(held);
+        auto       held     = std::make_shared<std::function<void()>>(std::move(fn)); // held twice as it is told: drop_waiters()
+        const auto replaced = std::exchange(_on_drain, std::move(held));
     }
 
     /// The bytes the session holds for the peer, not yet taken (0 when buffered, and for a HEAD response).
