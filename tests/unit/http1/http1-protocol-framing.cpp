@@ -42,11 +42,13 @@
  * Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
  * @ingroup Http
  */
+#include <algorithm>
 #include <cstring>
 #include <gtest/gtest.h>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <qb/system/allocator/pipe.h>
@@ -2333,4 +2335,145 @@ TEST(Http1ProtocolFraming, TheParsersOwnScanRefusesChunkedNamedTwiceWith400) {
     EXPECT_EQ(status_of("Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked"), 501);
     EXPECT_EQ(status_of("Transfer-Encoding: chunked"), 0);
     EXPECT_EQ(status_of("Transfer-Encoding: chunked,"), 0);
+}
+
+// What the parser holds of a header section while it reads one, on a connection that carries many (Huly QB-1284): the name and
+// the value of the field it is at, and whether the section has a Transfer-Encoding and a Cookie.
+namespace http1_header_section_test {
+
+using section = qb::http::detail::header_section;
+using Lines   = std::vector<std::pair<std::string, std::vector<std::string>>>;
+
+/// Parses one message with the parser alone, @p piece octets at a time, past the pause that ends its header section; returns
+/// what llhttp said last: HPE_CB_MESSAGE_COMPLETE for a message with a body, HPE_PAUSED for one with none.
+template <typename Message>
+int
+parse(qb::http::Parser<Message> &parser, std::string_view wire, std::size_t const piece = std::string_view::npos) {
+    int code = HPE_OK;
+    while (!wire.empty()) {
+        auto const part = wire.substr(0, piece);
+        code            = parser.parse(part.data(), part.size());
+        if (code != HPE_OK && code != HPE_PAUSED)
+            return code;
+        std::size_t const read = code == HPE_PAUSED ? static_cast<std::size_t>(parser.error_pos - part.data()) : part.size();
+        wire.remove_prefix(read);
+        if (code == HPE_PAUSED && !wire.empty())
+            parser.resume();
+    }
+    return code;
+}
+
+template <typename Message>
+Lines
+lines_of(Message const &message) {
+    Lines lines;
+    for (auto const &[name, values] : message.headers())
+        lines.emplace_back(name, std::vector<std::string>(values.begin(), values.end()));
+    std::sort(lines.begin(), lines.end());
+    return lines;
+}
+
+} // namespace http1_header_section_test
+
+// The map takes the name out of the parser's buffer, and leaves it there when it holds that name already -- a field sent twice:
+// the next field still begins with nothing of it, wherever the next field is.
+TEST(Http1ProtocolFraming, AFieldCarriesNoOctetOfTheOneBeforeIt) {
+    using namespace http1_header_section_test;
+    const std::string wire =
+        "POST / HTTP/1.1\r\nHost: h\r\nX-R: one\r\nX-R: two\r\nX-B: three\r\nX-R:\r\nX-C: \r\nx-r: four\r\n"
+        "X-A-Name-Longer-Than-Any-Small-Buffer-Holds: five\r\nx-a-name-longer-than-any-small-buffer-holds: six\r\n"
+        "X-D: seven\r\nTransfer-Encoding: chunked\r\nX-R: eight\r\nx-R: nine\r\n\r\n0\r\nX-T: ten\r\nX-T: eleven\r\nX-U: twelve\r\n\r\n";
+    const Lines expected = {
+        {"host", {"h"}},
+        {"transfer-encoding", {"chunked"}},
+        {"x-a-name-longer-than-any-small-buffer-holds", {"five", "six"}},
+        {"x-b", {"three"}},
+        {"x-c", {""}},
+        {"x-d", {"seven"}},
+        {"x-r", {"one", "two", "", "four", "eight", "nine"}},
+        {"x-t", {"ten", "eleven"}},
+        {"x-u", {"twelve"}}
+    };
+    for (std::size_t const piece : {std::string::npos, std::size_t{1}, std::size_t{2}, std::size_t{7}}) {
+        qb::http::Parser<qb::http::Request> parser;
+        for (int message = 0; message < 3; ++message) { // the first field of a message follows the last trailer field of another
+            ASSERT_EQ(parse(parser, wire, piece), HPE_CB_MESSAGE_COMPLETE) << piece << " octets at a time, message " << message;
+            EXPECT_EQ(lines_of(parser.get_parsed_message()), expected) << piece << " octets at a time, message " << message;
+            EXPECT_EQ(lines_of(parser.get_parsed_message().trailers()), (Lines{{"x-t", {"ten", "eleven"}}, {"x-u", {"twelve"}}}));
+            parser.reset();
+        }
+        // A message refused in the middle of a name, of a value, and after a field sent twice; then one that is read.
+        for (const char *refused :
+             {"GET / HTTP/1.1\r\nHost: h\r\nX-R\x01: 1\r\n\r\n", "GET / HTTP/1.1\r\nHost: h\r\nX-R: 1\x01\r\n\r\n",
+              "GET / HTTP/1.1\r\nHost: h\r\nX-R: 1\r\nX-R: 2\r\n\x01"}) {
+            int const code = parse(parser, refused, piece);
+            EXPECT_TRUE(code != HPE_OK && code != HPE_PAUSED && code != HPE_CB_MESSAGE_COMPLETE)
+                << http_errno_name(static_cast<http_errno_t>(code));
+            parser.reset();
+            EXPECT_EQ(parse(parser, "GET / HTTP/1.1\r\nHost: h\r\nX-B: 1\r\n\r\n", piece), HPE_PAUSED);
+            EXPECT_EQ(lines_of(parser.get_parsed_message()), (Lines{{"host", {"h"}}, {"x-b", {"1"}}}));
+            parser.reset();
+        }
+    }
+    // The same on a connection, where a Host that began with the octets of the last name would be no Host: 400.
+    RefusingServerFakeIO                             io;
+    qb::protocol::http::server<RefusingServerFakeIO> proto(io);
+    for (int request = 1; request <= 3; ++request) {
+        feed(io, "GET / HTTP/1.1\r\nHost: h\r\nX-R: 1\r\nX-R: 2\r\n\r\n");
+        ASSERT_GT(step(proto, io), 0u);
+        ASSERT_EQ(io.request_count, request);
+        EXPECT_EQ(lines_of(*io.last_request), (Lines{{"host", {"h"}}, {"x-r", {"1", "2"}}}));
+    }
+    EXPECT_TRUE(io.refusals.empty());
+}
+
+// Whether a message has a Transfer-Encoding, and a request a Cookie, is what its own header section says: not its trailer
+// section, nor the message before it, nor a name that has the length of either.
+TEST(Http1ProtocolFraming, TheHeaderSectionAloneTellsATransferEncodingAndACookie) {
+    using namespace http1_header_section_test;
+    const std::string post = "POST / HTTP/1.1\r\nHost: h\r\n", chunk = "\r\n3\r\nabc\r\n0\r\n";
+    struct Row {
+        std::string wire;
+        bool        transfer_encoding, cookie;
+    };
+    qb::http::Parser<qb::http::Request> parser; // one for every row: each is the message after the one before it
+    for (Row const &row : std::vector<Row>{
+             {"GET / HTTP/1.1\r\nHost: h\r\n\r\n", false, false},
+             {post + "Cookie: a=1\r\nTransfer-Encoding: chunked\r\n" + chunk + "\r\n", true, true},
+             {"GET / HTTP/1.1\r\nHost: h\r\n\r\n", false, false},
+             {post + "tRANSFER-eNCODING: chunked\r\n" + chunk + "Cookie: a=1\r\ncookie: b=2\r\n\r\n", true, false},
+             {"GET / HTTP/1.1\r\nHost: h\r\ncOOKIE: a=1\r\n\r\n", false, true},
+             {"GET / HTTP/1.1\r\nHost: h\r\nX-Cook: a=1\r\nTransfer-Encodinh: chunked\r\n\r\n", false, false},
+             {post + "Content-Length: 3\r\n\r\nabc", false, false}
+         }) {
+        int const code = parse(parser, row.wire);
+        EXPECT_TRUE(code == HPE_PAUSED || code == HPE_CB_MESSAGE_COMPLETE) << http_errno_name(static_cast<http_errno_t>(code)) << "\n"
+                                                                           << row.wire;
+        EXPECT_EQ(section::has_transfer_encoding(parser), row.transfer_encoding) << row.wire;
+        EXPECT_EQ(section::has_cookie(parser), row.cookie) << row.wire;
+        parser.reset();
+    }
+    { // On a connection: a message with a length, or with none, after a chunked one, is framed as the first of a connection is.
+        ServerFakeIO                             io;
+        qb::protocol::http::server<ServerFakeIO> proto(io);
+        for (std::string const &wire :
+             {post + "Transfer-Encoding: chunked\r\nCookie: a=1\r\n" + chunk + "Cookie: b=2\r\n\r\n", post + "Content-Length: 3\r\n\r\nabc",
+              post + "Cookie: c=3\r\n\r\n", post + "\r\n"}) {
+            feed(io, wire);
+            ASSERT_EQ(step(proto, io), wire.size()) << wire;
+            EXPECT_EQ(io.last_request->body().size(), wire.find("abc") == std::string::npos ? 0u : 3u) << wire;
+            EXPECT_EQ(io.last_request->cookies().size(), wire.find("\r\nCookie") == std::string::npos ? 0u : 1u) << wire;
+        }
+        EXPECT_EQ(io.request_count, 4);
+    }
+    { // A response with neither a length nor a coding lasts until its connection ends, though the one before it was chunked.
+        ClientFakeIO                             io;
+        qb::protocol::http::client<ClientFakeIO> proto(io);
+        feed(io, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n" + chunk + "\r\n");
+        ASSERT_GT(step(proto, io), 0u);
+        feed(io, "HTTP/1.1 200 OK\r\n\r\nabc");
+        EXPECT_EQ(step(proto, io), 0u) << "its end is the connection's";
+        EXPECT_EQ(io.response_count, 1);
+        EXPECT_TRUE(proto.ok());
+    }
 }
