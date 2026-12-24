@@ -1412,6 +1412,17 @@ All notable changes to the qbm-http module are documented here. The format is ba
   the router (`RouterClosureEndTest`, eight). Under ASan+UBSan, with libc++, 80 of these cases at least fail on the code
   as it was.
 
+- **A hook or an observer may let go of the last owner of the context it is told of (Huly QB-1284).** An application that
+  keeps the `shared_ptr` of a context -- a handler that answers later -- may drop it from a lifecycle hook, from an
+  observer's `on_response()`, or from the `cancel()` of the route or middleware in flight. Where that was the last one,
+  the context ended under the call that ran the hook, which read on in it: its list of hooks, its observers, its status
+  (AddressSanitizer: heap-use-after-free; 3.3.0 does the same). The rule is one for `execute_hook()`, `complete()`,
+  `cancel()`, `begin_stream()` and the end of a finalization held back: every hook and observer behind the one that let
+  go is heard, in order, the request is answered, and the context ends as that call returns, `REQUEST_COMPLETE` heard
+  once. A context the module's sessions hold, as they do until its answer has left, sees no difference. A request without
+  a hook or an observer costs no more than before; one with hooks counts one reference more. The unit test
+  `routing-lifetime` holds it, a case for each call.
+
 - **An HTTP/2 context leaves with its stream, whoever ended the stream (Huly QB-1284).** The session keeps a request's
   context once the routing has returned it, cancels it when its stream is reset, and lets it go once its response has
   left. A context whose own handler had reset the stream, and returned without `complete()` or `cancel()`, was kept
