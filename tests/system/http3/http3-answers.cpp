@@ -1,11 +1,12 @@
 /**
  * @file qbm/http/tests/system/http3/http3-answers.cpp
- * @brief What an HTTP/3 answer that carries no content sends (Huly QB-1284).
+ * @brief What an HTTP/3 answer that carries no content sends, and what a streamed head declares (Huly QB-1284).
  *
  * The answer to a HEAD, a 204 and a 304 end at their head, whatever body and trailers their response holds; no response
  * ends with an informational status. A client takes DATA there, or a length that is not the content's, for a malformed
  * message, and may close the connection for it: every case asks beside a request whose answer is still to come on the same
- * connection, and reads that one too.
+ * connection, and reads that one too. The length of a streamed answer is the one its producer declares: none is made of a
+ * body a hook leaves in the response.
  *
  * The server and the client over loopback QUIC.
  *
@@ -214,6 +215,25 @@ TEST_F(Http3Answers, AHeadIsAnsweredByTheHeadOfItsGet) {
         EXPECT_EQ(head.header("content-length"), row.body.empty() ? "" : std::to_string(row.body.size()));
         EXPECT_EQ(sent_hooks, 1u);
     }
+}
+
+TEST_F(Http3Answers, ABodyAHookLeavesMakesNoLengthOfAStreamedAnswer) {
+    const auto how = [](Context &ctx) {
+        ctx.response().status() = qb::http::status::OK;
+        ctx.add_lifecycle_hook([](Context &at, qb::http::HookPoint point) {
+            if (point == qb::http::HookPoint::PRE_RESPONSE_SEND && at.response().body().empty())
+                at.response().body() = "left by a hook that found no body";
+        });
+        respond(ctx, true, "abc");
+    };
+    const auto get = answered(how);
+    EXPECT_EQ(get.status(), qb::http::status::OK) << get.body().as<std::string>();
+    EXPECT_EQ(get.body().as<std::string>(), "abc");
+    EXPECT_EQ(get.header("content-length"), "");
+    const auto head = answered(how, qb::http::method::HEAD);
+    EXPECT_EQ(head.status(), qb::http::status::OK) << head.body().as<std::string>();
+    EXPECT_EQ(head.header("content-length"), "") << "a length the GET does not have";
+    EXPECT_EQ(sent_hooks, 1u);
 }
 
 TEST_F(Http3Answers, AStreamedAnswerWhoseHeadIsRefusedIsCancelledForAHeadToo) {

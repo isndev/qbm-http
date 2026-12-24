@@ -2537,9 +2537,10 @@ public:
      *        the stream ends at end_streamed_response(), after the trailer section the response carries by then. The
      *        head is judged as submit_response() judges one: a malformed `content-length`, a section that cannot be
      *        built or that passes the peer's SETTINGS_MAX_FIELD_SECTION_SIZE, a second response on the stream refuse it,
-     *        nothing submitted; a declared `content-length` is compared to no body (the stream counts the pieces). A
-     *        status without content has nothing to stream, and is refused; the answer to a HEAD is whole at its head, and
-     *        ends there.
+     *        nothing submitted; a declared `content-length` is compared to no body (the stream counts the pieces), and
+     *        none is made: what a PRE_RESPONSE_SEND hook left in `response`'s body is not what the stream carries (Huly
+     *        QB-1284). A status without content has nothing to stream, and is refused; the answer to a HEAD is whole at
+     *        its head, and ends there.
      * @return @c true once the head is submitted and the output drained; @c false when it was refused.
      */
     bool
@@ -2554,7 +2555,7 @@ public:
         // The fields a trailer section the head already carries takes leave the head and are announced; the section
         // itself is submitted at the end, with what the producer set by then.
         const auto plan    = detail::plan_trailers(response);
-        auto       headers = detail::make_response_headers(response, plan);
+        auto       headers = detail::make_response_headers(response, plan, false);
         if (!headers || headers->section_size > _peer_max_field_section_size) {
             return false;
         }
