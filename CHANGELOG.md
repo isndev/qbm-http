@@ -1483,6 +1483,13 @@ All notable changes to the qbm-http module are documented here. The format is ba
   pipelined request there is no memory to queue closes its HTTP/1.1 connection the same way. The system test
   `routing-throws` refuses each allocation of a routing in turn on the three servers.
 
+- **A route whose `name()` throws no longer ends the process (Huly QB-1284).** The log line of a failure the router has
+  handled -- a handler that threw, a `cancel()` that threw -- names the route, and the adapter of a
+  `qb::http::ICustomRoute` called the program's `name()` in a `noexcept` function: a name that threw, or a stored one
+  there was no memory to copy, ended the process in place of the `500` the failure is answered by. Such a task is
+  "unnamed" in that line and for a caller of `IAsyncTask::name()`. A route nobody logs executes nothing more. The unit
+  test `router-error-handling` holds it.
+
 - **An HTTP/2 context leaves with its stream, whoever ended the stream (Huly QB-1284).** The session keeps a request's
   context once the routing has returned it, cancels it when its stream is reset, and lets it go once its response has
   left. A context whose own handler had reset the stream, and returned without `complete()` or `cancel()`, was kept

@@ -69,7 +69,7 @@ public:
      * @brief Gets a descriptive name for this custom route instance.
      * This name is primarily used for logging, debugging, and potentially for metrics or
      * administrative interfaces to identify the route handler.
-     * @return A `std::string` representing the name of this custom route.
+     * @return A `std::string` representing the name of this custom route. A name that throws is logged as "unnamed".
      */
     [[nodiscard]] virtual std::string name() const = 0;
 

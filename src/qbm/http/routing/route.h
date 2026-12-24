@@ -133,10 +133,10 @@ public:
         /* No-op by default for simple lambda handlers */
     }
 
-    /** @brief Gets the name of this task instance. */
+    /** @brief Gets the name of this task instance; "unnamed" where there is no memory to copy it. */
     [[nodiscard]] std::string
     name() const noexcept override {
-        return _name;
+        return detail::name_or_unnamed([this]() -> std::string const & { return _name; });
     }
 };
 
@@ -231,11 +231,12 @@ public:
 
     /**
      * @brief Gets the name of this task by delegating to the `name` method of the underlying `ICustomRoute` object.
-     * Returns "InvalidCustomRouteAdapter" if the custom route pointer is null (should not happen due to constructor check).
+     * Returns "InvalidCustomRouteAdapter" if the custom route pointer is null (should not happen due to constructor check),
+     * "unnamed" when that `name` throws.
      */
     [[nodiscard]] std::string
     name() const noexcept override {
-        return _custom_route ? _custom_route->name() : "InvalidCustomRouteAdapter";
+        return detail::name_or_unnamed([this] { return _custom_route ? _custom_route->name() : "InvalidCustomRouteAdapter"; });
     }
 };
 
