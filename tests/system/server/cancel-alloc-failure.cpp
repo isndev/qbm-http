@@ -210,7 +210,11 @@ protected:
             unread += ctx->cancellation_reason()->empty();
             if (!fired) {
                 EXPECT_FALSE(ctx->cancellation_reason()->empty());
-                if (ctx->cancellation_reason()->size() > std::string{}.capacity()) {
+                if (*ctx->cancellation_reason() == "Cancelled by application") {
+                    // Cancelled with no reason given: the context keeps none, and builds this text where it is read.
+                    // Nothing of it is allocated by the cancellation, so no allocation refused there loses it.
+                    EXPECT_EQ(unread, 0) << "a cancellation given no reason read as an empty one";
+                } else if (ctx->cancellation_reason()->size() > std::string{}.capacity()) {
                     EXPECT_GT(unread, 0) << "no allocation refused was the reason's";
                 }
             }
