@@ -196,7 +196,7 @@ Base for class-based controllers; exposes `SessionType` / `Context` aliases. Mou
 - Bind member functions with the unified verb API inside `initialize_routes()`: `this->get(path, this, &MyCtl::method)`. The bound member may be sync (`void(ctx)`) or coroutine (`task<void>(ctx)`) — auto-detected via concept.
 Usage: `this->get("/me", this, &MyCtl::me);`
 
-### `qb::http::Route<SessionType>` — `src/qbm/http/routing/route.h:246`
+### `qb::http::Route<SessionType>` — `src/qbm/http/routing/route.h:253`
 `template<typename SessionType> class Route : public IHandlerNode<SessionType>`
 Terminal node binding one method+segment to a `RouteHandlerFn` or `ICustomRoute` (`std::variant`). Ctors throw `std::invalid_argument` on null handler; exposes `get_http_method()`.
 
@@ -208,7 +208,7 @@ Terminal node binding one method+segment to a `RouteHandlerFn` or `ICustomRoute`
 - `IMiddleware<SessionType>` — `src/qbm/http/routing/middleware.h:39` — `virtual void process(ctx)=0; std::string name() const=0; void cancel()=0;`. `process()` must call `ctx->complete()` to advance.
 - `MiddlewareTask<SessionType>` — `middleware.h:75` — `explicit MiddlewareTask(std::shared_ptr<IMiddleware<S>>, name="MiddlewareTask")`. Adapts IMiddleware→IAsyncTask; on exception sets 500 + ERROR. Throws `std::invalid_argument` on null.
 - `FunctionalMiddleware<SessionType>` — `middleware.h:183` — `FunctionalMiddleware(MiddlewareHandlerFn, name)`. Adapts a `(ctx,next)` lambda; calling `next()` once completes CONTINUE; duplicate `next()` ignored.
-- `RouteLambdaTask<S>` / `CustomRouteAdapterTask<S>` — `route.h:52, :146` — wrap a lambda handler / an ICustomRoute; thrown exceptions → 500 + ERROR; throw `std::invalid_argument` on null.
+- `RouteLambdaTask<S>` / `CustomRouteAdapterTask<S>` — `route.h:53, :153` — wrap a lambda handler / an ICustomRoute; thrown exceptions → 500 + ERROR; throw `std::invalid_argument` on null.
 
 ### `qb::http::Context<SessionType>` — `src/qbm/http/routing/context.h:82`
 `template<typename SessionType> class Context : public std::enable_shared_from_this<Context<SessionType>>`
@@ -258,7 +258,7 @@ A response body written piece by piece, with backpressure (Huly QB-86). Obtained
 
 ### `qb::http::PathParameters` — `src/qbm/http/routing/path_parameters.h:32`
 `class PathParameters { void set(string_view key,string_view value); std::optional<string_view> get(string_view) const noexcept; bool has(string_view) const noexcept; ... at/find/begin/end/size/reserve }`
-Keys are borrowed `string_view`s; values are owned decoded copies. Router-extracted keys are backed by compiled storage retained by the routed Context's shared `IAsyncTask` chain through `REQUEST_COMPLETE`, including after router/session destruction and 405/error-chain transitions. A standalone copied `PathParameters` does not acquire that owner: retain the context or copy names into owned strings. (`src/qbm/http/routing/async_task.h:92-115`; `src/qbm/http/routing/router_core.h:92-98,456-466`.)
+Keys are borrowed `string_view`s; values are owned decoded copies. Router-extracted keys are backed by compiled storage retained by the routed Context's shared `IAsyncTask` chain through `REQUEST_COMPLETE`, including after router/session destruction and 405/error-chain transitions. A standalone copied `PathParameters` does not acquire that owner: retain the context or copy names into owned strings. (`src/qbm/http/routing/async_task.h:92-115`; `src/qbm/http/routing/router_core.h:92-98,457-467`.)
 
 ### `qb::http::Slot<T>` — `src/qbm/http/routing/slot.h:79`
 `template<typename T> struct Slot { using value_type=T; std::string_view name; consteval explicit Slot(std::string_view); consteval explicit Slot(const char*); constexpr std::string_view key() const noexcept; }`

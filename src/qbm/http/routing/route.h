@@ -15,9 +15,8 @@
  */
 #pragma once
 
-#include "../detail/callable.h" // For copied_where_it_stays
-#include "../logger.h"          // For LOG_HTTP_ERROR
-#include "../types.h"           // For qb::http::method
+#include "../logger.h" // For LOG_HTTP_ERROR
+#include "../types.h"  // For qb::http::method
 #include "./async_task.h"
 #include "./custom_route.h" // For ICustomRoute
 #include "./handler_node.h"
@@ -31,9 +30,11 @@
 #include <vector>
 
 namespace qb::http {
-// Forward declaration
+// Forward declarations
 template <typename Session>
 class RouterCore;
+template <typename SessionType>
+class Route;
 
 // RouteHandlerFn is now taken from ./types.h and should be the std::shared_ptr version
 // template <typename SessionType>
@@ -54,6 +55,12 @@ private:
     RouteHandlerFn<SessionType> _handler_fn; ///< The stored lambda or function pointer.
     std::string                 _name;       ///< A descriptive name for this task instance.
 
+    friend class Route<SessionType>;
+    friend class RouterCore<SessionType>;
+    struct from_a_table { ///< Named by the router alone
+        explicit from_a_table() = default;
+    };
+
 public:
     /**
      * @brief Constructs a `RouteLambdaTask`.
@@ -71,7 +78,7 @@ public:
 
     /// The router's own: the handler, which is not empty, is copied where it stays, and no other copy ends while the
     /// router's tables are read.
-    explicit RouteLambdaTask(detail::copied_where_it_stays, const RouteHandlerFn<SessionType> &handler_fn, std::string name)
+    explicit RouteLambdaTask(from_a_table, const RouteHandlerFn<SessionType> &handler_fn, std::string name)
         : _handler_fn(handler_fn)
         , _name(std::move(name)) {}
 
@@ -333,8 +340,8 @@ public:
                 if constexpr (std::is_same_v<T, RouteHandlerFn<SessionType>>) {
                     if (arg) {
                         // arg is RouteHandlerFn<SessionType>
-                        final_tasks.push_back(std::make_shared<RouteLambdaTask<SessionType>>(detail::copied_where_it_stays{}, arg,
-                                                                                             "HandlerFor:" + full_route_path));
+                        final_tasks.push_back(std::make_shared<RouteLambdaTask<SessionType>>(
+                            typename RouteLambdaTask<SessionType>::from_a_table{}, arg, "HandlerFor:" + full_route_path));
                     }
                 } else if constexpr (std::is_same_v<T, std::shared_ptr<ICustomRoute<SessionType>>>) {
                     if (arg) {
