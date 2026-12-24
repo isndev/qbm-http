@@ -610,4 +610,13 @@ CookieJar::add(std::string name, std::string value) {
     }
     return _cookies.emplace(std::move(name), std::move(cookie)).first->second;
 }
+
+void
+CookieJar::add_line(std::string_view const line) {
+    parse_request_cookies_into(line, [this](std::string name, std::string value) {
+        qb::string_to_lower::fold(name.data(), name.data(), name.size()); // the cookie's own name too, not the key alone
+        std::string key(name);
+        _cookies.try_emplace(std::move(key), std::move(name), std::move(value));
+    });
+}
 } // namespace qb::http
