@@ -201,6 +201,10 @@ struct request_limits {
  * making it fully non-blocking and suitable for high-performance applications.
  */
 namespace qb::http {
+namespace detail {
+struct header_section;
+}
+
 /**
  * @brief HTTP message parser
  * @tparam MessageType The message type to parse (Request or Response)
@@ -278,7 +282,7 @@ private:
 
     /// Ends @p value at its last octet that is no whitespace: the OWS around a field line value is not part of it (RFC
     /// 9112 §5), and llhttp drops only the run before it -- `Host: a ` was the value `a `, no host (Huly QB-1186).
-    /// Forced inline on MSVC, as note_host_field() and check_host_field() are: left out of line there -- three calls
+    /// Forced inline on MSVC, as note_header_field() and check_host_field() are: left out of line there -- three calls
     /// on the header-complete path of every request, where g++ inlines them -- the Host check cost a 2-line GET 38 ns
     /// (+12 %) a parse on MSVC 19.51 against the 7..10 ns of the check itself on g++ 14 (Huly QB-1186).
     static QB_MSVC_FORCEINLINE String &
@@ -412,15 +416,21 @@ private:
         return (word | 0x20202020u) == std::bit_cast<std::uint32_t>(std::array<char, 4>{'h', 'o', 's', 't'});
     }
 
-    /// Counts and checks a request's Host field line as the header section stores it, so that check_host_field() looks
-    /// nothing up on the path of every request: a name of four octets is compared, any other costs one comparison.
-    /// Forced inline on MSVC, which kept it out of line (without_trailing_whitespace()).
+    /// Notes, as the header section stores each field, what every message is asked: whether it has a Transfer-Encoding, and a
+    /// request its Host, counted and read, and whether it has a Cookie. The message's fields were asked for them by name, a fold,
+    /// a hash and a probe each time (Huly QB-1284); here a name of another length costs its length's comparison. A trailer field
+    /// is none of them: store_trailer_field() stores it. Forced inline on MSVC, which kept it out of line
+    /// (without_trailing_whitespace()).
     static QB_MSVC_FORCEINLINE void
-    note_host_field(Parser *self, String const &name, String const &value) noexcept {
+    note_header_field(Parser *self, String const &name, String const &value) noexcept {
+        if (name.size() == 17 && utility::iequals(name, "transfer-encoding")) [[unlikely]]
+            self->_transfer_encoding = true;
         if constexpr (MessageType::type == HTTP_REQUEST) {
             if (name.size() == 4 && is_host_name(name.data())) {
                 ++self->_host_fields;
                 self->_host_malformed |= !value.empty() && !qb::http::origin::is_request_authority(value);
+            } else if (name.size() == 6 && utility::iequals(name, "cookie")) {
+                self->_cookie = true;
             }
         }
     }
@@ -553,10 +563,10 @@ private:
                 return refuse_with_status(parser, "HTTP header value exceeds configured size limit",
                                           HTTP_STATUS_REQUEST_HEADER_FIELDS_TOO_LARGE);
             }
-            note_host_field(self, self->_last_header_key, without_trailing_whitespace(self->_last_header_value));
-            self->msg.headers()[self->_last_header_key].push_back(self->_last_header_value);
-            self->_last_header_key.clear();
-            self->_last_header_value.clear();
+            note_header_field(self, self->_last_header_key, without_trailing_whitespace(self->_last_header_value));
+            // The name is given to the map, which folds it where it is; what is left in either buffer -- the name, when the map
+            // has it already -- is cleared where the next name, and the next value, begin.
+            self->msg.headers()[std::move(self->_last_header_key)].push_back(self->_last_header_value);
         }
 
         if (self->_last_header_token != HeaderToken::FIELD) {
@@ -633,10 +643,8 @@ private:
                 return refuse_with_status(parser, "HTTP header value exceeds configured size limit",
                                           HTTP_STATUS_REQUEST_HEADER_FIELDS_TOO_LARGE);
             }
-            note_host_field(self, self->_last_header_key, without_trailing_whitespace(self->_last_header_value));
-            msg.headers()[self->_last_header_key].push_back(self->_last_header_value);
-            self->_last_header_key.clear();
-            self->_last_header_value.clear();
+            note_header_field(self, self->_last_header_key, without_trailing_whitespace(self->_last_header_value));
+            msg.headers()[std::move(self->_last_header_key)].push_back(self->_last_header_value); // as on_header_field() does
         }
         self->_last_header_token = HeaderToken::NONE;
         self->_header_pairs_seen = 0; // a trailer section counts its fields on its own, as HTTP/2 and HTTP/3 do (Huly QB-94)
@@ -649,7 +657,7 @@ private:
             if (parser->http_major != 1) [[unlikely]]
                 return refuse_with_status(parser, "HTTP request version is not 1.x", HTTP_STATUS_HTTP_VERSION_NOT_SUPPORTED);
         }
-        if (msg.has_header("Transfer-Encoding")) { // a HEAD's response, a 1xx, a 204, a 304: nothing follows to decode, whatever it names
+        if (self->_transfer_encoding) { // a HEAD's response, a 1xx, a 204, a 304: nothing follows to decode, whatever it names
             if (msg.has_header("Content-Length"))
                 return refuse_with_status(parser, "HTTP Transfer-Encoding with Content-Length is forbidden", HTTP_STATUS_BAD_REQUEST);
             if (const int code = transfer_encoding_refusal(parser, msg); // 501 or 400 (RFC 9112 §6.1, §6.3; Huly QB-1248)
@@ -665,7 +673,7 @@ private:
             // llhttp uses ULLONG_MAX as "unknown length". For HTTP requests,
             // absence of both Content-Length and Transfer-Encoding means an empty body by default (RFC 9112 framing). Normalize
             // this here so downstream framing code never treats header-only requests as waiting for an impossible body length.
-            if (parser->content_length == ULLONG_MAX && !msg.has_header("Transfer-Encoding")) {
+            if (parser->content_length == ULLONG_MAX && !self->_transfer_encoding) {
                 parser->content_length = 0;
             }
             if (parser->content_length != 0 && parser->method == HTTP_CONNECT) [[unlikely]] // a CONNECT has no content (RFC 9110 §9.3.6)
@@ -830,12 +838,15 @@ private:
     std::size_t               _body_bytes_seen   = 0;     ///< Total parsed body bytes for the current message
     std::size_t               _url_bytes_seen    = 0;     ///< Total URL bytes seen across fragmented on_url callbacks
     /// The next message's limits: set_request_limits(), normalized (0 = the largest size: one comparison each); kept by reset().
-    qb::http::request_limits _limits         = qb::http::request_limits{}.normalized();
-    int                      _refusal_status = 0;       ///< The status a refusal of the current message answers (refusal_status())
-    const char              *_failure_reason = nullptr; ///< The reason a refusal of the current message gave, restored by parse() (QB-1279)
-    std::size_t              _host_fields    = 0;       ///< Host field lines of the current request's header section (check_host_field())
-    bool                     _host_malformed = false;   ///< One of them names no authority (note_host_field())
-    QB_MSVC_FORCEINLINE      qb::allocator::pipe<char> &
+    qb::http::request_limits _limits            = qb::http::request_limits{}.normalized();
+    int                      _refusal_status    = 0;       ///< The status a refusal of the current message answers (refusal_status())
+    const char              *_failure_reason    = nullptr; ///< The reason a refusal of the current message gave, restored by parse() (QB-1279)
+    std::size_t              _host_fields       = 0;       ///< Host field lines of the current request's header section (check_host_field())
+    bool                     _host_malformed    = false;   ///< One of them names no authority (note_header_field())
+    bool                     _transfer_encoding = false;   ///< The header section has a Transfer-Encoding field (note_header_field())
+    bool                     _cookie            = false;   ///< A request's has a Cookie field (note_header_field())
+    friend struct detail::header_section;                  // what the h1 protocol asks of the two flags above
+    QB_MSVC_FORCEINLINE qb::allocator::pipe<char> &
     body_buffer(std::size_t expected) { // `_chunked`; restored when null and a first write of `expected` fits: the test in line (QB-1248)
         if (_chunked.capacity() == 0) [[unlikely]]
             restore_body_buffer(expected);
@@ -911,6 +922,8 @@ public:
         _failure_reason    = nullptr;
         _host_fields       = 0;
         _host_malformed    = false;
+        _transfer_encoding = false;
+        _cookie            = false;
     }
 
     /**
@@ -1023,6 +1036,24 @@ public:
     }
 };
 } // namespace qb::http
+
+namespace qb::http::detail {
+/// What the h1 protocol asks its parser about the header section it read, where it asked the message's fields by name (Huly
+/// QB-1284). A friend, and no member: a program may derive from Parser, which gains no name.
+struct header_section {
+    template <typename MessageType>
+    [[nodiscard]] static bool
+    has_transfer_encoding(Parser<MessageType> const &parser) noexcept {
+        return parser._transfer_encoding;
+    }
+    template <typename MessageType>
+    requires(MessageType::type == HTTP_REQUEST)
+    [[nodiscard]] static bool
+    has_cookie(Parser<MessageType> const &parser) noexcept {
+        return parser._cookie;
+    }
+};
+} // namespace qb::http::detail
 
 namespace qb::protocol::http {
 /**
@@ -1212,7 +1243,7 @@ public:
             }
         }
 
-        if (msg.has_header("Transfer-Encoding")) {
+        if (qb::http::detail::header_section::has_transfer_encoding(_http_obj)) {
             _http_obj.resume();
             const auto ret = _http_obj.parse(this->_io.in().begin() + body_offset, this->_io.in().size() - body_offset);
 

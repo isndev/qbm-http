@@ -79,7 +79,8 @@ public:
         // Parse cookies from the Cookie header
         // SECURITY: Wrap in try/catch - parse_cookie_header() can throw std::runtime_error
         try {
-            request_obj.parse_cookie_header();
+            if (qb::http::detail::header_section::has_cookie(this->_http_obj)) // without one, a new request's jar is what it reads
+                request_obj.parse_cookie_header();
         } catch (const std::exception &e) {
             // Log error but continue processing request without cookies
             // This prevents std::terminate() in noexcept context
