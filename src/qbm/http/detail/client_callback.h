@@ -73,30 +73,21 @@ notify(bool const destroying, char const *const client, Fn &&fn) {
 }
 
 /**
- * @brief What a function that kept a named callable by reference, and calls it after it has returned, keeps (Huly QB-1284).
- * @details The scope that made the request has usually ended by then. An object of the function's own: moved from a
- *          temporary, copied from a name -- `std::ref(callable)` shares the caller's. A name whose type cannot be copied, or
- *          whose class is polymorphic and not final (a copy could be its base alone), is still kept by reference: the caller
- *          keeps that object alive until it has been called. A function that owned its callable keeps `std::decay_t<F>`.
- * @tparam F The type a forwarding reference deduces: `T &` for a name, `T` for a temporary.
+ * @brief What a function keeps of a callable it calls after it has returned (Huly QB-1284).
+ *
+ * A callable given as a temporary or by `std::move` is moved in. One given by name is copied: the caller's object may
+ * be gone before the answer -- a lambda named in a function that returns; in an actor, almost every call. `std::ref`
+ * shares the caller's object. A const name is kept const. Kept by reference, as through 3.3.0, to be kept alive or
+ * moved in: a name whose type cannot be built from it (a function is one), so that what compiled compiles; and one
+ * whose class is polymorphic and not final, for a copy could be a slice. Only for a function that kept a reference to
+ * every name through 3.3.0: one that copied there keeps `std::decay_t`. The same text in qb and the three modules.
  */
 template <typename F>
 using kept_callable_t =
     std::conditional_t<std::is_lvalue_reference_v<F>
-                           && (!std::is_constructible_v<std::decay_t<F>, F>
+                           && (!std::is_constructible_v<std::remove_reference_t<F>, F>
                                || (std::is_polymorphic_v<std::remove_cvref_t<F>> && !std::is_final_v<std::remove_cvref_t<F>>) ),
-                       F, std::decay_t<F>>;
-
-/// @p kept, what a function keeps of a callable given as @p Callable, as a call of what was given sees it: an lvalue, const
-/// when that is.
-template <typename Callable, typename Kept>
-[[nodiscard]] constexpr auto &
-as_given(Kept &kept) noexcept {
-    if constexpr (std::is_function_v<std::remove_reference_t<Callable>>)
-        return kept; // a pointer to it
-    else
-        return static_cast<std::remove_reference_t<Callable> &>(kept);
-}
+                       F, std::remove_reference_t<F>>;
 
 /// Calls @p callable at once, for a function that would keep it: a copy of a name, called as the name is; a temporary itself.
 template <typename Callable, typename... Args>
@@ -104,7 +95,7 @@ void
 call_at_once(std::remove_reference_t<Callable> &callable, Args &&...args) {
     if constexpr (std::is_lvalue_reference_v<Callable>) {
         kept_callable_t<Callable> kept(callable);
-        as_given<Callable>(kept)(std::forward<Args>(args)...);
+        kept(std::forward<Args>(args)...);
     } else {
         static_cast<Callable &&>(callable)(std::forward<Args>(args)...);
     }

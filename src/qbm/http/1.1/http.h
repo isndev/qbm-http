@@ -1530,8 +1530,7 @@ private:
                 flag = false;
             }
         } const scope{_in_callback};
-        qb::http::detail::contained("HTTP/1.1",
-                                    [&] { qb::http::detail::as_given<Func>(_func)(Reply{std::move(_request), std::move(response)}); });
+        qb::http::detail::contained("HTTP/1.1", [&] { _func(Reply{std::move(_request), std::move(response)}); });
     }
 
     /**
