@@ -297,7 +297,14 @@ failed(Ended const ended, Does const does) {
     ASSERT_TRUE(kit.listen());
     auto        client = kit.client();
     auto *const raw    = client.get();
-    client->set_request_timeout(ended == Ended::by_its_timeout ? qb::duration(300ms) : qb::duration(30s));
+    client->set_request_timeout(30s);
+    if (ended == Ended::by_its_timeout) {
+        // Its connection first, so that the deadline bounds the request alone: a TLS handshake on a loaded machine may take longer.
+        bool connected = false;
+        ASSERT_TRUE(client->connect([&connected](bool ok, std::string const &) { connected = ok; }));
+        ASSERT_TRUE(pump([&connected] { return connected; })) << "the client never had its connection";
+        client->set_request_timeout(300ms);
+    }
 
     auto held  = std::make_shared<Held>(seen);
     held->then = deed(does, client, seen, request);
