@@ -26,10 +26,14 @@ using Awaited = qb::http::async::awaiter<Reply>;
 
 using Function = void (*)(Reply &&);
 struct Functor {
-    void operator()(Reply &&) const;
+    void
+    operator()(Reply &&) const {}
 };
 struct ByValue {
-    int operator()(Reply);
+    int
+    operator()(Reply) {
+        return 0;
+    }
 };
 
 /// The two types of a verb: the one that calls back, and the one a coroutine awaits.
