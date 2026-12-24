@@ -34,6 +34,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -41,6 +42,7 @@
 #include <qbm/http/http.h>
 
 #include "../../shared/loopback_server.h"
+#include "../../shared/quic_held_backend.h"
 #include "../../shared/ssl_test_resource.h"
 
 using namespace std::chrono_literals;
@@ -585,6 +587,71 @@ TEST_F(Http3AnswerAllocFailure, AnAnswerThatWaitsForItsPeerGoesOn) {
         EXPECT_GT(whole, 1u);
     }
     server->acknowledged = nullptr;
+}
+
+// One drain writes 256 batches and asks the loop for a turn to write the rest. That turn is an allocation, the last of the
+// drain: refused, the rest is asked again as what the transport refuses is, though the peer acknowledges nothing meanwhile.
+TEST_F(Http3AnswerAllocFailure, TheRestOfADrainWhoseTurnIsRefusedItsMemoryLeavesByItself) {
+    static constexpr std::size_t          answers = 300;
+    static constexpr std::size_t          never   = 1'000'000;
+    std::vector<std::shared_ptr<Context>> waiting;
+    server->router().get("/held", [&](std::shared_ptr<Context> ctx) { waiting.push_back(std::move(ctx)); });
+    auto  watched = std::make_unique<qb::http::test::HeldQuicBackend>();
+    auto *probe   = watched.get();
+    server->set_backend(std::move(watched));
+    auto  asking = std::make_unique<qb::http::test::HeldQuicBackend>();
+    auto *peer   = asking.get();
+    client->set_backend(std::move(asking));
+    client->set_max_concurrent_streams(answers);
+    qb::io::quic::settings settings;
+    settings.max_streams_bidi = answers;
+    listen(settings);
+
+    std::size_t made = 0; // the allocations between the drain's last send and its end, counted by the first round
+    for (std::size_t nth = 0; nth <= made && !::testing::Test::HasFailure(); ++nth) {
+        SCOPED_TRACE("allocation " + std::to_string(nth) + " of " + std::to_string(made));
+        std::size_t arrived = 0, sends = 0;
+        bool        others = true;
+        waiting.clear();
+        for (std::size_t n = 0; n < answers; ++n)
+            ASSERT_TRUE(client->push_request(qb::http::Request{qb::http::method::GET, qb::io::uri(origin() + "/held")},
+                                             [&](qb::http::Response r) { arrived += r.body().as<std::string>() == "an answer" ? 1 : 0; }));
+        ASSERT_TRUE(pump([&] { return waiting.size() == answers; }));
+        // what the peer still owes an acknowledgement for, 25 ms late at most, is acknowledged: it would write the rest
+        const auto quiet = std::chrono::steady_clock::now() + 60ms;
+        ASSERT_TRUE(pump([&] { return std::chrono::steady_clock::now() >= quiet; }));
+        peer->hold         = true;
+        probe->refuse_send = [&](std::uint64_t, std::uint64_t) {
+            ++sends;
+            if (std::exchange(others, false)) {
+                for (std::size_t n = 1; n < answers; ++n)
+                    waiting[n]->text("an answer");
+            }
+            return false;
+        };
+        probe->after_first_send_on = [&](std::uint64_t, std::uint64_t) {
+            if (sends != 256)
+                return false;
+            t_fired   = false;
+            t_fail_in = nth == 0 ? never : nth;
+            return true;
+        };
+        try {
+            waiting[0]->text("an answer");
+        } catch (std::bad_alloc const &) { // the program's to hear: a packet's memory, and the answer is the connection's
+        }
+        const auto still = std::exchange(t_fail_in, 0);
+        ASSERT_EQ(sends, 256u) << "the case proves nothing";
+        if (nth == 0)
+            made = never - still;
+        EXPECT_EQ(t_fired, nth != 0);
+        EXPECT_TRUE(pump([&] { return sends >= answers; })) << "the rest waits for its peer";
+        peer->release();
+        EXPECT_TRUE(pump([&] { return arrived == answers; })) << arrived << " answers";
+        probe->refuse_send = nullptr;
+    }
+    EXPECT_GT(made, 0u);
+    waiting.clear();
 }
 
 } // namespace http3_answer_alloc_failure_test

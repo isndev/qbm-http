@@ -1039,8 +1039,8 @@ TEST(Http3OutputBounds, AnyOrderOfWhatIsToldUnderTheSendsLeavesEveryAnswerWhole)
 // went, the next pieces were written over what had still to leave, and the peer read an answer of the right length that was
 // not the one written. A backlog, a few sends acknowledged as they are made, more pieces.
 TEST(Http3OutputBounds, PiecesAcknowledgedUnderTheirOwnSendsArriveAsTheyWereWritten) {
-    for (const std::uint64_t bytes : {4096u, 10500u, 10750u, 11000u}) {
-        for (const std::size_t piece : {200u, 300u, 320u, 340u}) {
+    for (const std::uint64_t bytes : {2750u, 3000u, 10500u, 11000u}) {
+        for (const std::size_t piece : {300u, 340u, 640u, 700u}) {
             for (int under = 1; under <= 6; ++under) {
                 SCOPED_TRACE(std::to_string(bytes) + " bytes, pieces of " + std::to_string(piece) + ", " + std::to_string(under) + " sends");
                 Pair pair{bounds(7, bytes)};
