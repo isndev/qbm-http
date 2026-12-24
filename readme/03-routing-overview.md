@@ -82,7 +82,7 @@ Path segmentation handles slashes for you:
 
 The assembled order for any endpoint is **parent middleware → this node's middleware → route handler**. Inherited tasks always run before a node's own, and a node's own before the final handler.
 
-<!-- src: qbm/http/src/qbm/http/routing/router_core.h:197-232; qbm/http/src/qbm/http/routing/route.h:323-349; qbm/http/src/qbm/http/routing/handler_node.h:262-274 -->
+<!-- src: qbm/http/src/qbm/http/routing/router_core.h:197-232; qbm/http/src/qbm/http/routing/route.h:324-350; qbm/http/src/qbm/http/routing/handler_node.h:262-274 -->
 
 `compile()` **must** be called after all routes, groups, controllers, and middleware are defined and before serving requests. Two safety nets back this up:
 
@@ -115,7 +115,7 @@ Path parameters are URI-decoded exactly once, at match time, and only when a par
 The `Context` returned by `route()` manages its own asynchronous lifecycle. When the chain finishes, the context invokes the router's finalization callback, which (if the session is still alive) fires `PRE_RESPONSE_SEND` and writes the response back over the session. See [Request context](./10-request-context.md) for the full lifecycle.
 
 The selected compiled chain also keeps its route-parameter names alive. A retained context can finish or run its destructor hooks after the router and session are gone; session access remains weak. Parameter names stay tied to the matching compilation through a 405 or error-chain transition. A copied standalone `PathParameters` remains a borrowed-key container, so retain the context or copy those names when keeping them separately.
-<!-- src: qbm/http/src/qbm/http/routing/async_task.h:92-115; qbm/http/src/qbm/http/routing/router_core.h:92-98,465-475; qbm/http/src/qbm/http/routing/path_parameters.h:32-57 -->
+<!-- src: qbm/http/src/qbm/http/routing/async_task.h:103-126; qbm/http/src/qbm/http/routing/router_core.h:92-98,465-475; qbm/http/src/qbm/http/routing/path_parameters.h:32-57 -->
 
 ### Compiled chains are shared and immutable
 

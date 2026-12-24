@@ -87,6 +87,17 @@ public:
 
 namespace detail {
 
+/// What @p name returns, "unnamed" when it throws: a diagnostic asks for it, of a failure already handled (Huly QB-1284).
+template <typename Name>
+[[nodiscard]] std::string
+name_or_unnamed(Name const &name) noexcept {
+    try {
+        return name();
+    } catch (...) {
+        return "unnamed";
+    }
+}
+
 // Names are appended only while the tree generation is being compiled.
 // Existing compiled chains keep that generation alive after a clear/recompile.
 struct RouteNameArena {

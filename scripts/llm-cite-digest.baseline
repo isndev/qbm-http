@@ -422,8 +422,8 @@ llm/qbm-http.llm.api.md	src/qbm/http/redirect.h:233-358	3d9b7146483a	REQUEST(Req
 llm/qbm-http.llm.api.md	src/qbm/http/redirect.h:26-44	fe4a7a7db897	struct RedirectOptions {
 llm/qbm-http.llm.api.md	src/qbm/http/redirect.h:98-180	6694ecc12414	launch(Request &request) {
 llm/qbm-http.llm.api.md	src/qbm/http/retry_policy.h:25-25	2a41a928458d	using RetryPolicy = qb::io::reconnect_policy;
+llm/qbm-http.llm.api.md	src/qbm/http/routing/async_task.h:103-126	4c8620673d9e	struct RouteNameArena {
 llm/qbm-http.llm.api.md	src/qbm/http/routing/async_task.h:47-47	dd58aabf8990	class IAsyncTask {
-llm/qbm-http.llm.api.md	src/qbm/http/routing/async_task.h:92-115	4c8620673d9e	struct RouteNameArena {
 llm/qbm-http.llm.api.md	src/qbm/http/routing/context.h:82-82	feae44a97d60	class Context : public std::enable_shared_from_this<Context<SessionTy...
 llm/qbm-http.llm.api.md	src/qbm/http/routing/context.h:93-93	82cb8f04392f	enum class ProcessingPhase {
 llm/qbm-http.llm.api.md	src/qbm/http/routing/controller.h:53-53	d4fc5b44e69c	class Controller : public IHandlerNode<Session> {
@@ -434,7 +434,7 @@ llm/qbm-http.llm.api.md	src/qbm/http/routing/observer.h:70-70	57a7f2938e15	class
 llm/qbm-http.llm.api.md	src/qbm/http/routing/path_parameters.h:32-32	fdea36bcf7be	class PathParameters {
 llm/qbm-http.llm.api.md	src/qbm/http/routing/response_stream.h:229-229	9ab91a7a91d8	class ResponseStream : public std::enable_shared_from_this<ResponseSt...
 llm/qbm-http.llm.api.md	src/qbm/http/routing/response_stream.h:68-68	8262d7ec5989	enum class stream_framing : std::uint8_t {
-llm/qbm-http.llm.api.md	src/qbm/http/routing/route.h:253-253	f405f34feaa5	class Route : public IHandlerNode<SessionType> {
+llm/qbm-http.llm.api.md	src/qbm/http/routing/route.h:254-254	f405f34feaa5	class Route : public IHandlerNode<SessionType> {
 llm/qbm-http.llm.api.md	src/qbm/http/routing/route_group.h:50-50	ed616d0a03dc	class RouteGroup : public IHandlerNode<Session> {
 llm/qbm-http.llm.api.md	src/qbm/http/routing/router.h:54-54	45a1c2f12876	class Router {
 llm/qbm-http.llm.api.md	src/qbm/http/routing/router_core.h:465-475	13eb14e65fc7	}
@@ -655,7 +655,7 @@ llm/qbm-http.llm.md	src/qbm/http/redirect.h:192-218	89f1a961188d	start() {
 llm/qbm-http.llm.md	src/qbm/http/redirect.h:233-358	3d9b7146483a	REQUEST(Request request, Completion &&complete, qb::duration timeout,...
 llm/qbm-http.llm.md	src/qbm/http/redirect.h:26-44	fe4a7a7db897	struct RedirectOptions {
 llm/qbm-http.llm.md	src/qbm/http/redirect.h:98-180	6694ecc12414	launch(Request &request) {
-llm/qbm-http.llm.md	src/qbm/http/routing/async_task.h:92-115	4c8620673d9e	struct RouteNameArena {
+llm/qbm-http.llm.md	src/qbm/http/routing/async_task.h:103-126	4c8620673d9e	struct RouteNameArena {
 llm/qbm-http.llm.md	src/qbm/http/routing/context.h:1429-1478	9818b1bf851f	cancel(const std::string &reason = detail::reason_text("Cancelled by ...
 llm/qbm-http.llm.md	src/qbm/http/routing/context.h:1556-1556	1cb1402a3eb0	begin_stream() {
 llm/qbm-http.llm.md	src/qbm/http/routing/context.h:1709-1727	151d15ddf8d6	stream_beginning() const noexcept {

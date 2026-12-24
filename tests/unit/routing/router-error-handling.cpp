@@ -313,6 +313,91 @@ TEST_F(RouterErrorHandlingTest, ExceptionInHandlerTriggersErrorChain) {
     EXPECT_EQ(_session->_last_error_handler_name, "ExceptionHandlerInChain");
 }
 
+// --- A route whose name() throws -----------------------------------------------
+//
+// The log line of a handled failure names the route that failed: the program's name() runs there.
+class UnnamedRoute : public qb::http::ICustomRoute<MockErrorSession> {
+public:
+    std::function<void()>                                fails;         ///< throws, from process() and from cancel()
+    bool                                                 waits = false; ///< process() leaves the request in flight
+    int                                                  asked = 0;     ///< the names that threw
+    std::shared_ptr<qb::http::Context<MockErrorSession>> in_flight;
+
+    [[nodiscard]] std::string
+    name() const override {
+        if (fails) {
+            ++const_cast<int &>(asked);
+            fails();
+        }
+        return "RegisteredUnderAName";
+    }
+    void
+    process(std::shared_ptr<qb::http::Context<MockErrorSession>> ctx) override {
+        if (waits)
+            in_flight = std::move(ctx);
+        else
+            fails();
+    }
+    void
+    cancel() override {
+        fails();
+    }
+};
+
+const std::vector<std::pair<std::function<void()>, std::string>> &
+failures() {
+    static const std::vector<std::pair<std::function<void()>, std::string>> all{
+        {[] { throw std::runtime_error("the program's"); }, "Internal server error in custom route handler."},
+        {[] { throw 1337; }, "Unknown internal server error in custom route handler."}
+    };
+    return all;
+}
+
+TEST_F(RouterErrorHandlingTest, ARouteThatFailsIsAnsweredWhateverItsNameThrows) {
+    for (auto const &[fails, text] : failures()) {
+        const auto route = std::make_shared<UnnamedRoute>();
+        _router          = std::make_shared<qb::http::Router<MockErrorSession>>();
+        _router->get("/unnamed", route);
+        _router->compile();
+        route->fails = fails; // its registration asked for its name once
+        _session->reset();
+        make_request(qb::http::method::GET, "/unnamed");
+        EXPECT_TRUE(_session->_finalized);
+        EXPECT_EQ(_session->_response.status(), qb::http::status::INTERNAL_SERVER_ERROR);
+        EXPECT_EQ(_session->_response.body().as<std::string>(), text);
+        EXPECT_EQ(route->asked, 1) << "the log line did not ask for the name: nothing was tested";
+    }
+}
+
+TEST_F(RouterErrorHandlingTest, ACancellationThatFailsIsWholeWhateverTheNameOfItsRouteThrows) {
+    for (auto const &[fails, text] : failures()) {
+        const auto route = std::make_shared<UnnamedRoute>();
+        route->waits     = true;
+        _router          = std::make_shared<qb::http::Router<MockErrorSession>>();
+        _router->get("/unnamed", route);
+        _router->compile();
+        _session->reset();
+        make_request(qb::http::method::GET, "/unnamed");
+        ASSERT_TRUE(route->in_flight);
+        route->fails = fails;
+        route->in_flight->cancel("by the program");
+        EXPECT_TRUE(route->in_flight->is_cancelled());
+        EXPECT_TRUE(_session->_finalized);
+        EXPECT_EQ(route->asked, 1) << "the log line did not ask for the name: nothing was tested";
+        route->in_flight.reset();
+    }
+}
+
+TEST_F(RouterErrorHandlingTest, ATaskWhoseNameThrowsIsUnnamed) {
+    for (auto const &[fails, text] : failures()) {
+        const auto                                               route = std::make_shared<UnnamedRoute>();
+        const qb::http::CustomRouteAdapterTask<MockErrorSession> task(route);
+        EXPECT_EQ(task.name(), "RegisteredUnderAName");
+        route->fails = fails;
+        EXPECT_EQ(task.name(), "unnamed");
+    }
+}
+
 // Asserted in this process, not in a death test (Huly QB-1193). A death test forks, and the tests that run before this
 // one route requests, each of which queues lines for qb's log writer, a thread qb starts before main(). Under TSan on
 // macOS a fork while that writer formats a line can deadlock the parent inside fork(): TSan's fork handler takes its

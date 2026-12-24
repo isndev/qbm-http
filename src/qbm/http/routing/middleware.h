@@ -159,11 +159,11 @@ public:
 
     /**
      * @brief Returns the configured name of this task.
-     * @return The task name supplied at construction.
+     * @return The task name supplied at construction; "unnamed" where there is no memory to copy it.
      */
     std::string
     name() const override {
-        return _name;
+        return detail::name_or_unnamed([this]() -> std::string const & { return _name; });
     }
 };
 

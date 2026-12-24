@@ -17,9 +17,11 @@
 #include <functional>
 #include <memory>
 #include <new>
+#include <string>
 #include <utility>
 
 #include <qbm/http/detail/callable.h>
+#include <qbm/http/http.h>
 
 #include "qb_test_global_allocation.h" // qb's tests/shared: the twenty global allocation forms, replaced
 
@@ -155,4 +157,30 @@ TEST(CallableAllocFailure, ARefusedCallbackThereIsNoMemoryToPutAsideIsLeftToItsC
         return;
     }
     ADD_FAILURE() << "no memory was ever enough";
+}
+
+// A diagnostic names the task whose failure was handled: a name there is no memory to copy is not one more.
+TEST(CallableAllocFailure, ATaskThereIsNoMemoryToNameIsUnnamed) {
+    QBM_CALLABLE_ALLOC_SKIP_IN_MSVC_DEBUG();
+    struct Session {
+        Session &
+        operator<<(qb::http::Response const &) {
+            return *this;
+        }
+    };
+    using Ctx = std::shared_ptr<qb::http::Context<Session>>;
+    const std::string                        name(200, 'n');
+    const qb::http::RouteLambdaTask<Session> route([](Ctx) {}, name);
+    const qb::http::MiddlewareTask<Session>  middleware(
+        std::make_shared<qb::http::FunctionalMiddleware<Session>>([](Ctx, std::function<void()>) {}, "one"), name);
+    EXPECT_EQ(route.name(), name);
+    EXPECT_EQ(middleware.name(), name);
+    std::string of_the_route, of_the_middleware;
+    {
+        const NoMemory none;
+        of_the_route      = route.name();
+        of_the_middleware = middleware.name();
+    }
+    EXPECT_EQ(of_the_route, "unnamed");
+    EXPECT_EQ(of_the_middleware, "unnamed");
 }
