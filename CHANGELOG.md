@@ -1195,6 +1195,12 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Fixed
 
+- **`<qbm/http/http.h>` compiles in a unit that defines `DEBUG` (Huly QB-1284).** A Debug build often defines it --
+  Xcode's Debug configuration, `DEBUG=1` --, and with `QB_WITH_LOGGING` the macro rewrote the `nanolog::LogLevel::DEBUG`
+  that four of the module's log macros name and its templates expand: no unit that defined it, to 1, to nothing or to 0,
+  compiled the module's headers. They name the level `nanolog::log_level_debug`, as qb's do, and the macro stays the
+  application's own. `qbm-http-test-unit-debug-macro` compiles every public header, and each log macro, under the three.
+
 - **A date past the clock is still ahead, and one before it is past (Huly QB-1284).** On Linux, whose clock ends in 2262,
   a cookie or a header dated 9999 was read as 1816: the cookie was expired, and `If-Modified-Since` sent every file again.
   It is now the clock's last instant, or its first one. `Cookie::expires_in()` stops there too instead of overflowing.

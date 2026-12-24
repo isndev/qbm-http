@@ -45,7 +45,8 @@
  * enabled. The whole expression is cast to @c void to be safely usable as a
  * statement.
  *
- * Level mapping notes: @c TRACE and @c DEBUG both map to @c LogLevel::DEBUG, and
+ * Level mapping notes: @c TRACE and @c DEBUG both map to @c LogLevel::DEBUG -- named
+ * @c nanolog::log_level_debug here, which a @c DEBUG macro of the build cannot rewrite --, and
  * @c ERROR maps to @c LogLevel::WARN (nanolog exposes no dedicated ERROR level);
  * the textual tag in the emitted line still distinguishes them.
  * @{
@@ -53,10 +54,10 @@
 
 // HTTP-specific TRACE (maps to DEBUG for nanolog, could be made more distinct if nanolog supported more levels easily)
 #define LOG_HTTP_TRACE(X) \
-    (void) (nanolog::is_logged(nanolog::LogLevel::DEBUG) && NANO_LOG(nanolog::LogLevel::DEBUG) << QBM_HTTP_LOG_PREFIX << "TRACE: " << X)
+    (void) (nanolog::is_logged(nanolog::log_level_debug) && NANO_LOG(nanolog::log_level_debug) << QBM_HTTP_LOG_PREFIX << "TRACE: " << X)
 
 #define LOG_HTTP_DEBUG(X) \
-    (void) (nanolog::is_logged(nanolog::LogLevel::DEBUG) && NANO_LOG(nanolog::LogLevel::DEBUG) << QBM_HTTP_LOG_PREFIX << "DEBUG: " << X)
+    (void) (nanolog::is_logged(nanolog::log_level_debug) && NANO_LOG(nanolog::log_level_debug) << QBM_HTTP_LOG_PREFIX << "DEBUG: " << X)
 
 #define LOG_HTTP_VERBOSE(X) \
     (void) (nanolog::is_logged(nanolog::LogLevel::VERBOSE) && NANO_LOG(nanolog::LogLevel::VERBOSE) << QBM_HTTP_LOG_PREFIX << "VERBOSE: " << X)
@@ -75,12 +76,12 @@
 
 // Version with stream ID context (PA for Protocol Aware or Per Actor/Stream)
 #define LOG_HTTP_TRACE_PA(STREAM_ID, X)                  \
-    (void) (nanolog::is_logged(nanolog::LogLevel::DEBUG) \
-            && NANO_LOG(nanolog::LogLevel::DEBUG) << QBM_HTTP_LOG_PREFIX << "S-" << STREAM_ID << " TRACE: " << X)
+    (void) (nanolog::is_logged(nanolog::log_level_debug) \
+            && NANO_LOG(nanolog::log_level_debug) << QBM_HTTP_LOG_PREFIX << "S-" << STREAM_ID << " TRACE: " << X)
 
 #define LOG_HTTP_DEBUG_PA(STREAM_ID, X)                  \
-    (void) (nanolog::is_logged(nanolog::LogLevel::DEBUG) \
-            && NANO_LOG(nanolog::LogLevel::DEBUG) << QBM_HTTP_LOG_PREFIX << "S-" << STREAM_ID << " DEBUG: " << X)
+    (void) (nanolog::is_logged(nanolog::log_level_debug) \
+            && NANO_LOG(nanolog::log_level_debug) << QBM_HTTP_LOG_PREFIX << "S-" << STREAM_ID << " DEBUG: " << X)
 
 #define LOG_HTTP_INFO_PA(STREAM_ID, X)                  \
     (void) (nanolog::is_logged(nanolog::LogLevel::INFO) \

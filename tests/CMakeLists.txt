@@ -103,6 +103,12 @@ qhttp_test(unit http1-serialization unit/http1/http1-serialization.cpp EXTRA_LAB
 qhttp_test(unit http1-protocol-framing unit/http1/http1-protocol-framing.cpp EXTRA_LABELS http1)
 # What ends a close-delimited response cleanly, judged from the disconnection event alone (Huly QB-1284).
 qhttp_test(unit http1-clean-end unit/http1/http1-clean-end.cpp EXTRA_LABELS http1)
+# debug-macro (Huly QB-1284): the module's public headers and its LOG_HTTP_* macros compile in a unit that defines DEBUG,
+# to 1, to nothing and to 0 -- three units, whose build is the test.
+qb_register_module_test(MODULE_NAME http TIER unit TEST_NAME debug-macro
+    SOURCES unit/build-contracts/debug-macro/one.cpp unit/build-contracts/debug-macro/nothing.cpp
+            unit/build-contracts/debug-macro/zero.cpp
+    LABELS module:qbm-http tier:unit)
 # llhttp-link-names (Huly QB-1139): qbm-http's llhttp fork and Node's http_parser linked in one program each run their
 # own code. The fork links as qb_ + its upstream name; the stand-in defines the two C names the two parsers share
 # (http_should_keep_alive, http_errno_name) and is linked BEFORE qbm-http. Without the renaming the link holds two of
