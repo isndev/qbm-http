@@ -233,6 +233,15 @@ public:
         cancel_live_stream();
     }
 
+    /// The server is being destroyed, and a caller still holds this session -- a hook of its context destroyed the server
+    /// under the program's `complete()`: what goes on here reads the server no more (Huly QB-1284).
+    void
+    server_ended() noexcept {
+        _server      = nullptr;
+        _stream_gone = true;
+        _stream_live = false; // its producer is told by the end of this session
+    }
+
     [[nodiscard]] Handler &
     server() noexcept {
         return *_server;
@@ -375,6 +384,8 @@ public:
      */
     auto &
     operator<<(qb::http::Response &response) {
+        if (!_server) [[unlikely]]
+            return _out; // its server is gone, and the connection with it: nothing to write on
         response.stream_id = _stream_id;
         if (_request_method == qb::http::method::HEAD) {
             auto head_response = response;
@@ -1100,8 +1111,12 @@ protected:
     }
 
 public:
-    server()  = default;
-    ~server() = default;
+    server() = default;
+    ~server() {
+        for (auto const &[connection_id, sessions] : _sessions)
+            for (auto const &[stream_id, session] : sessions)
+                session->server_ended();
+    }
 
     [[nodiscard]] Router &
     router() noexcept {
