@@ -386,15 +386,17 @@ Client::connect(ConnectionCallback callback) {
 bool
 Client::connect_from(ConnectionCallback &callback, std::chrono::steady_clock::time_point asked) {
     if (_destroying) {
-        // Refused, by the return value alone: the callback of a connect() that starts nothing is never called (QB-1246)
+        // Refused, by the return value alone: the callback of a connect() a client being destroyed refuses is never called (QB-1246)
         _destroy_answers.refuse(callback);
         return false;
     }
     pay_owed_end();
-    if (_end_owed) {
-        return false; // the end of a replaced connection could not be scheduled twice: as a connect that starts nothing
-    }
     auto owner = weak_from_this().lock();
+    if (_end_owed) {
+        // The end of a replaced connection could not be scheduled twice: nothing starts, and the callback is told so (Huly QB-1284).
+        tell_connect(callback, false, "HTTP/3 connection ended: its QUIC backend was replaced", from::the_client);
+        return false;
+    }
     if ((_deferred_close && (_read_depth > 0 || _deferred_close->empty())) || _ended_by_replacement) {
         // The old connection is still on nghttp3's stack, or its explicit close is notifying: a new handshake waits for that
         // teardown. The connect is queued and started once it has completed (start_deferred_connect()), so its callback hears the
@@ -495,10 +497,9 @@ Client::dial(std::vector<qb::io::endpoint> candidates, ConnectionCallback &callb
     }
     const std::string said = resolver_said.empty() ? std::string(failure) : resolver_said;
     if (!owner) {
-        // No shared owner to hear for on a later turn (a plain object, not make_client()'s): the return value alone, and
-        // its own callback dropped unheard. What was already waiting hears.
-        const auto unheard = _connection_callbacks.take(waits); // it ends last
-        attempt.under_way  = true;
+        // No shared owner to hear for on a later turn (a plain object, not make_client()'s): its callback hears the
+        // failure inside the call, once, with what was already waiting, as in 3.3.0 (Huly QB-1284).
+        attempt.under_way = true;
         close_failed_transport(said);
         handle_connection_failure(said, qb::http::client_errc::unavailable); // nothing was in flight: no connection came up
         return false;
@@ -2211,14 +2212,10 @@ Client::connect() {
             self->answer_by_itself([complete]() mutable { complete(ConnectResult{false, "HTTP/3 connection is closing"}); });
             return;
         }
-        // connect() answers through its callback -- at once when connected, at the attempt's end otherwise, an attempt that
-        // cannot start included, on a later turn. Given one it returns false only for a client it refuses, whose callback
-        // it never calls: one being destroyed -- which this awaiter cannot hold --, or one with no shared owner -- which
-        // has no weak reference to lock above. The awaiter completes here all the same, should a refusal be added.
-        // `complete` is COPIED into the callback so this end still holds one (one allocation on a connection attempt: a cold path).
-        if (!self->connect([complete](bool ok, std::string const &error) mutable { complete(ConnectResult{ok, error}); })) {
-            complete(ConnectResult{false, "Unable to start QUIC connection"});
-        }
+        // The callback answers every outcome, a refusal included. The one that never calls it -- by a client being
+        // destroyed -- cannot come from here: such a client is not locked above.
+        static_cast<void>(
+            self->connect([complete = std::move(complete)](bool ok, std::string const &error) mutable { complete(ConnectResult{ok, error}); }));
     });
 }
 

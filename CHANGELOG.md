@@ -920,16 +920,18 @@ All notable changes to the qbm-http module are documented here. The format is ba
   `qbm-http-test-system-http3-loopback` (the buffered path, the cap still enforced) and two in
   `qbm-http-test-unit-middleware-static-files`; 11 of the first 13 fail on the base. 44 mutants on the final code: 38 caught, 6 equivalent or unreachable, each explained in the commit.
 
-- **`connect()` on the three HTTP clients answers a refusal by its return value alone, and the HTTP/3 client starts
-  the `connect()` asked during a close once that close has run (Huly QB-1246).** In 3.3.0 a `connect(callback)` that
+- **`connect()` on the three HTTP clients returns `false` only when it refuses, and the HTTP/3 client starts the
+  `connect()` asked during a close once that close has run (Huly QB-1246).** In 3.3.0 a `connect(callback)` that
   started nothing could call its callback with `false` from inside the call, then return `false`: `qb::http1::Client`
   with no shared owner (a plain object, not `make_client`'s) or called from a callback its destructor ran, and
   `qb::http3::Client` in ordinary operation -- whenever a close was under way (asked from a failure callback of
   `disconnect()`, from a response callback that had just called `disconnect()`, or from a response callback whose read
   had lost the connection) and whenever the attempt could not start. A callback that dials again when it hears `false`
   was then called from inside its own `connect()`, again and again: the witnesses stop it at 64 dials, and measured 64
-  calls nested in one another. `connect()` now returns `false` only when nothing starts, and never calls its callback
-  then; `true` means the callback will hear the outcome, inside the call only when the client is already connected. On
+  calls nested in one another. `connect()` now returns `false` only when nothing starts: a client with no shared owner, whose
+  callback hears `false`, once, as in 3.3.0 -- inside the call, there being no owner to keep it for, so bound its
+  redials --, and a client being destroyed, whose callback is never called. `true` means the callback will hear the
+  outcome, inside the call only when the client is already connected. On
   HTTP/3, a `connect(callback)` asked while a close is under way returns `true`, as the HTTP/2 client's does: the
   handshake starts once the close has run -- at the end of `disconnect()` for an explicit close, when the read returns
   for one that read deferred and for a connection lost during it -- and the callback hears that attempt's outcome. A
@@ -1055,8 +1057,9 @@ All notable changes to the qbm-http module are documented here. The format is ba
     The destructor's order, its empty batch and the `false` of the coroutine `connect()`, five a client, planted on the
     destructor's one rule: 15 planted, 15 caught -- three of them, the client's own answer given inside the call while
     the destructor still has answers to hear, by the case of a `disconnect()` its callback calls.
-  - **All three.** `false` from `connect()` now always means that nothing started and that the callback is never called,
-    and `true` that the callback will hear the outcome, inside the call only when the client is already connected,
+  - **All three.** `false` from `connect()` now always means that nothing started -- the callback has heard `false`, once,
+    or is never called when the client is being destroyed --, and `true` that the callback will hear the outcome,
+    inside the call only when the client is already connected,
     with no callback of that client on the stack and nothing owed, by the bullet above; each client's bullet says what
     that changes for it. A request pushed from a callback the destructor runs is answered inside the push. One pushed
     from inside that answer returns `false` and is never answered, so a callback that pushes its request back on every
@@ -1068,9 +1071,9 @@ All notable changes to the qbm-http module are documented here. The format is ba
     close.
   - **HTTP/1.1.** The callbacks of a `connect()` still waiting when the client is destroyed hear `false`, once (they
     were destroyed unheard), and a coroutine parked on `connect()` is then resumed with `ok == false` when the loop
-    still runs (it stayed parked for ever). `connect(callback)` on a client with no shared owner, or called from a
-    callback the destructor runs, returns `false` and calls nothing (it called the callback inside the call, with
-    "HTTP/1.1 client no longer available"). The coroutine `connect()` awaited from a callback the client runs while a
+    still runs (it stayed parked for ever). `connect(callback)` called from a
+    callback the destructor runs returns `false` and calls nothing (it called the callback inside the call, with
+    "HTTP/1.1 client no longer available", as it still does on a client with no shared owner). The coroutine `connect()` awaited from a callback the client runs while a
     connection is retired -- of `disconnect()`, of a response that closes its connection, of a lost connection, a
     timeout or a failed attempt -- completes `false` without waiting, "HTTP/1.1 connection is closing":
     `connect(callback)` there is deferred until those callbacks have unwound, and a `run_sync()` of it never returned
@@ -1167,7 +1170,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
     network refuses -- returns `true` and its callback hears `false` on a later turn of the loop, as on the two other
     clients (it called the callback inside the call and returned `false`, and ran the failure of what was waiting from
     inside the call); a `WARN` line says that nothing started, and which of the two it was: no UDP socket opened and
-    bound, or a first datagram the network refused. A client with no shared owner keeps the return value alone. A host
+    bound, or a first datagram the network refused. A client with no shared owner keeps the answer of 3.3.0: `false`, its
+    callback called inside the call. A host
     name now connects (the entry under Fixed). With a connect timeout set, an address that does not answer is no longer
     given up at QUIC's own handshake timeout, ten seconds by default: QUIC's bound on a handshake follows the connect
     timeout attempt by attempt -- a lone address has thirty seconds by default, where it had ten. curl's ngtcp2 backend
@@ -1516,7 +1520,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   owed, paid by the first of: a call of the program's on the client (a push, `connect()`, `disconnect()`), a request's
   timeout, an event the loop delivers to it, its destruction; with none of them a request in flight waits. Failing a
   second time in a row there, a push is answered `unavailable` at once, never queued behind the owed end, and a
-  `connect()` returns `false`, its callback never called. The last release of a client its own callback let go is
+  `connect()` returns `false`, its callback told so once. The last release of a client its own callback let go is
   deferred by the dispatch to the next turn; when that deferral cannot be queued -- an allocation fails --, the
   release is owed the same way, the client keeping itself, never released under the dispatch, until an entry defers it
   -- with none it is kept. Its own start of a backend -- `connect()` on its closed endpoint -- ends nothing. The

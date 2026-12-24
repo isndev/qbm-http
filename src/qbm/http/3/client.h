@@ -474,8 +474,9 @@ public:
      *                 The name given stays the one sent as SNI and checked against the certificate.
      * @return @c true when the callback will hear the outcome -- of an attempt that cannot start too (a name that does
      *         not resolve, no UDP socket), on a later turn of the loop, as on the two other clients. @c false when
-     *         nothing starts and the callback is never called: the client is being destroyed, or has no shared owner
-     *         to hear later for.
+     *         nothing starts: the attempt of a client with no shared owner cannot, or there is no memory to end the
+     *         connection of a QUIC backend that was replaced, and the callback hears `false`, once (inside this call
+     *         for the first); or the client is being destroyed, and the callback is never called.
      */
     bool connect(ConnectionCallback callback);
     /**

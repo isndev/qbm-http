@@ -221,9 +221,10 @@ public:
      *                 During retirement, the accepted next attempt starts after
      *                 the old callbacks and protocol/I/O dispatch have unwound.
      * @return `true` when the callback will hear the outcome -- as said above when already connected, with the attempt
-     *         under way or the one this call starts otherwise. `false` when the client refuses -- it is being destroyed,
-     *         or has no shared owner (`make_client`) -- and nothing starts: the callback is then never called. Also
-     *         `false` for an empty callback while an attempt is under way: nothing was queued.
+     *         under way or the one this call starts otherwise. `false` when nothing starts: the client has no shared
+     *         owner (`make_client`), and the callback hears `false`, once, inside this call; or it is being destroyed,
+     *         and the callback is never called. Also `false` for an empty callback while an attempt is under way:
+     *         nothing was queued.
      */
     bool connect(ConnectionCallback callback);
     /**

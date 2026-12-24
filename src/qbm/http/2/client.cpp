@@ -496,7 +496,7 @@ Client::initialize_from_uri(const qb::io::uri &uri) {
 bool
 Client::connect(ConnectionCallback callback) {
     if (_destroying) {
-        // Refused, by the return value alone: the callback of a connect() that starts nothing is never called (QB-1246)
+        // Refused, by the return value alone: the callback of a connect() a client being destroyed refuses is never called (QB-1246)
         _destroy_answers.refuse(callback);
         return false;
     }
@@ -2102,12 +2102,10 @@ Client::connect() {
             self->answer_by_itself([complete]() mutable { complete(ConnectResult{false, "HTTP/2 connection is closing"}); });
             return;
         }
-        // connect() answers through its callback -- at once when connected, at the attempt's end otherwise -- and returns false only
-        // for a client being destroyed, whose callback it never calls: the awaiter then completes here. `complete` is COPIED into
-        // the callback so this end still holds one (one std::function allocation on a connection attempt: a cold path).
-        if (!self->connect([complete](bool ok, const std::string &err) mutable { complete(ConnectResult{ok, err}); })) {
-            complete(ConnectResult{false, "Client destroyed"});
-        }
+        // The callback answers every outcome. The one refusal, which never calls it -- by a client being destroyed --,
+        // cannot come from here: such a client is not locked above.
+        static_cast<void>(
+            self->connect([complete = std::move(complete)](bool ok, const std::string &err) mutable { complete(ConnectResult{ok, err}); }));
     });
 }
 

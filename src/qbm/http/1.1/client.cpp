@@ -397,7 +397,7 @@ Client::create_connection() {
 bool
 Client::connect(ConnectionCallback callback) {
     if (_destroying) {
-        // Refused, by the return value alone: the callback of a connect() that starts nothing is never called (QB-1246)
+        // Refused, by the return value alone: the callback of a connect() a client being destroyed refuses is never called (QB-1246)
         _destroy_answers.refuse(callback);
         return false;
     }
@@ -407,7 +407,9 @@ Client::connect(ConnectionCallback callback) {
     }
     const auto owner = weak_from_this().lock(); // to the end of the call: see push_request()
     if (!owner) {
-        return false; // no shared owner to connect for: refused the same way
+        // No shared owner to connect for: refused, and its callback told so, once, as in 3.3.0 (Huly QB-1284).
+        tell_connect(callback, false, "HTTP/1.1 client no longer available", from::the_client);
+        return false;
     }
     if (_is_connecting) {
         if (callback) {
@@ -456,12 +458,10 @@ Client::connect() {
             self->answer_by_itself([complete]() mutable { complete(ConnectResult{false, "HTTP/1.1 connection is closing"}); });
             return;
         }
-        // connect() answers through its callback -- at once when connected, at the attempt's end otherwise -- and returns false,
-        // given one, only for a client it refuses, whose callback it never calls: the awaiter then completes here. `complete` is
-        // COPIED into the callback so this end still holds one (one std::function allocation on a connection attempt: a cold path).
-        if (!self->connect([complete](bool ok, std::string const &err) mutable { complete(ConnectResult{ok, err}); })) {
-            complete(ConnectResult{false, "HTTP/1.1 client no longer available"});
-        }
+        // The callback answers every outcome, a refusal included. The one that never calls it -- by a client being
+        // destroyed -- cannot come from here: such a client is not locked above.
+        static_cast<void>(
+            self->connect([complete = std::move(complete)](bool ok, std::string const &err) mutable { complete(ConnectResult{ok, err}); }));
     });
 }
 
