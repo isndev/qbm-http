@@ -18,8 +18,10 @@
 #include <cstdio> // SEEK_SET
 #include <fcntl.h>
 #include <limits>
+#include <ratio>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <type_traits>
 #ifdef _WIN32
 #include <io.h> // _lseeki64, _fstat64 on the descriptor qb-io wraps its HANDLE in
 #else
@@ -61,6 +63,43 @@ StaticFilesOptions::StaticFilesOptions(std::filesystem::path root_dir)
 }
 
 namespace internal {
+
+namespace {
+/// @p modified on the system clock, by arithmetic. libc++ and libstdc++ give their file_clock a to_sys(); `clock_cast`
+/// would name all three, but libc++ has none. Microsoft's library has to_utc() alone, and what goes through utc_clock
+/// reads the table of leap seconds, from the system's time zone database, which a system may not have: its file clock is
+/// the FILETIME, 100 ns ticks since 1601-01-01, a fixed number of days before system_clock's 1970-01-01.
+template <typename FileClock>
+[[nodiscard]] std::chrono::sys_seconds
+to_system_second(std::chrono::time_point<FileClock, std::chrono::seconds> modified) noexcept {
+    if constexpr (requires { FileClock::to_sys(modified); }) {
+        return FileClock::to_sys(modified);
+    } else {
+        static_assert(std::is_same_v<typename FileClock::period, std::ratio<1, 10'000'000>>, "this file clock is no FILETIME");
+        return std::chrono::sys_seconds{
+            modified.time_since_epoch() + std::chrono::seconds{qb::date::from_ymd(1601, 1, 1).days_since_epoch() * 86400}
+        };
+    }
+}
+} // namespace
+
+std::chrono::sys_seconds
+file_time_to_second(std::filesystem::file_time_type modified) noexcept {
+    // Cut to the second first: the seconds of any file clock are in the range of the system clock's, its ticks are not.
+    return to_system_second(std::chrono::floor<std::chrono::seconds>(modified));
+}
+
+std::string
+last_modified_date(std::chrono::sys_seconds modified) {
+    using clock           = std::chrono::system_clock;
+    constexpr auto second = [](std::int64_t year) {
+        return std::chrono::sys_seconds{std::chrono::seconds{qb::date::from_ymd(year, 1, 1).days_since_epoch() * 86400}};
+    };
+    if (modified < second(1) || modified >= second(10000) || modified < std::chrono::ceil<std::chrono::seconds>(clock::time_point::min())
+        || modified > std::chrono::floor<std::chrono::seconds>(clock::time_point::max()))
+        return {};
+    return qb::http::date::to_string(clock::time_point{modified});
+}
 
 bool
 if_range_matches(std::string_view validator, std::string_view current_etag) noexcept {
@@ -379,10 +418,8 @@ generate_directory_listing_html(const std::filesystem::path &directory_path,
 
         auto last_write = std::filesystem::last_write_time(entry, ec);
         if (!ec) {
-            // Convert file_time_type to system_clock::time_point for to_string
-            auto sctp_for_to_string = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
-                last_write - std::filesystem::file_time_type::clock::now() + std::chrono::system_clock::now());
-            html << "<td>" << qb::http::date::to_string(sctp_for_to_string) << "</td>";
+            const std::string date = last_modified_date(file_time_to_second(last_write));
+            html << "<td>" << (date.empty() ? "-" : date) << "</td>";
         } else {
             html << "<td>-</td>";
         }

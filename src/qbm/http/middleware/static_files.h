@@ -243,6 +243,21 @@ format_static_file_etag(StaticFileETagBuffer &buffer, std::uintmax_t size, std::
     return {buffer.data(), static_cast<std::size_t>(next - buffer.data())};
 }
 
+/**
+ * @brief The second a file's time falls in, on the system clock: converted with no reading of a clock, so that a file left
+ *        alone keeps its validators for the life of the process and after a restart (Huly QB-1284).
+ *
+ * `modified - file_clock::now() + system_clock::now()` adds what passes between the two readings: a time that close to
+ * the next second was told as its own by some answers and as the next by others, and a 200 went where a 304 was due.
+ */
+[[nodiscard]] std::chrono::sys_seconds file_time_to_second(std::filesystem::file_time_type modified) noexcept;
+
+/**
+ * @brief The `Last-Modified` of a file modified at @p modified, or empty where no date tells it: an HTTP date has a year
+ *        of four digits, and the system clock an end (2262 where it counts nanoseconds).
+ */
+[[nodiscard]] std::string last_modified_date(std::chrono::sys_seconds modified);
+
 [[nodiscard]] inline bool
 path_prefix_matches(std::string_view path, std::string_view prefix) noexcept {
     if (prefix.empty()) {
@@ -754,8 +769,6 @@ public:
         }
 
         // ETag and Last-Modified handling
-        std::filesystem::file_time_type last_modified_time;
-
         if (_options.enable_etags || _options.enable_last_modified) {
             // One map lookup distinguishes an absent validator from a present
             // empty one; either present value takes precedence over the date.
@@ -768,18 +781,21 @@ public:
                 send_error_response(ctx, qb::http::status::INTERNAL_SERVER_ERROR, "Error getting file metadata for cache headers");
                 return;
             }
-            last_modified_time = std::filesystem::last_write_time(target_file_abs, file_stat_ec);
-            if (file_stat_ec) {
+            const auto file_time = std::filesystem::last_write_time(target_file_abs, file_stat_ec);
+            // A time the library cannot hold (past 2262 with libstdc++) is no fault of the file: it is served with
+            // neither validator, which would tell another time.
+            const bool time_known = file_stat_ec != std::errc::value_too_large;
+            if (file_stat_ec && time_known) {
                 send_error_response(ctx, qb::http::status::INTERNAL_SERVER_ERROR, "Error getting file last write time for cache headers");
                 return;
             }
 
-            if (_options.enable_etags) {
+            // One value for the tag, the date and the comparison below: the three cannot disagree.
+            const auto last_modified = time_known ? internal::file_time_to_second(file_time) : std::chrono::sys_seconds{};
+
+            if (_options.enable_etags && time_known) {
                 // Metadata can collide for different bytes, so this validator is weak.
-                auto last_modified_sys_tp_for_etag = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
-                    last_modified_time - std::filesystem::file_time_type::clock::now() + std::chrono::system_clock::now());
-                auto last_modified_epoch_sec =
-                    std::chrono::duration_cast<std::chrono::seconds>(last_modified_sys_tp_for_etag.time_since_epoch()).count();
+                const auto                     last_modified_epoch_sec = last_modified.time_since_epoch().count();
                 internal::StaticFileETagBuffer etag_storage;
                 const auto etag_value = internal::format_static_file_etag<16>(etag_storage, file_size_for_cond, last_modified_epoch_sec);
                 ctx->response().set_header("ETag", etag_value); // owns a copy; the view stays within etag_storage's lifetime
@@ -801,12 +817,9 @@ public:
                 }
             }
 
-            if (_options.enable_last_modified) {
-                // Convert file_time_type to system_clock::time_point for to_string and comparison
-                auto last_modified_sys_tp = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
-                    last_modified_time - std::filesystem::file_time_type::clock::now() + std::chrono::system_clock::now());
-                std::string last_modified_str = qb::http::date::to_string(last_modified_sys_tp);
-                // Uses your existing date formatter
+            const std::string last_modified_str =
+                _options.enable_last_modified && time_known ? internal::last_modified_date(last_modified) : std::string{};
+            if (!last_modified_str.empty()) {
                 ctx->response().set_header("Last-Modified", last_modified_str);
 
                 if (!has_if_none_match) {
@@ -814,13 +827,10 @@ public:
                     if (!if_modified_since_sv.empty()) {
                         auto if_modified_since_tp_opt = qb::http::date::parse_http_date(if_modified_since_sv);
                         if (if_modified_since_tp_opt) {
-                            // Precision of last_modified_time from filesystem might be higher than HTTP date.
-                            // Truncate last_modified_time (as system_clock::time_point) to seconds for comparison.
-                            auto last_modified_sec_precision = std::chrono::time_point_cast<std::chrono::seconds>(last_modified_sys_tp);
                             auto if_modified_since_sec_precision =
                                 std::chrono::time_point_cast<std::chrono::seconds>(*if_modified_since_tp_opt);
 
-                            if (last_modified_sec_precision <= if_modified_since_sec_precision) {
+                            if (last_modified <= if_modified_since_sec_precision) {
                                 send_not_modified_response(ctx);
                                 return;
                             }
