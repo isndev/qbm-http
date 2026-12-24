@@ -20,22 +20,24 @@
 #include <memory>     // For std::shared_ptr, std::weak_ptr, std::enable_shared_from_this, std::make_shared
 #include <optional>   // For std::optional (used in MatchedRouteInfo)
 #include <string>     // For std::string
+#include <tuple>      // For std::make_tuple (take_contents)
 #include <utility>    // For std::move
 #include <vector>     // For std::vector (used for _top_level_nodes and task chains)
 
-#include "../logger.h"      // For LOG_HTTP_DEBUG, LOG_HTTP_ERROR, LOG_HTTP_TRACE
-#include "../request.h"     // For qb::http::Request
-#include "../response.h"    // For qb::http::Response
-#include "../types.h"       // For qb::http::method, http_status constants, HookPoint
-#include "../utility.h"     // For qb::http::utility::decode_path_component
-#include "./async_task.h"   // For IAsyncTask
-#include "./context.h"      // For Context
-#include "./handler_node.h" // For IHandlerNode
-#include "./middleware.h"   // For MiddlewareTask (potentially if global middleware were adapted differently)
-#include "./observer.h"     // For IRequestObserver (Router::add_observer)
-#include "./radix_tree.h"   // For RadixTree
-#include "./route.h"        // For RouteLambdaTask (used in default 404 handler)
-#include "./route_group.h"  // For dynamic_pointer_cast to RouteGroup
+#include "../detail/callable.h" // For callable_list (lifecycle hooks), copied_where_it_stays
+#include "../logger.h"          // For LOG_HTTP_DEBUG, LOG_HTTP_ERROR, LOG_HTTP_TRACE
+#include "../request.h"         // For qb::http::Request
+#include "../response.h"        // For qb::http::Response
+#include "../types.h"           // For qb::http::method, http_status constants, HookPoint
+#include "../utility.h"         // For qb::http::utility::decode_path_component
+#include "./async_task.h"       // For IAsyncTask
+#include "./context.h"          // For Context
+#include "./handler_node.h"     // For IHandlerNode
+#include "./middleware.h"       // For MiddlewareTask (potentially if global middleware were adapted differently)
+#include "./observer.h"         // For IRequestObserver (Router::add_observer)
+#include "./radix_tree.h"       // For RadixTree
+#include "./route.h"            // For RouteLambdaTask (used in default 404 handler)
+#include "./route_group.h"      // For dynamic_pointer_cast to RouteGroup
 namespace qb::http {
 /**
  * @brief Core engine for the HTTP routing system.
@@ -57,18 +59,18 @@ namespace qb::http {
 template <typename SessionType>
 class RouterCore : public std::enable_shared_from_this<RouterCore<SessionType>> {
     friend class Context<SessionType>;
+    friend class Router<SessionType>; // its clear() ends what take_contents() returns
 
 private:
     RadixTree<SessionType>                                  _radix_tree; ///< The radix tree used for efficient route matching.
     std::vector<std::shared_ptr<IHandlerNode<SessionType>>> _top_level_nodes;
     ///< Stores top-level groups, controllers, or direct routes added to the router.
 
-    RouteHandlerFn<SessionType>                           _default_not_found_handler; ///< User-defined or default handler for 404 Not Found.
+    std::shared_ptr<const RouteHandlerFn<SessionType>> _not_found_handler; ///< The user's handler for 404 Not Found; null for the default one.
     std::vector<std::shared_ptr<IAsyncTask<SessionType>>> _compiled_not_found_tasks;
     ///< Compiled task chain for 404 responses.
     std::vector<std::shared_ptr<IAsyncTask<SessionType>>> _compiled_method_not_allowed_tasks;
     ///< Compiled task chain for 405 Method Not Allowed responses.
-    bool _custom_not_found_handler_set = false; ///< Flag indicating if a custom 404 handler was set.
 
     // Cache of global middleware tasks (from the root group) to prepend to special handlers like 404/405.
     std::vector<std::shared_ptr<IAsyncTask<SessionType>>> _global_prefix_tasks_for_special_handlers;
@@ -78,8 +80,9 @@ private:
     bool _user_error_chain_explicitly_set = false; ///< True if `set_error_task_chain` was explicitly called.
 
     /** @brief Callback invoked by the `Context` when request processing is fully finalized (after response is sent or context cancelled). */
-    std::function<void(Context<SessionType> &)>               _on_request_finalized_callback;
-    std::vector<typename Context<SessionType>::LifecycleHook> _router_lifecycle_hooks;
+    std::function<void(Context<SessionType> &)> _on_request_finalized_callback;
+    /// The hooks of every context this router creates, null while none is registered; held by a request that copies them.
+    std::shared_ptr<detail::callable_list<typename Context<SessionType>::LifecycleHook>> _router_lifecycle_hooks;
     /// The router's observers, replaced whole (copy on write) by `add_observer`: every context keeps the list it
     /// was created with. Null while none is registered.
     std::shared_ptr<const detail::observer_list<SessionType>> _observers;
@@ -133,20 +136,19 @@ private:
      */
     void
     compile_default_not_found_handler(const std::vector<std::shared_ptr<IAsyncTask<SessionType>>> &global_prefix_tasks) {
-        if (!_default_not_found_handler || !_custom_not_found_handler_set) {
-            // Set a very basic default 404 handler if none was provided by the user.
-            _default_not_found_handler = [](std::shared_ptr<Context<SessionType>> ctx) {
-                ctx->response().status() = qb::http::status::NOT_FOUND;
-                ctx->response().set_content_type("text/plain; charset=utf-8");
-                ctx->response().body() = "404 Not Found (Default)";
-                ctx->complete(AsyncTaskResult::COMPLETE); // Signal completion of this handler
-            };
-        }
-        _compiled_not_found_tasks.clear();
-        _compiled_not_found_tasks.reserve(global_prefix_tasks.size() + 1);
-        _compiled_not_found_tasks.insert(_compiled_not_found_tasks.end(), global_prefix_tasks.begin(), global_prefix_tasks.end());
-        _compiled_not_found_tasks.push_back(
-            std::make_shared<RouteLambdaTask<SessionType>>(_default_not_found_handler, "DefaultOrCustomNotFoundHandler"));
+        // A very basic 404 handler, if none was provided by the user.
+        static const RouteHandlerFn<SessionType> default_handler = [](std::shared_ptr<Context<SessionType>> ctx) {
+            ctx->response().status() = qb::http::status::NOT_FOUND;
+            ctx->response().set_content_type("text/plain; charset=utf-8");
+            ctx->response().body() = "404 Not Found (Default)";
+            ctx->complete(AsyncTaskResult::COMPLETE); // Signal completion of this handler
+        };
+        std::vector<std::shared_ptr<IAsyncTask<SessionType>>> compiled;
+        compiled.reserve(global_prefix_tasks.size() + 1);
+        compiled.insert(compiled.end(), global_prefix_tasks.begin(), global_prefix_tasks.end());
+        compiled.push_back(std::make_shared<RouteLambdaTask<SessionType>>(
+            detail::copied_where_it_stays{}, _not_found_handler ? *_not_found_handler : default_handler, "DefaultOrCustomNotFoundHandler"));
+        _compiled_not_found_tasks.swap(compiled); // the chain replaced ends here, last
     }
 
     /**
@@ -207,7 +209,8 @@ public:
      */
     void
     compile_all_routes() {
-        _radix_tree.clear();
+        // The chains compiled before end last, with their copies of the handlers: once this router is compiled again.
+        const auto                                            compiled_before = _radix_tree.take();
         std::vector<std::shared_ptr<IAsyncTask<SessionType>>> root_level_inherited_tasks; // Initially empty
 
         std::shared_ptr<RouteGroup<SessionType>> root_group_ptr = nullptr;
@@ -223,14 +226,16 @@ public:
             }
         }
 
-        _global_prefix_tasks_for_special_handlers.clear();
+        std::vector<std::shared_ptr<IAsyncTask<SessionType>>> global_prefix_tasks;
         if (root_group_ptr) {
             // Combine tasks from the root group itself (doesn't inherit any from above)
-            _global_prefix_tasks_for_special_handlers = root_group_ptr->combine_tasks({});
+            global_prefix_tasks = root_group_ptr->combine_tasks({});
         }
+        _global_prefix_tasks_for_special_handlers.swap(global_prefix_tasks);
 
         // Compile all top-level nodes, they inherit nothing from above the router itself.
-        for (const auto &node : _top_level_nodes) {
+        for (std::size_t at = 0; at < _top_level_nodes.size(); ++at) {
+            const auto node = _top_level_nodes[at]; // by its place, and held, as a group does
             if (node) {
                 // Check for null node
                 node->compile_tasks_and_register(*this, "", root_level_inherited_tasks);
@@ -263,8 +268,8 @@ public:
      */
     void
     set_not_found_handler(RouteHandlerFn<SessionType> handler_fn) {
-        _default_not_found_handler    = std::move(handler_fn);
-        _custom_not_found_handler_set = static_cast<bool>(_default_not_found_handler);
+        auto       next     = handler_fn ? std::make_shared<const RouteHandlerFn<SessionType>>(std::move(handler_fn)) : nullptr;
+        const auto replaced = std::exchange(_not_found_handler, std::move(next)); // it ends last: one its end sets is the one kept
         // Recompile 404 handler with current global prefix tasks.
         compile_default_not_found_handler(_global_prefix_tasks_for_special_handlers);
     }
@@ -279,7 +284,7 @@ public:
      */
     void
     set_error_task_chain(std::vector<std::shared_ptr<IAsyncTask<SessionType>>> error_chain) {
-        _user_defined_error_chain        = std::move(error_chain);
+        _user_defined_error_chain.swap(error_chain); // the chain replaced ends with the parameter, last
         _user_error_chain_explicitly_set = true;
     }
 
@@ -291,7 +296,9 @@ public:
     void
     add_lifecycle_hook(typename Context<SessionType>::LifecycleHook hook_fn) {
         if (hook_fn) {
-            _router_lifecycle_hooks.push_back(std::move(hook_fn));
+            if (!_router_lifecycle_hooks)
+                _router_lifecycle_hooks = std::make_shared<detail::callable_list<typename Context<SessionType>::LifecycleHook>>();
+            _router_lifecycle_hooks->push_back(std::move(hook_fn));
         }
     }
 
@@ -376,8 +383,8 @@ public:
                                                           _on_request_finalized_callback,
                                                           this->weak_from_this() // Pass weak_ptr of RouterCore to Context
         );
-        for (const auto &hook : _router_lifecycle_hooks) {
-            ctx->add_lifecycle_hook(hook);
+        if (const auto hooks = _router_lifecycle_hooks) { // held: a copy ends with each, and its end may add one or clear the router
+            hooks->each([&](const typename Context<SessionType>::LifecycleHook &hook) { ctx->add_lifecycle_hook(hook); });
         }
         if (_observers) [[unlikely]] {
             ctx->observe_internal(_observers);
@@ -499,19 +506,24 @@ public:
      * The router must be recompiled (via `compile_all_routes()`) after clearing if it is to be used again.
      */
     void
-    clear() { // not noexcept: compile_default_*_handler below allocate (make_shared/reserve)
-        _radix_tree.clear();
-        _top_level_nodes.clear();
-        _custom_not_found_handler_set = false;
-        _default_not_found_handler    = nullptr; // Will cause re-creation of default handler
-        _global_prefix_tasks_for_special_handlers.clear();
-        _compiled_method_not_allowed_tasks.clear();
-        _user_defined_error_chain.clear();
+    clear() { // not noexcept: take_contents() allocates
+        // It ends here, last.
+        const auto held = take_contents();
+    }
+
+private:
+    /// Leaves the router with its default handlers alone; @return all it held. The end of a handler or a hook is the
+    /// program's code, which may set this router up again: the caller ends them once nothing is left to change.
+    [[nodiscard]] auto
+    take_contents() {
+        auto held = std::make_tuple(_radix_tree.take(), std::exchange(_top_level_nodes, {}), std::exchange(_not_found_handler, {}),
+                                    std::exchange(_compiled_not_found_tasks, {}), std::exchange(_compiled_method_not_allowed_tasks, {}),
+                                    std::exchange(_global_prefix_tasks_for_special_handlers, {}), std::exchange(_user_defined_error_chain, {}),
+                                    std::exchange(_router_lifecycle_hooks, {}), std::exchange(_observers, {}));
         _user_error_chain_explicitly_set = false;
-        _router_lifecycle_hooks.clear();
-        _observers.reset();
         compile_default_not_found_handler({}); // Re-compile 404 with no global tasks for now.
         compile_default_method_not_allowed_handler({});
+        return held;
     }
 }; // End RouterCore
 } // namespace qb::http

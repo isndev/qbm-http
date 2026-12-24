@@ -292,6 +292,15 @@ private:
     std::shared_ptr<detail::RouteNameArena> _name_arena{std::make_shared<detail::RouteNameArena>()};
     std::unique_ptr<Node>                   _root; ///< The root node of the Radix Tree.
 
+    /// Leaves the tree empty; @return its names, and its nodes, which end first. What the nodes hold ends with the program's
+    /// handlers: the caller ends them once nothing of the router is being changed.
+    [[nodiscard]] std::pair<std::shared_ptr<detail::RouteNameArena>, std::unique_ptr<Node>>
+    take() {
+        auto names = std::make_shared<detail::RouteNameArena>(); // the compiled chains taken retain their generation
+        auto root  = std::make_unique<Node>(NodeType::ROOT);
+        return {std::exchange(_name_arena, std::move(names)), std::exchange(_root, std::move(root))};
+    }
+
     /**
      * @brief (Private) Splits a URL path string_view into its constituent segments.
      * Leading and trailing slashes are handled, and empty segments (from consecutive slashes) are ignored.
@@ -741,8 +750,7 @@ public:
      */
     void
     clear() noexcept {
-        _root       = std::make_unique<Node>(NodeType::ROOT);     // Reset to a new root node
-        _name_arena = std::make_shared<detail::RouteNameArena>(); // Old compiled chains retain their generation.
+        const auto held = take(); // it ends here, last
     }
 
     /**

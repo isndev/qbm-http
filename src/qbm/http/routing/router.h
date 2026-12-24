@@ -623,10 +623,15 @@ Router<SessionType>::add_observer(std::shared_ptr<IRequestObserver<SessionType>>
 template <typename SessionType>
 void
 Router<SessionType>::compile() {
+    _is_compiled = true; // first: a route added while it compiles, by the end of a handler replaced, asks for another
     if (_router_core) {
-        _router_core->compile_all_routes();
+        try {
+            _router_core->compile_all_routes();
+        } catch (...) {
+            _is_compiled = false;
+            throw;
+        }
     }
-    _is_compiled = true;
 }
 
 template <typename SessionType>
@@ -655,14 +660,13 @@ Router<SessionType>::get_router_core_weak_ptr() noexcept {
 template <typename SessionType>
 void
 Router<SessionType>::clear() {
+    // Re-initialize the root group for this router instance and add it to the core again, before what they held ends.
+    auto       root      = std::make_shared<RouteGroup<SessionType>>("");
+    const auto held_root = std::exchange(_root_group, std::move(root));
+    _is_compiled         = false;
     if (_router_core) {
-        _router_core->clear();
-    }
-    // Re-initialize the root group for this router instance and add it to the core again.
-    _root_group = std::make_shared<RouteGroup<SessionType>>("");
-    if (_router_core) {
+        const auto held = _router_core->take_contents();
         _router_core->add_handler_node(_root_group);
     }
-    _is_compiled = false;
 }
 } // namespace qb::http

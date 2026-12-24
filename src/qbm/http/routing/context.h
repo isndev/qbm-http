@@ -28,11 +28,12 @@
 #include <system_error> // For std::errc (begin_stream reads a declared Content-Length, Huly QB-86)
 #include <type_traits>  // For std::is_arithmetic_v, std::is_same_v (typed accessors)
 #include <utility>      // For std::move
-#include <vector>       // For std::vector (task_chain, lifecycle_hooks)
+#include <vector>       // For std::vector (task_chain)
 
 #include <qb/system/container/unordered_map.h> // For qb::unordered_map
 #include <qb/system/time.h>                    // For qb::mono_time, qb::mono_now (observed contexts)
 #include <qb/utility/branch_hints.h>           // For QB_NOINLINE
+#include "../detail/callable.h"                // For callable_list (lifecycle hooks)
 #include "../request.h"                        // For qb::http::Request
 #include "../response.h"                       // For qb::http::Response
 #include "./async_task.h"                      // For IAsyncTask
@@ -129,12 +130,12 @@ private:
     // Weak pointer to break the circular reference:
     //   HttpSession._context (shared_ptr<Context>) <-> Context._session (originally shared_ptr<Session>).
     // Using weak_ptr here prevents both objects from keeping each other alive indefinitely.
-    std::weak_ptr<SessionType>                  _session;                  ///< Weak pointer to the client session object.
-    PathParameters                              _path_parameters;          ///< Path parameters extracted from the route match.
-    std::vector<LifecycleHook>                  _lifecycle_hooks;          ///< List of registered lifecycle hook functions.
-    std::unique_ptr<std::vector<LifecycleHook>> _deferred_lifecycle_hooks; ///< Allocated only by registration during hook dispatch.
-    CustomDataMap                               _custom_data;              ///< Map for storing arbitrary custom data.
-    std::optional<std::string>                  _cancellation_reason_internal;
+    std::weak_ptr<SessionType>           _session;                  ///< Weak pointer to the client session object.
+    PathParameters                       _path_parameters;          ///< Path parameters extracted from the route match.
+    detail::callable_list<LifecycleHook> _lifecycle_hooks;          ///< List of registered lifecycle hook functions.
+    detail::callable_list<LifecycleHook> _deferred_lifecycle_hooks; ///< Those registered during a hook dispatch, until it returns.
+    CustomDataMap                        _custom_data;              ///< Map for storing arbitrary custom data.
+    std::optional<std::string>           _cancellation_reason_internal;
     ///< Stores the reason if context processing is cancelled.
 
     /// The current chain of tasks to be executed. Held by `shared_ptr<const ...>` so the immutable,
@@ -252,17 +253,13 @@ private:
         struct DispatchGuard {
             Context &context;
             ~DispatchGuard() noexcept {
-                if (--context._lc.hook_dispatch_depth == 0 && context._deferred_lifecycle_hooks) {
-                    auto pending = std::move(context._deferred_lifecycle_hooks);
-                    // The empty prefix was allocated at registration. Every active callable has
-                    // returned now; move its final state without an allocation or a target copy.
-                    for (std::size_t i = 0; i < context._lifecycle_hooks.size(); ++i)
-                        (*pending)[i] = std::move(context._lifecycle_hooks[i]);
-                    context._lifecycle_hooks.swap(*pending);
-                }
+                // Every active callable has returned now: those registered meanwhile join, where they stand. Nothing
+                // is allocated, copied or ended.
+                if (--context._lc.hook_dispatch_depth == 0)
+                    context._lifecycle_hooks.splice_back(std::move(context._deferred_lifecycle_hooks));
             }
         } guard{*this};
-        for (const auto &hook : _lifecycle_hooks) {
+        _lifecycle_hooks.each([&](const LifecycleHook &hook) {
             if (hook) {
                 try {
                     hook(*this, point);
@@ -270,7 +267,7 @@ private:
                     // Log: Context::execute_hook_internal: Exception in lifecycle hook for point [point].
                 }
             }
-        }
+        });
     }
 
     /**
@@ -817,19 +814,8 @@ public:
      */
     void
     add_lifecycle_hook(LifecycleHook hook_fn) {
-        if (hook_fn) {
-            if (_lc.hook_dispatch_depth != 0) {
-                if (_deferred_lifecycle_hooks) {
-                    _deferred_lifecycle_hooks->push_back(std::move(hook_fn));
-                } else {
-                    auto pending = std::make_unique<std::vector<LifecycleHook>>(_lifecycle_hooks.size());
-                    pending->push_back(std::move(hook_fn));
-                    _deferred_lifecycle_hooks = std::move(pending);
-                }
-            } else {
-                _lifecycle_hooks.push_back(std::move(hook_fn));
-            }
-        }
+        if (hook_fn)
+            (_lc.hook_dispatch_depth != 0 ? _deferred_lifecycle_hooks : _lifecycle_hooks).push_back(std::move(hook_fn));
     }
 
     /**

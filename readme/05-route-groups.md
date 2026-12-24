@@ -14,13 +14,13 @@ A `qb::http::RouteGroup<SessionType>` is a non-terminal node in the routing tree
 
 Groups are part of the routing tree, so they obey the same compile rule as routes: declare every group, route, controller, and middleware first, then call `router.compile()` once. Router-facade mutations reset its compiled flag; direct mutations through a retained `RouteGroup` do not, so call `router.compile()` explicitly after them. `route()` auto-compiles only when that flag is false; compile explicitly so the cost is paid at startup, not on the first request.
 
-<!-- src: qbm/http/src/qbm/http/routing/route_group.h:49-95 -->
+<!-- src: qbm/http/src/qbm/http/routing/route_group.h:49-96 -->
 
 ## Creating a group
 
 You create a top-level group from the router with `group(path_prefix)`, and a nested group from another group with the same method. Both return a `std::shared_ptr<RouteGroup<SessionType>>` — the result is `[[nodiscard]]`, so capture it and define routes against the pointer.
 
-<!-- src: qbm/http/src/qbm/http/routing/router.h:208, qbm/http/src/qbm/http/routing/route_group.h:213-218 -->
+<!-- src: qbm/http/src/qbm/http/routing/router.h:208, qbm/http/src/qbm/http/routing/route_group.h:214-219 -->
 ```cpp
 #include <qbm/http/http.h>   // Router, RouteGroup, Context, method
 
@@ -74,7 +74,7 @@ The reason groups matter beyond tidiness is shared middleware. Call `use()` on a
 
 `RouteGroup::use()` has the same four overloads as the router:
 
-<!-- src: qbm/http/src/qbm/http/routing/route_group.h:148 (coro), :251 (sync functional), :267 (shared_ptr), :297 (in-place) -->
+<!-- src: qbm/http/src/qbm/http/routing/route_group.h:149 (coro), :252 (sync functional), :268 (shared_ptr), :298 (in-place) -->
 ```cpp
 // 1. Coroutine middleware (ctx) -> qb::io::async::task<void>.
 //    Normal coroutine return continues the chain automatically.
@@ -98,7 +98,7 @@ The synchronous lambda form takes `(ctx, next)` — invoke `next()` to pass cont
 
 Middleware composes top-down. At compile time each node runs `combine_tasks(inherited)`: it copies the tasks inherited from its parent, then appends its own. The resulting chain for any route is **parent middleware first, then this node's middleware, then the route handler** — in declaration order at each level.
 
-<!-- src: qbm/http/src/qbm/http/routing/handler_node.h:272-279, qbm/http/src/qbm/http/routing/route_group.h:65-77 -->
+<!-- src: qbm/http/src/qbm/http/routing/handler_node.h:272-279, qbm/http/src/qbm/http/routing/route_group.h:65-78 -->
 ```cpp
 #include <qbm/http/http.h>
 
@@ -136,7 +136,7 @@ v2->get("/info", h_info);                        // no v1_logging_mw here
 
 A group can host a [`Controller`](./06-controllers.md) the same way the router can, with `controller<C>(path_prefix, ctor_args...)`. The controller's own routes are prefixed by the group's full path, and requests into them pass through the group's middleware stack in addition to the controller's own middleware.
 
-<!-- src: qbm/http/src/qbm/http/routing/route_group.h:232-240 -->
+<!-- src: qbm/http/src/qbm/http/routing/route_group.h:233-241 -->
 ```cpp
 #include <qbm/http/http.h>
 

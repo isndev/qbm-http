@@ -9,6 +9,9 @@
  * — critically — that the router *recovers*: after a failed compile, a fresh router
  * (the documented reset idiom) compiles and serves valid routes normally.
  *
+ * The last section pins where a closure handed to the router ends (Huly QB-1284): its end may call the router, which is
+ * reading none of its tables there, and what it adds is kept.
+ *
  * Adopts shared @ref qb::http::test::MockSession / create_request.
  *
  * @author qb - C++ Actor Framework
@@ -18,10 +21,12 @@
  */
 #include <gtest/gtest.h>
 
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "../../shared/mock_session.h"
 #include <qbm/http/http.h>
@@ -366,6 +371,269 @@ TEST(RouteAdapters, CustomRouteAdapterCancelSwallowsCustomRouteException) {
     qb::http::CustomRouteAdapterTask<MockSession> task(custom);
     EXPECT_NO_THROW(task.cancel());
     EXPECT_EQ(custom->cancel_calls, 1);
+}
+
+// --- the end of a closure handed to the router -----------------------------
+
+/// What every copy of a closure does as it ends, once the case has armed it: a standard library may copy a closure it keeps
+/// in place where the function object is moved, and each copy ends by itself.
+struct EndPlan {
+    std::function<void()> then;
+    bool                  armed = false;
+    int                   acted = 0;
+};
+
+/// Held by value in a closure, one pointer wide: its end is the program's code.
+class EndsWith {
+    EndPlan *_plan;
+
+public:
+    explicit EndsWith(EndPlan &plan) noexcept
+        : _plan(&plan) {}
+    EndsWith(EndsWith const &) noexcept   = default;
+    EndsWith &operator=(EndsWith const &) = delete;
+    ~EndsWith() {
+        if (_plan->armed) {
+            ++_plan->acted;
+            _plan->then();
+        }
+    }
+};
+
+class RouterClosureEndTest : public ::testing::Test {
+protected:
+    using Ctx = qb::http::Context<MockSession>;
+
+    EndPlan                       plan; ///< first: what the router still holds ends after the case
+    std::shared_ptr<MockSession>  session = std::make_shared<MockSession>();
+    qb::http::Router<MockSession> router;
+
+    void
+    TearDown() override {
+        plan.armed = false;
+    }
+
+    /// Answers with @p body.
+    [[nodiscard]] static qb::http::RouteHandlerFn<MockSession>
+    says(std::string body) {
+        return [body = std::move(body)](std::shared_ptr<Ctx> ctx) {
+            ctx->response().body() = body;
+            ctx->complete();
+        };
+    }
+    /// The body the router answers @p path with.
+    [[nodiscard]] std::string
+    asks(std::string const &path) {
+        session->reset();
+        router.route(session, create_request(qb::http::method::GET, path));
+        return session->_response.body().as<std::string>();
+    }
+};
+
+TEST_F(RouterClosureEndTest, OfAHandlerReplacedAsItCompilesAddsARoute) {
+    // A path registered twice is served by the last of the two: the first one's chain ends as the second is compiled, under
+    // the walk of the group that holds the routes. Those ends add ten routes to that group.
+    int added = 0;
+    plan.then = [&] {
+        if (added < 10)
+            router.get("/added/" + std::to_string(added++), says("added"));
+    };
+    for (int i = 0; i < 64; ++i)
+        router.get("/route/" + std::to_string(i), [ends = EndsWith{plan}](std::shared_ptr<Ctx> ctx) {
+            static_cast<void>(ends);
+            ctx->complete();
+        });
+    for (int i = 0; i < 64; ++i)
+        router.get("/route/" + std::to_string(i), says("the last"));
+    plan.armed = true;
+    router.compile();
+    plan.armed = false;
+    EXPECT_GT(plan.acted, 0);
+    EXPECT_EQ(added, 10); // the router knows that it is to be compiled again, and is at its next request
+    for (int i = 0; i < 64; ++i)
+        EXPECT_EQ(asks("/route/" + std::to_string(i)), "the last");
+    for (int i = 0; i < added; ++i)
+        EXPECT_EQ(asks("/added/" + std::to_string(i)), "added") << i;
+}
+
+TEST_F(RouterClosureEndTest, OfAHandlerReplacedAsItCompilesClearsTheRouter) {
+    bool once = false;
+    plan.then = [&] {
+        if (!std::exchange(once, true)) {
+            router.clear();
+            router.get("/after", says("after"));
+        }
+    };
+    for (int i = 0; i < 8; ++i)
+        router.get("/before", [ends = EndsWith{plan}](std::shared_ptr<Ctx> ctx) {
+            static_cast<void>(ends);
+            ctx->complete();
+        });
+    plan.armed = true;
+    router.compile();
+    plan.armed = false;
+    EXPECT_TRUE(once);
+    EXPECT_EQ(asks("/after"), "after");
+    static_cast<void>(asks("/before"));
+    EXPECT_EQ(session->_response.status(), qb::http::status::NOT_FOUND);
+}
+
+TEST_F(RouterClosureEndTest, OfAReplacedNotFoundHandlerSetsAnother) {
+    bool once = false;
+    plan.then = [&] {
+        if (!std::exchange(once, true))
+            router.set_not_found_handler(says("the last one set"));
+    };
+    router.set_not_found_handler([ends = EndsWith{plan}](std::shared_ptr<Ctx> ctx) {
+        static_cast<void>(ends);
+        ctx->complete();
+    });
+    router.compile();
+    plan.armed = true;
+    router.set_not_found_handler(says("the second"));
+    plan.armed = false;
+    EXPECT_TRUE(once);
+    EXPECT_EQ(asks("/nowhere"), "the last one set");
+}
+
+TEST_F(RouterClosureEndTest, OfAReplacedErrorChainSetsAnother) {
+    using Task = qb::http::RouteLambdaTask<MockSession>;
+    bool once  = false;
+    plan.then  = [&] {
+        if (!std::exchange(once, true))
+            router.set_error_task_chain({std::make_shared<Task>(says("the last one set"))});
+    };
+    router.get("/fails", [](std::shared_ptr<Ctx> ctx) { ctx->complete(qb::http::AsyncTaskResult::ERROR); });
+    router.set_error_task_chain(
+        {std::make_shared<Task>([ends = std::make_shared<EndsWith>(plan)](std::shared_ptr<Ctx> ctx) { ctx->complete(); })});
+    router.compile();
+    plan.armed = true;
+    router.set_error_task_chain({std::make_shared<Task>(says("the second"))});
+    EXPECT_EQ(plan.acted, 1);
+    plan.armed = false;
+    EXPECT_EQ(asks("/fails"), "the last one set");
+}
+
+TEST_F(RouterClosureEndTest, OfAHandlerClearedAddsARoute) {
+    bool once = false;
+    plan.then = [&] {
+        if (!std::exchange(once, true)) {
+            router.get("/after", says("after"));
+            router.compile();
+        }
+    };
+    for (int i = 0; i < 8; ++i)
+        router.get("/before/" + std::to_string(i), [ends = EndsWith{plan}](std::shared_ptr<Ctx> ctx) {
+            static_cast<void>(ends);
+            ctx->complete();
+        });
+    router.compile();
+    plan.armed = true;
+    router.clear();
+    plan.armed = false;
+    EXPECT_GE(plan.acted, 8);
+    EXPECT_EQ(asks("/after"), "after");
+    static_cast<void>(asks("/before/0"));
+    EXPECT_EQ(session->_response.status(), qb::http::status::NOT_FOUND);
+}
+
+TEST_F(RouterClosureEndTest, OfARoutersHookAddsAHook) {
+    // A context takes a copy of every hook of its router; the ends of what that leaves add hooks to the router.
+    int added = 0, heard = 0;
+    plan.then = [&] {
+        if (added < 6) {
+            ++added;
+            router.add_lifecycle_hook([&heard](Ctx &, qb::http::HookPoint const point) {
+                if (point == qb::http::HookPoint::REQUEST_COMPLETE)
+                    ++heard;
+            });
+        }
+    };
+    router.get("/x", says("x"));
+    for (int i = 0; i < 4; ++i)
+        router.add_lifecycle_hook([ends = EndsWith{plan}, &heard](Ctx &, qb::http::HookPoint const point) {
+            static_cast<void>(ends);
+            if (point == qb::http::HookPoint::REQUEST_COMPLETE)
+                ++heard;
+        });
+    router.compile();
+    plan.armed = true;
+    EXPECT_EQ(asks("/x"), "x");
+    EXPECT_GE(heard, 4);
+    plan.armed = false;
+    EXPECT_EQ(added, 6) << "no copy of a hook ended with its request";
+    heard = 0;
+    EXPECT_EQ(asks("/x"), "x");
+    EXPECT_EQ(heard, 4 + added) << "a hook added from the end of another was lost";
+}
+
+TEST_F(RouterClosureEndTest, OfARoutersHookClearsTheRouter) {
+    int  heard = 0;
+    bool once  = false;
+    plan.then  = [&] {
+        if (!std::exchange(once, true)) {
+            router.clear();
+            router.get("/after", says("after"));
+        }
+    };
+    router.get("/x", says("x"));
+    for (int i = 0; i < 4; ++i)
+        router.add_lifecycle_hook([ends = EndsWith{plan}, &heard](Ctx &, qb::http::HookPoint const point) {
+            static_cast<void>(ends);
+            if (point == qb::http::HookPoint::REQUEST_COMPLETE)
+                ++heard;
+        });
+    router.compile();
+    plan.armed = true;
+    static_cast<void>(asks("/x")); // its context takes the copies whose ends clear the router
+    plan.armed = false;
+    EXPECT_TRUE(once) << "no copy of a hook ended with its request";
+    EXPECT_EQ(heard, 4) << "the context lost hooks of the router it was made by";
+    EXPECT_EQ(asks("/after"), "after");
+    EXPECT_EQ(heard, 4) << "a hook of the router cleared was heard again";
+}
+
+TEST_F(RouterClosureEndTest, OfAContextsHookAddsAHook) {
+    // Hooks added one after the other to a context, before its dispatch and from inside one, whose ends add more.
+    int                  added = 0, heard = 0;
+    std::shared_ptr<Ctx> held;
+    const auto           hears = [&heard](qb::http::HookPoint const point) {
+        if (point == qb::http::HookPoint::REQUEST_COMPLETE)
+            ++heard;
+    };
+    plan.then = [&] {
+        if (added < 6) {
+            ++added;
+            held->add_lifecycle_hook([&hears](Ctx &, qb::http::HookPoint const point) { hears(point); });
+        }
+    };
+    router.get("/x", [&held](std::shared_ptr<Ctx> ctx) { held = std::move(ctx); });
+    router.compile();
+    router.route(session, create_request(qb::http::method::GET, "/x"));
+    ASSERT_NE(held, nullptr);
+    int asked = 0;
+    held->add_lifecycle_hook([&](Ctx &ctx, qb::http::HookPoint const point) {
+        hears(point);
+        if (point != qb::http::HookPoint::PRE_RESPONSE_SEND)
+            return;
+        for (int i = 0; i < 4; ++i, ++asked) // kept apart until this dispatch is over
+            ctx.add_lifecycle_hook([ends = EndsWith{plan}, &hears](Ctx &, qb::http::HookPoint const at) {
+                static_cast<void>(ends);
+                hears(at);
+            });
+    });
+    plan.armed = true;
+    for (int i = 0; i < 4; ++i, ++asked)
+        held->add_lifecycle_hook([ends = EndsWith{plan}, &hears](Ctx &, qb::http::HookPoint const point) {
+            static_cast<void>(ends);
+            hears(point);
+        });
+    held->complete();
+    plan.armed = false;
+    held.reset(); // the last hooks run as the context goes
+    EXPECT_EQ(added, 6);
+    EXPECT_EQ(asked, 8);
+    EXPECT_EQ(heard, 1 + asked + added) << "a hook added from the end of another was lost";
 }
 
 } // namespace

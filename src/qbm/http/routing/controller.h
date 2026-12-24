@@ -400,7 +400,8 @@ private:
         std::string                                       controller_base_path        = this->build_full_path(current_built_path);
         std::vector<std::shared_ptr<IAsyncTask<Session>>> tasks_for_controller_routes = this->combine_tasks(inherited_tasks);
 
-        for (const auto &route_node : _controller_routes) {
+        for (std::size_t at = 0; at < _controller_routes.size(); ++at) {
+            const auto route_node = _controller_routes[at]; // by its place, and held, as a group does
             if (route_node) {
                 // Ensure route_node is not null
                 // route_node is a Route<SessionType> (or potentially another IHandlerNode if future allows)

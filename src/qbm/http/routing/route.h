@@ -15,8 +15,9 @@
  */
 #pragma once
 
-#include "../logger.h" // For LOG_HTTP_ERROR
-#include "../types.h"  // For qb::http::method
+#include "../detail/callable.h" // For copied_where_it_stays
+#include "../logger.h"          // For LOG_HTTP_ERROR
+#include "../types.h"           // For qb::http::method
 #include "./async_task.h"
 #include "./custom_route.h" // For ICustomRoute
 #include "./handler_node.h"
@@ -67,6 +68,12 @@ public:
             throw std::invalid_argument("RouteLambdaTask: handler_fn cannot be null.");
         }
     }
+
+    /// The router's own: the handler, which is not empty, is copied where it stays, and no other copy ends while the
+    /// router's tables are read.
+    explicit RouteLambdaTask(detail::copied_where_it_stays, const RouteHandlerFn<SessionType> &handler_fn, std::string name)
+        : _handler_fn(handler_fn)
+        , _name(std::move(name)) {}
 
     /**
      * @brief Executes the stored route handler lambda.
@@ -326,7 +333,8 @@ public:
                 if constexpr (std::is_same_v<T, RouteHandlerFn<SessionType>>) {
                     if (arg) {
                         // arg is RouteHandlerFn<SessionType>
-                        final_tasks.push_back(std::make_shared<RouteLambdaTask<SessionType>>(arg, "HandlerFor:" + full_route_path));
+                        final_tasks.push_back(std::make_shared<RouteLambdaTask<SessionType>>(detail::copied_where_it_stays{}, arg,
+                                                                                             "HandlerFor:" + full_route_path));
                     }
                 } else if constexpr (std::is_same_v<T, std::shared_ptr<ICustomRoute<SessionType>>>) {
                     if (arg) {

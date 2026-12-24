@@ -68,7 +68,8 @@ private:
         std::string                                       group_full_path    = this->build_full_path(current_built_path);
         std::vector<std::shared_ptr<IAsyncTask<Session>>> tasks_for_children = this->combine_tasks(inherited_tasks);
 
-        for (const auto &child : _children) {
+        for (std::size_t at = 0; at < _children.size(); ++at) {
+            const auto child = _children[at]; // by its place, and held: compiling it may end a handler, which may add another
             if (child) {
                 child->compile_tasks_and_register(router_core, group_full_path, tasks_for_children);
             }
