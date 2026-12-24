@@ -23,7 +23,14 @@
 #include <sys/types.h>
 #include <type_traits>
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <io.h> // _lseeki64, _fstat64 on the descriptor qb-io wraps its HANDLE in
+#include <windows.h>
 #else
 #include <unistd.h> // lseek
 #endif
@@ -88,6 +95,29 @@ utf8_from_path(const std::filesystem::path &path) {
     }
 #else
     return path.string();
+#endif
+}
+
+bool
+is_link(const std::filesystem::path &path) noexcept {
+#ifdef _WIN32
+    const DWORD attributes = ::GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
+        return false;
+    // A reparse point is a link where its tag says that it stands for another name: a symbolic link, a junction. The
+    // others are the file itself, which a filter reads from elsewhere -- deduplicated, compressed, kept in a cloud.
+    const HANDLE entry = ::CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                       OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (entry == INVALID_HANDLE_VALUE)
+        return true; // which of the two cannot be read, and what asks refuses links
+    FILE_ATTRIBUTE_TAG_INFO info{};
+    const bool              told = ::GetFileInformationByHandleEx(entry, FileAttributeTagInfo, &info, sizeof(info)) != 0;
+    ::CloseHandle(entry);
+    return !told || IsReparseTagNameSurrogate(info.ReparseTag);
+#else
+    std::error_code ec;
+    const auto      status = std::filesystem::symlink_status(path, ec);
+    return !ec && std::filesystem::is_symlink(status);
 #endif
 }
 
