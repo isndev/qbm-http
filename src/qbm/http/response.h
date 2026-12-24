@@ -149,6 +149,17 @@ error_text(std::error_code const &error, std::string_view message) {
     return text.append(" (").append(message).append(")");
 }
 
+/// error_text() for a line of the log: empty when there is no memory for it. The operand of a log line is composed by its
+/// caller: one that throws would leave the end of a connection half handled (Huly QB-1284).
+[[nodiscard]] inline std::string
+logged_error_text(std::error_code const &error, std::string_view const message) noexcept {
+    try {
+        return error_text(error, message);
+    } catch (std::exception const &) {
+        return {};
+    }
+}
+
 /// The reason of a cancellation, @p more behind @p what; empty when there is no memory for it: the request is cancelled
 /// all the same (Huly QB-1284).
 [[nodiscard]] inline std::string
@@ -158,7 +169,7 @@ reason_text(std::string_view const what, std::string_view const more = {}) noexc
         if (!more.empty())
             text.append(more);
         return text;
-    } catch (...) {
+    } catch (std::exception const &) {
         return {};
     }
 }

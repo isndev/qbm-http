@@ -1192,8 +1192,8 @@ public:
     on(qb::io::async::event::disconnected &&e) {
         if (e.error_code) {
             // A reset, a refused write, the loop's kill -- the last is no peer's doing: told by its error (Huly QB-1284).
-            LOG_HTTP_WARN_PA(this->id(),
-                             "Disconnected: " << qb::http::detail::error_text(e.error_code, e.message) << " (reason code " << e.reason << ")");
+            LOG_HTTP_WARN_PA(this->id(), "Disconnected: " << qb::http::detail::logged_error_text(e.error_code, e.message) << " (reason code "
+                                                          << e.reason << ")");
         } else if (!e.reason && _closed_after_delivering) {
             // The session's own close, its last frames delivered (close_after_delivering()): no peer's doing (QB-1284).
             LOG_HTTP_INFO_PA(this->id(), "Disconnected: closed by the session after delivering its last response.");

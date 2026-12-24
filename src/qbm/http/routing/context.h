@@ -1433,7 +1433,7 @@ public:
         _lc.is_cancelled = true;
         try {
             _cancellation_reason_internal = reason;
-        } catch (...) {
+        } catch (std::exception const &) {
             _cancellation_reason_internal.emplace(); // no memory for it: cancelled all the same (Huly QB-1284)
         }
         tell_stream_cancelled_internal(); // a producer is told; a streamed head on the wire closes the connection
