@@ -528,6 +528,12 @@ TEST_F(Http3AnswerAllocFailure, ACallbackGivenWhileThereIsRoomTakesNoMemoryOfIts
         stream->end();
     });
     listen();
+    // The queue grown past what the case puts there, then empty: a library that keeps the blocks of a queue it emptied --
+    // one an entry with Microsoft's -- had them from the cases before this one, for the first count and not the second.
+    std::size_t warmed = 0;
+    for (std::size_t i = 0; i < 8 * kCalls; ++i)
+        qb::io::async::defer([&warmed] { ++warmed; });
+    ASSERT_TRUE(pump([&] { return warmed == 8 * kCalls; }));
     ASSERT_TRUE(ask(qb::http::method::GET, "/room").has_value());
     EXPECT_EQ(told, 2 * kCalls) << "each runs once";
     EXPECT_LE(kPlenty - given, kPlenty - queue + 1); // one more at most: where the queue grows is not the case's
