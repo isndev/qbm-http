@@ -6,6 +6,9 @@
  * the dispatch -- `execute_hook()`, `complete()`, `cancel()`, `begin_stream()`: every hook the dispatch began with is
  * heard, the request is answered, and the context ends as that call returns, `REQUEST_COMPLETE` heard once.
  *
+ * What `Router::route()` runs of the program may let go of the router: the request is routed by it all the same, and the
+ * context returned does not keep it.
+ *
  * Every trace is kept outside the objects that end. Run under AddressSanitizer, the cases also hold that nothing of
  * them is read afterwards.
  *
@@ -559,4 +562,350 @@ TEST(HookLetsGoOfItsContext, TheDispatchOfItsDestructorHasNoOwnerToLetGoOf) {
                             "a handled", "a routing", "b routing", "a returns", "b handled", "answer 200", "a complete", "b complete",
                             "b returns", "late complete"
                         }));
+}
+
+// ---- the program lets go of its router, under route()
+
+namespace routing_lifetime_test {
+
+/// A router the program owns alone; `core` tells when it has ended.
+struct LetGo {
+    using Session = MockSession;
+    using Router  = qb::http::Router<Session>;
+    using Ctx     = qb::http::Context<Session>;
+
+    Trace                                        trace;
+    std::unique_ptr<Router>                      router  = std::make_unique<Router>();
+    std::shared_ptr<Session>                     session = std::make_shared<Session>();
+    std::weak_ptr<qb::http::RouterCore<Session>> core    = router->get_router_core_weak_ptr();
+
+    LetGo() {
+        router->get("/ping", [this](std::shared_ptr<Ctx> ctx) {
+            trace.push_back("ping");
+            ctx->complete();
+        });
+        router->get("/user/:id", [this](std::shared_ptr<Ctx> ctx) {
+            trace.push_back("user " + std::string(ctx->path_param("id")));
+            ctx->complete();
+        });
+        router->set_not_found_handler([this](std::shared_ptr<Ctx> ctx) {
+            trace.push_back("not found");
+            ctx->response().status() = qb::http::status::NOT_FOUND;
+            ctx->complete();
+        });
+    }
+    std::shared_ptr<Ctx>
+    route(qb::http::method const method, std::string const &path) {
+        return router->route(session, create_request(method, path));
+    }
+};
+
+struct Way {
+    char const      *name;
+    qb::http::method method;
+    std::string      path;
+    int              status;
+    Trace            handled;
+};
+[[nodiscard]] inline std::vector<Way>
+every_way() {
+    return {
+        {"a match", qb::http::method::GET, "/ping", 200, {"ping"}},
+        {"a match with a parameter", qb::http::method::GET, "/user/42", 200, {"user 42"}},
+        {"no match", qb::http::method::GET, "/nowhere", 404, {"not found"}},
+        {"another method", qb::http::method::PUT, "/ping", 405, {}},
+        {"a path too long", qb::http::method::GET, "/" + std::string(5000, 'x'), 400, {}}
+    };
+}
+
+/// What a closure holds by value, whose copies and ends act once: `at_copy` when one is made, `at_end` when one ends.
+struct Acts {
+    std::function<void()> *at_copy = nullptr;
+    std::function<void()> *at_end  = nullptr;
+
+    Acts(std::function<void()> *copied, std::function<void()> *ended)
+        : at_copy(copied)
+        , at_end(ended) {}
+    Acts(Acts const &other)
+        : at_copy(other.at_copy)
+        , at_end(other.at_end) {
+        run(at_copy);
+    }
+    ~Acts() {
+        run(at_end);
+    }
+    static void
+    run(std::function<void()> *const act) {
+        if (act && *act)
+            std::exchange(*act, nullptr)();
+    }
+};
+
+} // namespace routing_lifetime_test
+
+TEST(RouterLetGoOfUnderRoute, ByAHookItRoutesTheRequestAllTheSame) {
+    for (auto const &way : every_way()) {
+        for (const int hooks : {1, 2}) {
+            SCOPED_TRACE(std::string(way.name) + ", hooks " + std::to_string(hooks));
+            LetGo of;
+            for (int i = 0; i < hooks; ++i)
+                of.router->add_lifecycle_hook([&of, i](LetGo::Ctx &, HookPoint const point) {
+                    if (point == HookPoint::PRE_ROUTING) {
+                        of.trace.push_back("hook " + std::to_string(i));
+                        of.router.reset();
+                    }
+                });
+            const auto ctx = of.route(way.method, way.path);
+            ASSERT_NE(ctx, nullptr);
+            EXPECT_TRUE(ctx->is_completed());
+            EXPECT_TRUE(of.core.expired()); // the context returned does not keep it
+            EXPECT_EQ(static_cast<int>(of.session->_response.status().code()), way.status);
+            Trace expected{"hook 0"};
+            if (hooks == 2)
+                expected.push_back("hook 1");
+            expected.insert(expected.end(), way.handled.begin(), way.handled.end());
+            EXPECT_EQ(of.trace, expected);
+        }
+    }
+}
+
+TEST(RouterLetGoOfUnderRoute, ByAnObserverItRoutesTheRequestAllTheSame) {
+    struct Observer : qb::http::IRequestObserver<MockSession> {
+        LetGo *of = nullptr;
+        void
+        on_request(LetGo::Ctx const &) noexcept override {
+            of->trace.push_back("observed");
+            of->router.reset();
+        }
+        void
+        on_response(LetGo::Ctx const &, qb::http::RequestEnd const &) noexcept override {
+            of->trace.push_back("told");
+        }
+    };
+    for (auto const &way : every_way()) {
+        SCOPED_TRACE(way.name);
+        LetGo      of;
+        const auto first = std::make_shared<Observer>(), second = std::make_shared<Observer>();
+        first->of = second->of = &of;
+        of.router->add_observer(first).add_observer(second);
+        ASSERT_NE(of.route(way.method, way.path), nullptr);
+        EXPECT_TRUE(of.core.expired());
+        EXPECT_EQ(static_cast<int>(of.session->_response.status().code()), way.status);
+        Trace expected{"observed", "observed"};
+        expected.insert(expected.end(), way.handled.begin(), way.handled.end());
+        expected.insert(expected.end(), {"told", "told"});
+        EXPECT_EQ(of.trace, expected);
+    }
+}
+
+// The closure of a hook is copied into each request's context: the copy is the program's code, and so is an end of one.
+TEST(RouterLetGoOfUnderRoute, ByTheCopyOfAHookOrTheEndOfACopy) {
+    for (const bool at_copy : {true, false}) {
+        for (auto const &way : every_way()) {
+            SCOPED_TRACE(std::string(way.name) + (at_copy ? ", a copy" : ", an end"));
+            std::function<void()> act;
+            LetGo                 of;
+            of.router->add_lifecycle_hook([acts = Acts(at_copy ? &act : nullptr, at_copy ? nullptr : &act)](LetGo::Ctx &, HookPoint) {});
+            of.router->add_lifecycle_hook([&of](LetGo::Ctx &, HookPoint const point) { of.trace.push_back(at(point)); });
+            of.router->compile();
+            act = [&of] {
+                of.router.reset();
+            };
+            const auto ctx = of.route(way.method, way.path);
+            act            = nullptr;
+            ASSERT_NE(ctx, nullptr);
+            EXPECT_EQ(static_cast<int>(of.session->_response.status().code()), way.status);
+            ASSERT_FALSE(of.trace.empty());
+            EXPECT_EQ(of.trace.front(), "routing"); // the hook behind it
+        }
+    }
+}
+
+// Cleared instead of let go of, its hooks end there: the request has every one of them all the same, and no route.
+TEST(RouterLetGoOfUnderRoute, ByTheCopyOfAHookThatClearsIt) {
+    std::function<void()> act;
+    LetGo                 of;
+    of.router->add_lifecycle_hook([acts = Acts(&act, nullptr)](LetGo::Ctx &, HookPoint) {});
+    of.router->add_lifecycle_hook([&of](LetGo::Ctx &, HookPoint const point) { of.trace.push_back(at(point)); });
+    of.router->compile();
+    act = [&of] {
+        of.router->clear();
+    };
+    const auto ctx = of.route(qb::http::method::GET, "/ping");
+    act            = nullptr;
+    ASSERT_NE(ctx, nullptr);
+    EXPECT_EQ(static_cast<int>(of.session->_response.status().code()), 404);
+    ASSERT_FALSE(of.trace.empty());
+    EXPECT_EQ(of.trace.front(), "routing");
+}
+
+// A session route() is given alone ends once it is no longer read, and its end is the program's code.
+TEST(RouterLetGoOfUnderRoute, ByTheEndOfTheSession) {
+    struct Session : StreamingSession {
+        std::function<void()> ends;
+        ~Session() {
+            if (ends)
+                ends();
+        }
+    };
+    using Ctx   = qb::http::Context<Session>;
+    auto router = std::make_unique<qb::http::Router<Session>>();
+    int  heard  = 0;
+    router->get("/ping", [&heard](std::shared_ptr<Ctx> ctx) {
+        ++heard;
+        EXPECT_EQ(ctx->session(), nullptr);
+        ctx->complete();
+    });
+    auto session  = std::make_shared<Session>();
+    session->ends = [&router] {
+        router.reset();
+    };
+    ASSERT_NE(router->route(std::move(session), create_request(qb::http::method::GET, "/ping")), nullptr);
+    EXPECT_EQ(router, nullptr);
+    EXPECT_EQ(heard, 1);
+}
+
+// Into each request, straight to where it stays: one copy of the closure, none that ends behind it.
+TEST(RouterLetGoOfUnderRoute, AHookIsCopiedOnceIntoARequest) {
+    struct Counted {
+        int *copies;
+        explicit Counted(int *counted)
+            : copies(counted) {}
+        Counted(Counted const &other) noexcept
+            : copies(other.copies) {
+            ++*copies;
+        }
+    };
+    int   copies = 0;
+    LetGo of;
+    of.router->add_lifecycle_hook([held = Counted(&copies)](LetGo::Ctx &, HookPoint) {});
+    of.router->compile();
+    copies = 0;
+    ASSERT_NE(of.route(qb::http::method::GET, "/ping"), nullptr);
+    EXPECT_EQ(copies, 1);
+}
+
+// route() compiles a router that changed: what it replaces ends there, the routes compiled before among it. As the
+// program's own compile() does.
+TEST(RouterLetGoOfUnderRoute, ByTheEndOfWhatCompilingReplaces) {
+    for (const bool routed : {true, false}) {
+        SCOPED_TRACE(routed ? "under route()" : "under compile()");
+        std::function<void()> act;
+        LetGo                 of;
+        of.router->get("/acts", [acts = Acts(nullptr, &act)](std::shared_ptr<LetGo::Ctx> ctx) { ctx->complete(); });
+        of.router->compile();
+        of.router->get("/later", [&of](std::shared_ptr<LetGo::Ctx> ctx) {
+            of.trace.push_back("later");
+            ctx->complete();
+        });
+        act = [&of] {
+            of.router.reset();
+        };
+        if (routed) {
+            ASSERT_NE(of.route(qb::http::method::GET, "/later"), nullptr);
+        } else {
+            of.router->compile();
+        }
+        EXPECT_EQ(of.router, nullptr);
+        EXPECT_TRUE(of.core.expired());
+        EXPECT_EQ(of.trace, routed ? Trace{"later"} : Trace{});
+    }
+}
+
+// Compiling throws, and what it ended let go of the router: the exception leaves, nothing of the router read. Kept, it
+// compiles at the next call.
+TEST(RouterLetGoOfUnderRoute, ByTheEndOfWhatACompilationThatThrowsReplaces) {
+    for (const auto &[lets_go, routed] : {std::pair{true, true}, {true, false}, {false, true}, {false, false}}) {
+        SCOPED_TRACE(std::string(lets_go ? "let go of" : "kept") + (routed ? ", under route()" : ", under compile()"));
+        std::function<void()> ended, copied;
+        LetGo                 of;
+        of.router->get("/acts", [acts = Acts(&copied, &ended)](std::shared_ptr<LetGo::Ctx> ctx) { ctx->complete(); });
+        of.router->compile();
+        of.router->get("/later", [&of](std::shared_ptr<LetGo::Ctx> ctx) {
+            of.trace.push_back("later");
+            ctx->complete();
+        });
+        of.core.reset(); // a weak reference would keep its storage, and hide a write behind its end
+        copied = [] {
+            throw 1;
+        };
+        if (lets_go)
+            ended = [&of] {
+                of.router.reset();
+            };
+        if (routed) {
+            EXPECT_THROW(static_cast<void>(of.route(qb::http::method::GET, "/later")), int);
+        } else {
+            EXPECT_THROW(of.router->compile(), int);
+        }
+        if (lets_go) {
+            EXPECT_EQ(of.router, nullptr);
+            continue;
+        }
+        int compiled = 0;
+        copied       = [&compiled] {
+            ++compiled;
+        };
+        ASSERT_NE(of.route(qb::http::method::GET, "/later"), nullptr);
+        EXPECT_GT(compiled, 0);
+        compiled = 0;
+        copied   = [&compiled] {
+            ++compiled;
+        };
+        ASSERT_NE(of.route(qb::http::method::GET, "/later"), nullptr);
+        EXPECT_EQ(compiled, 0); // once
+        EXPECT_EQ(of.trace, (Trace{"later", "later"}));
+        copied = nullptr;
+    }
+}
+
+TEST(RouterLetGoOfUnderRoute, ByAHandlerOrAnErrorHandler) {
+    for (const bool fails : {false, true}) {
+        SCOPED_TRACE(fails ? "an error handler" : "a handler");
+        LetGo of;
+        of.router->get("/acts", [&of, fails](std::shared_ptr<LetGo::Ctx> ctx) {
+            if (!fails)
+                of.router.reset();
+            ctx->complete(fails ? qb::http::AsyncTaskResult::ERROR : qb::http::AsyncTaskResult::COMPLETE);
+        });
+        of.router->set_error_task_chain({std::make_shared<qb::http::RouteLambdaTask<MockSession>>(
+            [&of](std::shared_ptr<LetGo::Ctx> ctx) {
+                of.trace.push_back("error");
+                of.router.reset();
+                ctx->response().status() = qb::http::status::BAD_GATEWAY;
+                ctx->complete();
+            },
+            "error")});
+        ASSERT_NE(of.route(qb::http::method::GET, "/acts"), nullptr);
+        EXPECT_TRUE(of.core.expired());
+        EXPECT_EQ(of.trace, fails ? Trace{"error"} : Trace{});
+        EXPECT_EQ(static_cast<int>(of.session->_response.status().code()), fails ? 502 : 200);
+    }
+}
+
+// Once route() has returned, a context keeps no router: one that ends with an error is answered 500, without the chain.
+TEST(RouterLetGoOfUnderRoute, ARequestInFlightDoesNotKeepItsRouter) {
+    for (const bool kept : {true, false}) {
+        SCOPED_TRACE(kept ? "kept" : "let go of");
+        LetGo                       of;
+        std::shared_ptr<LetGo::Ctx> later;
+        of.router->get("/later", [&later](std::shared_ptr<LetGo::Ctx> ctx) { later = std::move(ctx); });
+        of.router->set_error_task_chain({std::make_shared<qb::http::RouteLambdaTask<MockSession>>(
+            [&of](std::shared_ptr<LetGo::Ctx> ctx) {
+                of.trace.push_back("error");
+                ctx->complete();
+            },
+            "error")});
+        static_cast<void>(of.route(qb::http::method::GET, "/later"));
+        ASSERT_NE(later, nullptr);
+        EXPECT_EQ(of.core.use_count(), 1); // the router's own
+        if (!kept) {
+            of.router.reset();
+            EXPECT_TRUE(of.core.expired());
+        }
+        later->complete(qb::http::AsyncTaskResult::ERROR);
+        EXPECT_TRUE(later->is_completed());
+        EXPECT_EQ(of.trace, kept ? Trace{"error"} : Trace{});
+        EXPECT_EQ(static_cast<int>(of.session->_response.status().code()), kept ? 200 : 500);
+    }
 }

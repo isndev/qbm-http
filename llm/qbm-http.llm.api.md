@@ -178,8 +178,8 @@ Main router: a RouterCore + a root RouteGroup. **Must `compile()` before `route(
 - `void set_error_task_chain(std::vector<std::shared_ptr<IAsyncTask<S>>>)` (`router.h:272`) — global middleware **not** auto-prepended.
 - `Router& add_lifecycle_hook(typename Context<S>::LifecycleHook)` (`router.h:282`) — only way to observe `PRE_ROUTING`.
 - `Router& add_observer(std::shared_ptr<IRequestObserver<S>>)` (`router.h:294`) — an observer of every request this router routes, told at each end (below); null ignored; a context keeps the observers registered when it was created; `clear()` removes them.
-- `void compile()` (`router.h:302`); `std::shared_ptr<Context<S>> route(std::shared_ptr<S> session, qb::http::Request)` (`router.h:314`); `std::weak_ptr<RouterCore<S>> get_router_core_weak_ptr() noexcept` (`router.h:322`).
-- `void clear()` (`router.h:329`, requires recompile).
+- `void compile()` (`router.h:302`); `std::shared_ptr<Context<S>> route(std::shared_ptr<S> session, qb::http::Request)` (`router.h:319`); `std::weak_ptr<RouterCore<S>> get_router_core_weak_ptr() noexcept` (`router.h:327`).
+- `void clear()` (`router.h:334`, requires recompile).
 Usage: `server->router().get("/", [](auto ctx){ ctx->text("hi"); }); server->router().compile();`
 
 ### `qb::http::RouteGroup<Session>` — `src/qbm/http/routing/route_group.h:50`
@@ -258,7 +258,7 @@ A response body written piece by piece, with backpressure (Huly QB-86). Obtained
 
 ### `qb::http::PathParameters` — `src/qbm/http/routing/path_parameters.h:32`
 `class PathParameters { void set(string_view key,string_view value); std::optional<string_view> get(string_view) const noexcept; bool has(string_view) const noexcept; ... at/find/begin/end/size/reserve }`
-Keys are borrowed `string_view`s; values are owned decoded copies. Router-extracted keys are backed by compiled storage retained by the routed Context's shared `IAsyncTask` chain through `REQUEST_COMPLETE`, including after router/session destruction and 405/error-chain transitions. A standalone copied `PathParameters` does not acquire that owner: retain the context or copy names into owned strings. (`src/qbm/http/routing/async_task.h:92-115`; `src/qbm/http/routing/router_core.h:91-97,452-462`.)
+Keys are borrowed `string_view`s; values are owned decoded copies. Router-extracted keys are backed by compiled storage retained by the routed Context's shared `IAsyncTask` chain through `REQUEST_COMPLETE`, including after router/session destruction and 405/error-chain transitions. A standalone copied `PathParameters` does not acquire that owner: retain the context or copy names into owned strings. (`src/qbm/http/routing/async_task.h:92-115`; `src/qbm/http/routing/router_core.h:92-98,455-465`.)
 
 ### `qb::http::Slot<T>` — `src/qbm/http/routing/slot.h:79`
 `template<typename T> struct Slot { using value_type=T; std::string_view name; consteval explicit Slot(std::string_view); consteval explicit Slot(const char*); constexpr std::string_view key() const noexcept; }`
