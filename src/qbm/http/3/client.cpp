@@ -1658,6 +1658,8 @@ Client::handle_connection_success(std::string const &alpn) {
     std::unique_ptr<h3_connection>     h3;
     h3_connection::own_streams_outcome outcome;
     try {
+        if (!_refusals)
+            _refusals = std::make_unique<qb::http::detail::refusal_timer>([this]() noexcept { settle_refusals(); });
         h3      = std::make_unique<h3_connection>(*this, 0, h3_connection::role::client);
         outcome = h3->bind_own_streams(unidirectional_streams_left());
     } catch (std::exception const &failure) { // the engine's own making: nghttp3's allocation, or ours
@@ -1976,6 +1978,24 @@ Client::open_http3_unidirectional_stream(std::uint64_t connection_id) {
 void
 Client::send_http3_stream_data(std::uint64_t connection_id, std::uint64_t stream_id, std::string_view data, bool fin) {
     send_stream_data(connection_id, stream_id, data, fin);
+}
+
+void
+Client::on_http3_transport_refused() noexcept {
+    if (_refusals)
+        _refusals->refused();
+}
+
+void
+Client::settle_refusals() noexcept {
+    EventLifetime lifetime{*this}; // what the sends tell may let go of the client
+    qb::http::detail::contained(
+        "HTTP/3",
+        [this] {
+            if (_h3 && _h3->owes_transport())
+                _h3->settle();
+        },
+        "output its transport had refused");
 }
 
 void

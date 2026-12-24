@@ -1493,8 +1493,16 @@ All notable changes to the qbm-http module are documented here. The format is ba
   nothing on its way none may ever come: the client waited for an answer the server believed gone. The server asks
   again from its loop, after 1 ms, then twice as long each time up to 100 ms, until the transport takes it. What is
   refused while it asks is asked again too, whichever connection it is of, and the reset of a streamed answer given up
-  is not forgotten with its stream. An `Owner` of a program's own without the `on_http3_transport_refused()` hook
-  hears the exception as before, and what was refused leaves at its connection's next event.
+  is not forgotten with its stream. An answer or a GOAWAY that was taken is not reported failed for a refused send,
+  its own or another stream's. An `Owner` of a program's own without the `on_http3_transport_refused()` hook hears the
+  exception as before, and what was refused leaves at its connection's next event.
+
+- **An HTTP/3 client offers its QUIC transport again what the transport refused, as the server does (Huly QB-1284).**
+  A request whose send was refused threw out of `push_request()` though the connection had it, and nothing sent it
+  again before the connection's next event: it ended at its timeout. The push is taken, and the client asks from its
+  loop as the server does. Refused as the connection opens, for its own three streams, the send still fails the
+  connect. The system test refuses the sends of a request, of an upload and of a connection's own streams, and lets the
+  client go while a refusal is owed.
 
 - **An HTTP/3 graceful shutdown waits for every request it accepted, an upload still under way included (Huly
   QB-1284).** The server dispatches a request -- and makes its session -- once its body is whole, and the shutdown

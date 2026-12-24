@@ -1377,6 +1377,21 @@ private:
         }
     }
 
+    /// drain() at the end of a submission taken whole. A send the transport refuses is no failure of what was submitted for an
+    /// owner that settles, which was told: it leaves on that owner's own turn. Thrown to it, an answer whose stream had
+    /// closed under an earlier send of this drain read as one that never was. Another owner hears it here (Huly QB-1284).
+    void
+    drain_submitted() {
+        const auto alive = _alive;
+        try {
+            drain();
+        } catch (...) {
+            if (!owner_settles() || !*alive || !_output_refused)
+                throw;
+            LOG_HTTP_WARN("HTTP/3 connection: the transport refused output; it is asked again");
+        }
+    }
+
     /// This drain wrote its share, and there may be more: the loop has its turn, then goes on with it (take_turn()), a pass
     /// at a time. No timer: its resolution would be the pace of a large output. A turn no memory is left for is a refusal,
     /// which the owner's timer asks again. An owner whose loop is not qb's hears no turn: the next event writes on.
@@ -1408,7 +1423,7 @@ private:
         if constexpr (requires(Owner &owner) { owner.on_http3_transport_refused(); })
             _owner.on_http3_transport_refused();
     }
-    /// Whether the owner calls settle() on its own turn, for every refusal it is told: the server, by a timer.
+    /// Whether the owner calls settle() on its own turn, for every refusal it is told: the server and the client, by a timer.
     [[nodiscard]] static constexpr bool
     owner_settles() noexcept {
         return requires(Owner &owner) { owner.on_http3_transport_refused(); };
@@ -2656,7 +2671,7 @@ public:
                 throw std::bad_alloc();
             return false;
         }
-        drain();
+        drain_submitted();
         return true;
     }
 
@@ -2681,7 +2696,7 @@ public:
                 throw std::bad_alloc();
             return false;
         }
-        drain();
+        drain_submitted();
         return true;
     }
 
@@ -2773,7 +2788,7 @@ public:
             shutdown_stream_write(stream_id); // submitted without them, it would leave with the next drain
             return false;
         }
-        drain();
+        drain_submitted();
         return true;
     }
 
@@ -2819,7 +2834,7 @@ public:
         }
         st.body_submitted = true;
         (void) nghttp3_conn_set_stream_user_data(_conn, static_cast<int64_t>(stream_id), &st);
-        drain();
+        drain_submitted();
         return true;
     }
 
@@ -2844,7 +2859,7 @@ public:
             }
             resume_reading(stream_id);
         }
-        drain();
+        drain_submitted();
         return true;
     }
 
@@ -2885,7 +2900,7 @@ public:
         }
         st->streamed->ended = true;
         resume_reading(stream_id);
-        drain();
+        drain_submitted();
         return true;
     }
 
@@ -2996,7 +3011,8 @@ public:
      * @param prepared  Its sections.
      * @return @c true on success; @c false if this endpoint's own streams are not bound (bound()), the sections were
      *         refused (prepare_request()) or nghttp3 rejects the submission. On success the body is captured, trailers are
-     *         submitted when present, and output is drained.
+     *         submitted when present, and output is drained: a send the transport refuses is no failure of the submission,
+     *         for an owner that asks again (owes_transport()).
      */
     bool
     submit_prepared(std::uint64_t stream_id, qb::http::Request const &request, prepared_request prepared) {
@@ -3025,7 +3041,7 @@ public:
             shutdown_stream_write(stream_id); // submitted without them, it would leave with the next drain
             return false;
         }
-        drain();
+        drain_submitted();
         return true;
     }
 

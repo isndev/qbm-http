@@ -37,6 +37,7 @@
 
 #include "../coro.h"
 #include "../detail/callable.h"
+#include "../detail/drain.h"
 #include "../request.h"
 #include "../response.h"
 #include "protocol/connection.h"
@@ -270,6 +271,10 @@ private:
     std::shared_ptr<Client> _release_owed;
 
     std::unique_ptr<h3_connection> _h3;
+    /// Asks the transport again for what it refused `_h3`, as the server's does (Huly QB-1284): made with the first
+    /// connection, kept for the others.
+    std::unique_ptr<qb::http::detail::refusal_timer> _refusals;
+    void                                             settle_refusals() noexcept;
     /**
      * @brief The requests in flight, by their stream, with the stream of each by its request id (Huly QB-1284): the two
      *        changed together by each member and by nothing else. A request enters through hold() and leaves through
@@ -663,6 +668,8 @@ public:
     void stop_http3_stream(std::uint64_t connection_id, std::uint64_t stream_id, std::uint64_t app_error_code);
     /// Close the QUIC connection with @p app_error_code and @p reason.
     void close_http3_connection(std::uint64_t connection_id, std::uint64_t app_error_code, std::string_view reason);
+    /// The transport refused a send -- it threw, nothing of it taken --: it is asked again from the loop, until it takes it.
+    void on_http3_transport_refused() noexcept;
     /// Notification that @p bytes on @p stream_id have been acknowledged (no-op).
     void on_http3_stream_acked(std::uint64_t stream_id, std::uint64_t bytes);
     /// Notification that @p stream_id closed; fails the request if still active.

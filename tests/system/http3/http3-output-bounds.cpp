@@ -1349,6 +1349,32 @@ TEST_F(Http3OutputBoundsLoopback, ARefusedResetOutlivesTheCloseOfTheRequestsHalf
     EXPECT_TRUE(pump([&] { return server->http3_stream_state_count() <= 3; }, 5s)) << "a state is left, the peer's own three aside";
 }
 
+// A GOAWAY whose send is refused is asked again too, and the server's other connections are told theirs: the drain ends.
+TEST_F(Http3OutputBoundsLoopback, AServerWhoseGoawayIsRefusedDrainsAllTheSame) {
+    server->router().get("/", [](std::shared_ptr<Context> ctx) { ctx->text("here"); });
+    auto  watched = std::make_unique<qb::http::test::HeldQuicBackend>();
+    auto *probe   = watched.get();
+    server->set_backend(std::move(watched));
+    listen({});
+    auto other = qb::http3::make_client(origin());
+    other->set_verify_peer(false);
+    other->set_auto_reconnect(false);
+    ask(1, "/");
+    ASSERT_TRUE(other->push_request(qb::http::Request{qb::http::method::GET, qb::io::uri(origin() + "/")},
+                                    [this](qb::http::Response r) { responses.emplace(2, std::move(r)); }));
+    ASSERT_TRUE(pump([&] { return responses.size() == 2; }));
+    int refusals       = 0;
+    probe->refuse_send = [&](std::uint64_t, std::uint64_t) {
+        return ++refusals == 1;
+    };
+    std::optional<qb::http::drain_outcome> outcome;
+    EXPECT_NO_THROW(EXPECT_TRUE(server->drain(5s, [&](qb::http::drain_outcome how) { outcome = how; })));
+    EXPECT_TRUE(pump([&] { return outcome.has_value(); }, 10s));
+    EXPECT_EQ(outcome, qb::http::drain_outcome::drained);
+    EXPECT_GT(refusals, 1) << "the case proves nothing";
+    other->disconnect();
+}
+
 // A backend replaced, and started again, while the loop owes a turn to a connection of the former one: that turn writes
 // nothing, for the connection's id is another peer's by then.
 TEST_F(Http3OutputBoundsLoopback, TheTurnOfAReplacedBackendsConnectionWritesNothing) {
@@ -1398,6 +1424,125 @@ TEST_F(Http3OutputBoundsLoopback, TheTurnOfAReplacedBackendsConnectionWritesNoth
         qb::io::async::run(EVRUN_NOWAIT);
     EXPECT_EQ(strays, 0) << "written to a connection the new backend never had";
     waiting.clear();
+}
+
+// The client's side of it. What the transport refuses of an upload is asked again, however often it refuses: it was asked
+// once, and with nothing of the upload on its way no acknowledgement would come to write the rest.
+TEST_F(Http3OutputBoundsLoopback, AnUploadWhoseSendsAreRefusedIsAskedAgainUntilTheyLeave) {
+    const auto body = pattern(300 * 1024);
+    server->router().post("/upload", [&](std::shared_ptr<Context> ctx) {
+        ctx->text(ctx->request().body().as<std::string>() == body ? "whole" : "not what was sent");
+    });
+    listen({});
+    client->set_settings(bounds(16, 64 * 1024));
+    auto  watched = std::make_unique<qb::http::test::HeldQuicBackend>();
+    auto *probe   = watched.get();
+    client->set_backend(std::move(watched));
+    int sends = 0, refusals = 0;
+    probe->refuse_send = [&](std::uint64_t, std::uint64_t stream_id) {
+        const bool now = stream_id == 0 && ++sends > 6 && refusals < 5; // the first ones go; what they hold is acknowledged
+        refusals += now ? 1 : 0;
+        return now;
+    };
+    ask(1, "/upload", body);
+    ASSERT_TRUE(pump([&] { return responses.count(1) == 1; }, 5s)) << refusals << " refusals, and nothing asks again";
+    EXPECT_EQ(body_of(1), "whole");
+    EXPECT_EQ(refusals, 5) << "the case proves nothing";
+}
+
+// Refused as the program pushes: the push took the request, and hears nothing of it. It threw, and closed the connection.
+TEST_F(Http3OutputBoundsLoopback, ARequestWhoseFirstSendIsRefusedLeavesByItself) {
+    server->router().get("/", [](std::shared_ptr<Context> ctx) { ctx->text("served"); });
+    listen({});
+    auto  watched = std::make_unique<qb::http::test::HeldQuicBackend>();
+    auto *probe   = watched.get();
+    client->set_backend(std::move(watched));
+    ask(1, "/");
+    EXPECT_EQ(body_of(1), "served");
+    int refusals       = 0;
+    probe->refuse_send = [&](std::uint64_t, std::uint64_t) {
+        return ++refusals <= 3;
+    };
+    ASSERT_NO_THROW(ask(2, "/"));
+    EXPECT_EQ(refusals, 1);
+    ask(3, "/");
+    EXPECT_EQ(body_of(2), "served");
+    EXPECT_EQ(body_of(3), "served");
+    EXPECT_GE(refusals, 3);
+}
+
+// Refused as the connection opens, its own streams: nothing was asked on it yet, so it is failed at once and told with its
+// cause, not kept (bind_own_streams()). The turn the refusal asked for finds no connection; the next connect() serves.
+TEST_F(Http3OutputBoundsLoopback, AConnectionWhoseOwnStreamsAreRefusedFailsItsConnectAndTheNextServes) {
+    server->router().get("/", [](std::shared_ptr<Context> ctx) { ctx->text("served"); });
+    listen({});
+    auto  watched = std::make_unique<qb::http::test::HeldQuicBackend>();
+    auto *probe   = watched.get();
+    client->set_backend(std::move(watched));
+    int refusals       = 0;
+    probe->refuse_send = [&](std::uint64_t, std::uint64_t) {
+        return ++refusals == 1;
+    };
+    std::vector<std::pair<bool, std::string>> connected;
+    const auto                                told = [&](bool ok, std::string const &why) {
+        connected.emplace_back(ok, why);
+    };
+    ASSERT_TRUE(client->connect(told));
+    ASSERT_TRUE(pump([&] { return connected.size() == 1; }));
+    EXPECT_FALSE(connected[0].first);
+    EXPECT_NE(connected[0].second.find("the first write of the three streams"), std::string::npos) << connected[0].second;
+    const auto until = std::chrono::steady_clock::now() + 50ms; // the refusal's own turn comes 1 ms after it
+    (void) pump([&] { return std::chrono::steady_clock::now() >= until; }, 1s);
+    EXPECT_EQ(refusals, 1) << "asked again for a connection that is gone";
+    ASSERT_TRUE(client->connect(told));
+    ask(1, "/");
+    EXPECT_EQ(body_of(1), "served");
+    ASSERT_EQ(connected.size(), 2u);
+    EXPECT_TRUE(connected[1].first);
+}
+
+// A client let go of while its transport refuses: the asking ends with it.
+TEST_F(Http3OutputBoundsLoopback, AClientThatGoesWhileItsTransportRefusesIsAskedNothingMore) {
+    server->router().get("/", [](std::shared_ptr<Context> ctx) { ctx->text("served"); });
+    listen({});
+    for (const bool disconnected : {false, true}) {
+        SCOPED_TRACE(disconnected);
+        auto other = qb::http3::make_client(origin());
+        other->set_verify_peer(false);
+        other->set_auto_reconnect(false);
+        auto  watched  = std::make_unique<qb::http::test::HeldQuicBackend>();
+        auto *probe    = watched.get();
+        int   refusals = 0;
+        other->set_backend(std::move(watched));
+        bool connected = false; // a refusal of the connection's own streams fails its connect() at once: those are taken first
+        ASSERT_TRUE(other->connect([&connected](bool ok, std::string const &) { connected = ok; }));
+        ASSERT_TRUE(pump([&] { return connected; }, 5s));
+        probe->refuse_send = [&](std::uint64_t, std::uint64_t) {
+            ++refusals;
+            return true;
+        };
+        int answers = 0;
+        ASSERT_TRUE(other->push_request(qb::http::Request{qb::http::method::GET, qb::io::uri(origin() + "/")}, [&](qb::http::Response r) {
+            ++answers;
+            EXPECT_EQ(r.status(), qb::http::status::SERVICE_UNAVAILABLE);
+        }));
+        ASSERT_TRUE(pump([&] { return refusals >= 3; }, 5s));
+        const auto after_a_while = std::chrono::steady_clock::now() + 700ms;
+        (void) pump([&] { return std::chrono::steady_clock::now() >= after_a_while; }, 1s);
+        EXPECT_LE(refusals, 25) << "asked at the first wait's pace: each is twice the one before"; // 14, to 100 ms
+        if (disconnected) {
+            other->disconnect();
+            ASSERT_TRUE(pump([&] { return answers == 1; }, 5s));
+        }
+        const auto                       asked = refusals;
+        std::weak_ptr<qb::http3::Client> gone  = other;
+        other.reset();
+        EXPECT_TRUE(pump([&] { return gone.expired(); }, 5s));
+        const auto until = std::chrono::steady_clock::now() + 250ms; // longer than two waits of the timer
+        (void) pump([&] { return std::chrono::steady_clock::now() >= until; }, 1s);
+        EXPECT_EQ(refusals, asked);
+        EXPECT_EQ(answers, 1);
+    }
 }
 
 } // namespace http3_output_bounds_test
