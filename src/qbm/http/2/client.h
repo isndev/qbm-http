@@ -883,6 +883,8 @@ private:
     void call_now(Fn &&fn);
     /// Keeps @p answer, a closure that ends its callback as it calls it, for the client's turn, which is asked.
     /// @p request / @p batch: whose answer it is, 0 for neither.
+    /// One there is no memory to keep is heard now instead, once, inside the call that gives it: ahead of those owed before
+    /// it, which are heard on the turn, in their order (Huly QB-1284).
     template <typename Answer>
     void owe(Answer answer, std::uint64_t request = 0, std::uint64_t batch = 0) noexcept;
     /// An answer the client gives by itself, now or kept: @p answer, the completion of a coroutine's call.

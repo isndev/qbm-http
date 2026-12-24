@@ -310,7 +310,8 @@ class ClientAllocFailure : public ::testing::Test {};
 TYPED_TEST_SUITE(ClientAllocFailure, Clients);
 
 // A refused request pushed while an answer is owed: its refusal is kept for the client's turn. One outcome for the push,
-// whichever of its allocations fails: the exception, or the callback heard.
+// whichever of its allocations fails: the exception, or the callback heard -- inside the push, ahead of the answer owed, when
+// there is no memory to keep the refusal.
 TYPED_TEST(ClientAllocFailure, ARefusalKeptForTheClientsTurnIsHeardOrItsPushThrows) {
     QBM_CLIENT_ALLOC_SKIP_IN_MSVC_DEBUG();
     qb::io::async::init();
@@ -332,6 +333,8 @@ TYPED_TEST(ClientAllocFailure, ARefusalKeptForTheClientsTurnIsHeardOrItsPushThro
         }
         run.fired = disarm();
         callback  = nullptr;
+        EXPECT_EQ(run.before, 1) << "allocation " << nth << ": the answer owed is heard on the turn, " << (run.heard ? "behind" : "before")
+                                 << " ours";
         turns(4);
         EXPECT_EQ(run.heard + (run.threw ? 1 : 0), 1) << "allocation " << nth << ": heard " << run.heard << ", threw " << run.threw;
         run.destroying = true; // no turn is left to hear a refusal on: the first is answered inside its push

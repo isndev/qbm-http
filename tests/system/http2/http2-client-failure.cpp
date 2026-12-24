@@ -47,6 +47,7 @@
 #include "../../shared/closure_end_places.h"
 #include "../../shared/loopback_server.h"
 #include "../../shared/ssl_test_resource.h"
+#include "../../shared/tls_closing_peer.h"
 
 #if !defined(_WIN32)
 #include <sys/socket.h>
@@ -2040,6 +2041,77 @@ TEST(Http2RetryHookEnd, AReplacedHookThatHoldsTheLastReferenceEndsTheClient) {
     client.reset();
     EXPECT_TRUE(pump([&] { return watch.expired(); }, 30s)) << "the hook was " << (told ? "" : "never ") << "told of a wait";
     EXPECT_TRUE(told);
+}
+
+// A hook that lets go of the last reference to its client, which waits for the next attempt: whichever way the attempt
+// before ended, the client ends once the hook has returned, and nothing of it is read after.
+TEST(Http2RetryHookEnd, AHookThatLetsGoOfTheLastReferenceEndsTheClientAfterItsCall) {
+    using namespace closure_end_test;
+    ASSERT_TRUE(qb::http::test::certs_available());
+    qb::io::async::init();
+    qb::io::tcp::listener silent; // connections are taken by the system, and nobody speaks
+    ASSERT_EQ(silent.listen_v4(0, "127.0.0.1"), 0);
+    qb::http::test::TlsClosingPeer closes{4}; // the transport comes up, and drops before the client is connected
+    struct {
+        char const   *name;
+        std::uint16_t port;
+    } const ways[] = {
+        {"refused", qb::http::test::ephemeral_port()},
+        {"timed out", silent.local_endpoint().port()},
+        {"dropped", closes.port()},
+    };
+    for (auto const &way : ways) {
+        SCOPED_TRACE(way.name);
+        // of a block of its own: no weak reference keeps it from the reader of freed memory
+        std::shared_ptr<qb::http2::Client> client(new qb::http2::Client("https://127.0.0.1:" + std::to_string(way.port)));
+        client->set_verify_peer(false);
+        client->set_connect_timeout(way.name == std::string("timed out") ? 50ms : 20s);
+        Seen        seen;
+        std::string read;
+        int         told = 0;
+        client->enable_auto_reconnect(soon([&, held = std::make_shared<Held>(seen), text = std::string(200, 'x')](int, qb::duration) {
+            ++told;
+            client.reset();
+            EXPECT_EQ(seen.ends, 0) << "it ended under its own call";
+            read = text;
+        }));
+        std::function<void(qb::http::Response)> again = [&](qb::http::Response const &) {
+            if (client)
+                static_cast<void>(client->push_request(get("/ok"), again));
+        };
+        ASSERT_TRUE(client->push_request(get("/ok"), again));
+        EXPECT_TRUE(pump([&] { return seen.ends > 0; }, 30s)) << "told " << told << " times";
+        EXPECT_EQ(told, 1);
+        EXPECT_EQ(read, std::string(200, 'x'));
+        turns();
+        EXPECT_EQ(seen.ends, 1);
+    }
+}
+
+// The hook is a callback as the others are: what it pushes is never answered inside its own push.
+TEST(Http2RetryHook, WhatItPushesIsAnsweredOnTheClientsTurn) {
+    using namespace closure_end_test;
+    qb::io::async::init();
+    auto        client = Http2{}.client();
+    auto *const raw    = client.get();
+    bool        inside = false, pushed = false;
+    std::string heard;
+    const auto  hears = [&](char const *const what) {
+        return [&, what](auto const &) {
+            EXPECT_FALSE(inside) << what << " was answered inside the hook that pushed it";
+            heard += what;
+        };
+    };
+    raw->enable_auto_reconnect(soon([&](int, qb::duration) {
+        if (std::exchange(pushed, true))
+            return;
+        inside = true;
+        EXPECT_TRUE(raw->push_requests({}, hears("batch ")));
+        EXPECT_TRUE(raw->push_request(get("https://elsewhere.invalid/"), hears("refused ")));
+        inside = false;
+    }));
+    retries_until(client, [&] { return heard.size() >= 14; });
+    EXPECT_EQ(heard, "batch refused ") << "each once, in their order";
 }
 
 // The hook nobody replaced ends in the client's destructor, the client whole: what it pushes is refused, and what it arms
