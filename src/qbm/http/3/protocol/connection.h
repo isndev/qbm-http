@@ -518,11 +518,16 @@ add_regular_headers(header_block &block, Message const &msg, std::size_t &fields
             }
         }
     } else {
+        // A 204 declares no length, 0 included (RFC 9110 §8.6): a client takes another for a malformed message (Huly QB-1284).
+        const bool undeclared = msg.status().code() == 204;
         // A name is lowercase already: the headers map stores it folded, and is_valid_header_field() refuses an
         // uppercase one. It was copied and folded again, then copied again by is_forbidden_h3_header() (Huly QB-1191).
         for (auto const &[name, values] : msg.headers()) {
             if (name.empty() || name.front() == ':' || is_forbidden_h3_header(name)) {
                 return false;
+            }
+            if (undeclared && name == "content-length") {
+                continue;
             }
             // A response's `host` is sent, as HTTP/1.1 and HTTP/2 send it: no connection-specific field (RFC 9114 §4.2),
             // and no authority a response names. It was dropped, as a request's is (Huly QB-1189).
@@ -665,8 +670,15 @@ make_request_headers(qb::http::Request const &request) {
     return make_request_headers(request, plan_trailers(request));
 }
 
+/// Whether a response's status is one that carries no content, whatever the request (RFC 9110 §15: 1xx, 204, 304).
+inline bool
+status_carries_no_content(qb::http::Response const &response) noexcept {
+    const auto status_code = response.status().code();
+    return (status_code >= 100 && status_code < 200) || status_code == 204 || status_code == 304;
+}
+
 /**
- * @brief Decide whether a response body must satisfy its declared content-length.
+ * @brief Decide whether a response body must satisfy its declared content-length: whether it is sent.
  * @param response       Response being sent.
  * @param request_method Method of the request being answered.
  * @return @c false for responses with no payload semantics (HEAD requests, 1xx,
@@ -675,11 +687,7 @@ make_request_headers(qb::http::Request const &request) {
  */
 inline bool
 response_body_length_must_match(qb::http::Response const &response, qb::http::Method request_method) noexcept {
-    if (request_method == qb::http::method::HEAD) {
-        return false;
-    }
-    const auto status_code = response.status().code();
-    return !((status_code >= 100 && status_code < 200) || status_code == 204 || status_code == 304);
+    return request_method != qb::http::method::HEAD && !status_carries_no_content(response);
 }
 
 /**
@@ -687,13 +695,16 @@ response_body_length_must_match(qb::http::Response const &response, qb::http::Me
  * @param response Response to serialize.
  * @param trailers Its trailer section (plan_trailers): the fields it takes are left out, its
  *        announcement added.
+ * @param length_of_body Whether the body is the one the exchange is about: a @c content-length is then made of a
+ *        non-empty one when none was supplied. Not for a streamed response's head, whose body is not read, nor for a
+ *        status without content (Huly QB-1284).
  * @return The field block, or @c std::nullopt if regular-header assembly fails,
  *         the field-count limit is hit, or @c trailers() carries a field a trailer
- *         section must not. A @c content-length is synthesized when the body is
- *         non-empty and none was supplied.
+ *         section must not.
  */
 inline std::optional<header_block>
-make_response_headers(qb::http::Response const &response, std::optional<qb::http::detail::outgoing_trailers> const &trailers) {
+make_response_headers(qb::http::Response const &response, std::optional<qb::http::detail::outgoing_trailers> const &trailers,
+                      bool length_of_body = true) {
     if (trailers && !trailers->forbidden.empty()) {
         return std::nullopt;
     }
@@ -703,7 +714,7 @@ make_response_headers(qb::http::Response const &response, std::optional<qb::http
     if (!add_regular_headers(block, response, fields, trailers ? &*trailers : nullptr)) {
         return std::nullopt;
     }
-    if (!response.body().empty() && !response.has_header("content-length")) {
+    if (length_of_body && !response.body().empty() && !response.has_header("content-length")) {
         if (++fields > qb::http::protocol_limits::MAX_HEADERS_COUNT) {
             return std::nullopt;
         }
@@ -1096,6 +1107,7 @@ public:
 private:
     struct stream_state {
         qb::http::Request    request;
+        qb::http::Method     method; ///< server: the request's, kept when the owner takes it: a HEAD's answer is its head alone
         qb::http::Response   response;
         detail::header_block incoming_headers;
         nghttp3_data_reader  reader{read_data_cb};
@@ -1995,6 +2007,7 @@ private:
             if (!uri) {
                 return false;
             }
+            st.method                = parsed_method;
             st.request.method()      = parsed_method;
             st.request.uri()         = std::move(*uri);
             st.request.major_version = 3;
@@ -2441,10 +2454,14 @@ public:
 
     /**
      * @brief Submit a response (server role) on a request stream.
+     * @details The answer to a HEAD is the head its GET's would have, the body's length told; a 204's or a 304's is its
+     *          head alone, a 204's with no @c content-length. Neither is sent the body the response holds, nor a trailer
+     *          section: a client takes either for a malformed message, for which some, nghttp3's among them, close the
+     *          connection and every exchange on it (Huly QB-1284).
      * @param stream_id Stream the request arrived on.
      * @param response  Response to send.
-     * @return @c true on success; @c false if the declared @c content-length is
-     *         malformed or (where it must match) disagrees with the body, header
+     * @return @c true on success; @c false if the status is informational -- no response ends with one --, the declared
+     *         @c content-length is malformed or (where it must match) disagrees with the body, header
      *         assembly fails, nghttp3 rejects the submission, or a @c trailer
      *         header is present but no valid trailer block can be built. On
      *         success the body is captured, trailers are submitted when present,
@@ -2461,22 +2478,30 @@ public:
         if (st.body_submitted) {
             return false;
         }
-        const auto declared_length = detail::declared_content_length(response);
-        if (!declared_length.ok
-            || (declared_length.value && detail::response_body_length_must_match(response, st.request.method())
-                && *declared_length.value != response.body().size())) {
+        if (response.status().code() < 200) {
+            LOG_HTTP_WARN("HTTP/3 connection: a response of status " << response.status().code() << " answers no request; its stream is reset");
             return false;
+        }
+        const bool no_content      = detail::status_carries_no_content(response);
+        const bool content         = detail::response_body_length_must_match(response, st.method);
+        const auto declared_length = detail::declared_content_length(response);
+        if (!declared_length.ok || (declared_length.value && content && *declared_length.value != response.body().size())) {
+            return false;
+        }
+        if (no_content && !response.body().empty()) {
+            LOG_HTTP_WARN("HTTP/3 connection: a response of status " << response.status().code() << " carries no content; its body of "
+                                                                     << response.body().size() << " bytes is not sent");
         }
         // The trailer section, built and validated before anything is submitted: a refusal used
         // to come after the headers and body were queued, and an announced field left unset, or an
         // empty body, refused a response HTTP/1.1 and HTTP/2 send (Huly QB-1073).
-        const auto plan    = detail::plan_trailers(response);
-        auto       headers = detail::make_response_headers(response, plan);
+        const auto plan    = no_content ? std::nullopt : detail::plan_trailers(response);
+        auto       headers = detail::make_response_headers(response, plan, !no_content);
         if (!headers) {
             return false;
         }
         std::optional<detail::header_block> trailers;
-        if (plan && !plan->fields.empty()) {
+        if (content && plan && !plan->fields.empty()) {
             trailers = detail::make_trailer_block(*plan);
             if (!trailers) {
                 return false;
@@ -2485,7 +2510,9 @@ public:
         if (headers->section_size > _peer_max_field_section_size || (trailers && trailers->section_size > _peer_max_field_section_size)) {
             return false; // past the client's SETTINGS_MAX_FIELD_SECTION_SIZE (Huly QB-1204)
         }
-        st.tx_body   = response.body().template as<std::string>();
+        if (content) {
+            st.tx_body = response.body().template as<std::string>();
+        }
         st.tx_offset = 0;
         // The trailers follow the body, an empty one included: without a reader nghttp3 ends the
         // stream on the HEADERS, and the trailer submission then fails.
@@ -2510,7 +2537,9 @@ public:
      *        the stream ends at end_streamed_response(), after the trailer section the response carries by then. The
      *        head is judged as submit_response() judges one: a malformed `content-length`, a section that cannot be
      *        built or that passes the peer's SETTINGS_MAX_FIELD_SECTION_SIZE, a second response on the stream refuse it,
-     *        nothing submitted; a declared `content-length` is compared to no body (the stream counts the pieces).
+     *        nothing submitted; a declared `content-length` is compared to no body (the stream counts the pieces). A
+     *        status without content has nothing to stream, and is refused; the answer to a HEAD is whole at its head, and
+     *        ends there.
      * @return @c true once the head is submitted and the output drained; @c false when it was refused.
      */
     bool
@@ -2519,7 +2548,7 @@ public:
         if (st.body_submitted) {
             return false; // a second response on one stream (RFC 9114 section 4.1)
         }
-        if (!detail::declared_content_length(response).ok) {
+        if (detail::status_carries_no_content(response) || !detail::declared_content_length(response).ok) {
             return false;
         }
         // The fields a trailer section the head already carries takes leave the head and are announced; the section
@@ -2529,9 +2558,11 @@ public:
         if (!headers || headers->section_size > _peer_max_field_section_size) {
             return false;
         }
-        st.streamed = std::make_unique<detail::streamed_body>();
-        const auto rv =
-            nghttp3_conn_submit_response(_conn, static_cast<int64_t>(stream_id), headers->nva.data(), headers->nva.size(), &st.reader);
+        if (st.method != qb::http::method::HEAD) {
+            st.streamed = std::make_unique<detail::streamed_body>();
+        }
+        const auto rv = nghttp3_conn_submit_response(_conn, static_cast<int64_t>(stream_id), headers->nva.data(), headers->nva.size(),
+                                                     st.streamed ? &st.reader : nullptr);
         if (rv != 0) {
             st.streamed.reset();
             return false;

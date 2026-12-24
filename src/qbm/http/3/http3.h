@@ -368,9 +368,10 @@ public:
     /**
      * @brief Serialize and send an HTTP response on this stream.
      *
-     * Stamps the response with this stream id, fills in @c content-length when
-     * missing and a body is present, and applies HEAD semantics (sends headers
-     * with an empty body while still advertising the would-be content length).
+     * Stamps the response with this stream id and fills in @c content-length when
+     * missing and a body is sent. The connection sends a HEAD's response as its head
+     * alone, the body's length told, and a status without content without its body
+     * (connection::submit_response()).
      *
      * @param response Response to send; its @c stream_id is overwritten.
      * @return Reference to the session's output pipe.
@@ -378,16 +379,8 @@ public:
     auto &
     operator<<(qb::http::Response &response) {
         response.stream_id = _stream_id;
-        if (_request_method == qb::http::method::HEAD) {
-            auto head_response = response;
-            if (!head_response.has_header("content-length") && !response.body().empty()) {
-                head_response.set_header("content-length", std::to_string(response.body().size()));
-            }
-            head_response.body().clear();
-            _server->send_response(_connection_id, _stream_id, head_response);
-            return _out;
-        }
-        if (!response.has_header("content-length") && !response.body().empty()) {
+        if (qb::protocol::http3::detail::response_body_length_must_match(response, _request_method) && !response.body().empty()
+            && !response.has_header("content-length")) {
             response.set_header("content-length", std::to_string(response.body().size()));
         }
         _server->send_response(_connection_id, _stream_id, response);

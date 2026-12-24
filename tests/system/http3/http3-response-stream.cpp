@@ -394,6 +394,28 @@ TEST(Http3ResponseStreamDirect, ASecondResponseOnTheStreamIsRefused) {
     EXPECT_FALSE(pair.server.begin_streamed_response(4, malformed)) << "a malformed content-length refuses the head";
 }
 
+/// Huly QB-1284: a head whose message ends with it begins no stream.
+TEST(Http3ResponseStreamDirect, AHeadThatIsTheWholeAnswerBeginsNoStream) {
+    Pair pair;
+    pair.get();
+    for (const auto status : {qb::http::status::NO_CONTENT, qb::http::status::NOT_MODIFIED, qb::http::status::EARLY_HINTS}) {
+        auto response     = ok_response();
+        response.status() = status;
+        EXPECT_FALSE(pair.server.begin_streamed_response(0, response));
+        EXPECT_EQ(pair.server_sent(0).first, 0u) << "nothing of it was submitted";
+    }
+    qb::http::Request request{qb::http::method::HEAD, qb::io::uri("https://example.test/head")};
+    ASSERT_TRUE(pair.client.submit_request(4, request));
+    pair.settle();
+    ASSERT_TRUE(pair.server.begin_streamed_response(4, ok_response()));
+    EXPECT_FALSE(pair.server.is_streaming_response(4));
+    EXPECT_TRUE(pair.server_sent(4).second) << "the answer to a HEAD ends at its head";
+    EXPECT_FALSE(pair.server.write_streamed_body(4, "a piece"));
+    pair.settle();
+    ASSERT_EQ(pair.client_owner.responses.size(), 1u);
+    EXPECT_TRUE(pair.client_owner.responses.front().body().empty());
+}
+
 // =============================================================================================== part 2: QUIC loopback
 using H3Session = qb::http3::DefaultSession;
 using H3Ctx     = qb::http::Context<H3Session>;

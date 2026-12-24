@@ -355,7 +355,7 @@ if(QBM_HTTP_HAS_HTTP3)
     qhttp_test(system http3-connection-direct system/http3/http3-connection-direct.cpp EXTRA_LABELS http3)
     qhttp_test(system http3-loopback   system/http3/http3-loopback.cpp REQUIRES quic ssl live EXTRA_LABELS http3 quic ssl)
     # Huly QB-86; and what a connection's output may hold in its QUIC transport (Huly QB-1284), a source of the same binary
-    qhttp_test(system http3-response-stream "system/http3/http3-response-stream.cpp;system/http3/http3-output-bounds.cpp" REQUIRES quic ssl live EXTRA_LABELS http3 quic ssl routing)
+    qhttp_test(system http3-response-stream "system/http3/http3-response-stream.cpp;system/http3/http3-output-bounds.cpp;system/http3/http3-answers.cpp" REQUIRES quic ssl live EXTRA_LABELS http3 quic ssl routing)
     qhttp_test(system http3-client-failure system/http3/http3-client-failure.cpp REQUIRES quic ssl live EXTRA_LABELS http3 quic ssl) # Huly QB-1284: the failure each client-made response carries
     qhttp_test(system http3-generation system/http3/http3-generation.cpp REQUIRES quic ssl live EXTRA_LABELS http3 quic ssl) # Huly QB-1284: the end of a QUIC endpoint's generation of connections
     qhttp_test(system http3-interop    system/http3/http3-interop.cpp  REQUIRES quic ssl live EXTRA_LABELS http3 interop)
