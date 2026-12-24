@@ -216,6 +216,25 @@ TEST_F(Http3Answers, AHeadIsAnsweredByTheHeadOfItsGet) {
     }
 }
 
+TEST_F(Http3Answers, AStreamedAnswerWhoseHeadIsRefusedIsCancelledForAHeadToo) {
+    for (const qb::http::Method method : {qb::http::method::GET, qb::http::method::HEAD}) {
+        SCOPED_TRACE(std::string(method));
+        bool       over = false;
+        const auto got  = answered(
+            [&](Context &ctx) {
+                ctx.response().status() = qb::http::status::OK;
+                ctx.response().set_header("connection", "close"); // no field of HTTP/3: the head is refused
+                const auto stream = ctx.begin_stream();
+                over              = !stream || stream->cancelled();
+            },
+            method);
+        EXPECT_EQ(got.status(), qb::http::status::BAD_GATEWAY) << "the stream is reset, its request alone failed";
+        EXPECT_TRUE(cancelled) << "the request reads answered: nothing of its response left";
+        EXPECT_TRUE(over);
+        EXPECT_EQ(sent_hooks, 0u);
+    }
+}
+
 } // namespace http3_answers_test
 
 #else // !QBM_HTTP_HAS_HTTP3

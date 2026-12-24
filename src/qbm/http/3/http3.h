@@ -427,7 +427,7 @@ public:
     }
 
     /// Write the head of `ctx.response()` now -- its header section, the body to follow through the stream; a HEAD's
-    /// response goes whole and headers-only, as any HEAD response does here -- and keep the stream to notify. `false`
+    /// response is whole at its head, and ends there -- and keep the stream to notify. `false`
     /// when the head was refused (the server then reset the stream, H3_REQUEST_CANCELLED) or the session cannot answer
     /// `ctx`. A context being routed is NOT adopted here: attach_context() stores it when route() returns, and a
     /// `POST_RESPONSE_SEND` the FIN earns before then is deferred to that call -- adopting it early ran the hook twice
@@ -444,12 +444,18 @@ public:
             // program's POST_RESPONSE_SEND hook runs under it, and the session is read after: a server destroyed from
             // that hook is undefined, as in 3.3.0 (the contract of `Server`); `std::exit()` from it is legal.
             qb::io::async::quic::endpoint::call_scope call{*_server};
+            bool                                      left = false;
             try {
                 const ending_flag ending{_stream_ending};
-                *this << response;
+                left = _server->begin_streamed_response(_connection_id, _stream_id, response);
             } catch (...) {
                 head_failed(ctx);
                 throw;
+            }
+            if (!left) {
+                ctx.cancel("the response head could not be sent"); // first: the context completes a HEAD whose head's sends threw
+                call.finish();
+                return false;
             }
             // The whole HEAD left, its FIN with it: what its hook's deferral fails at is not the head's -- reset behind
             // the FIN and cancelled, a complete response was taken back.
