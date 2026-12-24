@@ -2010,6 +2010,64 @@ TEST(Http2RetryHookEnd, APolicyArmedByTheEndOfTheReplacedOneIsKept) {
     EXPECT_GT(third, 0);
 }
 
+// A hook may hold the last reference to its client: replaced, it ends last, and the client with it.
+TEST(Http2RetryHookEnd, AReplacedHookThatHoldsTheLastReferenceEndsTheClient) {
+    using namespace closure_end_test;
+    qb::io::async::init();
+    {
+        auto                                   client = Http2{}.client();
+        auto *const                            raw    = client.get();
+        std::weak_ptr<qb::http2::Client> const watch{client};
+        raw->enable_auto_reconnect(soon([held = std::move(client)](int, qb::duration) {}));
+        ASSERT_FALSE(watch.expired());
+        raw->enable_auto_reconnect();
+        EXPECT_TRUE(watch.expired());
+    }
+    // The same from the call of the hook.
+    auto                                   client = Http2{}.client();
+    auto *const                            raw    = client.get();
+    std::weak_ptr<qb::http2::Client> const watch{client};
+    bool                                   told = false;
+    raw->enable_auto_reconnect(soon([held = client, raw, &told](int, qb::duration) {
+        raw->enable_auto_reconnect();
+        told = true;
+    }));
+    std::function<void(qb::http::Response)> again = [&](qb::http::Response const &) {
+        if (!told)
+            static_cast<void>(raw->push_request(get("/ok"), again));
+    };
+    ASSERT_TRUE(raw->push_request(get("/ok"), again));
+    client.reset();
+    EXPECT_TRUE(pump([&] { return watch.expired(); }, 30s)) << "the hook was " << (told ? "" : "never ") << "told of a wait";
+    EXPECT_TRUE(told);
+}
+
+// The hook nobody replaced ends in the client's destructor, the client whole: what it pushes is refused, and what it arms
+// is not kept.
+TEST(Http2RetryHookEnd, TheHookOfADestroyedClientEndsWhileTheClientIsWhole) {
+    using namespace closure_end_test;
+    qb::io::async::init();
+    auto        client = Http2{}.client();
+    auto *const raw    = client.get();
+    Seen        seen, armed_there;
+    int         answered = 0;
+    {
+        auto held  = std::make_shared<Held>(seen);
+        held->then = [&, raw] {
+            static_cast<void>(raw->push_request(get("/ok"), [&answered](qb::http::Response const &response) {
+                EXPECT_EQ(response.status(), qb::http::status::SERVICE_UNAVAILABLE);
+                ++answered;
+            }));
+            raw->enable_auto_reconnect(soon([other = std::make_shared<Held>(armed_there)](int, qb::duration) {}));
+            EXPECT_EQ(armed_there.ends, 1);
+        };
+        raw->enable_auto_reconnect(soon([held = std::move(held)](int, qb::duration) {}));
+    }
+    client.reset();
+    EXPECT_EQ(seen.ends, 1);
+    EXPECT_EQ(answered, 1);
+}
+
 // ---- detail::callable_place, where a callable is replaced with no memory asked for
 namespace closure_end_test {
 
