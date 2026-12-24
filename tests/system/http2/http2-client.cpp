@@ -95,7 +95,7 @@
 //                              Http2ClientGoawayTest, Http2ResponseStreamTest, Http2StaticFilesTest, Http2Extraction,
 //                              Http2FallbackTimeout, Http2NativeTimeout, Http2StreamSweep, Http2StreamSweepExtraction,
 //                              Http2RefusedBlock, Http2SessionReason, Http2FallbackIdentity, Http2ClientBodyLimit,
-//                              Http2CancelReentry; Http2ClientTest (2): the trailers
+//                              Http2CancelReentry, Http2ContextLifetime; Http2ClientTest (2): the trailers
 //   3  http2-client-callbacks  Http2ClientTest (29): what a callback may do -- push, connect, run the loop -- and one
 //                              queue of the answers
 //   4  http2-client-throws     Http2ClientCrossingTest (5; 4 with no logger): what a server sends on a stream the client
@@ -9780,5 +9780,226 @@ TEST(Http2CancelReentry, ASessionExtractedByAHookUnderAPeersStreamResetCancelsEa
 
 TEST(Http2CancelReentry, ASessionExtractedByAHookUnderAStreamErrorCancelsEachContextOnce) {
     http2_cancel_reentry_test::extracted_under_a_peers_reset(0x8); // CANCEL: on(Http2StreamErrorEvent)
+}
+
+// A context leaves with its stream, whoever ended the stream and whenever -- its own handler, still running, included
+// (Huly QB-1284). The session's table took the context of a request its handler had reset once the reset had passed, was
+// told nothing of a NO_ERROR reset, and waited for the completion of a request the program had answered through the
+// session. Each case asks, on the same connection, for the contexts that are still there.
+namespace http2_context_lifetime_test {
+using Raw  = qb::http::test::Http2RawClient;
+using Code = qb::protocol::http2::ErrorCode;
+
+class Server;
+class Session : public qb::http2::use<Session>::session<Server> {
+public:
+    explicit Session(Server &server)
+        : session(server) {}
+};
+using Context    = qb::http::Context<Session>;
+using ContextPtr = std::shared_ptr<Context>;
+
+/// What the hooks of a run's contexts heard, on the server's thread.
+struct Heard {
+    std::atomic<int> ended{0};     ///< REQUEST_COMPLETE
+    std::atomic<int> cancelled{0}; ///< of these, contexts that read cancelled
+    std::atomic<int> sent{0};      ///< POST_RESPONSE_SEND
+};
+
+class Server : public qb::http2::use<Server>::server<Session> {
+public:
+    std::vector<std::weak_ptr<Context>>    contexts; ///< of every request but /there's and /serve's
+    std::shared_ptr<Session>               kept;     ///< a session its handler extracted, still the program's
+    std::deque<Session::transport_io_type> taken;
+    Heard                                 *heard = nullptr; ///< the run's, set before start()
+    std::atomic<int>                       there{-1};       ///< /extracted's timer: how many contexts it found
+
+    static void
+    reset(ContextPtr const &ctx, Code code) {
+        ASSERT_TRUE(ctx->session()->reset_stream(static_cast<std::uint32_t>(ctx->request().stream_id), code, "the handler's"));
+    }
+    static void
+    answer_through_the_session(ContextPtr const &ctx) {
+        qb::http::Response response;
+        response.status()  = qb::http::status::OK;
+        response.body()    = "the session's";
+        response.stream_id = ctx->request().stream_id;
+        *ctx->session() << response;
+    }
+    [[nodiscard]] int
+    alive() const {
+        return static_cast<int>(std::count_if(contexts.begin(), contexts.end(), [](auto const &context) { return !context.expired(); }));
+    }
+    void
+    route(std::string const &path, std::function<void(ContextPtr)> handler) {
+        router().get(path, [this, handler = std::move(handler)](ContextPtr ctx) {
+            contexts.push_back(ctx);
+            ctx->add_lifecycle_hook([this](Context &context, qb::http::HookPoint point) {
+                if (point == qb::http::HookPoint::POST_RESPONSE_SEND)
+                    ++heard->sent;
+                if (point != qb::http::HookPoint::REQUEST_COMPLETE)
+                    return;
+                heard->cancelled += context.is_cancelled() ? 1 : 0;
+                ++heard->ended;
+            });
+            handler(std::move(ctx));
+        });
+    }
+    /// `path` as `act` in the handler, `path`-later as `act` in a callback that holds the context.
+    void
+    now_and_later(std::string const &path, std::function<void(ContextPtr const &)> act) {
+        route(path, [act](ContextPtr ctx) { act(ctx); });
+        route(path + "-later", [act](ContextPtr ctx) { qb::io::async::callback([act, ctx] { act(ctx); }, std::chrono::milliseconds(1)); });
+    }
+
+    Server() {
+        now_and_later("/reset", [](ContextPtr const &ctx) { reset(ctx, Code::CANCEL); });
+        now_and_later("/reset-no-error", [](ContextPtr const &ctx) { reset(ctx, Code::NO_ERROR); });
+        now_and_later("/reset-streamed", [](ContextPtr const &ctx) {
+            const auto stream = ctx->begin_stream();
+            ASSERT_NE(stream, nullptr);
+            reset(ctx, Code::CANCEL);
+        });
+        now_and_later("/session", [](ContextPtr const &ctx) { answer_through_the_session(ctx); });
+        route("/reset-held", [](ContextPtr ctx) { // the program holds the context for a while after the reset
+            reset(ctx, Code::CANCEL);
+            qb::io::async::callback([ctx] { EXPECT_FALSE(ctx->is_completed() && !ctx->is_cancelled()); }, std::chrono::milliseconds(1));
+        });
+        route("/session-held", [this](ContextPtr ctx) { // completed after the session's answer has left
+            answer_through_the_session(ctx);
+            qb::io::async::callback(
+                [this, ctx] {
+                    EXPECT_FALSE(ctx->is_completed());
+                    EXPECT_EQ(heard->sent.load(), 0);
+                    ctx->complete();
+                },
+                std::chrono::milliseconds(20));
+        });
+        route("/open", [](ContextPtr) {}); // held by the session alone, its stream open
+        route("/extracted", [this](ContextPtr ctx) {
+            kept          = ctx->session();
+            auto transfer = extractSession(kept->id());
+            ASSERT_TRUE(transfer.second);
+            taken.push_back(std::move(transfer.first));
+            ctx.reset();
+            qb::io::async::callback([this] { there = alive(); }, std::chrono::milliseconds(1));
+        });
+        router().get("/answer-open", [this](ContextPtr ctx) { // answers /open's, and itself
+            const auto open = contexts.back().lock();
+            if (open)
+                open->text("open's");
+            ctx->text(open ? "answered" : "gone");
+        });
+        router().get("/there", [this](ContextPtr ctx) { ctx->text(std::to_string(alive())); });
+        router().get("/serve", [](ContextPtr ctx) { ctx->text("served"); });
+        router().compile();
+    }
+};
+using Thread = qb::http::test::ServerThread<Server>;
+
+struct Http2ContextLifetime : ::testing::Test {
+    Heard                   heard; // outlives the server
+    std::unique_ptr<Thread> thread;
+    Raw                     raw;
+
+    void
+    SetUp() override {
+        ASSERT_TRUE(qb::http::test::certs_available());
+        const std::string cert = qb::http::test::ssl_cert_path().string();
+        const std::string key  = qb::http::test::ssl_key_path().string();
+        thread                 = std::make_unique<Thread>([cert, key, this](Server &srv) -> bool {
+            srv.heard = &heard;
+            srv.transport().init(qb::io::ssl::Context::server(cert, key).alpn({"h2", "http/1.1"}));
+            if (srv.transport().listen_v4(0, "127.0.0.1") != 0)
+                return false;
+            srv.start();
+            return true;
+        });
+        ASSERT_TRUE(thread->ready());
+        ASSERT_TRUE(raw.connect(thread->port()) && raw.read_until([&] { return raw.settings_acked; }, std::chrono::seconds(3)));
+    }
+    /// A request, until its stream has ended: its answer, or "reset".
+    [[nodiscard]] std::string
+    ask(std::string_view path) {
+        const auto id = raw.request(path);
+        if (id == 0 || !raw.read_until([&] { return raw.streams[id].end_stream || raw.streams[id].reset; }, std::chrono::seconds(5)))
+            return "nothing";
+        return raw.streams[id].reset ? "reset" : raw.streams[id].body();
+    }
+    /// `path` ends in `answer`, and its context has left while the connection serves on.
+    void
+    leaves(std::string_view path, std::string_view answer, int cancelled, int sent) {
+        SCOPED_TRACE(path);
+        const int before_ended = heard.ended, before_cancelled = heard.cancelled, before_sent = heard.sent;
+        ASSERT_EQ(ask(path), answer);
+        // A callback of the handler's may hold it for a moment more: asked until it is gone.
+        const auto end   = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        auto       there = ask("/there");
+        while (there != "0" && std::chrono::steady_clock::now() < end)
+            there = ask("/there");
+        EXPECT_EQ(there, "0") << "its stream has ended, and the session keeps the context";
+        EXPECT_EQ(heard.ended - before_ended, 1);
+        EXPECT_EQ(heard.cancelled - before_cancelled, cancelled);
+        EXPECT_EQ(heard.sent - before_sent, sent);
+    }
+};
+} // namespace http2_context_lifetime_test
+using http2_context_lifetime_test::Http2ContextLifetime;
+
+TEST_F(Http2ContextLifetime, AContextLeavesWithTheStreamItsHandlerResets) {
+    leaves("/reset", "reset", 1, 0);
+    leaves("/reset-held", "reset", 1, 0);
+    leaves("/reset-later", "reset", 1, 0);
+}
+
+TEST_F(Http2ContextLifetime, AContextLeavesWithAStreamResetWithNoError) {
+    leaves("/reset-no-error", "reset", 1, 0);
+    leaves("/reset-no-error-later", "reset", 1, 0);
+}
+
+TEST_F(Http2ContextLifetime, AContextLeavesWithAStreamedResponseItsHandlerResets) {
+    leaves("/reset-streamed", "reset", 1, 1);
+    leaves("/reset-streamed-later", "reset", 1, 0);
+}
+
+TEST_F(Http2ContextLifetime, AContextLeavesWithAStreamAnsweredThroughTheSession) {
+    leaves("/session", "the session's", 0, 1);
+    leaves("/session-later", "the session's", 0, 1);
+}
+
+TEST_F(Http2ContextLifetime, AContextTheProgramHoldsIsItsToCompleteAfterTheSessionsAnswer) {
+    leaves("/session-held", "the session's", 0, 1);
+}
+
+TEST_F(Http2ContextLifetime, AContextOfAnOpenStreamStaysUntilItIsAnswered) {
+    const auto open = raw.request("/open");
+    ASSERT_NE(open, 0u);
+    ASSERT_EQ(ask("/reset"), "reset");
+    ASSERT_EQ(ask("/session"), "the session's");
+    EXPECT_EQ(ask("/serve"), "served");
+    EXPECT_EQ(heard.ended, 2) << "a context left before its stream";
+    ASSERT_EQ(ask("/there"), "1");
+    ASSERT_FALSE(raw.streams[open].end_stream || raw.streams[open].reset);
+}
+
+TEST_F(Http2ContextLifetime, AContextOfAnOpenStreamIsAnsweredByWhoeverFindsIt) {
+    const auto open = raw.request("/open");
+    ASSERT_NE(open, 0u);
+    ASSERT_EQ(ask("/serve"), "served");
+    ASSERT_EQ(ask("/answer-open"), "answered");
+    ASSERT_TRUE(raw.read_until([&] { return raw.streams[open].end_stream; }, std::chrono::seconds(5)));
+    EXPECT_EQ(raw.streams[open].body(), "open's");
+    EXPECT_EQ(ask("/there"), "0");
+    EXPECT_EQ(heard.ended, 1);
+    EXPECT_EQ(heard.cancelled, 0);
+    EXPECT_EQ(heard.sent, 1);
+}
+
+TEST_F(Http2ContextLifetime, AContextLeavesWithTheConnectionItsHandlerExtracts) {
+    ASSERT_NE(raw.request("/extracted"), 0u);
+    ASSERT_TRUE(http2_context_lifetime_test::Thread::pump_until([&] { return thread->server().there.load() >= 0; }));
+    EXPECT_EQ(thread->server().there.load(), 0) << "the session the program still holds keeps the context";
+    EXPECT_EQ(heard.ended, 1);
+    EXPECT_EQ(heard.cancelled, 1);
 }
 #endif // QB_HTTP2_CLIENT_CASES == 2

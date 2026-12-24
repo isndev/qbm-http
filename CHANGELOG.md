@@ -1323,6 +1323,19 @@ All notable changes to the qbm-http module are documented here. The format is ba
   the router (`RouterClosureEndTest`, eight). Under ASan+UBSan, with libc++, 80 of these 115 cases fail on the code
   as it was.
 
+- **An HTTP/2 context leaves with its stream, whoever ended the stream (Huly QB-1284).** The session keeps a request's
+  context once the routing has returned it, cancels it when its stream is reset, and lets it go once its response has
+  left. A context whose own handler had reset the stream, and returned without `complete()` or `cancel()`, was kept
+  after the reset had passed, and never read cancelled. So was the context of a stream reset with `NO_ERROR`, in its
+  handler or later -- the protocol raises no event for that code, and a streamed response's producer was not told
+  either --, that of a request answered through the session (`session << response`) and never completed, and that of a
+  request whose handler had extracted its session. Each leaves with its stream now: `reset_stream()` cancels the
+  context whatever the code, as the handler returns when the handler itself called it, and an extraction by the handler
+  does the same; a request answered through the session is completed by the session at the next write once its stream is
+  closed, its `POST_RESPONSE_SEND` and `REQUEST_COMPLETE` run once -- unless the program still holds the context, which
+  is then its own to complete. The context of an open stream is kept, and one its handler completed leaves at the next
+  write, as before. An HTTP/3 context left with its stream already. Eight cases (`Http2ContextLifetime`) ask, on the
+  same connection, for the contexts still there; five of them fail on the code before.
 - **An HTTP/2 push reads a live client when the closure of its callback lets go of the last reference to it (Huly
   QB-1284).** `push_request()` copied its callback into the request it queues. A standard library that keeps a small
   closure inside the callback object makes that copy through a temporary, and ends the temporary inside the push: an
