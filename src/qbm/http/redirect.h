@@ -62,7 +62,7 @@ template <typename Completion>
 class redirect_state : public std::enable_shared_from_this<redirect_state<Completion>> {
     static_assert(std::is_nothrow_move_constructible_v<async::Reply>);
     Request                     _logical;
-    kept_callable_t<Completion> _complete;
+    std::decay_t<Completion>    _complete; // owned whatever its class: this form never kept a reference
     RedirectOptions             _options;
     qb::duration                _timeout;
     bool                        _verify_peer;
@@ -225,7 +225,7 @@ public:
  * The timeout is the existing connect/inactivity timeout for each attempt.
  * At the cap, on an invalid Location, on forbidden origin/downgrade or when
  * preparation fails, return the last response unchanged. No synthetic 508.
- * The callable, kept as the verbs keep theirs (1.1/http.h), is invoked once after network dispatch.
+ * The callable, moved from a temporary or copied from a name (`std::ref` shares it), is invoked once after network dispatch.
  */
 template <typename Completion>
 requires std::is_invocable_v<std::decay_t<Completion> &, async::RedirectReply &&>

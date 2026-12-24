@@ -73,11 +73,11 @@ notify(bool const destroying, char const *const client, Fn &&fn) {
 }
 
 /**
- * @brief What a function that may call a callable after it has returned keeps of it (Huly QB-1284).
+ * @brief What a function that kept a named callable by reference, and calls it after it has returned, keeps (Huly QB-1284).
  * @details The scope that made the request has usually ended by then. An object of the function's own: moved from a
  *          temporary, copied from a name -- `std::ref(callable)` shares the caller's. A name whose type cannot be copied, or
- *          whose class is polymorphic and not final (a copy could be its base alone), is kept by reference: the caller keeps
- *          that object alive until it has been called.
+ *          whose class is polymorphic and not final (a copy could be its base alone), is still kept by reference: the caller
+ *          keeps that object alive until it has been called. A function that owned its callable keeps `std::decay_t<F>`.
  * @tparam F The type a forwarding reference deduces: `T &` for a name, `T` for a temporary.
  */
 template <typename F>

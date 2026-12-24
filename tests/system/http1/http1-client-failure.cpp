@@ -1611,10 +1611,12 @@ struct Door {
                     return qb::http::PATCH(std::move(request), std::forward<Callable>(callable), 30s, false, options...);
             }
         };
-        if (follows)
+        if (!follows)
+            with();
+        else if constexpr (std::is_constructible_v<std::decay_t<Callable>, Callable>)
             with(qb::http::RedirectOptions{});
         else
-            with();
+            FAIL() << "a verb that follows redirects owns its callable: it takes no name that cannot be copied";
     }
 };
 
@@ -1678,7 +1680,7 @@ struct ConstantCounter : Counter {
     }
 };
 
-// What a door keeps, for each way to give it a callable.
+// What a door that kept a reference keeps, for each way to give it a callable.
 template <typename Given, typename Kept>
 inline constexpr bool keeps = std::is_same_v<qb::http::detail::kept_callable_t<Given>, Kept>;
 struct AbstractCallable {
@@ -1713,6 +1715,14 @@ struct Derived final : Base {
 static_assert(keeps<Base &, Base &> && keeps<Base const &, Base const &> && keeps<Base, Base>);
 static_assert(keeps<Derived &, Derived> && keeps<Derived const &, Derived>);
 
+/// A class others may derive from, which is given as what it is.
+struct Open : Counter {
+    using Counter::Counter;
+    Open(Open const &) = default;
+    virtual ~Open()    = default;
+};
+static_assert(std::is_polymorphic_v<Open> && !std::is_final_v<Open>);
+
 class OneShotDoors : public ::testing::TestWithParam<std::tuple<std::size_t, int, bool>> {
 protected:
     OneShotDoors() {
@@ -1743,6 +1753,11 @@ protected:
     std::optional<ScriptPeer> peer;
 };
 
+/// The verbs alone: they used to keep a callable given by name by reference, and still do where a copy would not be it.
+class OneShotDoorsThatBorrowed : public OneShotDoors {};
+/// The verbs that follow redirects: they have always copied it.
+class OneShotDoorsThatCopied : public OneShotDoors {};
+
 /// A function of the program, given by its name.
 inline int answers_of_a_function = 0;
 inline void
@@ -1755,6 +1770,8 @@ a_function(qb::http::async::Reply &&reply) {
 using http1_client_failure_test::Counter;
 using http1_client_failure_test::MovedCounter;
 using http1_client_failure_test::OneShotDoors;
+using http1_client_failure_test::OneShotDoorsThatBorrowed;
+using http1_client_failure_test::OneShotDoorsThatCopied;
 using http1_client_failure_test::Tally;
 
 // The most ordinary shape there is: the callback has a name, and the function that sent the request returns.
@@ -1818,7 +1835,7 @@ TEST_P(OneShotDoors, StdRefSharesTheCallersCallable) {
     EXPECT_EQ(tally.copies + tally.moves, 0);
 }
 
-TEST_P(OneShotDoors, ANamedCallableThatCannotBeCopiedIsTheOneCalled) {
+TEST_P(OneShotDoorsThatBorrowed, ANamedCallableThatCannotBeCopiedIsTheOneCalled) {
     Tally        tally;
     MovedCounter callable{tally};
     door.send(request(), callable);
@@ -1828,7 +1845,7 @@ TEST_P(OneShotDoors, ANamedCallableThatCannotBeCopiedIsTheOneCalled) {
 }
 
 // A copy made through a reference to a base would answer as the base: the caller's object is the one called.
-TEST_P(OneShotDoors, ABaseReferenceGivenByNameIsAnsweredByTheDerivedClass) {
+TEST_P(OneShotDoorsThatBorrowed, ABaseReferenceGivenByNameIsAnsweredByTheDerivedClass) {
     using http1_client_failure_test::Base;
     using http1_client_failure_test::Derived;
     Tally   tally;
@@ -1847,13 +1864,41 @@ TEST_P(OneShotDoors, ABaseReferenceGivenByNameIsAnsweredByTheDerivedClass) {
     EXPECT_EQ(named.copies, 1);
 }
 
-INSTANTIATE_TEST_SUITE_P(Http1ClientFailure, OneShotDoors,
-                         ::testing::Combine(::testing::Range(std::size_t{0}, http1_client_failure_test::verbs.size()),
-                                            ::testing::Range(0, http1_client_failure_test::transports), ::testing::Bool()),
-                         [](::testing::TestParamInfo<OneShotDoors::ParamType> const &info) {
-                             return std::string(http1_client_failure_test::verbs[std::get<0>(info.param)])
-                                    + (std::get<1>(info.param) == 1 ? "_tls" : "") + (std::get<2>(info.param) ? "_follows" : "");
-                         });
+// Theirs is a copy whatever its class: the program's own object may be gone when the answer comes.
+TEST_P(OneShotDoorsThatCopied, APolymorphicCallableGivenByNameHearsTheAnswerAfterItsScope) {
+    Tally tally;
+    {
+        http1_client_failure_test::Open callable{tally};
+        door.send(request(), callable);
+    }
+    EXPECT_EQ(tally.alive, 1) << "the request holds none of its own";
+    answered(tally, 0);
+    EXPECT_EQ(tally.copies, 1);
+}
+
+namespace http1_client_failure_test {
+
+/// Every verb, over TCP and TLS, following redirects as @p follows says.
+template <typename Follows>
+[[nodiscard]] auto
+doors(Follows const &follows) {
+    return ::testing::Combine(::testing::Range(std::size_t{0}, verbs.size()), ::testing::Range(0, transports), follows);
+}
+
+[[nodiscard]] inline std::string
+door_name(::testing::TestParamInfo<OneShotDoors::ParamType> const &info) {
+    return std::string(verbs[std::get<0>(info.param)]) + (std::get<1>(info.param) == 1 ? "_tls" : "")
+           + (std::get<2>(info.param) ? "_follows" : "");
+}
+
+} // namespace http1_client_failure_test
+
+INSTANTIATE_TEST_SUITE_P(Http1ClientFailure, OneShotDoors, http1_client_failure_test::doors(::testing::Bool()),
+                         http1_client_failure_test::door_name);
+INSTANTIATE_TEST_SUITE_P(Http1ClientFailure, OneShotDoorsThatBorrowed, http1_client_failure_test::doors(::testing::Values(false)),
+                         http1_client_failure_test::door_name);
+INSTANTIATE_TEST_SUITE_P(Http1ClientFailure, OneShotDoorsThatCopied, http1_client_failure_test::doors(::testing::Values(true)),
+                         http1_client_failure_test::door_name);
 
 // A scheme the verb refuses is answered inside the call: by the same callable an answer of the network would reach.
 TEST(Http1ClientFailure, ARefusedSchemeIsHeardByTheCallableTheRequestKeeps) {

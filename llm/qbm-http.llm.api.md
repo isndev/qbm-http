@@ -561,7 +561,7 @@ Usage (coro): `auto reply = co_await qb::http::GET(qb::http::Request{qb::http::m
 
 `struct qb::http::RedirectOptions { std::size_t max_hops = 5; bool allow_cross_origin = false; bool ignore_tls_truncation = false; };`
 `struct qb::http::async::RedirectReply : Reply { std::vector<Reply> hops; };`
-The existing `Reply` is unchanged. These overloads have required timeout, verification and options arguments. The callable is kept as the verbs above keep theirs, and invoked as an lvalue with `async::RedirectReply&&`:
+The existing `Reply` is unchanged. These overloads have required timeout, verification and options arguments. The callable is owned: a temporary is moved in, one given by name is copied, whatever its class, and `std::ref(callable)` shares it. It is invoked as an lvalue with `async::RedirectReply&&`:
 
 ```cpp
 namespace qb::http {
