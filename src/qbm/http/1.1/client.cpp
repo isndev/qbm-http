@@ -283,17 +283,27 @@ Client::call_now(Fn &&fn) noexcept {
     qb::http::detail::contained("HTTP/1.1", std::forward<Fn>(fn));
 }
 
+template <typename Fn>
+void
+Client::within_a_call(Fn &&fn) noexcept {
+    auto owner = weak_from_this().lock(); // as above
+    ++_callback_depth;
+    qb::http::detail::contained("HTTP/1.1", std::forward<Fn>(fn));
+    leave_user_callback(); // asks for the hold a callback leaves if none is queued
+}
+
 template <typename Make>
 void
 Client::give(RequestContext &ctx, Make &&make, from who) noexcept {
     ctx.timer.reset(); // first: an answered request leaves nothing armed (Huly QB-1246)
     if (given_now(who)) [[likely]] {
-        call_now([&] { call_and_end(ctx.callback, std::forward<Make>(make)()); }); // its closure ends inside the call
+        // As call_and_end(), the response made where the callback takes it: its closure ends inside the call.
+        call_now([&] { std::exchange(ctx.callback, nullptr)(std::forward<Make>(make)()); });
         return;
     }
     // Behind what is owed: the request ends here, its callback and its answer wait for the client's turn. Kept inside a
     // call: a copy of the closure that a move of the callback leaves behind ends here, and its end is the program's code.
-    call_now([&] {
+    within_a_call([&] {
         owe([response = std::forward<Make>(make)(), callback = std::exchange(ctx.callback, nullptr)]() mutable {
             call_and_end(callback, std::move(response));
         });
@@ -558,7 +568,7 @@ Client::push_request(qb::http::Request request, ResponseCallback callback) {
     // callback that ran above left a hold behind (enter_user_callback()), so this client is alive whatever it dropped.
     const bool rests = arm_pending_timeout(request_id) || (_active_request && _active_request->request_id == request_id);
     if (!rests && callback) {
-        call_now([&] { callback = nullptr; }); // answered inside this push: a copy the move above left ends inside a call too
+        within_a_call([&] { callback = nullptr; }); // answered inside this push: a copy the move above left ends inside a call too
     }
     return true;
 }
@@ -649,7 +659,7 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
                      && queued_all;
     }
     if (callback && _active_batches.find(batch_id) == _active_batches.end()) {
-        call_now([&] { callback = nullptr; }); // answered inside this push, as push_request() there
+        within_a_call([&] { callback = nullptr; }); // answered inside this push, as push_request() there
     }
     return queued_all;
 }
@@ -814,14 +824,12 @@ Client::answer_by_itself(std::function<void()> answer) {
 template <typename Callback, typename Answer>
 void
 Client::answer_by_itself(Callback &callback, Answer answer) {
-    call_now([&, now = given_now(from::the_client)] {
-        if (now) {
-            call_and_end(callback, std::move(answer));
-        } else {
-            owe([callback = std::exchange(callback, nullptr), answer = std::move(answer)]() mutable {
-                call_and_end(callback, std::move(answer));
-            });
-        }
+    if (given_now(from::the_client)) {
+        call_now([&] { call_and_end(callback, std::move(answer)); });
+        return;
+    }
+    within_a_call([&] {
+        owe([callback = std::exchange(callback, nullptr), answer = std::move(answer)]() mutable { call_and_end(callback, std::move(answer)); });
     });
 }
 
@@ -830,14 +838,12 @@ Client::tell_connect(ConnectionCallback &callback, bool ok, std::string const &e
     if (!callback) {
         return;
     }
+    if (given_now(who)) {
+        call_now([&] { call_and_end(callback, ok, error); });
+        return;
+    }
     // Kept inside a call as well: a copy of the closure that a move leaves behind ends here, and its end is the program's.
-    call_now([&, now = given_now(who)] {
-        if (now) {
-            call_and_end(callback, ok, error);
-        } else {
-            owe([ok, error, callback = std::exchange(callback, nullptr)]() mutable { call_and_end(callback, ok, error); });
-        }
-    });
+    within_a_call([&] { owe([ok, error, callback = std::exchange(callback, nullptr)]() mutable { call_and_end(callback, ok, error); }); });
 }
 
 void

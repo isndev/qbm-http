@@ -418,7 +418,12 @@ private:
     // chokepoint that prevents it. Whether an answer is called now or kept is
     // decided before it (given_now()).
     template <typename Fn>
-    void           call_now(Fn &&fn) noexcept;
+    void call_now(Fn &&fn) noexcept;
+    /// The same for what calls no callback and may end the copy a move left of one: an answer kept, a push that returns.
+    /// Its end is the program's code, so it runs as a callback does, but no hold is queued on the way in: one more behind
+    /// the client's turn kept a client the program had let go of alive for that turn (Huly QB-1284).
+    template <typename Fn>
+    void           within_a_call(Fn &&fn) noexcept;
     void           reset_deferred_connection_if_ready();
     void           retire_connection(bool defer_cleanup = true);
     failure_cohort detach_failure_cohort(bool fail_pending);

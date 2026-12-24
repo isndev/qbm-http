@@ -55,7 +55,7 @@ public:
 
     private:
         friend class callable_list;
-        std::unique_ptr<node> _next;
+        node *_next = nullptr;
 
     public:
         explicit node(Fn &&fn)
@@ -64,7 +64,7 @@ public:
 
     callable_list() noexcept = default;
     callable_list(callable_list &&other) noexcept
-        : _first(std::move(other._first))
+        : _first(std::exchange(other._first, nullptr))
         , _last(std::exchange(other._last, nullptr)) {}
     callable_list(callable_list const &)            = delete;
     callable_list &operator=(callable_list const &) = delete;
@@ -75,45 +75,42 @@ public:
 
     [[nodiscard]] bool
     empty() const noexcept {
-        return !_first;
+        return _first == nullptr;
     }
 
     /// Adds @p fn behind the others; @return its node. Throws what the allocation throws: the list is then as it was, @p fn
     /// too.
     node *
     push_back(Fn &&fn) {
-        auto        added               = std::make_unique<node>(std::move(fn));
-        auto *const last                = added.get();
-        (_last ? _last->_next : _first) = std::move(added);
+        auto *const last                = std::make_unique<node>(std::move(fn)).release();
+        (_last ? _last->_next : _first) = last;
         return _last                    = last;
     }
 
     /// Takes the first one out: null when there is none. Nothing runs, nothing ends.
     [[nodiscard]] std::unique_ptr<node>
     take_first() noexcept {
-        auto taken = std::move(_first);
+        auto *const taken = _first;
         if (taken) {
-            _first = std::move(taken->_next);
+            _first = std::exchange(taken->_next, nullptr);
             if (!_first) {
                 _last = nullptr;
             }
         }
-        return taken;
+        return std::unique_ptr<node>(taken);
     }
 
     /// Takes @p one out: null when it is no longer here. Those before it are walked.
     [[nodiscard]] std::unique_ptr<node>
     take(node const *const one) noexcept {
         node *before = nullptr;
-        for (auto *at = _first.get(); at != nullptr; before = std::exchange(at, at->_next.get())) {
+        for (auto *at = _first; at != nullptr; before = std::exchange(at, at->_next)) {
             if (at == one) {
-                auto &link  = before ? before->_next : _first;
-                auto  taken = std::move(link);
-                link        = std::move(taken->_next);
+                (before ? before->_next : _first) = std::exchange(at->_next, nullptr);
                 if (_last == one) {
                     _last = before;
                 }
-                return taken;
+                return std::unique_ptr<node>(at);
             }
         }
         return nullptr;
@@ -131,16 +128,15 @@ public:
         if (!other._first) {
             return;
         }
-        auto *const last                = other._last;
-        (_last ? _last->_next : _first) = std::move(other._first);
-        _last                           = last;
-        other._last                     = nullptr;
+        (_last ? _last->_next : _first) = std::exchange(other._first, nullptr);
+        _last                           = std::exchange(other._last, nullptr);
     }
 
     /// Ends them one after the other, each once it has left the list: what an end adds is ended with the rest.
     void
     clear() noexcept {
-        while (take_first()) {
+        while (_first) {
+            static_cast<void>(take_first()); // and ends it here
         }
     }
 
@@ -149,7 +145,7 @@ public:
     void
     each(Visitor &&visit) const {
         auto const *const last = _last;
-        for (auto const *at = _first.get(); at != nullptr; at = at->_next.get()) {
+        for (auto const *at = _first; at != nullptr; at = at->_next) {
             visit(at->callable);
             if (at == last) {
                 break;
@@ -158,8 +154,8 @@ public:
     }
 
 private:
-    std::unique_ptr<node> _first;
-    node                 *_last = nullptr;
+    node *_first = nullptr; ///< Owned, and every one behind it
+    node *_last  = nullptr;
 };
 
 template <typename Fn>
