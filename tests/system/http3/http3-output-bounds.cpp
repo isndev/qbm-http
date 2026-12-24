@@ -1077,6 +1077,133 @@ TEST(Http3OutputBounds, PiecesAcknowledgedUnderTheirOwnSendsArriveAsTheyWereWrit
 // ---------------------------------------------------------------------------- how a stream's part is cut
 // However many streams a peer may open, and whatever the others hold, a small answer is one chunk: its share is not cut
 // down to a few bytes.
+TEST(Http3OutputBounds, ASmallAnswerIsOneChunkHoweverManyStreamsThereMayBe) {
+    constexpr std::uint64_t last = 4 * 8;
+    Pair                    pair{bounds(4096, 64 * 1024, 5000)};
+    for (std::uint64_t id = 0; id < last; id += 4) {
+        pair.ask(id);
+        ASSERT_TRUE(pair.server->submit_response(id, answer(pattern(64 * 1024))));
+    }
+    // The large ones leave next to nothing of what is divided over the shares: its share is what the next one has.
+    const std::uint64_t room = 64 * 1024 / 4 * 3 - pair.server_side.bytes;
+    ASSERT_GT(room, 1200u) << "the case proves nothing";
+    pair.ask(last);
+    pair.server_side.sends.clear();
+    ASSERT_TRUE(pair.server->submit_response(last, answer(pattern(900))));
+    EXPECT_EQ(pair.server_side.sends, std::vector<std::uint64_t>{last});
+    EXPECT_TRUE(pair.server_side.streams[last].fin);
+}
+
+// A large answer is cut in chunks the peer acknowledges one by one, 64 KiB at most; freed little by little, it goes on
+// well before all of it is acknowledged, and not at each crumb.
+TEST(Http3OutputBounds, ALargeAnswerIsCutInChunksNeitherWholeNorCrumbs) {
+    const auto body = pattern(4 * 1024 * 1024);
+    Pair       pair{bounds(4096, 1024 * 1024)};
+    pair.ask(0);
+    auto &sizes = pair.server_side.sizes;
+    sizes.clear();
+    ASSERT_TRUE(pair.server->submit_response(0, answer(body)));
+    ASSERT_GT(sizes.size(), 3u) << "what QUIC holds leaves in one piece: nothing of it is freed before the last byte";
+    EXPECT_LE(*std::max_element(sizes.begin(), sizes.end()), 64u * 1024);
+    const auto    out          = pair.server_side.streams[0].wire.size();
+    std::uint64_t acknowledged = 0;
+    for (; acknowledged < out && pair.server_side.streams[0].wire.size() == out; acknowledged += 500)
+        ASSERT_TRUE(pair.acknowledge_server(0, 500));
+    EXPECT_LT(acknowledged, out / 2) << "it waits for more than half of what is out";
+    while (pair.acknowledge_server(0, 500)) {
+    }
+    ASSERT_TRUE(pair.server_side.streams[0].fin);
+    sizes.pop_back(); // the last one is what is left
+    std::size_t small = 0;
+    for (std::size_t i = 0; i < sizes.size(); ++i) {
+        EXPECT_TRUE(i == 0 || sizes[i] >= 4096u) << sizes[i];
+        small += sizes[i] < 16 * 1024 ? 1 : 0;
+    }
+    EXPECT_LE(small, sizes.size() / 2) << "it leaves in crumbs";
+    pair.expect_within();
+    pair.settle();
+    EXPECT_TRUE(pair.client_side.responses.at(0).body().as<std::string>() == body);
+}
+
+// Three large answers whose peer acknowledges a few octets at a time: a stream goes on when there is room for its share, not
+// at each crumb the others leave.
+TEST(Http3OutputBounds, LargeAnswersFreedInCrumbsDoNotLeaveInCrumbs) {
+    Pair pair{bounds(100, 64 * 1024)};
+    for (const std::uint64_t id : {0u, 4u, 8u})
+        pair.ask(id);
+    auto &sizes = pair.server_side.sizes;
+    sizes.clear();
+    for (const std::uint64_t id : {0u, 4u, 8u})
+        ASSERT_TRUE(pair.server->submit_response(id, answer(pattern(256 * 1024))));
+    for (bool moved = true; moved;) {
+        moved = false;
+        for (const std::uint64_t id : {0u, 4u, 8u})
+            moved = pair.acknowledge_server(id, 500) || moved;
+    }
+    for (const std::uint64_t id : {0u, 4u, 8u})
+        EXPECT_TRUE(pair.server_side.streams[id].fin) << "stream " << id;
+    EXPECT_LE(sizes.size(), 200u) << "at each crumb there are 251 sends"; // 153
+    pair.expect_within();
+}
+
+// A backend that sets no bound still holds its default ones' worth, no more: what waits is not copied whole into it.
+TEST(Http3OutputBounds, ABoundOfNoneIsTheDefaultOne) {
+    ServerOwner side;
+    side.bounds = bounds(0, 0);
+    ServerConnection server{side, 7, ServerConnection::role::server}; // it reads them here
+    side.bounds = bounds(~std::uint64_t{0}, ~std::uint64_t{0});       // the transport takes whatever comes
+    ClientOwner      asks;
+    ClientConnection client{asks, 1, ClientConnection::role::client};
+    ASSERT_TRUE(server.bind_local_streams());
+    ASSERT_TRUE(client.bind_local_streams());
+    ASSERT_TRUE(client.submit_request(0, qb::http::Request{qb::http::method::GET, qb::io::uri("https://example.test/")}));
+    while (Pair::carry(asks, server)) {
+    }
+    ASSERT_EQ(side.requests.count(0), 1u);
+    ASSERT_TRUE(server.submit_response(0, answer(std::string(20 * 1024 * 1024, 'x'))));
+    EXPECT_LT(side.bytes, qb::io::quic::settings{}.max_pending_stream_bytes);
+    EXPECT_GT(side.bytes, 1024u * 1024);
+}
+
+// The streams that wait for room go on in the order they came, and one whose bytes are all acknowledged waits behind them.
+TEST(Http3OutputBounds, TheStreamsThatWaitGoOnInTheirOrder) {
+    Pair pair{bounds(16, 64 * 1024)};
+    for (std::uint64_t id = 0; id <= 4 * 30; id += 4)
+        pair.ask(id);
+    pair.server_side.sends.clear();
+    ASSERT_TRUE(pair.server->submit_response(0, answer(pattern(200 * 1024))));
+    const auto                 first = pair.server_side.sends.size();
+    std::vector<std::uint64_t> others;
+    for (std::uint64_t id = 4; id <= 4 * 30; id += 4) {
+        ASSERT_TRUE(pair.server->submit_response(id, answer("small")));
+        others.push_back(id);
+    }
+    // One stream's bytes acknowledged at a time, the oldest first.
+    for (std::size_t at = 0; at < pair.server_side.sends.size() && !pair.server_side.streams[0].fin; ++at)
+        (void) pair.acknowledge_server(pair.server_side.sends[at]);
+    std::vector<std::uint64_t> went;
+    std::size_t                before = 0;
+    for (std::size_t at = first; at < pair.server_side.sends.size(); ++at) {
+        if (pair.server_side.sends[at] != 0)
+            went.push_back(pair.server_side.sends[at]);
+        else if (before == 0)
+            before = went.size();
+    }
+    EXPECT_EQ(went, others);
+    EXPECT_EQ(before, others.size()) << "the large answer went on before those that waited";
+}
+
+// A request whose stream closes with bytes of it still to come, or still in QUIC, has failed: its half is reset.
+TEST(Http3OutputBounds, ARequestThatFailsBeforeItAllLeftHasItsHalfReset) {
+    Pair              pair{{}, bounds(16, 64 * 1024)};
+    qb::http::Request request{qb::http::method::POST, qb::io::uri("https://example.test/")};
+    request.body() = pattern(300 * 1024);
+    ASSERT_TRUE(pair.client->submit_request(0, request));
+    ASSERT_FALSE(pair.client_side.streams[0].fin);
+    pair.client->close_stream(0, 0x10c);
+    EXPECT_EQ(pair.client_side.resets, std::vector<std::uint64_t>{0});
+}
+
 // An answer has left when its end has: one whose last send is refused has not, until the transport takes it.
 TEST(Http3OutputBounds, AnAnswerWhoseEndIsRefusedHasNotLeft) {
     Pair pair{{}};
@@ -1086,6 +1213,24 @@ TEST(Http3OutputBounds, AnAnswerWhoseEndIsRefusedHasNotLeft) {
     EXPECT_FALSE(pair.server->answer_left(0));
     pair.server->settle();
     EXPECT_TRUE(pair.server->answer_left(0));
+}
+
+// The resets of two answers given up, both refused: both are asked again.
+TEST(Http3OutputBounds, EveryRefusedResetIsAskedAgain) {
+    Pair pair{bounds(16, 64 * 1024)};
+    pair.ask(0);
+    pair.ask(4);
+    pair.server_side.refuse_resets = 3;
+    EXPECT_FALSE(pair.server->cancel_response(0));
+    EXPECT_FALSE(pair.server->cancel_response(4));
+    EXPECT_TRUE(pair.server->owes_transport());
+    pair.server->settle(); // the third one refused: both wait
+    EXPECT_TRUE(pair.server->owes_transport());
+    pair.server->settle();
+    EXPECT_FALSE(pair.server->owes_transport());
+    std::sort(pair.server_side.resets.begin(), pair.server_side.resets.end());
+    EXPECT_EQ(pair.server_side.resets, (std::vector<std::uint64_t>{0, 4}));
+    EXPECT_EQ(pair.server_side.refusals, 3) << "each told, for the owner to ask again";
 }
 
 // ================================================================================================= part 2: QUIC loopback
