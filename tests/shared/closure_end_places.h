@@ -208,8 +208,9 @@ several_connects(bool const served) {
     int  accepted = 0; // connect() calls that started or joined an attempt
     Kit  kit;
     kit.server->router().compile();
-    if (served)
+    if (served) {
         ASSERT_TRUE(kit.listen());
+    }
     auto        client = kit.client();
     auto *const raw    = client.get();
     client->set_connect_timeout(served ? 30s : 500ms); // with no server, HTTP/3 hears of its failure when it passes
