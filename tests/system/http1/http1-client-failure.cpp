@@ -1680,20 +1680,6 @@ struct ConstantCounter : Counter {
     }
 };
 
-// What a door that kept a reference keeps, for each way to give it a callable.
-template <typename Given, typename Kept>
-inline constexpr bool keeps = std::is_same_v<qb::http::detail::kept_callable_t<Given>, Kept>;
-struct AbstractCallable {
-    virtual ~AbstractCallable()                        = default;
-    virtual void operator()(qb::http::async::Reply &&) = 0;
-};
-static_assert(keeps<Counter, Counter> && keeps<Counter &, Counter> && keeps<Counter const &, Counter>);
-static_assert(keeps<MovedCounter, MovedCounter> && keeps<MovedCounter &, MovedCounter &>);
-static_assert(keeps<std::reference_wrapper<Counter>, std::reference_wrapper<Counter>>);
-static_assert(keeps<std::reference_wrapper<Counter> &, std::reference_wrapper<Counter>>);
-static_assert(keeps<void (&)(qb::http::async::Reply &&), void (*)(qb::http::async::Reply &&)>);
-static_assert(keeps<AbstractCallable &, AbstractCallable &>); // no object of its type exists: the caller's is the one
-
 /// A class others derive from: a copy made through a reference to it keeps this part alone.
 struct Base : Counter {
     using Counter::Counter;
@@ -1712,8 +1698,6 @@ struct Derived final : Base {
         Counter::operator()(std::move(reply));
     }
 };
-static_assert(keeps<Base &, Base &> && keeps<Base const &, Base const &> && keeps<Base, Base>);
-static_assert(keeps<Derived &, Derived> && keeps<Derived const &, Derived>);
 
 /// A class others may derive from, which is given as what it is.
 struct Open : Counter {

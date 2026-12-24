@@ -14,8 +14,12 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <functional>
+#include <memory>
 #include <string>
+#include <type_traits>
 #include <utility>
+#include <vector>
 
 #include <qbm/http/1.1/http.h>
 
@@ -144,6 +148,65 @@ protected:
     }
 };
 
+// What a verb that kept a reference keeps of a completion, for each way to give it one: the table qb and its modules share.
+template <typename Given, typename Kept>
+inline constexpr bool keeps = std::is_same_v<qb::http::detail::kept_callable_t<Given>, Kept>;
+
+struct NeverCopied : Counting {
+    NeverCopied()                    = default;
+    NeverCopied(NeverCopied const &) = delete;
+};
+struct CopyItCannotMake { ///< a copy declared, ill-formed once it is asked for
+    std::vector<std::unique_ptr<int>> owned;
+    void
+    operator()(Reply &&) {}
+};
+struct CopiedFromAName { ///< and from a const name by nothing
+    CopiedFromAName() = default;
+    CopiedFromAName(CopiedFromAName &) {}
+    void
+    operator()(Reply &&) const {
+        called += "const &";
+    }
+};
+struct TakesAnyName { ///< its copy is deleted, and a constructor template takes the name
+    TakesAnyName()                     = default;
+    TakesAnyName(TakesAnyName const &) = delete;
+    template <typename T>
+    TakesAnyName(T &) {}
+    void
+    operator()(Reply &&) {}
+};
+struct Abstract {
+    virtual ~Abstract()               = default;
+    virtual void operator()(Reply &&) = 0;
+};
+struct alignas(4096) Wide {
+    void
+    operator()(Reply &&) {}
+};
+
+static_assert(keeps<Counting, Counting> && keeps<Counting &, Counting>);
+static_assert(keeps<Counting const &, Counting const> && keeps<Counting const, Counting const>);
+static_assert(keeps<Counting volatile &, Counting volatile &> && keeps<Counting const volatile &, Counting const volatile &>);
+static_assert(keeps<void (&)(Reply &&), void (&)(Reply &&)> && keeps<void (&)(Reply &&) noexcept, void (&)(Reply &&) noexcept>);
+static_assert(keeps<void (*&)(Reply &&), void (*)(Reply &&)> && keeps<void (*)(Reply &&), void (*)(Reply &&)>);
+static_assert(keeps<void (*const &)(Reply &&), void (*const)(Reply &&)>);
+static_assert(keeps<std::reference_wrapper<Counting>, std::reference_wrapper<Counting>>);
+static_assert(keeps<std::reference_wrapper<Counting> &, std::reference_wrapper<Counting>>);
+static_assert(keeps<std::reference_wrapper<Counting> const &, std::reference_wrapper<Counting> const>);
+static_assert(keeps<std::reference_wrapper<Counting> const, std::reference_wrapper<Counting> const>);
+static_assert(keeps<std::reference_wrapper<Abstract> &, std::reference_wrapper<Abstract>>);
+static_assert(keeps<NeverCopied &, NeverCopied &> && keeps<NeverCopied const &, NeverCopied const &>);
+static_assert(keeps<ExplicitlyCopied &, ExplicitlyCopied> && keeps<ExplicitlyCopied const &, ExplicitlyCopied const>);
+static_assert(keeps<CopyItCannotMake &, CopyItCannotMake> && keeps<CopyItCannotMake, CopyItCannotMake>);
+static_assert(keeps<CopiedFromAName &, CopiedFromAName> && keeps<CopiedFromAName const &, CopiedFromAName const &>);
+static_assert(keeps<TakesAnyName &, TakesAnyName> && keeps<TakesAnyName const &, TakesAnyName const &>);
+static_assert(keeps<Abstract &, Abstract &> && keeps<Abstract const &, Abstract const &>);
+static_assert(keeps<Base &, Base &> && keeps<Base const &, Base const &> && keeps<Base, Base>);
+static_assert(keeps<Final &, Final> && keeps<Final const &, Final const> && keeps<Final, Final>);
+static_assert(keeps<Wide &, Wide> && keeps<Wide const &, Wide const> && keeps<Wide, Wide>);
+
 } // namespace named_completion_test
 
 using namespace named_completion_test;
@@ -175,6 +238,13 @@ TEST_F(NamedCompletion, WithOneOperatorForALvalueOnly) {
 TEST_F(NamedCompletion, AFunction) {
     EXPECT_EQ(called_as(free_function), (As{"function", "function"}));
     EXPECT_EQ(called_as(&free_function), (As{"function", "function"}));
+}
+
+TEST_F(NamedCompletion, WhichNothingCopiesIsTheOneTheNameNames) {
+    NeverCopied completion;
+    EXPECT_EQ(called_as(completion), (As{"1", "2"}));
+    CopiedFromAName const unchanging;
+    EXPECT_EQ(called_as(unchanging), (As{"const &", "const &"}));
 }
 
 TEST_F(NamedCompletion, WhoseCopyIsExplicit) {
