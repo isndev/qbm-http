@@ -242,6 +242,29 @@ TEST(CorsRegexMatcher, OverlongOriginShortCircuitsToFalse) {
     EXPECT_FALSE(qb::http::regex_match_with_timeout(evil, re)); // length short-circuit
 }
 
+// The public helper keeps the library's own match: what the library throws from it is a "no", never an exception.
+TEST(CorsRegexMatcher, WhatTheLibraryThrowsIsNoMatch) {
+#ifdef _LIBCPP_VERSION // libstdc++ throws nothing from a match, Microsoft's library past limits of its own
+    EXPECT_THROW(static_cast<void>(std::regex_match(std::string(64, 'a'), std::regex("^(a|aa)+b$"))), std::regex_error);
+    EXPECT_FALSE(qb::http::regex_match_with_timeout(std::string(64, 'a'), std::regex("^(a|aa)+b$")));
+#endif
+    EXPECT_TRUE(qb::http::regex_match_with_timeout("aab", std::regex("^(a|aa)+b$")));
+}
+
+// An Origin's labels are a repeated group, the shape Microsoft's std::regex gave up on past some hundreds of turns, and an
+// Origin is not allowed by what gives up: the deepest name a host can have is judged on every library (Huly QB-1284).
+TEST(CorsOptionsDirect, AnOriginOfTheDeepestHostIsJudged) {
+    qb::http::CorsOptions o;
+    o.origin_patterns({"https://([a-z0-9]\\.)+example\\.com(:[0-9]+)?", "(?:[a-z]|[0-9]|[:/.])+-only"});
+    std::string deep = "https://";
+    while (deep.size() < 8 + 253 - 11) // RFC 1035: 253 octets of name
+        deep += "a.";
+    EXPECT_TRUE(o.is_origin_allowed(deep + "example.com"));
+    EXPECT_TRUE(o.is_origin_allowed(deep + "example.com:65535"));
+    EXPECT_FALSE(o.is_origin_allowed(deep + "example.org"));
+    EXPECT_FALSE(o.is_origin_allowed(deep + "example.com.example.org"));
+}
+
 // --- Credentials -------------------------------------------------------------
 
 TEST_F(CorsMiddlewareTest, CredentialsAllowed) {
@@ -498,10 +521,8 @@ TEST_F(CorsMiddlewareTest, OverlongOriginRejectedEvenWithWildcardAndCredentials)
 }
 
 TEST_F(CorsMiddlewareTest, ReDoSProtectionRegexTimeout) {
-    // Adversarial: a catastrophic-backtracking pattern ((a+)+$) fed an over-length,
-    // non-matching input. With std::regex this is the classic exponential-blowup
-    // case; the MAX_ORIGIN_LENGTH guard must short-circuit (return false) BEFORE
-    // std::regex_match is ever invoked, so the call returns promptly and fail-closed.
+    // A pattern that a matcher going back takes a time for that doubles with each octet ((a+)+$), and an over-length
+    // origin: the MAX_ORIGIN_LENGTH guard answers before the pattern is asked, and refuses.
     qb::http::CorsOptions options;
     options.origin_patterns({"^(a+)+$"});
     auto cors_mw = qb::http::cors_middleware<MockMiddlewareSession>(options);
@@ -517,8 +538,7 @@ TEST_F(CorsMiddlewareTest, ReDoSProtectionRegexTimeout) {
     EXPECT_EQ(response().status(), qb::http::status::OK);
     EXPECT_TRUE(header("Access-Control-Allow-Origin").empty()); // fail-closed.
     EXPECT_TRUE(_session->_final_handler_called);
-    // The over-length guard must make this near-instant; a real ReDoS would take seconds.
-    EXPECT_LT(elapsed, std::chrono::seconds(1)) << "Over-length guard did not short-circuit the regex.";
+    EXPECT_LT(elapsed, std::chrono::seconds(1)) << "Over-length guard did not short-circuit the pattern.";
 }
 
 TEST_F(CorsMiddlewareTest, RegexStrategyRejectsOverlongOriginInput) {

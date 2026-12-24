@@ -147,6 +147,7 @@ qb_register_module(
         src/qbm/http/types.cpp
         src/qbm/http/utility.cpp
         src/qbm/http/origin.cpp
+        src/qbm/http/detail/pattern.cpp
         src/qbm/http/detail/redirect.cpp
         src/qbm/http/sse.cpp
         # Auth

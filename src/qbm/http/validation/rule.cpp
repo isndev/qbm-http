@@ -610,18 +610,8 @@ MaxLengthRule::validate(const qb::json &value, const std::string &field_path, Re
     return true;
 }
 
-// Security: Maximum string length for regex validation. Two distinct DoS vectors:
-//  1. Catastrophic backtracking (classic ReDoS) — bounded by capping the input.
-//  2. Stack exhaustion — libstdc++'s std::regex executor is RECURSIVE (it descends one
-//     frame per matched character for a repeat like `.*`/`+`), so a long input against
-//     an otherwise benign pattern overflows the stack and crashes the process. Measured
-//     on libstdc++ (clang-19, aarch64, default 8 MB stack): `^.*$` overflows above ~4 KiB
-//     of input under ASan, and a release build crashes well before the old 256 KiB cap —
-//     i.e. 256 KiB was never actually safe here. Cap at 2 KiB: comfortably under the
-//     measured limit (and below it again for more-recursive patterns / smaller
-//     worker-thread stacks), yet far larger than any realistic pattern-validated field
-//     (emails, usernames, UUIDs, tokens). macOS libc++ does not recurse this way, which
-//     is why the crash only surfaced on Linux.
+// The longest value a pattern is asked about. The work a match takes is the value's length times the size of the pattern
+// (detail/pattern.h), and this bounds the first: far above any field a pattern describes (an address, a name, a token).
 constexpr std::size_t MAX_REGEX_INPUT_LENGTH = 2 * 1024; // 2 KiB
 // Align with cors_security_limits::MAX_REGEX_PATTERN_LENGTH — huge patterns are rarely
 // legitimate JSON Schema and are expensive to compile in libstdc++.
@@ -629,14 +619,14 @@ constexpr std::size_t MAX_REGEX_PATTERN_LENGTH = 1024;
 
 namespace {
 
-std::regex
+http::detail::pattern
 compile_pattern(const std::string &pattern) {
     if (pattern.length() > MAX_REGEX_PATTERN_LENGTH) {
         throw std::invalid_argument("JSON Schema pattern exceeds maximum length (" + std::to_string(MAX_REGEX_PATTERN_LENGTH)
                                     + " chars); shorten the pattern or split validation.");
     }
     try {
-        return std::regex(pattern, std::regex_constants::ECMAScript | std::regex_constants::optimize);
+        return http::detail::pattern(pattern);
     } catch (const std::regex_error &e) {
         // It's crucial that schema authors provide valid regex. This throw prevents using an invalid rule.
         throw std::invalid_argument("Invalid regex pattern in schema: '" + pattern + "'. Error: " + e.what());
@@ -644,10 +634,10 @@ compile_pattern(const std::string &pattern) {
 }
 
 // A whole positive ASCII class, optionally repeated with +, has a boolean
-// search match iff one input byte belongs to it. The regex is still compiled
-// first; anything outside this small grammar keeps the regex engine. In
+// search match iff one input byte belongs to it. The pattern is still compiled
+// first; anything outside this small grammar goes the general way. In
 // particular, no escapes, negation, nested/collating classes or suffixes are
-// interpreted here. compile_pattern enables neither icase nor collate.
+// interpreted here.
 class ByteClassSearch {
     std::uint64_t _members[2]{};
     unsigned char _first      = 127;
@@ -731,9 +721,8 @@ public:
 
 template <bool Search>
 bool
-validate_pattern(const IRule &rule, const std::string &pattern, const std::regex &regex, const qb::json &value, const std::string &field_path,
-                 Result &result, std::regex_constants::match_flag_type flags = std::regex_constants::match_default,
-                 const ByteClassSearch *byte_search = nullptr) {
+validate_pattern(const IRule &rule, const std::string &pattern, const http::detail::pattern &compiled, const qb::json &value,
+                 const std::string &field_path, Result &result, const ByteClassSearch *byte_search = nullptr) {
     if (!value.is_string()) {
         return true; // Pattern rule only applies to strings.
     }
@@ -750,62 +739,41 @@ validate_pattern(const IRule &rule, const std::string &pattern, const std::regex
         return false;
     }
 
-    // Both regex operations can THROW std::regex_error at match time — on libc++ its
-    // catastrophic-backtracking guard throws "complexity exceeded" (libstdc++ has no such
-    // guard, but the MAX_REGEX_INPUT_LENGTH cap above bounds its backtracking), and Microsoft's
-    // library throws error_stack where a repeated group nests deeper than a limit of its own, a
-    // plain pattern on a valid value included. The value is then refused unjudged, and the error
-    // says so: told as a mismatch, it would send its author looking for a fault it has not. This is
-    // reached from the body-schema path (SchemaValidator::apply_primitive_rules), which has
-    // NO try/catch up to ValidationMiddleware and the noexcept I/O boundary — an uncaught
-    // regex_error would cross it. Treat an engine failure as a validation failure.
-    try {
-        const bool matches = [&] {
-            if constexpr (Search) {
-                if (byte_search && byte_search->enabled())
-                    return byte_search->matches(str_val);
-                return std::regex_search(str_val, regex, flags);
-            } else
-                return std::regex_match(str_val, regex);
-        }();
-        if (!matches) {
-            result.add_error(field_path, rule.rule_name(), "String does not match pattern: " + pattern, std::make_optional(value));
-            return false;
-        }
-    } catch (const std::regex_error &e) {
-        result.add_error(field_path, rule.rule_name(),
-                         e.code() == std::regex_constants::error_stack
-                             ? "Pattern could not be evaluated on a value this long (regex recursion limit exceeded)."
-                             : "Pattern could not be evaluated (regex complexity limit exceeded).",
-                         std::make_optional(value));
-        return false;
-    }
-    return true;
+    const http::detail::pattern_answer answer = [&] {
+        if constexpr (Search) {
+            if (byte_search && byte_search->enabled())
+                return byte_search->matches(str_val) ? http::detail::pattern_answer::yes : http::detail::pattern_answer::no;
+            return compiled.found_in(str_val);
+        } else
+            return compiled.matches(str_val);
+    }();
+    if (answer == http::detail::pattern_answer::yes)
+        return true;
+    // A value given up on is refused unjudged, and the error says so: told as a mismatch, it would send its author looking
+    // for a fault it has not.
+    result.add_error(field_path, rule.rule_name(),
+                     answer == http::detail::pattern_answer::no ? "String does not match pattern: " + pattern
+                                                                : "Pattern could not be evaluated (regex complexity limit exceeded).",
+                     std::make_optional(value));
+    return false;
 }
 
 // JSON Schema does not implicitly anchor its pattern keyword. Keep this rule
 // private to the cached schema rules so PatternRule retains its full-match API.
 class PatternSearchRule final : public IRule {
-    std::string                           _pattern;
-    std::regex                            _regex;
-    std::regex_constants::match_flag_type _flags;
-    ByteClassSearch                       _byte_search;
+    std::string           _pattern;
+    http::detail::pattern _compiled;
+    ByteClassSearch       _byte_search;
 
 public:
     explicit PatternSearchRule(std::string pattern)
         : _pattern(std::move(pattern))
-        , _regex(compile_pattern(_pattern))
-        // ECMAScript without multiline: a leading ^ requires the original start.
-        // Any alternation conservatively keeps the general search: ^a|b can
-        // match b elsewhere. Even escaped/class-contained bars take that fallback.
-        , _flags(!_pattern.empty() && _pattern.front() == '^' && _pattern.find('|') == std::string::npos
-                     ? std::regex_constants::match_continuous
-                     : std::regex_constants::match_default)
+        , _compiled(compile_pattern(_pattern))
         , _byte_search(_pattern) {}
 
     bool
     validate(const qb::json &value, const std::string &field_path, Result &result) const override {
-        return validate_pattern<true>(*this, _pattern, _regex, value, field_path, result, _flags, &_byte_search);
+        return validate_pattern<true>(*this, _pattern, _compiled, value, field_path, result, &_byte_search);
     }
 
     std::string
@@ -818,11 +786,11 @@ public:
 
 PatternRule::PatternRule(std::string pattern_str)
     : _pattern_str(std::move(pattern_str))
-    , _regex(compile_pattern(_pattern_str)) {}
+    , _compiled(compile_pattern(_pattern_str)) {}
 
 bool
 PatternRule::validate(const qb::json &value, const std::string &field_path, Result &result) const {
-    return validate_pattern<false>(*this, _pattern_str, _regex, value, field_path, result);
+    return validate_pattern<false>(*this, _pattern_str, _compiled, value, field_path, result);
 }
 
 std::shared_ptr<IRule>

@@ -749,13 +749,9 @@ TEST_F(ValidationRulesTest, CustomRuleValidation) {
 
 // --- PatternRule ReDoS input-size guard --------------------------------------
 
-// The PatternRule caps the input length at MAX_REGEX_INPUT_LENGTH (2 KiB) before running
-// std::regex_match. The cap protects against BOTH catastrophic backtracking and, just as
-// importantly, stack exhaustion: libstdc++'s std::regex executor recurses once per matched
-// character, so even `^.*$` over a few KiB overflows the stack and crashes on Linux (macOS
-// libc++ does not). Inputs at or below the cap match normally and — critically — must NOT
-// crash; an input above the cap is rejected deterministically with a `pattern` error before
-// the regex ever runs. This pins the 2048-byte boundary in both directions.
+// The PatternRule refuses a value longer than MAX_REGEX_INPUT_LENGTH (2 KiB) with a `pattern` error, before the pattern is
+// asked: the work a match takes is the value's length times the pattern's size, and this bounds the first. A value at or
+// below the cap is matched. This pins the 2048-byte boundary in both directions; unit/pattern holds the match itself.
 TEST_F(ValidationRulesTest, PatternRuleReDoSInputSizeGuard) {
     constexpr std::size_t kMaxInput = 2 * 1024; // 2048, mirrors rule.cpp
 
@@ -766,13 +762,12 @@ TEST_F(ValidationRulesTest, PatternRuleReDoSInputSizeGuard) {
     EXPECT_TRUE(pattern_rule.validate(qb::json("normal text"), "field", result));
     EXPECT_TRUE(result.success());
 
-    // Exactly at the cap still goes through the regex and matches — without overflowing
-    // the stack (the whole point of keeping the cap below libstdc++'s recursion limit).
+    // Exactly at the cap the pattern is asked, and matches.
     result.clear();
     EXPECT_TRUE(pattern_rule.validate(qb::json(std::string(kMaxInput, 'a')), "field", result));
     EXPECT_TRUE(result.success());
 
-    // One byte over the cap is rejected by the guard, before the regex runs.
+    // One byte over the cap is rejected by the guard, before the pattern is asked.
     result.clear();
     EXPECT_FALSE(pattern_rule.validate(qb::json(std::string(kMaxInput + 1, 'b')), "field", result));
     ASSERT_FALSE(result.success());
@@ -789,10 +784,9 @@ TEST_F(ValidationRulesTest, PatternRuleReDoSInputSizeGuard) {
     EXPECT_EQ(result.errors()[0].rule_violated, "pattern");
 }
 
-// A value the engine gives up on is not judged, and its error must say that and not a mismatch: libc++ gives up on a
-// pattern that backtracks too much, Microsoft's library on a repeated group that nests too deep, a valid value included;
-// libstdc++ on neither (Huly QB-1284).
-TEST_F(ValidationRulesTest, AValueThePatternEngineGivesUpOnIsNotToldAsAMismatch) {
+// A value no answer was found for is not judged, and its error must say that and not a mismatch. A back-reference alone
+// can come to it (Huly QB-1284); a pattern that goes back as often without one is judged, on every library.
+TEST_F(ValidationRulesTest, AValueThePatternIsGivenUpOnIsNotToldAsAMismatch) {
     const auto message_of = [](const auto &rule, const std::string &value) -> std::string {
         Result told;
         if (rule.validate(qb::json(value), "field", told))
@@ -801,18 +795,10 @@ TEST_F(ValidationRulesTest, AValueThePatternEngineGivesUpOnIsNotToldAsAMismatch)
         EXPECT_EQ(told.errors().front().rule_violated, "pattern");
         return told.errors().front().message;
     };
-    const std::string valid(2 * 1024, 'a'); // the longest value the rule gives a pattern, and one this pattern accepts
-#ifdef _MSC_VER
-    for (const std::string &message : {message_of(PatternRule("^(a|b)*$"), valid), message_of(PatternRule("(a|b)*"), valid)})
-        EXPECT_TRUE(message == "valid" || message.starts_with("Pattern could not be evaluated")) << message;
-#else
-    EXPECT_EQ(message_of(PatternRule("^(a|b)*$"), valid), "valid");
-#endif
-#ifdef _LIBCPP_VERSION
-    EXPECT_EQ(message_of(PatternRule("^(a|aa)+$"), std::string(40, 'a') + "b"),
-              "Pattern could not be evaluated (regex complexity limit exceeded).");
-#endif
-    // What the engine does judge is told as before, by every library.
+    const std::string value(128, 'a');
+    EXPECT_EQ(message_of(PatternRule("^(a|aa)+\\1b$"), value), "Pattern could not be evaluated (regex complexity limit exceeded).");
+    EXPECT_EQ(message_of(PatternRule("^(a|aa)+b$"), value), "String does not match pattern: ^(a|aa)+b$");
+    EXPECT_EQ(message_of(PatternRule("^(a|b)*$"), std::string(2 * 1024, 'a')), "valid");
     EXPECT_EQ(message_of(PatternRule("^(a|b)*$"), "aac"), "String does not match pattern: ^(a|b)*$");
 }
 

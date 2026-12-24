@@ -22,6 +22,7 @@
 #include <variant>
 #include <vector>
 #include <qb/json.h>
+#include "../detail/pattern.h"
 #include "./error.h"
 
 namespace qb::http::validation {
@@ -142,14 +143,15 @@ public:
 /**
  * @brief Validates a whole string against a regular expression pattern.
  *
- * ReDoS mitigation: pattern length is capped at compile time and matching input
- * length is capped in the implementation (see `rule.cpp`). Prefer simple,
- * linear-time patterns; `std::regex` does not offer execution timeouts.
+ * Every library answers alike: `std::regex` reads the pattern, the module matches it, in a time bounded by the value's
+ * length times the pattern's size and on a few KiB of stack. A pattern with a back-reference (`\1`) alone can take longer:
+ * past a bound of its own the value is refused with "Pattern could not be evaluated". The pattern's length and the
+ * value's are capped too (see `rule.cpp`).
  */
 class PatternRule : public IRule {
 private:
-    std::string _pattern_str;
-    std::regex  _regex;
+    std::string           _pattern_str;
+    http::detail::pattern _compiled;
 
 public:
     /**

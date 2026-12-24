@@ -5,11 +5,9 @@
  * This file contains the definition of the CorsMiddleware class,
  * which is used to handle CORS requests.
  *
- * @warning IMPORTANT - ReDoS Protection:
- * When using OriginMatchStrategy::Regex, be aware that std::regex can be vulnerable to
- * Regular Expression Denial of Service (ReDoS) attacks with pathological patterns and long inputs.
- * The middleware includes built-in limits to mitigate this risk, but care should be taken
- * when defining custom regex patterns.
+ * With OriginMatchStrategy::Regex a pattern is asked about the whole Origin, in a time bounded by the origin's length times
+ * the pattern's size and on a few KiB of stack, the same on every standard library (detail/pattern.h). A pattern with a
+ * back-reference (`\1`) alone can be given up on, past a bound: the origin is then not allowed by it.
  *
  * @author qb - C++ Actor Framework
  * @copyright Copyright (c) 2011-2026 qb - isndev (cpp.actor)
@@ -30,6 +28,7 @@
 #include <vector>
 #include <qb/system/time.h>
 
+#include "../detail/pattern.h"
 #include "../request.h"
 #include "../response.h"
 #include "../routing/middleware.h"
@@ -80,6 +79,8 @@ constexpr qb::duration MAX_REGEX_EXECUTION_TIME = std::chrono::milliseconds{100}
  *       reject any origin whose length exceeds the documented maximum, on top of which the
  *       caller MUST keep `std::regex` patterns linear (no unbounded alternation on
  *       repetitions, no nested quantifiers).
+ * @note The module does not call it: CorsOptions matches its patterns itself, bounded in time and stack. Here the match is
+ *       the standard library's, with its stack: libstdc++ takes some 320 octets of it for each octet of the origin.
  */
 [[nodiscard]] bool regex_match_with_timeout(const std::string &origin, const std::regex &pattern,
                                             qb::duration /*timeout*/
@@ -299,10 +300,10 @@ private:
     int                                      _max_age        = 86400; // Default: 24 hours
     OriginMatchStrategy                      _match_strategy = OriginMatchStrategy::Exact;
     std::function<bool(const std::string &)> _origin_matcher_fn;
-    mutable std::vector<std::regex>          _regex_patterns;
+    mutable std::vector<detail::pattern>     _patterns;
     mutable bool                             _patterns_compiled = false;
 
-    /** @brief Compiles regex patterns from the stored origin strings if the strategy is Regex. Internal use. */
+    /** @brief Compiles the patterns from the stored origin strings if the strategy is Regex. Internal use. */
     void ensure_patterns_compiled() const;
 };
 
