@@ -104,6 +104,9 @@ qhttp_test(unit http1-serialization unit/http1/http1-serialization.cpp EXTRA_LAB
 qhttp_test(unit http1-protocol-framing unit/http1/http1-protocol-framing.cpp EXTRA_LABELS http1)
 # What ends a close-delimited response cleanly, judged from the disconnection event alone (Huly QB-1284).
 qhttp_test(unit http1-clean-end unit/http1/http1-clean-end.cpp EXTRA_LABELS http1)
+# The one-shot verbs have the types of 3.3.0, the overloads that take a tls_truncation beside them (Huly QB-1284): a
+# program that names one by its type compiles. The checks are the compiler's.
+qhttp_test(unit http1-verb-types unit/http1/http1-verb-types.cpp EXTRA_LABELS http1)
 # llhttp-link-names (Huly QB-1139): qbm-http's llhttp fork and Node's http_parser linked in one program each run their
 # own code. The fork links as qb_ + its upstream name; the stand-in defines the two C names the two parsers share
 # (http_should_keep_alive, http_errno_name) and is linked BEFORE qbm-http. Without the renaming the link holds two of

@@ -105,21 +105,37 @@ tls_failure() {
     return {0x0A000119, qb::io::ssl::openssl_category()};
 }
 
-// The one-shot session's connect() takes the verbs' type for the truncation opt-out, `tls_truncation`, where it took a
-// second `bool` beside `verify_peer`: a `bool` in that place no longer compiles, so the two cannot be swapped (Huly
-// QB-1284).
+// The truncation policy of a one-shot verb is its last argument, every argument before it given, and of its own type: a
+// `bool` in that place does not compile, so it cannot be swapped with `verify_peer` beside it (Huly QB-1284).
 using reply_callback = void (*)(qb::http::async::Reply &&);
-template <typename Session>
-concept connects_with_a_bool = requires(Session &session) { session.connect(qb::duration::zero(), true, true); };
-template <typename Session>
-concept connects_with_the_type =
-    requires(Session &session) { session.connect(qb::duration::zero(), true, qb::http::tls_truncation::ignore()); };
-static_assert(!connects_with_a_bool<qb::http::async::HTTP<reply_callback>>, "a bool takes the opt-out's place again");
-static_assert(connects_with_the_type<qb::http::async::HTTP<reply_callback>>, "the opt-out's type is refused");
-#if QB_HAS_SSL
-static_assert(!connects_with_a_bool<qb::http::async::HTTPS<reply_callback>>, "a bool takes the opt-out's place again");
-static_assert(connects_with_the_type<qb::http::async::HTTPS<reply_callback>>, "the opt-out's type is refused");
-#endif
+template <typename Policy>
+concept says_the_policy = requires(qb::http::Request request, reply_callback callback, Policy policy) {
+    qb::http::REQUEST(request, callback, qb::duration::zero(), true, policy);
+    qb::http::GET(request, callback, qb::duration::zero(), true, policy);
+    qb::http::POST(request, callback, qb::duration::zero(), true, policy);
+    qb::http::PUT(request, callback, qb::duration::zero(), true, policy);
+    qb::http::DEL(request, callback, qb::duration::zero(), true, policy);
+    qb::http::HEAD(request, callback, qb::duration::zero(), true, policy);
+    qb::http::OPTIONS(request, callback, qb::duration::zero(), true, policy);
+    qb::http::PATCH(request, callback, qb::duration::zero(), true, policy);
+};
+template <typename Policy>
+concept awaits_with_the_policy = requires(qb::http::Request request, Policy policy) {
+    qb::http::REQUEST(request, qb::duration::zero(), true, policy);
+    qb::http::GET(request, qb::duration::zero(), true, policy);
+    qb::http::POST(request, qb::duration::zero(), true, policy);
+    qb::http::PUT(request, qb::duration::zero(), true, policy);
+    qb::http::DEL(request, qb::duration::zero(), true, policy);
+    qb::http::HEAD(request, qb::duration::zero(), true, policy);
+    qb::http::OPTIONS(request, qb::duration::zero(), true, policy);
+    qb::http::PATCH(request, qb::duration::zero(), true, policy);
+};
+template <typename Policy>
+concept one_verb_says_it = requires(qb::http::Request request, reply_callback callback, Policy policy) {
+    qb::http::GET(request, callback, qb::duration::zero(), true, policy);
+} || requires(qb::http::Request request, Policy policy) { qb::http::GET(request, qb::duration::zero(), true, policy); };
+static_assert(says_the_policy<qb::http::tls_truncation> && awaits_with_the_policy<qb::http::tls_truncation>);
+static_assert(!one_verb_says_it<bool>, "a bool takes the policy's place");
 
 } // namespace http1_clean_end_test
 

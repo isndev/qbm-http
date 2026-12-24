@@ -71,9 +71,10 @@ All notable changes to the qbm-http module are documented here. The format is ba
   decode, which both HTTP/1.1 clients answered 400, the status of a request the client refused. The cost: `Response` is
   16 octets larger on every path, a server's included (232 with AppleClang 21 and libc++), and
   `qb::http::event::disconnected` is 224 octets where 3.3.0's was 4 -- a value handed to `on()`, and what an
-  application event that carries it grows by. `qb::http1::Client::set_ignore_tls_truncation()`, the one-shot verbs'
-  last argument `qb::http::tls_truncation` (`check()` by default, `ignore()`) and
-  `RedirectOptions::ignore_tls_truncation` are the opt-out the Fixed entry of QB-1284 describes;
+  application event that carries it grows by. `qb::http1::Client::set_ignore_tls_truncation()`, an
+  overload of each one-shot verb that takes a `qb::http::tls_truncation` last (`check()`, `ignore()`; every argument
+  given) and `RedirectOptions::ignore_tls_truncation` are the opt-out the Fixed entry of QB-1284 describes -- the verbs
+  of 3.3.0 keep their types, `&qb::http::GET` and a table of them with it;
   `ws::CloseResult::clean` is new. A wss application sees one end it did not: a server that skips `close_notify` after
   the closing handshake ends the transport with `stream_truncated`, which its `on_disconnected` reads -- harmless
   there: a WebSocket's end is judged by its Close frames, as `CloseResult::clean` judges it on the coroutine client and
@@ -1651,7 +1652,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   only a reset ALONE drops what was not read) --, where 3.3.0 delivered the body; Linux reads the end of stream first
   (by reading, not measured). Some servers end a close-delimited TLS response without the alert (curl with OpenSSL 3
   and nginx tolerate it, `SSL_OP_IGNORE_UNEXPECTED_EOF`): `qb::http1::Client::set_ignore_tls_truncation(true)`, the
-  verbs' last argument `qb::http::tls_truncation::ignore()` and `RedirectOptions::ignore_tls_truncation` -- on every
+  overload of a verb that ends with `qb::http::tls_truncation::ignore()` and `RedirectOptions::ignore_tls_truncation` -- on every
   hop of a redirect, another origin included, as `verify_peer` -- give up that check alone, off by default: they
   tolerate `stream_truncated` and no other error -- a reset, a TLS failure, the loop's kill still fail the request. The
   module reads no TLS state of its own: a first version of this fix asked OpenSSL's `SSL_RECEIVED_SHUTDOWN`, which a
