@@ -2973,7 +2973,7 @@ private:
                         return false;
                     }
                     for (char sc : hf.value) {
-                        if (!isdigit(sc)) {
+                        if (sc < '0' || sc > '9') {
                             send_rst_stream(stream.id, ErrorCode::PROTOCOL_ERROR, "Non-digit in :status");
                             return false;
                         }

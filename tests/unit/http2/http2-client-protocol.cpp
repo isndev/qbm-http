@@ -978,6 +978,26 @@ TEST(HTTP2ClientProtocol, InformationalHeadersWithEndStreamResetOnlyTheirStream)
     EXPECT_EQ(io.last_stream_error, h2::ErrorCode::PROTOCOL_ERROR);
 }
 
+// A status is three octets from '0' to '9': any other octet, at any of the three, refuses the response's stream alone.
+TEST(HTTP2ClientProtocol, AStatusHoldsDigitsAndNoOtherOctet) {
+    for (int const octet : {0x2F, 0x3A, 0x61, 0x80, 0xB2, 0xFF}) { // '/', ':', 'a', and past 127
+        for (std::size_t place = 0; place < 3; ++place) {
+            SCOPED_TRACE(std::to_string(octet) + " at " + std::to_string(place));
+            Http2ClientFakeIO                          io;
+            h2::ClientHttp2Protocol<Http2ClientFakeIO> protocol(io);
+            qb::http::Request                          req{qb::http::method::GET, qb::io::uri("https://example.test/status")};
+            ASSERT_TRUE(protocol.send_request(std::move(req), 5));
+            std::string status = "200";
+            status[place]      = static_cast<char>(octet);
+            protocol.on(make_headers_frame(1, h2::FLAG_END_HEADERS | h2::FLAG_END_STREAM, {{":status", status}}));
+            EXPECT_TRUE(protocol.ok());
+            EXPECT_EQ(io.response_count, 0);
+            EXPECT_EQ(io.stream_error_count, 1);
+            EXPECT_EQ(io.last_stream_error, h2::ErrorCode::PROTOCOL_ERROR);
+        }
+    }
+}
+
 TEST(HTTP2ClientProtocol, InformationalSplitHeadersThenFinalAndTrailersCompleteOnce) {
     Http2ClientFakeIO                          io;
     h2::ClientHttp2Protocol<Http2ClientFakeIO> protocol(io);
