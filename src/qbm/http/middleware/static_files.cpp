@@ -457,41 +457,34 @@ generate_directory_listing_html(const std::filesystem::path &directory_path,
     }
 
     std::error_code ec;
-    for (const auto &entry : std::filesystem::directory_iterator(directory_path, ec)) {
-        if (ec)
-            continue; // Skip entries we can't iterate
+    for (std::filesystem::directory_iterator entries(directory_path, ec); !ec && entries != std::filesystem::directory_iterator{};
+         entries.increment(ec)) {
+        const auto &entry = *entries;
+        // One entry's errors are its own: left in `ec`, that of a link to nothing hid every entry after it (Huly QB-1284).
+        std::error_code entry_ec;
 
         const auto named = utf8_from_path(entry.path().filename());
         if (!named)
             continue; // no URL reaches it, and the names beside it are still told
-        const std::string &file_name = *named;
-        std::string        link_name = utility::escape_html(file_name);
-        if (entry.is_directory(ec)) {
-            link_name += "/";
-        }
-        if (ec)
+        const bool is_directory = entry.is_directory(entry_ec);
+        if (entry_ec)
             continue;
+        const std::string_view slash = is_directory ? "/" : "";
 
-        html << "<tr><td><a href=\"" << base_link_path << utility::uri_encode_component(file_name) << (entry.is_directory(ec) ? "/\"" : "\"")
-             << ">" << link_name << "</a></td>";
+        html << "<tr><td><a href=\"" << base_link_path << utility::uri_encode_component(*named) << slash << "\">"
+             << utility::escape_html(*named) << slash << "</a></td>";
 
-        if (entry.is_regular_file(ec)) {
-            html << "<td>" << std::filesystem::file_size(entry, ec) << "</td>";
+        const bool is_file = entry.is_regular_file(entry_ec);
+        const auto size    = is_file ? std::filesystem::file_size(entry, entry_ec) : 0;
+        if (is_file && !entry_ec) {
+            html << "<td>" << size << "</td>";
         } else {
             html << "<td>-</td>";
         }
-        if (ec) {
-            html << "<td>-</td>";
-        } // Reset if error during size or type check for this entry
 
-        auto last_write = std::filesystem::last_write_time(entry, ec);
-        if (!ec) {
-            const std::string date = last_modified_date(file_time_to_second(last_write));
-            html << "<td>" << (date.empty() ? "-" : date) << "</td>";
-        } else {
-            html << "<td>-</td>";
-        }
-        html << "</tr>\n";
+        const auto        last_write = std::filesystem::last_write_time(entry, entry_ec);
+        const std::string date       = entry_ec ? std::string{} : last_modified_date(file_time_to_second(last_write));
+        html << "<td>" << (date.empty() ? std::string_view{"-"} : std::string_view{date}) << "</td></tr>\n";
     }
     if (ec) {
         // Error during iteration itself
