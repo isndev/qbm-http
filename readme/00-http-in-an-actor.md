@@ -113,8 +113,8 @@ sequenceDiagram
 Read off it the four facts that matter:
 
 1. **A request occupies the session until it completes.** A second request arriving on the same connection while one is
-   in flight is queued, not routed — up to 128 of them, after which the session is dropped with
-   `DisconnectedReason::ByProtocolError`. HTTP/1.1 pipelining is *serialised*, not parallel.
+   in flight is queued, not routed — up to 128; the next drops the session with `DisconnectedReason::ByProtocolError`,
+   one that finds no memory to queue in with `Undefined`. HTTP/1.1 pipelining is *serialised*, not parallel.
    <!-- src: qbm/http/src/qbm/http/1.1/http.h:396-412 (queue behind the active response), :195 (_max_pipelined_requests default 128) -->
 2. **The `Context` is a `shared_ptr` and it is the handle you keep.** The router builds it and hands it to your
    handler; the session holds one reference, your handler holds another. It outlives any suspension you make inside a
