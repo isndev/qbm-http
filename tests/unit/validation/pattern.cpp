@@ -41,7 +41,11 @@ std::size_t g_fail_in = 0; ///< k > 0: the k-th from now fails, once
 } // namespace pattern_test
 
 bool
-qb::test::global_allocation::admit(std::size_t) noexcept {
+qb::test::global_allocation::admit([[maybe_unused]] std::size_t size) noexcept {
+#if defined(_ITERATOR_DEBUG_LEVEL) && _ITERATOR_DEBUG_LEVEL != 0
+    if (size == sizeof(std::_Container_proxy)) // MSVC's debug library: one for each container it makes, the empty ones too
+        return true;
+#endif
     ++pattern_test::g_made;
     return pattern_test::g_fail_in == 0 || --pattern_test::g_fail_in != 0;
 }
