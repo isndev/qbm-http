@@ -14,7 +14,6 @@
  */
 #include <gtest/gtest.h>
 
-#include <qbm/http/auth.h>
 #include <qbm/http/http.h>
 #include <qbm/http/middleware/access_log.h>
 #include <qbm/http/middleware/cors.h>
@@ -22,6 +21,9 @@
 #include <qbm/http/middleware/rate_limit.h>
 #include <qbm/http/origin.h>
 #include <qbm/http/validation.h>
+#if QB_HAS_SSL
+#include <qbm/http/auth.h> // a build without OpenSSL has no JWT, and the header says so; no WebSocket either
+#endif
 
 // The program's own, at global scope: that is the place where the two meet.
 namespace detail {
@@ -51,7 +53,6 @@ TEST(NamespaceNames, AProgramsOwnInnerNamespacesStayItsOwn) {
     }
     QBM_HTTP_TEST_ALL_THREE(qb::http::origin)
     QBM_HTTP_TEST_ALL_THREE(qb::http::access_log_format)
-    QBM_HTTP_TEST_ALL_THREE(qb::http::auth)
     QBM_HTTP_TEST_ALL_THREE(qb::http::cors_security_limits)
     QBM_HTTP_TEST_ALL_THREE(qb::http::date)
     QBM_HTTP_TEST_ALL_THREE(qb::http::event)
@@ -63,6 +64,7 @@ TEST(NamespaceNames, AProgramsOwnInnerNamespacesStayItsOwn) {
     QBM_HTTP_TEST_ALL_THREE(qb::http::validation)
     QBM_HTTP_TEST_ALL_THREE(qb::http::validation::PredefinedSanitizers)
 #if QB_HAS_SSL
+    QBM_HTTP_TEST_ALL_THREE(qb::http::auth)
     QBM_HTTP_TEST_ALL_THREE(qb::http::ssl)
     QBM_HTTP_TEST_ALL_THREE(qb::http::well_known)
 #endif
@@ -79,11 +81,15 @@ TEST(NamespaceNames, AProgramsOwnInnerNamespacesStayItsOwn) {
         using namespace qb::http::middleware;
         named += count(internal::program_probe{}, impl::program_probe{});
     }
+#if QB_HAS_SSL
     {
         using namespace qb::http::ws;
         named += count(impl::program_probe{});
     }
-    EXPECT_GE(named, 45);
+    EXPECT_GE(named, 51);
+#else
+    EXPECT_GE(named, 41);
+#endif
 }
 
 } // namespace namespace_names_test
