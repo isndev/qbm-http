@@ -209,7 +209,7 @@ qb::io::async::task<void> fetch() {
 
 To drive a single call from synchronous code, wrap it in `run_sync`:
 
-<!-- src: qbm/http/src/qbm/http/coro.h:286-289 -->
+<!-- src: qbm/http/src/qbm/http/coro.h:289-292 -->
 ```cpp
 #include <qbm/http/http.h>
 

@@ -514,6 +514,11 @@ TEST_F(CoroClientTest, RedirectAbandonAfterResponseBeforeDeferPreventsNextAttemp
 
 } // namespace coro_client_http1_test
 
+// An operation that throws as it starts throws out of await_suspend(): never a `void` one, whose unwinding cl gets wrong --
+// it destroys objects of the awaiting coroutine that nothing has constructed (Huly QB-1284).
+static_assert(std::is_same_v<bool, decltype(qb::http::async::make_awaiter<int>(std::declval<void (*)(std::function<void(int &&)>)>())
+                                                .await_suspend(std::coroutine_handle<>{}))>);
+
 // The awaiter's completion callback is one-shot: a second complete() is ignored.
 TEST(HttpCoroAwaiterTest, CompletionCallbackIsOneShot) {
     auto value = qb::http::run_sync(qb::http::async::make_awaiter<int>([](std::function<void(int &&)> complete) {
