@@ -4369,6 +4369,10 @@ All notable changes to the qbm-http module are documented here. The format is ba
   have stopped the process instead. They go through `qb::io::async::resume_via_current()`: queued on the thread's
   current scheduler while the loop lives -- the rule of qb-io's own wakers; it was the thread's listener's
   scheduler, which is the same one on a core -- and dropped once it is gone. Requires qb 3.4.
+- **An awaited request that throws as it starts unwinds its coroutine rightly under MSVC (Huly QB-1284).** MSVC 19.51,
+  optimising, unwinds a coroutine wrongly for an exception that leaves an `await_suspend` returning `void`: it can destroy
+  objects declared after the `co_await`, which nothing had constructed. In 3.3.0 as well. The two awaiters of the module,
+  the request's and the response stream's drain, return `bool`, always `true`, which means the same and is unwound rightly.
 
 ### Removed
 

@@ -191,7 +191,9 @@ public:
         return false;
     }
 
-    void
+    /// `true`: suspended. Not `void`: what the operation throws leaves here, and MSVC, optimising, then destroys, as it
+    /// unwinds the awaiting coroutine, objects declared after its `co_await`, which nothing has constructed (Huly QB-1284).
+    bool
     await_suspend(std::coroutine_handle<> h) {
         qb::io::async::track_suspension(h, "http");
         _handle = h;
@@ -214,6 +216,7 @@ public:
                 }
             });
         }
+        return true;
     }
 
     [[nodiscard]] T

@@ -296,7 +296,8 @@ public:
             return stream->_cancelled || stream->_ended || stream->has_room();
         }
 
-        void
+        /// `true`: suspended. Not `void`: MSVC unwinds that form wrongly for an exception that leaves here (Huly QB-1284).
+        bool
         await_suspend(std::coroutine_handle<> h) {
             qb::io::async::track_suspension(h, "http response stream drain");
             if (stream->_waiter) {
@@ -304,10 +305,11 @@ public:
                 // first one, which would then never resume.
                 refused = true;
                 qb::io::async::schedule_via_current(h);
-                return;
+                return true;
             }
             handle          = h;
             stream->_waiter = this;
+            return true;
         }
 
         [[nodiscard]] bool
