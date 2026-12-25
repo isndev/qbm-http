@@ -45,6 +45,7 @@
 #ifndef QBM_HTTP_TESTS_SHARED_WS_LOOPBACK_H
 #define QBM_HTTP_TESTS_SHARED_WS_LOOPBACK_H
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -284,24 +285,23 @@ read_http_response(qb::io::tcp::socket &sock) {
  */
 [[nodiscard]] inline std::vector<std::uint8_t>
 make_client_frame(std::uint8_t opcode_with_flags, std::string_view payload) {
-    std::vector<std::uint8_t> out;
-    out.reserve(payload.size() + 14);
-    out.push_back(opcode_with_flags);
-
     // Builder precondition (NOT a test outcome): this helper only emits the 7-bit
     // length form, so a payload over 125 bytes would silently corrupt the frame.
     // Fail hard at the build site rather than producing a malformed frame.
     if (payload.size() > 125u) {
         throw std::invalid_argument("make_client_frame: payload exceeds the 125-byte 7-bit length form");
     }
-    out.push_back(static_cast<std::uint8_t>(0x80u | payload.size()));
-
     const std::array<std::uint8_t, 4> mask{{0xAA, 0x55, 0x01, 0xFE}};
-    for (auto b : mask) {
-        out.push_back(b);
-    }
+    constexpr std::size_t             head = 2 + mask.size();
+
+    // Made at its size and filled: g++ 14 takes the growth of a push_back() it inlined behind a reserve() for a delete
+    // of a pointer that is not the block's (-Wfree-nonheap-object), as soon as the unit is one where it inlines both.
+    std::vector<std::uint8_t> out(head + payload.size());
+    out[0] = opcode_with_flags;
+    out[1] = static_cast<std::uint8_t>(0x80u | payload.size());
+    std::copy(mask.begin(), mask.end(), out.begin() + 2);
     for (std::size_t i = 0; i < payload.size(); ++i) {
-        out.push_back(static_cast<std::uint8_t>(static_cast<std::uint8_t>(payload[i]) ^ mask[i & 3u]));
+        out[head + i] = static_cast<std::uint8_t>(static_cast<std::uint8_t>(payload[i]) ^ mask[i & 3u]);
     }
     return out;
 }

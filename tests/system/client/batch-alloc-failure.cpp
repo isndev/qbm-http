@@ -141,8 +141,9 @@ protected:
             int next = 0;
             ASSERT_TRUE(client->push_request(to("/next"), [&](qb::http::Response answer) { next = answer.status().code(); }));
             EXPECT_TRUE(pump([&] { return next != 0 && (threw || !unheard()); })) << "the client is stuck";
-            if (threw || !t_fired) // else the call may be answered by a failure -- a lookup with no memory --, this one with it
+            if (threw || !t_fired) { // else the call may be answered by a failure -- a lookup with no memory --, this one with it
                 EXPECT_EQ(next, 200);
+            }
             if (threw) {
                 EXPECT_TRUE(unheard()) << "thrown at and answered";
                 if (link != Link::up) { // connected, a request may leave before the allocation refused

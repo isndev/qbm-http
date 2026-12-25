@@ -252,8 +252,9 @@ every_allocation(Once &&once, int const owed = 2) {
         }
         std::cout << "[allocations failed in turn" << (full ? ", the loop's queue full" : "") << "] " << runs << ", the callback heard in "
                   << heard << std::endl;
-        if (owed != 0 || full) // with room in the loop's queue, an answer given at once may ask for its response alone
+        if (owed != 0 || full) { // with room in the loop's queue, an answer given at once may ask for its response alone
             EXPECT_GT(heard, 0) << "no failure reached the place where the answer is kept, or given";
+        }
     }
 }
 
