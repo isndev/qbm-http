@@ -305,6 +305,24 @@ struct Streaming {
     }
 };
 
+// One of the setters a WebSocket client keeps a callback by. A function: cl does not parse `Client::*`, of a local alias,
+// in the parameters of a lambda that is a template.
+template <typename Client, typename Fn>
+void
+door(Client &(Client::*set)(Fn)) {
+    for (const bool replaces : {false, true}) {
+        SCOPED_TRACE(replaces ? "replacing one" : "the first");
+        at_every_event(
+            [&] {
+                auto client = std::make_unique<Client>();
+                if (replaces)
+                    ((*client).*set)([](auto &) {});
+                return client;
+            },
+            as<Fn>(), [&](Client &client, auto const &given) { (client.*set)(given()); }, never_heard);
+    }
+}
+
 } // namespace callable_moves_test
 
 using namespace callable_moves_test;
@@ -511,19 +529,6 @@ TEST(DrainCallableMoves, UnderTheReportNothingOfTheDrainIsRead) {
 TEST(WebSocketCallableMoves, UnderTheSettingOfACallbackNothingOfTheClientIsRead) {
     using Client = qb::http::ws::Client<>;
     qb::io::async::init();
-    const auto door = []<typename Fn>(Client &(Client::*set)(Fn)) {
-        for (const bool replaces : {false, true}) {
-            SCOPED_TRACE(replaces ? "replacing one" : "the first");
-            at_every_event(
-                [&] {
-                    auto client = std::make_unique<Client>();
-                    if (replaces)
-                        ((*client).*set)([](auto &) {});
-                    return client;
-                },
-                as<Fn>(), [&](Client &client, auto const &given) { (client.*set)(given()); }, never_heard);
-        }
-    };
     door(&Client::on_sending_http_request);
     door(&Client::on_connected);
     door(&Client::on_error);

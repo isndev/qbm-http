@@ -632,9 +632,9 @@ holds(op const is, std::string_view const text, std::size_t const at) noexcept {
 // ---------------------------------------------------------------------------------------------------------------------
 
 class walk {
-    pattern::program const &_program;
-    std::string_view const  _text;
-    index _inline[4 * inline_states];
+    pattern::program const  &_program;
+    std::string_view const   _text;
+    index                    _within[4 * inline_states]; ///< the memory of a pattern of `inline_states` at most
     std::unique_ptr<index[]> _more;
     index                   *_seen;    ///< the round a state was last entered in
     index                   *_now;     ///< the states that wait for the octet at hand
@@ -650,7 +650,7 @@ public:
         : _program(program)
         , _text(text) {
         std::size_t const states = program.states.size();
-        index            *memory = _inline;
+        index            *memory = _within;
         if (states > inline_states) {
             _more  = std::make_unique_for_overwrite<index[]>(4 * states);
             memory = _more.get();

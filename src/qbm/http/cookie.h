@@ -300,6 +300,8 @@ public:
     [[nodiscard]] std::string serialize() const;
 };
 
+class Request; // declared here: cl takes the friend below for qb::Request, a template, where its header is read first
+
 /**
  * @brief Container for managing multiple cookies
  *
