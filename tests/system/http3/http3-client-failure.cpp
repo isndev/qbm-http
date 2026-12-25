@@ -2038,7 +2038,8 @@ struct qb::protocol::http3::ConnectionTestPeer<qb::protocol::http3::connection<O
 };
 
 // The client stops reading the response of a request in flight, and reads nothing more: no acknowledgement of the
-// reset the server answers with, so the stream does not close. A build that hears the stop at its receipt cancels the
+// reset the server answers with, so the stream does not close. Its own reset, which a server hears in every build, is
+// kept from the wire: the stop is alone here. A build that hears the stop at its receipt cancels the
 // request then -- its context reads cancelled; one that cannot, at the stream's close, which does not come here.
 TEST_F(Http3ClientFailure, AClientsStopOfARequestStreamCancelsTheRequestAtItsReceipt) {
     std::vector<std::shared_ptr<http3_client_failure_test::H3Ctx>> waiting;
@@ -2054,9 +2055,10 @@ TEST_F(Http3ClientFailure, AClientsStopOfARequestStreamCancelsTheRequestAtItsRec
     ASSERT_TRUE(client->push_request(http3_client_failure_test::get(port, "/held"),
                                      [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
     ASSERT_TRUE(pump([&] { return waiting.size() == 1; })) << "the server never held the request";
-    const auto stream = qb::http3::ClientTestPeer::last_stream_in_flight(*client);
-    const bool hears  = http3_client_failure_test::hears_a_stop_at_its_receipt();
-    probe->hold       = true; // nothing of the server read from here: the stream does not close
+    const auto stream  = qb::http3::ClientTestPeer::last_stream_in_flight(*client);
+    const bool hears   = http3_client_failure_test::hears_a_stop_at_its_receipt();
+    probe->hold        = true; // nothing of the server read from here: the stream does not close
+    probe->drop_resets = true; // the stop alone: the client resets its half too, which cancels the request in every build
     client->stop_stream(0, stream, http3_client_failure_test::request_cancelled);
     const bool cancelled = pump([&] { return waiting.front()->is_cancelled(); }, 1500ms);
     std::cout << "[stop sending] the server hears a stop at its receipt " << hears << "; the request cancelled " << cancelled
@@ -2073,11 +2075,9 @@ TEST_F(Http3ClientFailure, AClientsStopOfARequestStreamCancelsTheRequestAtItsRec
 }
 
 // Uploads larger than the stream's receive window, each stopped by its client as soon as it is pushed, on one
-// connection: what the client still sends on them is dropped as it arrives -- the server holds none of it, no handler
-// runs, and the connection serves the next request. Kept, each stopped upload held what it had received for the life
-// of its stream, which the client never ends. The stop is a STOP_SENDING alone: the client still sends each body whole,
-// so a build that cannot hear the stop at its receipt knows it only at the stream's close, after the body -- there each
-// upload is a whole request, handled once, and the connection serves the next request alike.
+// connection: the server holds none of what arrived of them, no handler runs, and the connection serves the next
+// request. Kept, each stopped upload held what it had received for the life of its stream. The client resets its half
+// with the stop, the rest of the body being nobody's: a build that cannot hear a stop at its receipt hears that reset.
 TEST_F(Http3ClientFailure, UploadsTheClientStoppedCostTheConnectionNothing) {
     int  uploads_handled = 0;
     auto server          = http3_client_failure_test::server_on(port, [&uploads_handled](qb::http3::Server<> &srv) {
@@ -2093,7 +2093,6 @@ TEST_F(Http3ClientFailure, UploadsTheClientStoppedCostTheConnectionNothing) {
         });
     });
     ASSERT_TRUE(server);
-    const bool           hears   = http3_client_failure_test::hears_a_stop_at_its_receipt();
     constexpr int        uploads = 6;
     std::vector<Outcome> stopped(uploads);
     Outcome              next; // before the client
@@ -2118,13 +2117,8 @@ TEST_F(Http3ClientFailure, UploadsTheClientStoppedCostTheConnectionNothing) {
     std::cout << "[stop sending] " << uploads << " uploads stopped: the server holds " << held << " byte(s) of them, ran " << uploads_handled
               << " handler(s); the next request " << next.text() << ", connect attempts "
               << qb::http3::ClientTestPeer::connect_attempts(*client) << std::endl;
-    if (hears) {
-        EXPECT_EQ(uploads_handled, 0) << "a handler ran for an upload its client stopped";
-        EXPECT_EQ(held, 0u) << "the server kept what the client sent after its stop";
-    } else {
-        static_cast<void>(pump([&] { return uploads_handled == uploads; }));
-        EXPECT_EQ(uploads_handled, uploads) << "a build that cannot hear the stop at its receipt handles each upload, whole, once";
-    }
+    EXPECT_EQ(uploads_handled, 0) << "a handler ran for an upload its client stopped";
+    EXPECT_EQ(held, 0u) << "the server kept what the client had sent before its stop";
     EXPECT_EQ(next.status, 200) << next.text();
     EXPECT_EQ(qb::http3::ClientTestPeer::connect_attempts(*client), 1u) << "the next request was not served on the same connection";
     client->disconnect();

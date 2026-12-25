@@ -127,12 +127,17 @@ TEST(Pattern, LiteralsClassesAndRepeats) {
         {"[\\x80-\\xFF]", "\xE9", yes, yes},
         {"[[:alpha:][:digit:]]+", "aZ9", yes, yes},
         {"[^[:space:]]+", "a b", no, yes},
-        {"[[.hyphen.][=a=]]+", "-a-", yes, yes},
+        {"[[.-.][=a=]]+", "-a-", yes, yes},
         {"\\x41\\u0042\\t\\0", std::string("AB\t\0", 4), yes, yes},
         {"\\.\\/\\-\\\\\\[\\]\\(\\)\\{\\}", "./-\\[](){}", yes, yes},
         {"\\cJ", "\n", yes, yes}, // libstdc++ took it for the letter J
         {"\\cJ", "J", no, no},
     });
+    // The names of collating elements are the standard library's: Microsoft's knows none, and refuses one, as in 3.3.0.
+    if (std::string const hyphen = "hyphen"; std::regex_traits<char>().lookup_collatename(hyphen.begin(), hyphen.end()).size() == 1)
+        expect({{"[[.hyphen.][=a=]]+", "-a-", yes, yes}});
+    else
+        EXPECT_THROW(static_cast<void>(pattern("[[.hyphen.]]")), std::regex_error);
 }
 
 TEST(Pattern, PlacesAndLookAheads) {

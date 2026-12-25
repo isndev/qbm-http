@@ -7,7 +7,8 @@
  * It may also tell an event no peer sent, `told`, ahead of the next drain's own: a peer's act no client here can be made
  * to do. And it may end the connection under a send, `overfill_past`: the native backend closes a connection whose owner
  * hands it more than its bounds, inside the send that passes them -- what the HTTP/3 adapter does not do (Huly QB-1284),
- * and the one way to have a connection end there.
+ * and the one way to have a connection end there. And `drop_resets` keeps this side's resets of a stream from the wire,
+ * so that its STOP_SENDING alone is what the peer reads.
  *
  * Platforms: every platform the HTTP/3 suites build on; nothing in it is platform-specific.
  *
@@ -44,7 +45,8 @@ class HeldQuicBackend final : public qb::io::quic::backend {
     bool                                   _started = false; ///< a native backend starts once: a fresh one for each start
 
 public:
-    bool                              hold = false;
+    bool                              hold        = false;
+    bool                              drop_resets = false; ///< a reset of a stream is kept from the native backend
     std::vector<qb::io::quic::packet> held;
     std::optional<std::uint64_t>      counted_stream;
     std::uint64_t                     counted_bytes = 0;
@@ -157,7 +159,8 @@ public:
     }
     void
     reset_stream(std::uint64_t connection_id, std::uint64_t stream_id, std::uint64_t code) override {
-        _native->reset_stream(connection_id, stream_id, code);
+        if (!drop_resets)
+            _native->reset_stream(connection_id, stream_id, code);
     }
     void
     stop_stream(std::uint64_t connection_id, std::uint64_t stream_id, std::uint64_t code) override {
