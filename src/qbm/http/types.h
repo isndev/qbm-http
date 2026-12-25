@@ -938,7 +938,7 @@ enum DisconnectedReason : int {
     ResponseTransmitted, ///< Disconnected after the whole response was written to the socket -- not that the peer read it
     ServerError,         ///< Disconnected due to server error
     ByProtocolError,     ///< Disconnected due to protocol error
-    Undefined,           ///< Undefined reason (should never happen)
+    Undefined,           ///< No other value names it: a request not routed, one whose handling threw, no memory to queue it
     /// The server drains (`drain()`, Huly QB-167): an idle connection closed, or one still open at the deadline
     /// aborted. A connection whose last response was answered `Connection: close` reports ResponseTransmitted.
     ServerDraining
