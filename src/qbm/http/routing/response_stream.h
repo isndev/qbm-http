@@ -274,9 +274,10 @@ public:
      * holds the stream alive while parked. `drain()` returns a prvalue: `co_await` what it returns.
      */
     struct drain_awaiter {
-        std::shared_ptr<ResponseStream> stream;
-        std::coroutine_handle<>         handle{};       ///< set while parked; the stream clears it as it resumes us
-        bool                            refused{false}; ///< a second producer: resumed at once, told to stop
+        std::shared_ptr<ResponseStream>     stream;
+        std::coroutine_handle<>             handle{};       ///< set while parked; the stream clears it as it resumes us
+        bool                                refused{false}; ///< a second producer: resumed at once, told to stop
+        qb::io::async::detail::foreign_wait wake{};         ///< of a coroutine type of the program: its wake's place, and its wake
 
         explicit drain_awaiter(std::shared_ptr<ResponseStream> s) noexcept
             : stream(std::move(s)) {}
@@ -297,9 +298,11 @@ public:
         }
 
         /// `true`: suspended. Not `void`: MSVC unwinds that form wrongly for an exception that leaves here (Huly QB-1284).
+        template <typename Promise>
         bool
-        await_suspend(std::coroutine_handle<> h) {
+        await_suspend(std::coroutine_handle<Promise> h) {
             qb::io::async::track_suspension(h, "http response stream drain");
+            wake.prepare(h);
             if (stream->_waiter) {
                 // Two producers at once is a logic error: the newcomer is told at once, rather than parked over the
                 // first one, which would then never resume.
@@ -314,6 +317,7 @@ public:
 
         [[nodiscard]] bool
         await_resume() noexcept {
+            wake.resumed();
             handle = {};
             if (stream->_waiter == this) // resumed by something else than the stream (a reclaim, a scheduler drain)
                 stream->_waiter = nullptr;

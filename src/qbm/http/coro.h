@@ -162,18 +162,18 @@ template <typename T, typename Operation>
 class http_awaiter {
     static_assert(std::is_default_constructible_v<T>, "http_awaiter<T>: T must be default-constructible for cancellation safety");
 
-    T                                  _result{};
-    std::coroutine_handle<>            _handle{};
-    std::shared_ptr<bool>              _alive{std::make_shared<bool>(true)};
-    std::shared_ptr<std::atomic<bool>> _completed{std::make_shared<std::atomic<bool>>(false)};
-    Operation                          _op;
+    T                                   _result{};
+    std::coroutine_handle<>             _handle{};
+    std::shared_ptr<bool>               _alive{std::make_shared<bool>(true)};
+    std::shared_ptr<std::atomic<bool>>  _completed{std::make_shared<std::atomic<bool>>(false)};
+    qb::io::async::detail::foreign_wait _wake{}; ///< of a coroutine type of the program: its wake's place, and its wake
+    Operation                           _op;
 
 public:
     using value_type = T;
 
-    /// An allocation refused in here -- the two marks above -- ends the process where this is `noexcept`, as a refused `push`
-    /// does: the framework's rule.
-    explicit http_awaiter(Operation op) noexcept(std::is_nothrow_move_constructible_v<Operation>)
+    /// Throws `std::bad_alloc` when there is no memory for the two marks above: nothing has been asked of the client then.
+    explicit http_awaiter(Operation op)
         : _op(std::move(op)) {}
 
     http_awaiter(const http_awaiter &)            = delete;
@@ -193,9 +193,11 @@ public:
 
     /// `true`: suspended. Not `void`: what the operation throws leaves here, and MSVC, optimising, then destroys, as it
     /// unwinds the awaiting coroutine, objects declared after its `co_await`, which nothing has constructed (Huly QB-1284).
+    template <typename Promise>
     bool
-    await_suspend(std::coroutine_handle<> h) {
+    await_suspend(std::coroutine_handle<Promise> h) {
         qb::io::async::track_suspension(h, "http");
+        _wake.prepare(h);
         _handle = h;
         if constexpr (detail::is_slot_operation<Operation>::value) {
             _op(detail::http_completion<T>{_result, h, _alive, _completed});
@@ -221,6 +223,7 @@ public:
 
     [[nodiscard]] T
     await_resume() noexcept(std::is_nothrow_move_constructible_v<T>) {
+        _wake.resumed();
         return std::move(_result);
     }
 };

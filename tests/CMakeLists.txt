@@ -341,6 +341,12 @@ qhttp_test(system middleware-auth-jwt-system system/middleware/middleware-auth-j
 qhttp_test(system coro-client-http1    system/coro/coro-client-http1.cpp     REQUIRES live EXTRA_LABELS http1 coro)
 qhttp_test(system coro-server-http1    system/coro/coro-server-http1.cpp     REQUIRES live EXTRA_LABELS http1 coro)
 qhttp_test(system coro-gateway-e2e     system/coro/coro-gateway-e2e.cpp      REQUIRES live EXTRA_LABELS http1 coro)
+# SYSTEM -- a coroutine of the program's own type destroyed at any step of a request or of a drain(), its wake queued included
+# (Huly QB-1292). The steps are driven by qb's qb_test_queued_wake.h. No daemon.
+qhttp_test(system queued-wake-teardown system/coro/queued-wake-teardown.cpp EXTRA_LABELS coro)
+if (TARGET qbm-http-test-system-queued-wake-teardown)
+    target_include_directories(qbm-http-test-system-queued-wake-teardown PRIVATE "${QB_ROOT_DIR}/tests/shared")
+endif ()
 # ws system — crypto-link ssl + live (plaintext ws:// but ws.h needs crypto to link)
 qhttp_test(system ws-client-echo   system/ws/ws-client-echo.cpp   REQUIRES ssl live EXTRA_LABELS ws)
 qhttp_test(system ws-robustness    system/ws/ws-robustness.cpp    REQUIRES ssl live EXTRA_LABELS ws)
