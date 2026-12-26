@@ -38,9 +38,9 @@
 # includes — authored relative to tests/ — keep resolving to qbm/http/<hdr>.h after the move into
 # the unit/system/ subtrees. (Canonicalising those to <http/...> angle includes is a later cleanup.)
 function(qhttp_test TIER NAME RELPATH)
-    cmake_parse_arguments(T "" "" "REQUIRES;DEFINES;EXTRA_LABELS" ${ARGN})
+    cmake_parse_arguments(T "" "TIMEOUT" "REQUIRES;DEFINES;EXTRA_LABELS" ${ARGN})
     qb_register_module_test(
-        MODULE_NAME http TIER ${TIER} TEST_NAME ${NAME}
+        MODULE_NAME http TIER ${TIER} TEST_NAME ${NAME} TIMEOUT "${T_TIMEOUT}"
         SOURCES ${RELPATH}
         INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
         DEFINES ${T_DEFINES}
@@ -406,10 +406,10 @@ if (NOT (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT APPLE
     # What throws while a request is routed, on the servers of the three protocols (Huly QB-1284): the same.
     qhttp_test(system routing-throws system/server/routing-throws.cpp REQUIRES ssl live EXTRA_LABELS http1 http2 ssl routing)
     # An exchange, each of its allocations refused in turn, on the servers of the three protocols (Huly QB-1284): the same.
-    # ONE source, a binary for the clients of each version, QB_REFUSED_EXCHANGE_OVER: 70 s in one, 35 s in the longest.
+    # ONE source, a binary for the clients of each version, QB_REFUSED_EXCHANGE_OVER: 35 s in the longest, five times that under ASan.
     qhttp_test(system refused-exchange system/server/refused-exchange.cpp REQUIRES ssl live DEFINES QB_REFUSED_EXCHANGE_OVER=1
                EXTRA_LABELS http1 http2 ssl)
-    qhttp_test(system refused-exchange-http2 system/server/refused-exchange.cpp REQUIRES ssl live DEFINES QB_REFUSED_EXCHANGE_OVER=2
+    qhttp_test(system refused-exchange-http2 system/server/refused-exchange.cpp REQUIRES ssl live TIMEOUT 300 DEFINES QB_REFUSED_EXCHANGE_OVER=2
                EXTRA_LABELS http2 ssl)
     # A WebSocket connection, each of its allocations refused in turn, the clients and the servers of the module (Huly QB-1284): the same.
     qhttp_test(system ws-refused-exchange system/ws/ws-refused-exchange.cpp REQUIRES ssl live EXTRA_LABELS ws coro)
@@ -438,7 +438,7 @@ if (NOT (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT APPLE
         # n-th allocation of either, so it shares its binary with no other test.
         qhttp_test(system http3-generation-alloc-failure "system/http3/http3-generation-alloc-failure.cpp;system/http3/http3-answer-alloc-failure.cpp" REQUIRES quic ssl live EXTRA_LABELS http3 quic ssl)
         # The exchange of refused-exchange above, on the HTTP/3 server.
-        qhttp_test(system refused-exchange-http3 system/server/refused-exchange.cpp REQUIRES quic ssl live DEFINES QB_REFUSED_EXCHANGE_OVER=3
+        qhttp_test(system refused-exchange-http3 system/server/refused-exchange.cpp REQUIRES quic ssl live TIMEOUT 300 DEFINES QB_REFUSED_EXCHANGE_OVER=3
                    EXTRA_LABELS http3 quic ssl)
     endif()
 else ()
