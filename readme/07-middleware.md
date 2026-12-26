@@ -120,7 +120,7 @@ Compilation happens in `router.compile()` (or lazily on the first `route()` call
 Every task signals an outcome with `ctx->complete(AsyncTaskResult)`. The enum drives the chain:
 
 ```cpp
-// src: qbm/http/src/qbm/http/routing/types.h:53-62
+// src: qbm/http/src/qbm/http/routing/types.h:98-107
 enum class AsyncTaskResult {
     CONTINUE,                     // Proceed to the next task in this chain.
     COMPLETE,                     // This task produced the final response; stop the chain, send it.
@@ -156,7 +156,7 @@ void process(std::shared_ptr<qb::http::Context<MySession>> ctx) override {
 When you pass a `(ctx, next)` lambda to `use()`, it is wrapped in `qb::http::FunctionalMiddleware<Session>`. The signature is `MiddlewareHandlerFn<Session>`:
 
 ```cpp
-// src: qbm/http/src/qbm/http/routing/types.h:108
+// src: qbm/http/src/qbm/http/routing/types.h:153
 template <typename SessionType>
 using MiddlewareHandlerFn =
     std::function<void(std::shared_ptr<Context<SessionType>> ctx,
@@ -198,9 +198,9 @@ router.use(
     "ResponseStamper");
 ```
 
-This deferral only spans **synchronous** downstream work. If anything downstream is asynchronous (a `qb::io::async::callback`, an actor round-trip, a DB query), the lambda returns before that work finishes and the deferral has already closed — code after `next()` would run too early. For mutations that must happen at final send time regardless of downstream timing, register a **`HookPoint::PRE_RESPONSE_SEND`** lifecycle hook instead. <!-- src: qbm/http/src/qbm/http/routing/types.h:38-46 -->
+This deferral only spans **synchronous** downstream work. If anything downstream is asynchronous (a `qb::io::async::callback`, an actor round-trip, a DB query), the lambda returns before that work finishes and the deferral has already closed — code after `next()` would run too early. For mutations that must happen at final send time regardless of downstream timing, register a **`HookPoint::PRE_RESPONSE_SEND`** lifecycle hook instead. <!-- src: qbm/http/src/qbm/http/routing/types.h:40-48 -->
 
-A **streamed** downstream response is out of reach as well, synchronous or not: its head leaves at `ctx->begin_stream()`, inside the downstream chain, so code after `next()` edits a head already on the wire and a body that stays empty (`ctx->is_streaming()` says so, `qbm/http/src/qbm/http/routing/context.h:1794`). A `PRE_RESPONSE_SEND` hook still reaches it: `begin_stream()` runs those hooks before the head leaves.
+A **streamed** downstream response is out of reach as well, synchronous or not: its head leaves at `ctx->begin_stream()`, inside the downstream chain, so code after `next()` edits a head already on the wire and a body that stays empty (`ctx->is_streaming()` says so, `qbm/http/src/qbm/http/routing/context.h:1813`). A `PRE_RESPONSE_SEND` hook still reaches it: `begin_stream()` runs those hooks before the head leaves.
 
 ### Synchronous versus asynchronous middleware
 
@@ -266,7 +266,7 @@ There is one more asymmetry worth knowing: a router-level lifecycle hook is the 
 You do not need a hand-rolled `if` inside a middleware to run one branch per request. `qb::http::conditional_middleware<Session>(predicate, if_middleware[, else_middleware])` wraps a predicate over the context and dispatches to one of two child middlewares; when the predicate is false and there is no else branch, the chain simply continues. The predicate is `std::function<bool(const std::shared_ptr<Context<Session>>&)>`. <!-- src: qbm/http/src/qbm/http/middleware/conditional.h:51, 152-159 -->
 
 If the selected child remains pending, `ctx->cancel()` notifies that child once, including a leaf selected through nested conditionals. The target belongs to this context, not to the shared conditional instance. A predicate that completes or cancels the context does not then start its old child; a child that completes synchronously and subsequently throws does not overwrite the newer task's outcome. The child still implements the existing no-argument `cancel()` notification, so shared user middleware must define its own operation-cancellation semantics.
-<!-- src: qbm/http/src/qbm/http/middleware/conditional.h:87-110; qbm/http/src/qbm/http/routing/context.h:1480-1570; qbm/http/src/qbm/http/routing/middleware.h:58-61 -->
+<!-- src: qbm/http/src/qbm/http/middleware/conditional.h:87-110; qbm/http/src/qbm/http/routing/context.h:1480-1589; qbm/http/src/qbm/http/routing/middleware.h:58-61 -->
 
 ```cpp
 #include <qbm/http/http.h>

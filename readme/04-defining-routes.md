@@ -42,7 +42,7 @@ Router<SessionType> &add_route(std::string path, qb::http::method method,
 
 A handler is a `qb::http::RouteHandlerFn<SessionType>` — a `std::function` taking a shared pointer to the request context and returning `void`:
 
-<!-- src: qbm/http/src/qbm/http/routing/types.h:82-83 -->
+<!-- src: qbm/http/src/qbm/http/routing/types.h:127-128 -->
 ```cpp
 template<typename SessionType>
 using RouteHandlerFn = std::function<void(std::shared_ptr<Context<SessionType>> ctx)>;

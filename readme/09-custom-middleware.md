@@ -24,7 +24,7 @@ This page is grounded in `qbm/http/src/qbm/http/routing/middleware.h`, `qbm/http
 
 Every task in the chain — middleware, route handler, error handler — reports its result through `ctx->complete(AsyncTaskResult)`. The enum lives in `src/qbm/http/routing/types.h`:
 
-<!-- src: qbm/http/src/qbm/http/routing/types.h:53-62 -->
+<!-- src: qbm/http/src/qbm/http/routing/types.h:98-107 -->
 
 | Outcome | Meaning |
 | --- | --- |
@@ -54,7 +54,7 @@ flowchart TD
 
 The least-ceremony middleware is a lambda matching `MiddlewareHandlerFn<SessionType>`:
 
-<!-- src: qbm/http/src/qbm/http/routing/types.h:107-108 -->
+<!-- src: qbm/http/src/qbm/http/routing/types.h:152-153 -->
 
 ```cpp
 namespace qb::http {
@@ -129,7 +129,7 @@ router.use([](std::shared_ptr<qb::http::Context<Session>> ctx,
 
 This works only when everything downstream completes inline before your lambda returns. **If any downstream task suspends on real asynchronous work** (a database round-trip, an outbound HTTP call, a coroutine `co_await`), control returns from `next()` *before* the response exists, and your post-`next()` code runs too early. For that case, register a `PRE_RESPONSE_SEND` lifecycle hook instead — it fires at final send time regardless of how the chain unwound:
 
-<!-- src: qbm/http/src/qbm/http/routing/types.h:38-47 -->
+<!-- src: qbm/http/src/qbm/http/routing/types.h:40-49 -->
 
 ```cpp
 router.use([](std::shared_ptr<qb::http::Context<Session>> ctx,

@@ -13,7 +13,7 @@
 - **Append** through a compile-time-constrained `operator<<` (and the variadic constructor), accepting only byte-like ranges, `Chunk`, `Multipart`, `qb::json`, or arithmetic types. **Assign** through `operator=`, which additionally accepts `Form` (assignment-only — `Form` has no `pipe<char>::put<Form>` serializer, so it cannot be `<<`-appended). Anything else (a raw `nullptr`, a `std::map`) is rejected by the compiler rather than silently stringified.
 - **Typed reads** through `as<T>()` (throwing) and `try_as<T>()` (returns `std::optional<T>`: a malformed body is no exception), defined only for `std::string_view`, `std::string`, `qb::json`, `Multipart`, and `Form`. Any other `T` is a hard compile error.
 - **Optional compression** (`compress` / `uncompress`), gated on `QB_HAS_COMPRESSION`. Call these methods explicitly when you own encoding; HTTP/1.1 clients and the optional compression middleware invoke them in their own paths, not every protocol layer.
-<!-- src: qbm/http/src/qbm/http/body.h:287-359; qbm/http/src/qbm/http/1.1/http.h:1658-1710; qbm/http/src/qbm/http/middleware/compression.h:392-407,423-463 -->
+<!-- src: qbm/http/src/qbm/http/body.h:287-359; qbm/http/src/qbm/http/1.1/http.h:1656-1708; qbm/http/src/qbm/http/middleware/compression.h:392-407,423-463 -->
 
 The buffer is owning. The historical zero-copy `string_view` body mode was retired because the input pipe relocates bytes between socket reads and an async handler cannot guarantee a captured view outlives the read — so a `Body` always owns stable, movable bytes.
 
@@ -451,12 +451,12 @@ std::size_t back = body.uncompress("gzip");    // body holds the original bytes 
 ```
 
 The transformation belongs to the path you choose. With `QB_HAS_COMPRESSION`, HTTP/1.1 one-shot and persistent clients compress an **uncompressed** request body when `Content-Encoding` is set and decompress an encoded response; do not precompress that request. Server response serialization writes existing body bytes unchanged, even if `Content-Encoding` is set: either call `body().compress(...)` yourself before setting the header, or attach compression middleware to negotiate, compress when worthwhile, and set the header. That middleware can also decompress encoded requests before the handler; it skips response compression when a `Content-Encoding` header already exists. HTTP/2 and HTTP/3 have no such HTTP/1.1 client compression step, so manage their encoding explicitly. Always guard direct `Body` codec calls with `#ifdef QB_HAS_COMPRESSION`, since the methods do not exist in a build without it.
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:1658-1710; qbm/http/src/qbm/http/1.1/client.cpp:139-152,178-209; qbm/http/src/qbm/http/response.cpp:383-406; qbm/http/src/qbm/http/middleware/compression.h:392-407,423-463 -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:1656-1708; qbm/http/src/qbm/http/1.1/client.cpp:139-152,178-209; qbm/http/src/qbm/http/response.cpp:382-405; qbm/http/src/qbm/http/middleware/compression.h:392-407,423-463 -->
 
 On a persistent HTTP/1.1 client, time spent compressing the body counts toward the request timeout.
 Each request keeps the limit set at its push, including each batch member. For coroutines the push occurs at
 the first await. A later `set_request_timeout()` affects only future requests. Zero or less gives them no limit.
-<!-- src: qbm/http/src/qbm/http/1.1/client.h:337-343; qbm/http/src/qbm/http/1.1/client.cpp:139-164,854-859 -->
+<!-- src: qbm/http/src/qbm/http/1.1/client.h:337-343; qbm/http/src/qbm/http/1.1/client.cpp:139-164,875-880 -->
 
 ## Pitfalls
 
