@@ -274,8 +274,7 @@ transfer_encoding(Message const &msg) {
 
 [[nodiscard]] bool
 response_must_not_carry_body(qb::http::Response const &r) noexcept {
-    const auto status = r.status().code();
-    return (status >= 100 && status < 200) || status == 204 || status == 304;
+    return qb::http::detail::status_carries_no_body(r.status().code());
 }
 
 [[nodiscard]] bool

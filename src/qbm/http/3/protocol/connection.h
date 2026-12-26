@@ -672,13 +672,6 @@ make_request_headers(qb::http::Request const &request) {
     return make_request_headers(request, plan_trailers(request));
 }
 
-/// Whether a response's status is one that carries no content, whatever the request (RFC 9110 §15: 1xx, 204, 304).
-inline bool
-status_carries_no_content(qb::http::Response const &response) noexcept {
-    const auto status_code = response.status().code();
-    return (status_code >= 100 && status_code < 200) || status_code == 204 || status_code == 304;
-}
-
 /**
  * @brief Decide whether a response body must satisfy its declared content-length: whether it is sent.
  * @param response       Response being sent.
@@ -689,7 +682,7 @@ status_carries_no_content(qb::http::Response const &response) noexcept {
  */
 inline bool
 response_body_length_must_match(qb::http::Response const &response, qb::http::Method request_method) noexcept {
-    return request_method != qb::http::method::HEAD && !status_carries_no_content(response);
+    return request_method != qb::http::method::HEAD && !qb::http::detail::status_carries_no_body(response.status().code());
 }
 
 /**
@@ -2757,7 +2750,7 @@ public:
             LOG_HTTP_WARN("HTTP/3 connection: a response of status " << response.status().code() << " answers no request; its stream is reset");
             return false;
         }
-        const bool no_content      = detail::status_carries_no_content(response);
+        const bool no_content      = qb::http::detail::status_carries_no_body(response.status().code());
         const bool content         = detail::response_body_length_must_match(response, st.method);
         const auto declared_length = detail::declared_content_length(response);
         if (!declared_length.ok || (declared_length.value && content && *declared_length.value != response.body().size())) {
@@ -2827,7 +2820,7 @@ public:
         if (st.body_submitted || st.given_up) {
             return false; // a second response on one stream (RFC 9114 section 4.1)
         }
-        if (detail::status_carries_no_content(response) || !detail::declared_content_length(response).ok) {
+        if (qb::http::detail::status_carries_no_body(response.status().code()) || !detail::declared_content_length(response).ok) {
             return false;
         }
         // The fields a trailer section the head already carries takes leave the head and are announced; the section

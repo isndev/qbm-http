@@ -691,7 +691,7 @@ private:
             if (msg.has_header("Content-Length"))
                 return refuse_with_status(parser, "HTTP Transfer-Encoding with Content-Length is forbidden", HTTP_STATUS_BAD_REQUEST);
             if (const int code = transfer_encoding_refusal(parser, msg); // 501 or 400 (RFC 9112 §6.1, §6.3; Huly QB-1248)
-                code && !(self->_body_forbidden || parser->status_code / 100 == 1 || parser->status_code == 204 || parser->status_code == 304))
+                code && !(self->_body_forbidden || qb::http::detail::status_carries_no_body(parser->status_code)))
                 return refuse_with_status(parser, "Unsupported HTTP Transfer-Encoding", static_cast<http_status>(code));
             parser->flags    = static_cast<uint16_t>(parser->flags & ~F_CONNECTION_KEEP_ALIVE); // faulty framing before HTTP/1.1: close (§6.1)
             parser->settings = const_cast<http_settings_s *>(&trailer_settings); // a chunked body's trailers (QB-1067); harmless on no body
@@ -711,7 +711,7 @@ private:
             const auto status = parser->status_code;
             if (self->_body_forbidden || (status >= 100 && status < 200)) // a HEAD's response, a 1xx: llhttp's no-body mark (QB-1248)
                 parser->flags |= F_SKIPBODY;
-            if ((status >= 100 && status < 200) || status == 204 || status == 304 || self->_body_forbidden) { // or answers a HEAD (QB-1248)
+            if (self->_body_forbidden || qb::http::detail::status_carries_no_body(status)) { // or answers a HEAD (QB-1248)
                 parser->content_length = 0;
             }
         }

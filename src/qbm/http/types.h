@@ -951,6 +951,15 @@ enum class drain_outcome : std::uint8_t {
     drained,  ///< Every HTTP session closed before the deadline.
     deadline, ///< The deadline came first: the sessions still open were aborted.
 };
+namespace detail {
+/// A status whose response carries no content, whatever the request (RFC 9110 §15: 1xx, 204, 304). The one rule of the three
+/// protocols, of the parser and of a streamed response, which such a status never begins.
+[[nodiscard]] constexpr bool
+status_carries_no_body(int code) noexcept {
+    return (code >= 100 && code < 200) || code == 204 || code == 304;
+}
+} // namespace detail
+
 } // namespace qb::http
 
 namespace std {

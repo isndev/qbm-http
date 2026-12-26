@@ -1369,12 +1369,16 @@ public:
 
         const auto &body_pipe        = http_response.body().raw();
         const auto  status_code      = http_response.status().code();
+        const bool  no_content       = qb::http::detail::status_carries_no_body(status_code);
         const bool  response_to_head = stream.assembled_request.method() == qb::http::method::HEAD;
-        const bool  body_length_must_match =
-            !response_to_head && !((status_code >= 100 && status_code < 200) || status_code == 204 || status_code == 304);
-        if (declared_content_length && body_length_must_match && body_pipe.size() != *declared_content_length) {
+        const bool  content          = !response_to_head && !no_content; // whether a body, and trailers, may follow the head
+        if (declared_content_length && content && body_pipe.size() != *declared_content_length) {
             this->on_stream_error(stream_id, ErrorCode::INTERNAL_ERROR, "HTTP/2 response content-length mismatch");
             return false;
+        }
+        if (no_content && !body_pipe.empty()) {
+            LOG_HTTP_WARN_PA(stream_id, "ServerHttp2Protocol: a response of status " << status_code << " carries no content; its body of "
+                                                                                     << body_pipe.size() << " bytes is not sent");
         }
         if (body_pipe.size() > qb::http::protocol_limits::MAX_BODY_SIZE) {
             this->on_stream_error(stream_id, ErrorCode::INTERNAL_ERROR, "HTTP/2 response body exceeds configured limit");
@@ -1393,7 +1397,7 @@ public:
         // The trailer section, a field section of its own, is held to the same bound here, before anything is sent, and
         // again when it leaves, by the bound then in force (try_send_pending_data_for_stream); it was sent past the bound
         // (Huly QB-1240). Its size is counted from its plan, no field copied. A response to HEAD sends none.
-        if (trailed && !response_to_head && _peer_max_header_list_size < DEFAULT_SETTINGS_MAX_HEADER_LIST_SIZE
+        if (trailed && content && _peer_max_header_list_size < DEFAULT_SETTINGS_MAX_HEADER_LIST_SIZE
             && !this->fits_peer_list_size(stream_id, trailer_section_size(http_response))) {
             send_rst_stream(stream_id, ErrorCode::INTERNAL_ERROR);
             return false;
@@ -1429,9 +1433,9 @@ public:
         // the body to compute that metadata, as the HTTP/1.1 and HTTP/3 paths do (Huly QB-527).
         // A trailer section follows the body, an empty one included: those HEADERS end the stream
         // then, never the leading ones -- with an empty body they did, and the trailer fields were
-        // lost (Huly QB-1073).
-        stream.is_trailers = trailed && !response_to_head;
-        bool has_body      = (!body_pipe.empty() || stream.is_trailers) && !response_to_head;
+        // lost (Huly QB-1073). A 204 or a 304 is whole at its head too, as on HTTP/3 (RFC 9110 §15; Huly QB-1284).
+        stream.is_trailers = trailed && content;
+        bool has_body      = content && (!body_pipe.empty() || stream.is_trailers);
 
         if (!has_body) {
             header_flags |= FLAG_END_STREAM; // No body, HEADERS ends the stream
@@ -1505,7 +1509,8 @@ public:
      *        nothing sent -- except that a `content-length` is compared to no body: the stream counts the pieces
      *        against it. The body of `http_response` is not read.
      * @return `true` when the HEADERS left; `false` when the stream cannot take a streamed response
-     *         (can_begin_streamed_response()) or the head was refused, the stream then reset.
+     *         (can_begin_streamed_response()), when the status carries no content (1xx, 204, 304), which leaves nothing to
+     *         stream, or when the head was refused, the stream then reset.
      */
     [[nodiscard]] bool
     begin_streamed_response(uint32_t stream_id, qb::http::Response const &http_response, bool head_only) {
@@ -1513,6 +1518,9 @@ public:
         if (it == _server_streams.end() || !can_begin_streamed_response(it->second)) {
             LOG_HTTP_WARN_PA(stream_id, "ServerHttp2Protocol: Attempt to begin a streamed response on a stream that cannot take one");
             return false;
+        }
+        if (qb::http::detail::status_carries_no_body(http_response.status().code())) {
+            return false; // nothing to stream: send_response() sends it whole, at its head
         }
         Http2ServerStream &stream = it->second;
         handler_hands_over(stream);
@@ -3382,8 +3390,14 @@ private:
     [[nodiscard]] QB_HTTP2_FORCEINLINE bool
     collect_response_head(uint32_t stream_id, qb::http::Response const &http_response, std::vector<qb::protocol::hpack::HeaderField> &hf_vector,
                           std::optional<std::uint64_t> &declared_content_length, bool &trailed) {
-        hf_vector.emplace_back(":status", std::to_string(http_response.status().code()));
-        bool announces_trailers = false;
+        const auto status = http_response.status().code();
+        if (status < 200) { // an interim response answers no request: the client waits for the one that does
+            this->on_stream_error(stream_id, ErrorCode::INTERNAL_ERROR, "HTTP/2 response of an interim status");
+            return false;
+        }
+        hf_vector.emplace_back(":status", std::to_string(status));
+        const bool undeclared         = status == 204; // it declares no length, 0 included (RFC 9110 §8.6)
+        bool       announces_trailers = false;
         for (const auto &header_item : http_response.headers()) {
             const std::string &name_lower = header_item.first;
             if (name_lower.empty() || name_lower[0] == ':' || HeaderValidator::is_forbidden_response_header(name_lower)) {
@@ -3408,12 +3422,15 @@ private:
                         return false;
                     }
                     declared_content_length = *parsed;
+                    if (undeclared) {
+                        continue;
+                    }
                 }
                 hf_vector.emplace_back(name_lower, value);
             }
             announces_trailers = announces_trailers || name_lower == qb::http::well_known::TRAILER_SV;
         }
-        trailed = announces_trailers || http_response.has_trailers();
+        trailed = (announces_trailers || http_response.has_trailers()) && !qb::http::detail::status_carries_no_body(status);
         if (trailed) {
             if (const char *refused = prepare_trailed_header_block(hf_vector, http_response)) {
                 this->on_stream_error(stream_id, ErrorCode::INTERNAL_ERROR, refused);

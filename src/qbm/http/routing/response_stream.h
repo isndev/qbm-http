@@ -78,15 +78,6 @@ enum class stream_framing : std::uint8_t {
 /// The bytes a producer may leave queued in the session's output before it should wait for `drain()`.
 inline constexpr std::size_t default_stream_high_watermark = std::size_t{1} << 20; // 1 MiB
 
-namespace detail {
-/// A status whose response carries no content (RFC 9110 15: 1xx, 204, 304): such a response is never streamed --
-/// the same rule the HTTP/1.1 serializer enforces (`response_must_not_carry_body`).
-[[nodiscard]] constexpr bool
-status_carries_no_body(int code) noexcept {
-    return (code >= 100 && code < 200) || code == 204 || code == 304;
-}
-} // namespace detail
-
 /**
  * @brief The hooks a session offers a `ResponseStream` (the HTTP/1.1, HTTP/2 and HTTP/3 server sessions do;
  *        `Context::begin_stream()` probes them and gives a buffered stream on a session without them). A hook about

@@ -1698,6 +1698,12 @@ All notable changes to the qbm-http module are documented here. The format is ba
   and the state is read after. Twelve cases of `http1-`, `http2-` and `http3-client-failure` do each of these from a copy
   of the closure and from its end, through a push, a batch, a `connect()` and one that waits.
 
+- **An HTTP/2 response of status 204 or 304 ends at its head (Huly QB-1284).** A body or trailers the handler had left in
+  it were sent after the header section, and a 204 kept the `content-length` it declared: a client may take either for a
+  malformed message and reset the stream (RFC 9110 §8.6, §15). 3.3.0 does the same. The body is left out now, with a line
+  in the log, and so are the trailers and a 204's length, as on HTTP/3; HTTP/1.1 refuses such a message, as it did. A
+  response of an interim status (1xx) is refused and its stream reset, on HTTP/2 as on HTTP/3: it answers no request.
+
 - **What an `on_retry` hook pushes is answered after the hook has returned (Huly QB-1284).** The hook of an HTTP/2
   reconnection policy was not counted among the callbacks the client runs: an empty batch, or a request the client
   refuses, pushed from it was answered inside that very push, where the same push from any other callback is answered on

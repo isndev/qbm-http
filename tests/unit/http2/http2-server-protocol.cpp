@@ -1749,6 +1749,75 @@ TEST(HTTP2ServerProtocol, NoBodyResponseClosesStreamContext) {
     EXPECT_FALSE(protocol.send_response(1, response));
 }
 
+// A 204 or a 304 is whole at its head, whatever body or trailers the handler left (RFC 9110 §15), and a 204 declares no
+// length (§8.6): one HEADERS that ends the stream, no DATA, no trailer section, as HTTP/3 sends it. The control is a 200,
+// whose body and trailers follow.
+TEST(HTTP2ServerProtocol, AStatusWithoutContentLeavesAsItsHeadAlone) {
+    struct row {
+        qb::http::Status status;
+        std::string      body, declared;
+        bool             trailers;
+        std::string      length; ///< the content-length that leaves
+        bool             whole;  ///< at its head
+    };
+    const std::vector<row> rows = {
+        {qb::http::status::NO_CONTENT, "a body", "", false, "", true},
+        {qb::http::status::NO_CONTENT, "a body", "6", false, "", true},
+        {qb::http::status::NO_CONTENT, "", "0", false, "", true},
+        {qb::http::status::NO_CONTENT, "", "", true, "", true},
+        {qb::http::status::NO_CONTENT, "a body", "", true, "", true},
+        {qb::http::status::NOT_MODIFIED, "a body", "", false, "", true},
+        {qb::http::status::NOT_MODIFIED, "", "1234", false, "1234", true},
+        {qb::http::status::NOT_MODIFIED, "a body", "1234", true, "1234", true},
+        {qb::http::status::OK, "a body", "6", true, "6", false},
+    };
+    for (auto const &row : rows) {
+        SCOPED_TRACE(std::to_string(row.status.code()) + ", body '" + row.body + "', declared '" + row.declared + "', trailers "
+                     + std::to_string(row.trailers));
+        Http2FakeIO    io;
+        ServerProtocol protocol(io);
+        do_handshake(protocol, io);
+        open_get_stream_end_stream(protocol, io, 1, "/");
+        ASSERT_EQ(io.request_count, 1);
+        qb::http::Response response;
+        response.status() = row.status;
+        response.set_header("etag", "\"v1\"");
+        if (!row.body.empty())
+            response.body() = row.body;
+        if (!row.declared.empty())
+            response.set_header("content-length", row.declared);
+        if (row.trailers)
+            response.trailers().set_header("x-sum", "1");
+        EXPECT_FALSE(row.whole && protocol.begin_streamed_response(1, response, false)) << "there is nothing to stream";
+        ASSERT_TRUE(protocol.send_response(1, response));
+        const auto blocks = emitted_header_blocks(io.output, 1);
+        ASSERT_EQ(blocks.size(), row.whole ? 1u : 2u);
+        EXPECT_EQ((blocks[0].flags & qb::protocol::http2::FLAG_END_STREAM) != 0, row.whole);
+        EXPECT_EQ(blocks[0].value(":status"), std::to_string(row.status.code()));
+        EXPECT_EQ(blocks[0].value("etag"), "\"v1\"");
+        EXPECT_EQ(blocks[0].value("content-length"), row.length);
+        EXPECT_EQ(frame_type_seen(io.output, FrameType::DATA), !row.whole);
+        EXPECT_FALSE(frame_type_seen(io.output, FrameType::RST_STREAM));
+        EXPECT_TRUE(protocol.is_stream_closed(1));
+        EXPECT_TRUE(protocol.ok());
+    }
+}
+
+// An interim status answers no request, and its HEADERS would leave the client waiting for the response, or end the stream
+// without one: refused, the stream reset, the connection whole, as on HTTP/3.
+TEST(HTTP2ServerProtocol, AnInterimStatusIsNoResponse) {
+    Http2FakeIO    io;
+    ServerProtocol protocol(io);
+    do_handshake(protocol, io);
+    open_get_stream_end_stream(protocol, io, 1, "/");
+    qb::http::Response response;
+    response.status() = qb::http::status::EARLY_HINTS;
+    EXPECT_FALSE(protocol.send_response(1, response));
+    EXPECT_TRUE(emitted_header_blocks(io.output, 1).empty());
+    EXPECT_TRUE(frame_type_seen(io.output, FrameType::RST_STREAM));
+    EXPECT_TRUE(protocol.ok());
+}
+
 TEST(HTTP2ServerProtocol, MultipleConcurrentStreamsRespondIndependently) {
     Http2FakeIO    io;
     ServerProtocol protocol(io);
