@@ -1324,6 +1324,17 @@ All notable changes to the qbm-http module are documented here. The format is ba
   both of its servers or for neither. The HTTP/3 server's final GOAWAYs and its deadline listed their connections in
   memory they asked for from a `noexcept` timer, which ended the program: they ask for none. A connection it has no memory
   to shut down, to begin, or to read is closed `H3_INTERNAL_ERROR` instead of being left open until the deadline.
+- **Every length an HTTP/1.1 message declares meets the body's bound, 2^64-1 included (Huly QB-1280).** The parser
+  rewrites no `Content-Length`. The bound is the body limit or, when the limit is higher or none
+  (`set_max_body_size(0)`), what the connection's read cap leaves behind the header section -- the cap its io tells
+  (`max_read_buffer_size()`) as the message begins; an io that tells none has none, and a length that no buffer can
+  follow is refused all the same. Past it a server answers `413 Content Too Large` where the header section ends,
+  before an octet of the body, and closes the connection; a client fails the response, with an error that names the
+  limit or the cap, whichever the response met. A length past the read cap used to be read until the input was full. A
+  request with neither a `Content-Length` nor a `Transfer-Encoding` has an empty body, as before. Witnesses:
+  `qbm-http-test-unit-http1-parse-limits`, `qbm-http-test-unit-http1-protocol-framing`,
+  `qbm-http-test-system-http1-client`.
+
 - **A cancellation cancels when there is no memory to keep its reason (Huly QB-1284).** `Context::cancel()` is
   `noexcept` and copies its reason, and the sessions composed theirs in functions that are `noexcept` too: an allocation
   refused there ended the process, for a cancellation of the program's, for the abort of a streamed response on HTTP/1.1

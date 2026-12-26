@@ -698,12 +698,11 @@ private:
             if (int const refused = check_host_field(parser, msg); refused != 0) {
                 return refused;
             }
-            // llhttp uses ULLONG_MAX as "unknown length". For HTTP requests,
-            // absence of both Content-Length and Transfer-Encoding means an empty body by default (RFC 9112 framing). Normalize
-            // this here so downstream framing code never treats header-only requests as waiting for an impossible body length.
-            if (parser->content_length == ULLONG_MAX && !self->_transfer_encoding) {
-                parser->content_length = 0;
-            }
+            // A request with neither Content-Length nor Transfer-Encoding has no body (RFC 9112 §6.3), and llhttp says so: it starts
+            // every message at a length of 0 and writes a declared length alone. No length is rewritten here (Huly QB-1280): 2^64-1
+            // is a length a peer declares, as any other, and every declared length meets the body's bound below (413 past it);
+            // getMessageSize() checks that the header section and the declared length fit together under its io's read cap -- in a
+            // size_t, when it has none -- before it adds them.
             if (parser->content_length != 0 && parser->method == HTTP_CONNECT) [[unlikely]] // a CONNECT has no content (RFC 9110 §9.3.6)
                 return refuse_with_status(parser, "HTTP CONNECT request declares content", HTTP_STATUS_BAD_REQUEST);
         } else if constexpr (MessageType::type == HTTP_RESPONSE) {
@@ -714,20 +713,18 @@ private:
                 parser->content_length = 0;
             }
         }
-        if (parser->content_length != ULLONG_MAX) {
-            if (parser->content_length > self->_limits.max_body_size) {
-                return refuse_with_status(parser, "HTTP Content-Length exceeds configured body size limit", HTTP_STATUS_PAYLOAD_TOO_LARGE);
-            }
-            // Reserve on `_chunked`, which a Parser driven directly reads the body into (the protocol copies it: reserve off).
-            // The message adopts `_chunked` in on_message_complete (Huly QB-1216): a reserve on its own buffer would be lost.
-            //
-            // And cap the hint: see MAX_BODY_RESERVE_HINT. `content_length` is peer-supplied and is
-            // known before any body byte arrives, so an unbounded reserve turns a ~40-byte request
-            // into a 100 MB allocation held for the connection's lifetime.
-            const auto hint = std::min<std::size_t>(static_cast<std::size_t>(parser->content_length), protocol_limits::MAX_BODY_RESERVE_HINT);
-            if (hint != 0 && self->_reserve_declared_body) // not for a declared 0, nor for the protocol, which copies it (QB-1248)
-                self->body_buffer(hint).reserve(hint);
+        if (parser->content_length > self->_body_bound) {
+            return refuse_with_status(parser, "HTTP Content-Length exceeds configured body size limit", HTTP_STATUS_PAYLOAD_TOO_LARGE);
         }
+        // Reserve on `_chunked`, which a Parser driven directly reads the body into (the protocol copies it: reserve off).
+        // The message adopts `_chunked` in on_message_complete (Huly QB-1216): a reserve on its own buffer would be lost.
+        //
+        // And cap the hint: see MAX_BODY_RESERVE_HINT. `content_length` is peer-supplied and is
+        // known before any body byte arrives, so an unbounded reserve turns a ~40-byte request
+        // into a 100 MB allocation held for the connection's lifetime.
+        const auto hint = std::min<std::size_t>(static_cast<std::size_t>(parser->content_length), protocol_limits::MAX_BODY_RESERVE_HINT);
+        if (hint != 0 && self->_reserve_declared_body) // not for a declared 0, nor for the protocol, which copies it (QB-1248)
+            self->body_buffer(hint).reserve(hint);
         msg.upgrade              = static_cast<bool>(parser->upgrade);
         msg.keep_alive           = http_should_keep_alive(parser) && !(parser->flags & F_CONNECTION_CLOSE); // `close` first (§9.3)
         self->_headers_completed = true;
@@ -755,7 +752,7 @@ private:
     on_body(http_t *parser, const char *at, size_t length) noexcept try {
         auto      *self       = self_of(parser);
         const auto next_total = self->_body_bytes_seen + length;
-        if (next_total > self->_limits.max_body_size) {
+        if (next_total > self->_body_bound) {
             return refuse_with_status(parser, "HTTP body exceeds configured size limit", HTTP_STATUS_PAYLOAD_TOO_LARGE);
         }
         auto &chunked = self->body_buffer(length);
@@ -970,7 +967,7 @@ public:
      */
     void
     set_request_limits(qb::http::request_limits const &limits) noexcept {
-        _limits = limits.normalized();
+        _body_bound = (_limits = limits.normalized()).max_body_size; // the body's bound is its limit again (set_body_ceiling())
     }
 
     /**
@@ -986,7 +983,7 @@ public:
      */
     void
     set_max_body_size(std::size_t value) noexcept {
-        _limits.max_body_size = value == 0 ? std::numeric_limits<std::size_t>::max() : value;
+        _body_bound = _limits.max_body_size = value == 0 ? std::numeric_limits<std::size_t>::max() : value;
     }
 
     /**
@@ -995,6 +992,13 @@ public:
     [[nodiscard]] std::size_t
     max_body_size() const noexcept {
         return _limits.max_body_size;
+    }
+
+    /// The body's bound, what a declared length and a chunked body's decoded octets are held to (413): the body limit, or the
+    /// ceiling set_body_ceiling() gave when it is lower (Huly QB-1280).
+    [[nodiscard]] std::size_t
+    body_bound() const noexcept {
+        return _body_bound;
     }
 
     /**
@@ -1009,6 +1013,20 @@ public:
     [[nodiscard]] int
     refusal_status() const noexcept {
         return _refusal_status;
+    }
+
+    /// Holds the body under @p ceiling when the body limit is higher, or none: what bounds the message beside its limit. The
+    /// protocol gives its io's read cap as each message begins; a limit set after it is the bound again (Huly QB-1280).
+    void
+    set_body_ceiling(std::size_t ceiling) noexcept {
+        _body_bound = std::min(_limits.max_body_size, ceiling);
+    }
+
+    /// Refuses the message whose header section just ended, 413: its declared length is one its reader cannot hold -- the
+    /// protocol's verdict, for its io's read cap and the header section in front of the body (Huly QB-1280).
+    void
+    refuse_declared_length() noexcept {
+        error = refuse_with_status(static_cast<http_t *>(this), "HTTP Content-Length exceeds the read cap", HTTP_STATUS_PAYLOAD_TOO_LARGE);
     }
 
     /**
@@ -1066,6 +1084,9 @@ public:
     headers_completed() const noexcept {
         return _headers_completed;
     }
+
+private:
+    std::size_t _body_bound = _limits.max_body_size; ///< The body limit, or a ceiling under it (set_body_ceiling(), Huly QB-1280)
 };
 } // namespace qb::http
 
@@ -1117,7 +1138,8 @@ namespace qb::protocol::http {
 template <typename IO_Handler, typename Trait>
 class base : public qb::io::async::AProtocol<IO_Handler> {
     using String            = typename qb::http::Parser<std::remove_const_t<Trait>>::String;
-    std::size_t body_offset = 0; ///< Current offset for body parsing
+    std::size_t body_offset = 0;                                       ///< Current offset for body parsing
+    std::size_t _read_cap   = std::numeric_limits<std::size_t>::max(); ///< The io's read cap as the message began (read_cap())
 
     /// How many bytes of the *current* header block have already been handed to llhttp. The header block is parsed
     /// INCREMENTALLY: each call feeds only the bytes that arrived since the last one. Re-feeding the whole buffer every
@@ -1186,6 +1208,16 @@ protected:
 
 public:
     typedef String string_type; ///< String type used for storage
+
+    /// The io's read cap as it is now (`max_read_buffer_size()`): the most its input buffer holds of a message. The largest
+    /// size, no cap, for an io that tells none (Huly QB-1280).
+    [[nodiscard]] std::size_t
+    read_cap() const noexcept {
+        if constexpr (requires(IO_Handler &io) { io.max_read_buffer_size(); })
+            return this->_io.max_read_buffer_size();
+        else
+            return std::numeric_limits<std::size_t>::max();
+    }
 
     /**
      * @brief Default constructor is deleted
@@ -1272,6 +1304,7 @@ public:
                 // half read (Huly QB-168, QB-94). A client asks, once, whether the response may have a body: a HEAD's has none (QB-1248).
                 if constexpr (requires(IO_Handler &io) { io.http_request_limits(); })
                     _http_obj.set_request_limits(this->_io.http_request_limits());
+                _http_obj.set_body_ceiling(_read_cap = read_cap()); // the io's read cap, read now: the body's ceiling (Huly QB-1280)
                 if constexpr (requires(IO_Handler &io) { io.http1_response_body_forbidden(); })
                     _http_obj._body_forbidden = this->_io.http1_response_body_forbidden();
                 read_progress(); // its first byte: the header section has the whole inactivity timeout from now (Huly QB-1248)
@@ -1337,7 +1370,9 @@ public:
             }
         }
 
-        const auto full_size = body_offset + _http_obj.content_length;
+        if (_http_obj.content_length > _read_cap - std::min(body_offset, _read_cap)) [[unlikely]]
+            return refuse_past_read_cap(); // the read cap cannot hold the declared body behind its header section: 413 (Huly QB-1280)
+        const auto full_size = body_offset + static_cast<std::size_t>(_http_obj.content_length);
         if (this->_io.in().size() < full_size) {
             return read_progress(); // incomplete body, keep accumulating: a read of it restarts the inactivity timeout
         }
@@ -1405,6 +1440,17 @@ private:
         if constexpr (requires(IO_Handler &io) { io.http1_request_progress(); })
             this->_io.http1_request_progress();
         return 0;
+    }
+
+    /// A declared length the io's read cap cannot hold behind its header section -- or one no buffer can, when its cap is none:
+    /// the sum would wrap. 413, as past the body limit, before a byte of the body is read (Huly QB-1280). The parser's bound is
+    /// lowered to what the cap leaves, so that a client's error names the cap, not a limit the length is under (cut_by()).
+    std::size_t
+    refuse_past_read_cap() noexcept {
+        if (_read_cap != std::numeric_limits<std::size_t>::max())
+            _http_obj.set_body_ceiling(_read_cap - std::min(body_offset, _read_cap));
+        _http_obj.refuse_declared_length();
+        return fail_message();
     }
 };
 } // namespace qb::protocol::http

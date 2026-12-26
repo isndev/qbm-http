@@ -4900,12 +4900,13 @@ TEST(Http1ClientTest, AResponseCutByTheReadBufferCapFailsNamingThatCap) {
     using namespace http1_body_limit_test;
     const std::size_t cap  = QB_MAX_READ_BUFFER_SIZE;
     const std::string none = std::to_string(std::numeric_limits<std::size_t>::max());
+    const std::string told = "read buffer cap of " + std::to_string(cap) + " bytes (QB_MAX_READ_BUFFER_SIZE)";
     for (const auto &[how, limit] : {std::pair{framing::close, std::size_t{0}}, std::pair{framing::length, cap + 64 * kMiB}}) {
         const auto source   = peer(how, cap + kMiB);
         const auto response = fetch(*source, limit);
         const auto error    = response.body().as<std::string>();
         EXPECT_EQ(response.status(), qb::http::status::BAD_GATEWAY) << "limit " << limit;
-        EXPECT_NE(error.find("read buffer cap of " + std::to_string(cap) + " bytes"), std::string::npos) << "limit " << limit << ": " << error;
+        EXPECT_NE(error.find(told), std::string::npos) << "limit " << limit << ": " << error;
         EXPECT_EQ(error.find("client's limit"), std::string::npos) << "limit " << limit << ": the body limit named: " << error;
         EXPECT_EQ(error.find(none), std::string::npos) << "limit " << limit << ": " << error;
         EXPECT_EQ(response.failure, qb::http::client_errc::read_cap) << "limit " << limit << ": the failure's value (QB-1284)";
@@ -5899,11 +5900,43 @@ TEST(Http1ClientTest, OneShotContainsACallbackThatStartsAnotherOneShotAndThrows)
 }
 
 // ===========================================================================
-// A response that declares a length of 2^64-1 (Huly QB-1280): no buffer can follow its header section. Its request fails.
+// A declared length of 2^64-1 on the wire (Huly QB-1280) is a length like another, one no buffer can follow: the server
+// answers 413 and closes, and reads nothing behind the header section as a request; the client fails the request. With
+// the body limit disabled the connection's read cap is the body's bound, and the answer the same.
 // ===========================================================================
 
 namespace http1_qb1280_test {
 constexpr std::string_view max_length = "18446744073709551615"; // 2^64-1
+
+/// An upload that declares @p length, and a request where its body begins.
+[[nodiscard]] std::string
+upload_then_request(std::string_view length) {
+    return "POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " + std::string(length)
+           + "\r\n\r\nGET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+}
+
+/// The test server, its body limit set before it starts (0 = none).
+struct CappedServer {
+    std::uint16_t                       port = 0;
+    Http1ClientTestServer              *srv  = nullptr; // before `thread`: LoopbackHttp1Server says why
+    ServerThread<Http1ClientTestServer> thread;
+
+    explicit CappedServer(std::size_t cap)
+        : thread([this, cap](Http1ClientTestServer &server) {
+            srv = &server;
+            server.set_max_body_size(cap);
+            if (server.transport().listen_v4(0, "127.0.0.1") != 0) {
+                return false;
+            }
+            server.start();
+            return true;
+        }) {
+        if (!thread.ready()) {
+            throw std::runtime_error("HTTP/1.1 loopback server failed to start");
+        }
+        port = thread.port();
+    }
+};
 
 /// A peer that answers each request it reads with @p answer, on any connection; no call blocks, a deadline ends it.
 class ScriptedPeer {
@@ -5976,6 +6009,39 @@ private:
 };
 } // namespace http1_qb1280_test
 
+TEST(Http1ClientTest, ARequestDeclaring2To64Minus1IsAnswered413AndItsBodyIsNoRequest) {
+    using namespace http1_qb1280_test;
+    LoopbackHttp1Server server;
+    raw_socket          socket{server.port};
+    socket.send_all(upload_then_request(max_length));
+    const auto answer = socket.read_until("\r\n\r\n");
+    EXPECT_EQ(answer.rfind("HTTP/1.1 413", 0), 0u) << answer;
+    EXPECT_TRUE(socket.closes_within(std::chrono::seconds(3)));
+    EXPECT_EQ(server.request_count(), 0) << "the body's bytes were served as a request";
+
+    // The control: 2^64-2 was answered so already.
+    raw_socket control{server.port};
+    control.send_all(upload_then_request("18446744073709551614"));
+    const auto control_answer = control.read_until("\r\n\r\n");
+    EXPECT_EQ(control_answer.rfind("HTTP/1.1 413", 0), 0u) << control_answer;
+    EXPECT_TRUE(control.closes_within(std::chrono::seconds(3)));
+    EXPECT_EQ(server.request_count(), 0);
+}
+
+TEST(Http1ClientTest, WithTheBodyLimitDisabledARequestDeclaring2To64Minus1IsAnswered413AndItsBodyIsNoRequest) {
+    using namespace http1_qb1280_test;
+    CappedServer server(0);
+    // 2^64-1, then 2^64-2, which no buffer can follow either.
+    for (const char *length : {"18446744073709551615", "18446744073709551614"}) {
+        raw_socket socket{server.port};
+        socket.send_all(upload_then_request(length));
+        const auto answer = socket.read_until("\r\n\r\n");
+        EXPECT_EQ(answer.rfind("HTTP/1.1 413", 0), 0u) << length << ": " << answer;
+        EXPECT_TRUE(socket.closes_within(std::chrono::seconds(3))) << "the connection was kept for a body no buffer can hold";
+        EXPECT_EQ(server.srv->request_count.load(), 0) << "the body's bytes were served as a request";
+    }
+}
+
 TEST(Http1ClientTest, AResponseDeclaring2To64Minus1FailsItsRequest) {
     using namespace http1_qb1280_test;
     ScriptedPeer peer("HTTP/1.1 200 OK\r\nContent-Length: " + std::string(max_length) + "\r\n\r\nabc");
@@ -5985,4 +6051,29 @@ TEST(Http1ClientTest, AResponseDeclaring2To64Minus1FailsItsRequest) {
     EXPECT_EQ(reply.status(), qb::http::status::BAD_GATEWAY);
     EXPECT_GE(peer.answers.load(), 1) << "the peer never answered: a 502 for a lost connection proves nothing";
     drain_client_callbacks();
+}
+
+// The connection's read cap is the bound of a body the limit does not hold (Huly QB-1280), on the wire: under a body
+// limit of none, a declared length the cap cannot hold behind its header section is answered 413 before a byte of it is
+// sent.
+TEST(Http1ClientTest, UnderABodyLimitOfNoneADeclaredLengthPastTheReadCapIsAnswered413BeforeItsBody) {
+    using namespace http1_qb1280_test;
+    CappedServer      server(0);
+    const std::string head = "POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ";
+    // The build's cap, then the first length it cannot hold behind this header section: nine digits, and four octets.
+    for (const std::size_t length : {std::size_t{QB_MAX_READ_BUFFER_SIZE}, std::size_t{QB_MAX_READ_BUFFER_SIZE} - (head.size() + 9 + 4) + 1}) {
+        raw_socket socket{server.port};
+        socket.send_all(head + std::to_string(length) + "\r\n\r\n");
+        const auto answer = socket.read_until("\r\n\r\n");
+        EXPECT_EQ(answer.rfind("HTTP/1.1 413", 0), 0u) << "a length the read cap cannot hold was waited for: " << length << ": " << answer;
+        EXPECT_TRUE(socket.closes_within(std::chrono::seconds(3))) << length;
+    }
+    EXPECT_EQ(server.srv->request_count.load(), 0);
+
+    // The control: a length it holds is served.
+    raw_socket control{server.port};
+    control.send_all("POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\n\r\nhello");
+    const auto served = control.read_until("hello");
+    EXPECT_EQ(served.rfind("HTTP/1.1 201", 0), 0u) << served;
+    EXPECT_EQ(server.srv->request_count.load(), 1);
 }

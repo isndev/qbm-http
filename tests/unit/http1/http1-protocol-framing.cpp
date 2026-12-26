@@ -46,6 +46,7 @@
 #include <cstdio>
 #include <cstring>
 #include <gtest/gtest.h>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -2590,11 +2591,114 @@ namespace http1_qb1280_framing_test {
 constexpr std::string_view max_length = "18446744073709551615"; // 2^64-1
 
 [[nodiscard]] std::string
+request_head(std::string_view length) {
+    return "POST /upload HTTP/1.1\r\nHost: h\r\nContent-Length: " + std::string(length) + "\r\n\r\n";
+}
+
+[[nodiscard]] std::string
 response_head(std::string_view length) {
     return "HTTP/1.1 200 OK\r\nContent-Length: " + std::string(length) + "\r\n\r\n";
 }
 
+/// The length that ends exactly at SIZE_MAX after @p head's own bytes (plus @p over): the same digit count either way.
+[[nodiscard]] std::string
+length_reaching_size_max(std::string (*head)(std::string_view), std::size_t over) {
+    const auto size = head(max_length).size(); // 20 digits, as every length near 2^64
+    return std::to_string(std::numeric_limits<std::size_t>::max() - size + over);
+}
+
+/// A server's io that tells a read cap -- 64 KiB, or the largest size for none -- as a session of qb-io's would.
+struct CappedServerFakeIO {
+    using base_io_t = CappedServerFakeIO;
+
+    qb::allocator::pipe<char>        input;
+    qb::http::request_limits         limits;
+    std::size_t                      cap           = 64 * 1024;
+    int                              request_count = 0;
+    std::optional<qb::http::Request> last_request;
+    std::vector<int>                 refusals;
+
+    qb::allocator::pipe<char> &
+    in() noexcept {
+        return input;
+    }
+
+    [[nodiscard]] qb::http::request_limits const &
+    http_request_limits() const noexcept {
+        return limits;
+    }
+
+    [[nodiscard]] std::size_t
+    max_read_buffer_size() const noexcept {
+        return cap;
+    }
+
+    void
+    http1_refuse_request(qb::http::Status status) noexcept {
+        refusals.push_back(status.code());
+    }
+
+    void
+    on(qb::http::Request &&request) {
+        ++request_count;
+        last_request = std::move(request);
+    }
+};
+
+/// A client's io that tells its limits and a read cap.
+struct CappedClientFakeIO {
+    using base_io_t = CappedClientFakeIO;
+
+    qb::allocator::pipe<char> input;
+    qb::http::request_limits  limits;
+    std::size_t               cap            = 64 * 1024;
+    int                       response_count = 0;
+
+    qb::allocator::pipe<char> &
+    in() noexcept {
+        return input;
+    }
+
+    [[nodiscard]] qb::http::request_limits const &
+    http_request_limits() const noexcept {
+        return limits;
+    }
+
+    [[nodiscard]] std::size_t
+    max_read_buffer_size() const noexcept {
+        return cap;
+    }
+
+    void
+    on(qb::http::Response &&) {
+        ++response_count;
+    }
+};
 } // namespace http1_qb1280_framing_test
+
+// Every declared length meets the body's bound, 2^64-1 included, whatever the method (Huly QB-1280). llhttp starts each
+// message at a length of 0 and stores a declared one exactly: 2^64-1 is a length a peer declared, never "no length". A GET
+// and a POST are refused by the bound, 413; a CONNECT that declares content by its own rule, 400.
+TEST(Http1ProtocolFraming, ARequestDeclaring2To64Minus1IsRefusedWhateverItsMethodAndWhatFollowsIsNoRequest) {
+    using namespace http1_qb1280_framing_test;
+    const auto refusals_of = [](std::string const &wire) {
+        RefusingServerFakeIO                             io;
+        qb::protocol::http::server<RefusingServerFakeIO> proto(io);
+        feed(io, wire);
+        EXPECT_EQ(step(proto, io), 0u) << wire;
+        EXPECT_TRUE(proto.ok()) << "the io answers the refusal before the connection ends";
+        EXPECT_EQ(step(proto, io), 0u) << wire;
+        EXPECT_EQ(io.request_count, 0) << "the bytes behind the header section were served as a request: " << wire;
+        return io.refusals;
+    };
+    const std::string length = "Content-Length: " + std::string(max_length) + "\r\n\r\n";
+    const std::string next   = "GET /next HTTP/1.1\r\nHost: h\r\n\r\n";
+    EXPECT_EQ(refusals_of("GET /r HTTP/1.1\r\nHost: h\r\n" + length + next), std::vector<int>{413});
+    EXPECT_EQ(refusals_of("POST /r HTTP/1.1\r\nHost: h\r\n" + length + next), std::vector<int>{413});
+    // Whether this parser refuses a CONNECT that declares content: asked with a length of 5, no octet of it sent.
+    const bool connect_rule = refusals_of("CONNECT h:443 HTTP/1.1\r\nHost: h:443\r\nContent-Length: 5\r\n\r\n") == std::vector<int>{400};
+    EXPECT_EQ(refusals_of("CONNECT h:443 HTTP/1.1\r\nHost: h:443\r\n" + length + next), std::vector<int>{connect_rule ? 400 : 413});
+}
 
 TEST(Http1ProtocolFraming, AResponseDeclaring2To64Minus1IsRefused) {
     using namespace http1_qb1280_framing_test;
@@ -2605,4 +2709,310 @@ TEST(Http1ProtocolFraming, AResponseDeclaring2To64Minus1IsRefused) {
     EXPECT_EQ(step(proto, io), 0u);
     EXPECT_EQ(io.response_count, 0);
     EXPECT_FALSE(proto.ok()) << "a response past the body limit was taken";
+}
+
+// With the body limit disabled (0, read as none) and an io whose read cap is none, the declared length passes both; the
+// framing refuses a length that no buffer can follow after the header section -- 413 on the server, a failure on the
+// client -- and waits for one that can.
+TEST(Http1ProtocolFraming, WithTheBodyLimitDisabledALengthNoBufferCanFollowIsRefused) {
+    using namespace http1_qb1280_framing_test;
+    const auto past_request  = length_reaching_size_max(request_head, 1);
+    const auto past_response = length_reaching_size_max(response_head, 1);
+    for (std::string const &length : {std::string(max_length), past_request}) {
+        CappedServerFakeIO io;
+        io.limits.max_body_size = 0;
+        io.cap                  = std::numeric_limits<std::size_t>::max();
+        qb::protocol::http::server<CappedServerFakeIO> proto(io);
+        feed(io, request_head(length) + "GET /next HTTP/1.1\r\nHost: h\r\n\r\n");
+        EXPECT_EQ(step(proto, io), 0u) << length;
+        EXPECT_EQ(io.refusals, std::vector<int>{413}) << "a length no buffer can follow was framed: " << length;
+        EXPECT_TRUE(proto.ok()) << "the io answers the refusal before the connection ends";
+        EXPECT_EQ(io.request_count, 0) << length;
+        EXPECT_EQ(step(proto, io), 0u) << length;
+        EXPECT_EQ(io.request_count, 0) << "the body's bytes were read as a request: " << length;
+    }
+    for (std::string const &length : {std::string(max_length), past_response}) {
+        CappedClientFakeIO io;
+        io.limits.max_body_size = 0;
+        io.cap                  = std::numeric_limits<std::size_t>::max();
+        qb::protocol::http::client<CappedClientFakeIO> proto(io);
+        feed(io, response_head(length) + "abc");
+        EXPECT_EQ(step(proto, io), 0u) << length;
+        EXPECT_FALSE(proto.ok()) << "a length no buffer can follow was framed: " << length;
+        EXPECT_EQ(io.response_count, 0) << length;
+    }
+}
+
+// The boundary: a length that ends exactly at SIZE_MAX after the header section is one a buffer could follow -- the
+// protocol waits for its body, as for any length.
+TEST(Http1ProtocolFraming, WithTheBodyLimitDisabledALengthEndingAtSizeMaxWaitsForItsBody) {
+    using namespace http1_qb1280_framing_test;
+    {
+        CappedServerFakeIO io;
+        io.limits.max_body_size = 0;
+        io.cap                  = std::numeric_limits<std::size_t>::max();
+        qb::protocol::http::server<CappedServerFakeIO> proto(io);
+        feed(io, request_head(length_reaching_size_max(request_head, 0)) + "abc");
+        EXPECT_EQ(step(proto, io), 0u);
+        EXPECT_TRUE(proto.ok());
+        EXPECT_EQ(io.request_count, 0);
+    }
+    {
+        CappedClientFakeIO io;
+        io.limits.max_body_size = 0;
+        io.cap                  = std::numeric_limits<std::size_t>::max();
+        qb::protocol::http::client<CappedClientFakeIO> proto(io);
+        feed(io, response_head(length_reaching_size_max(response_head, 0)) + "abc");
+        EXPECT_EQ(step(proto, io), 0u);
+        EXPECT_TRUE(proto.ok());
+        EXPECT_EQ(io.response_count, 0);
+    }
+}
+
+// A chunked message's framing is not held (Huly QB-1280). Once llhttp has read the bytes it was handed, the protocol
+// drops them from its input -- the header section, the chunk sizes, their extensions, the CRLFs -- and the parser keeps
+// the body it decoded: a message holds its body, under the body's bound, and what one read brought. Each test feeds what a
+// server reads, 64 KiB at a time, and reads the input's size after each step.
+namespace http1_qb1280_chunk_framing_test {
+const std::string head = "POST /up HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+} // namespace http1_qb1280_chunk_framing_test
+
+// ===========================================================================
+// The body's bound is the body limit or, lower, the io's read cap (Huly QB-1280). A message of declared length is held
+// whole in the io's input, so qb-io's read cap bounds it whatever the limit; a chunked body's input is released as it is
+// read, and the same cap holds what it decodes to. The protocol reads its io's read cap as each message begins --
+// `max_read_buffer_size()`, which qb-io's sessions tell (the largest size: none); an io that tells none has none -- and
+// gives it to the parser as the body's ceiling: past it a request is answered 413, and a client's error names the cap. A
+// declared length the cap cannot hold behind its header section is refused the same way, at the end of the header section.
+// ===========================================================================
+namespace http1_qb1280_read_cap_test {
+using http1_qb1280_chunk_framing_test::head;
+constexpr std::size_t kCap = 64 * 1024;
+
+using http1_qb1280_framing_test::CappedClientFakeIO;
+using http1_qb1280_framing_test::CappedServerFakeIO;
+
+/// A chunked body of @p octets, in chunks of 4 KiB and a last one.
+[[nodiscard]] std::string
+chunked(std::size_t octets) {
+    std::string body;
+    for (std::size_t left = octets; left != 0;) {
+        const auto n = std::min<std::size_t>(left, 4096);
+        char       size[16];
+        std::snprintf(size, sizeof(size), "%zx\r\n", n);
+        body += size + std::string(n, 'b') + "\r\n";
+        left -= n;
+    }
+    return body + "0\r\n\r\n";
+}
+
+/// Feeds @p wire in reads of 16 KiB -- the input stays under the cap, as qb-io keeps it.
+template <typename Protocol, typename FakeIO>
+void
+read_all(Protocol &proto, FakeIO &io, std::string const &wire) {
+    for (std::size_t at = 0; at < wire.size(); at += 16 * 1024) {
+        feed(io, std::string_view(wire).substr(at, 16 * 1024));
+        while (step(proto, io) > 0) {
+        }
+    }
+}
+
+[[nodiscard]] std::string
+upload(std::size_t length) {
+    return "POST /up HTTP/1.1\r\nHost: h\r\nContent-Length: " + std::to_string(length) + "\r\n\r\n";
+}
+} // namespace http1_qb1280_read_cap_test
+
+TEST(Http1ProtocolFraming, UnderABodyLimitOfNoneAChunkedBodyIsHeldToTheReadCap) {
+    using namespace http1_qb1280_read_cap_test;
+    {
+        CappedServerFakeIO                             io;
+        qb::protocol::http::server<CappedServerFakeIO> proto(io);
+        io.limits.max_body_size = 0;
+        read_all(proto, io, head + chunked(kCap));
+        EXPECT_EQ(io.request_count, 1) << "a body of the cap exactly was refused";
+        EXPECT_TRUE(io.refusals.empty());
+        ASSERT_TRUE(io.last_request.has_value());
+        EXPECT_EQ(io.last_request->body().size(), kCap);
+    }
+    {
+        CappedServerFakeIO                             io;
+        qb::protocol::http::server<CappedServerFakeIO> proto(io);
+        io.limits.max_body_size = 0;
+        read_all(proto, io, head + chunked(kCap + 1));
+        EXPECT_EQ(io.request_count, 0) << "under a limit of none a chunked body had no bound";
+        EXPECT_EQ(io.refusals, std::vector<int>{413});
+    }
+    { // a limit past the cap is no higher a bound
+        CappedServerFakeIO                             io;
+        qb::protocol::http::server<CappedServerFakeIO> proto(io);
+        io.limits.max_body_size = 1024 * 1024;
+        read_all(proto, io, head + chunked(kCap + 1));
+        EXPECT_EQ(io.refusals, std::vector<int>{413});
+    }
+}
+
+// The cap is the io's, read as each message begins: lowered between two requests, the second is held to the new one;
+// raised again, the third to that -- the bound is derived from the limit each time, never from the bound before.
+TEST(Http1ProtocolFraming, TheReadCapIsReadAsEachMessageBegins) {
+    using namespace http1_qb1280_read_cap_test;
+    CappedServerFakeIO                             io;
+    qb::protocol::http::server<CappedServerFakeIO> proto(io);
+    io.limits.max_body_size = 0;
+    io.cap                  = 1024 * 1024;
+    read_all(proto, io, head + chunked(100 * 1024));
+    ASSERT_EQ(io.request_count, 1);
+    io.cap = 4 * 1024 * 1024; // raised, then lowered: neither stays
+    read_all(proto, io, head + chunked(2 * 1024 * 1024));
+    ASSERT_EQ(io.request_count, 2) << "a cap raised left the bound where it was";
+    io.cap = kCap;
+    read_all(proto, io, head + chunked(100 * 1024));
+    EXPECT_EQ(io.request_count, 2) << "the cap was read once, not as the message began";
+    EXPECT_EQ(io.refusals, std::vector<int>{413});
+}
+
+// The controls: a body limit under the cap is the bound, as before; an io whose cap is none (the largest size) leaves a
+// limit of none without a bound, and so does one that tells no cap; a close-delimited response is held to the limit alone.
+TEST(Http1ProtocolFraming, ABodyLimitUnderTheReadCapIsStillTheBound) {
+    using namespace http1_qb1280_read_cap_test;
+    {
+        CappedServerFakeIO                             io;
+        qb::protocol::http::server<CappedServerFakeIO> proto(io);
+        io.limits.max_body_size = 1000;
+        read_all(proto, io, head + chunked(1000));
+        EXPECT_EQ(io.request_count, 1);
+        read_all(proto, io, head + chunked(1001));
+        EXPECT_EQ(io.request_count, 1);
+        EXPECT_EQ(io.refusals, std::vector<int>{413});
+    }
+    {
+        CappedServerFakeIO                             io;
+        qb::protocol::http::server<CappedServerFakeIO> proto(io);
+        io.limits.max_body_size = 0;
+        io.cap                  = std::numeric_limits<std::size_t>::max();
+        read_all(proto, io, head + chunked(4 * kCap));
+        EXPECT_EQ(io.request_count, 1) << "a cap of none bounded the body";
+        EXPECT_TRUE(io.refusals.empty());
+    }
+    {
+        RefusingServerFakeIO                             io; // tells no cap: it has none
+        qb::protocol::http::server<RefusingServerFakeIO> proto(io);
+        io.limits.max_body_size = 0;
+        read_all(proto, io, head + chunked(4 * kCap));
+        EXPECT_EQ(io.request_count, 1);
+        EXPECT_TRUE(io.refusals.empty());
+    }
+    {
+        CappedClientFakeIO                             io;
+        qb::protocol::http::client<CappedClientFakeIO> proto(io);
+        io.limits.max_body_size = 1000;
+        feed(io, "HTTP/1.1 200 OK\r\n\r\n" + std::string(1000, 'c'));
+        EXPECT_EQ(step(proto, io), 0u);
+        EXPECT_TRUE(proto.ok()) << "a close-delimited body of the limit exactly failed";
+        feed(io, "c");
+        EXPECT_EQ(step(proto, io), 0u);
+        EXPECT_FALSE(proto.ok()) << "a close-delimited body past the limit was kept";
+        EXPECT_EQ(proto.cut_by({}), "HTTP/1.1 response body exceeds the client's limit of 1000 bytes");
+    }
+}
+
+// A declared length the read cap cannot hold behind its header section is refused where the header section ends, 413,
+// before a byte of the body is read; one it can hold is waited for. Under a limit of none, and under a limit the length
+// passes no more than the cap.
+TEST(Http1ProtocolFraming, ADeclaredLengthTheReadCapCannotHoldIsRefusedAtItsHeaderSection) {
+    using namespace http1_qb1280_read_cap_test;
+    for (const std::size_t limit : {std::size_t{0}, std::size_t{100} * 1024 * 1024, kCap}) {
+        const auto fits = kCap - upload(kCap).size(); // the length that ends at the cap exactly (5 digits either way)
+        ASSERT_EQ(upload(fits).size(), upload(kCap).size());
+        {
+            CappedServerFakeIO                             io;
+            qb::protocol::http::server<CappedServerFakeIO> proto(io);
+            io.limits.max_body_size = limit;
+            feed(io, upload(fits) + "abc");
+            EXPECT_EQ(step(proto, io), 0u);
+            EXPECT_TRUE(io.refusals.empty()) << "limit " << limit << ": a length the cap holds was refused";
+            feed(io, std::string(fits - 3, 'b'));
+            EXPECT_GT(step(proto, io), 0u);
+            EXPECT_EQ(io.request_count, 1) << "limit " << limit;
+        }
+        {
+            CappedServerFakeIO                             io;
+            qb::protocol::http::server<CappedServerFakeIO> proto(io);
+            io.limits.max_body_size = limit;
+            feed(io, upload(fits + 1) + "abc");
+            EXPECT_EQ(step(proto, io), 0u);
+            EXPECT_EQ(io.refusals, std::vector<int>{413}) << "limit " << limit << ": a length the cap cannot hold was waited for";
+            EXPECT_EQ(io.request_count, 0);
+        }
+    }
+}
+
+// A client's error names the bound the response met: the read cap, with the value the io tells, when the body passed it
+// under a limit of none or of more, or declared a length it cannot hold; the limit when the limit is the lower. A limit
+// of none is never named.
+TEST(Http1ProtocolFraming, AClientsErrorNamesTheReadCapOrTheLimitWhicheverTheResponseMet) {
+    using namespace http1_qb1280_read_cap_test;
+    const std::string status = "HTTP/1.1 200 OK\r\n";
+    const std::string capped = "HTTP/1.1 response exceeds the connection's read buffer cap of 65536 bytes"; // an io that tells its cap
+    const auto        cut    = [&](std::size_t limit, std::string const &wire) {
+        CappedClientFakeIO                             io;
+        qb::protocol::http::client<CappedClientFakeIO> proto(io);
+        io.limits.max_body_size = limit;
+        read_all(proto, io, wire);
+        EXPECT_FALSE(proto.ok()) << "limit " << limit;
+        EXPECT_EQ(io.response_count, 0) << "limit " << limit;
+        return proto.cut_by({});
+    };
+    const std::string chunked_past = status + "Transfer-Encoding: chunked\r\n\r\n" + chunked(kCap + 1);
+    EXPECT_EQ(cut(0, chunked_past), capped);
+    EXPECT_EQ(cut(1024 * 1024, chunked_past), capped);
+    EXPECT_EQ(cut(1000, chunked_past), "HTTP/1.1 response body exceeds the client's limit of 1000 bytes");
+    EXPECT_EQ(cut(0, status + "Content-Length: " + std::to_string(kCap + 1) + "\r\n\r\n"), capped);
+    // A length under the limit and under the cap, which the cap cannot hold behind the header section: the cap's.
+    EXPECT_EQ(cut(kCap, status + "Content-Length: " + std::to_string(kCap - 8) + "\r\n\r\n"), capped);
+    // A cap of none, a limit of none, a length no buffer can follow: nothing to name.
+    CappedClientFakeIO                             unbounded;
+    qb::protocol::http::client<CappedClientFakeIO> proto(unbounded);
+    unbounded.limits.max_body_size = 0;
+    unbounded.cap                  = std::numeric_limits<std::size_t>::max();
+    feed(unbounded, status + "Content-Length: 18446744073709551615\r\n\r\nabc");
+    EXPECT_EQ(step(proto, unbounded), 0u);
+    EXPECT_FALSE(proto.ok());
+    EXPECT_EQ(proto.cut_by({}), "") << "a limit of none, or a cap of none, was named";
+    // An io that tells the build's cap -- a session's, as long as it sets no other -- names the constant too.
+    CappedClientFakeIO                             told;
+    qb::protocol::http::client<CappedClientFakeIO> told_proto(told);
+    told.limits.max_body_size = 0;
+    told.cap                  = QB_MAX_READ_BUFFER_SIZE;
+    feed(told, status + "Content-Length: " + std::to_string(QB_MAX_READ_BUFFER_SIZE) + "\r\n\r\nabc");
+    EXPECT_EQ(step(told_proto, told), 0u);
+    EXPECT_FALSE(told_proto.ok());
+    EXPECT_EQ(told_proto.cut_by({}), "HTTP/1.1 response exceeds the connection's read buffer cap of " + std::to_string(QB_MAX_READ_BUFFER_SIZE)
+                                         + " bytes (QB_MAX_READ_BUFFER_SIZE)");
+}
+
+// An io that tells no read cap has none: under a body limit of none a declared length past the build's cap is waited for,
+// and a chunked body is held to nothing. The same length on an io that tells the build's cap is refused at the end of its
+// header section.
+TEST(Http1ProtocolFraming, AnIoThatTellsNoReadCapHoldsABodyToItsLimitAlone) {
+    using namespace http1_qb1280_read_cap_test;
+    {
+        RefusingServerFakeIO                             io;
+        qb::protocol::http::server<RefusingServerFakeIO> proto(io);
+        io.limits.max_body_size = 0;
+        feed(io, upload(std::size_t{QB_MAX_READ_BUFFER_SIZE} + 1) + "abc");
+        EXPECT_EQ(step(proto, io), 0u);
+        EXPECT_TRUE(io.refusals.empty()) << "a cap the io never told refused the body";
+        EXPECT_TRUE(proto.ok());
+    }
+    {
+        CappedServerFakeIO                             io;
+        qb::protocol::http::server<CappedServerFakeIO> proto(io);
+        io.limits.max_body_size = 0;
+        io.cap                  = QB_MAX_READ_BUFFER_SIZE;
+        feed(io, upload(std::size_t{QB_MAX_READ_BUFFER_SIZE} + 1) + "abc");
+        EXPECT_EQ(step(proto, io), 0u);
+        EXPECT_EQ(io.refusals, std::vector<int>{413});
+    }
 }

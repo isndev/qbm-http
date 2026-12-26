@@ -838,3 +838,87 @@ TEST(FailureReason, TheReasonOutlivesTheNextCallAndResetClearsIt) {
     const char *reason = http_get_error_reason(static_cast<http_t *>(&parser)); // llhttp's own, for the pause at the header section
     EXPECT_STRNE(reason ? reason : "", "HTTP request version is not 1.x") << "the last message's reason survived reset()";
 }
+
+// ====================================================================
+// A declared length of 2^64-1 (Huly QB-1280). llhttp stores `Content-Length: 18446744073709551615` exactly, and it is a
+// length like another: every declared length meets the body limit.
+// ====================================================================
+
+namespace http1_qb1280_parse_test {
+constexpr std::string_view max_length = "18446744073709551615"; // 2^64-1
+
+[[nodiscard]] std::string
+request_declaring(std::string_view length, std::string_view after = "") {
+    return "POST /upload HTTP/1.1\r\nHost: example.test\r\nContent-Length: " + std::string(length) + "\r\n\r\n" + std::string(after);
+}
+
+[[nodiscard]] std::string
+response_declaring(std::string_view length, std::string_view after = "") {
+    return "HTTP/1.1 200 OK\r\nContent-Length: " + std::string(length) + "\r\n\r\n" + std::string(after);
+}
+} // namespace http1_qb1280_parse_test
+
+TEST(DeclaredLengthOf2To64Minus1, IsRefusedWith413LikeAnyLengthPastTheBodyLimit) {
+    using namespace http1_qb1280_parse_test;
+    qb::http::Parser<Request> request;
+    const auto                req = request_declaring(max_length, "GET /next HTTP/1.1\r\nHost: example.test\r\n\r\n");
+    EXPECT_NE(request.parse(req.data(), req.size()), HPE_PAUSED) << "the declared length was taken for no body";
+    EXPECT_FALSE(request.headers_completed());
+    EXPECT_EQ(request.refusal_status(), 413);
+
+    qb::http::Parser<Response> response;
+    const auto                 res = response_declaring(max_length, "abc");
+    EXPECT_NE(response.parse(res.data(), res.size()), HPE_PAUSED) << "the declared length skipped the body limit";
+    EXPECT_FALSE(response.headers_completed());
+    EXPECT_EQ(response.refusal_status(), 413);
+
+    // With the body limit disabled, the declared length passes the limit and is kept: it is no "unknown length" made 0.
+    qb::http::Parser<Request> unlimited;
+    unlimited.set_max_body_size(0); // none
+    const auto declared = request_declaring(max_length);
+    ASSERT_EQ(unlimited.parse(declared.data(), declared.size()), HPE_PAUSED);
+    EXPECT_EQ(unlimited.content_length, std::numeric_limits<std::uint64_t>::max());
+}
+
+// Controls: no framing field is a length of 0 (llhttp starts every message at 0); a declared 0, an
+// ordinary length and a chunked body frame as before; 2^64-2 is refused, as it was.
+TEST(DeclaredLengthOf2To64Minus1, EveryOtherLengthFramesAsItDid) {
+    using namespace http1_qb1280_parse_test;
+    {
+        qb::http::Parser<Request> parser;
+        const std::string         raw = "GET /health HTTP/1.1\r\nHost: example.test\r\n\r\n";
+        ASSERT_EQ(parser.parse(raw.data(), raw.size()), HPE_PAUSED);
+        EXPECT_EQ(parser.content_length, 0u);
+    }
+    {
+        qb::http::Parser<Request> parser;
+        const auto                raw = request_declaring("0");
+        ASSERT_EQ(parser.parse(raw.data(), raw.size()), HPE_PAUSED);
+        EXPECT_EQ(parser.content_length, 0u);
+    }
+    {
+        qb::http::Parser<Request> parser;
+        const auto                raw = request_declaring("5", "hello");
+        ASSERT_EQ(parser.parse(raw.data(), raw.size()), HPE_PAUSED);
+        EXPECT_EQ(parser.content_length, 5u);
+        const auto offset = static_cast<std::size_t>(parser.error_pos - raw.data());
+        parser.resume();
+        EXPECT_EQ(parser.parse(raw.data() + offset, raw.size() - offset), HPE_CB_MESSAGE_COMPLETE);
+        EXPECT_EQ(parser.get_parsed_message().body().as<std::string>(), "hello");
+    }
+    {
+        qb::http::Parser<Request> parser;
+        const std::string raw = "POST /upload HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        ASSERT_EQ(parser.parse(raw.data(), raw.size()), HPE_PAUSED);
+        const auto offset = static_cast<std::size_t>(parser.error_pos - raw.data());
+        parser.resume();
+        EXPECT_EQ(parser.parse(raw.data() + offset, raw.size() - offset), HPE_CB_MESSAGE_COMPLETE);
+        EXPECT_EQ(parser.get_parsed_message().body().as<std::string>(), "hello");
+    }
+    {
+        qb::http::Parser<Request> parser;
+        const auto                raw = request_declaring("18446744073709551614");
+        EXPECT_NE(parser.parse(raw.data(), raw.size()), HPE_PAUSED);
+        EXPECT_EQ(parser.refusal_status(), 413);
+    }
+}
