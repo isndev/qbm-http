@@ -594,10 +594,16 @@ public:
     set_connect_timeout(qb::duration value) noexcept {
         _connect_timeout = value;
     }
-    /// Set the per-request timeout (zero disables it).
+    /// A nonpositive timeout also stops the timers of queued and active requests.
     void
     set_request_timeout(qb::duration value) noexcept {
         _request_timeout = value;
+        if (value <= qb::duration::zero()) {
+            for (auto *request = _pending_requests.first(); request; request = request->waits_behind)
+                request->timer.reset();
+            for (auto &entry : _active_requests)
+                entry.second->timer.reset();
+        }
     }
     /// Enable/disable automatic reconnection while work is outstanding.
     void

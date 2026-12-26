@@ -1273,6 +1273,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Fixed
 
+- On all three clients, setting `set_request_timeout` to zero or a negative duration disables the limit for queued and active requests as well as future requests.
+
 - If a live stream cannot arm its idle deadline or minimum rate, the setter logs the failure and aborts the stream. Subsequent writes return `closed` and `end()` does nothing.
 
 - If the client is gone when you first await `push_requests`, each request gets a 503 with `client_errc::unavailable` at its original index.

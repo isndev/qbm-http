@@ -1645,7 +1645,7 @@ Client::check_request_timeouts() {
     // close; what the callback pushed was pushed after the instant this pass counts from, and is not due (Huly QB-1246).
     bool       timed_out_in_flight = false;
     const auto sent_on             = _transports_started;
-    while (_transports_started == sent_on) {
+    while (_transports_started == sent_on && _request_timeout > qb::duration::zero()) {
         const auto *const in_flight = _active_requests.oldest();
         if (!in_flight) {
             break;

@@ -631,12 +631,14 @@ public:
     }
 
     /**
-     * @brief Set request timeout
+     * @brief A nonpositive timeout also stops the deadlines of queued and active requests.
      * @param timeout Per-request timeout (a `qb::duration`)
      */
     void
     set_request_timeout(qb::duration timeout) {
         _request_timeout = timeout;
+        if (timeout <= qb::duration::zero())
+            arm_request_timeout(); // keep any connection or retry deadline
     }
 
     /**

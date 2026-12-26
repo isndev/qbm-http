@@ -127,12 +127,14 @@ class Client : public std::enable_shared_from_this<Client> {
     class tick_hold;
     struct failure_cohort;
     friend class pending_timer;
+    friend struct ClientTestPeer;
 
     class connection_base {
     public:
         virtual ~connection_base()                                                                         = default;
         virtual void               connect(qb::io::uri const &uri, qb::duration timeout, bool verify_peer) = 0;
         virtual void               disconnect()                                                            = 0;
+        virtual void               stop_request_timer() noexcept                                           = 0;
         virtual void               send(qb::http::Request request, qb::duration timeout)                   = 0;
         [[nodiscard]] virtual bool is_open() const noexcept                                                = 0;
     };
@@ -308,10 +310,16 @@ public:
     set_connect_timeout(qb::duration value) noexcept {
         _connect_timeout = value;
     }
-    /** @brief Set the per-request timeout (also bounds time spent pending in the queue). */
+    /// A nonpositive timeout also stops the timers of queued and active requests.
     void
     set_request_timeout(qb::duration value) noexcept {
         _request_timeout = value;
+        if (value <= qb::duration::zero()) {
+            for (auto *request = _pending_requests.first(); request; request = request->waits_behind)
+                request->timer.reset();
+            if (_active_request && _connection)
+                _connection->stop_request_timer();
+        }
     }
     /** @brief Enable/disable automatic reconnection while requests are pending (default: enabled). */
     void

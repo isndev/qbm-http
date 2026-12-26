@@ -136,6 +136,11 @@ public:
     }
 
     void
+    stop_request_timer() noexcept override {
+        this->setTimeout(qb::duration::zero());
+    }
+
+    void
     send(qb::http::Request request, qb::duration timeout) override {
         _active_method = request.method();
 #ifdef QB_HAS_COMPRESSION
@@ -1195,6 +1200,8 @@ pending_timer::on(qb::io::async::event::timer const &) noexcept {
 
 void
 Client::pending_timed_out(std::uint64_t request_id) noexcept {
+    if (_request_timeout <= qb::duration::zero())
+        return;
     auto owner = weak_from_this().lock(); // a callback below may drop the last reference
     if (!owner) {
         return;
@@ -1283,6 +1290,8 @@ Client::handle_response(qb::http::Response response) noexcept {
 
 void
 Client::handle_timeout() noexcept {
+    if (_active_request && _request_timeout <= qb::duration::zero())
+        return;
     if (_deferred_connection_reset) {
         return;
     }

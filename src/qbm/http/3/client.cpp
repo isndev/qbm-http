@@ -1914,6 +1914,8 @@ Client::request_timed_out(std::uint64_t request_id) noexcept {
         return;
     }
     pay_owed_end();
+    if (_request_timeout <= qb::duration::zero())
+        return;
     qb::http::detail::contained(
         "HTTP/3",
         [&] {
