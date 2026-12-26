@@ -1407,6 +1407,7 @@ public:
                     // The first cancellation of a live context tells its stream, as cancel() does -- which arrives here
                     // cancelled already, its stream told (Huly QB-101).
                     const bool first = !_lc.is_cancelled && !is_finalised_internal();
+                    const auto self  = _stream_begun ? hold_internal() : nullptr; // as cancel_internal()
                     _lc.is_cancelled = true;
                     if (_stream_begun) [[unlikely]] {
                         if (first)
@@ -1546,12 +1547,15 @@ private:
     /// What every `cancel()` of a live context does, its reason told.
     void
     cancel_internal() noexcept {
-        _lc.is_cancelled = true;
+        _lc.is_cancelled        = true;
+        const bool under_a_task = _lc.task_in_flight != InFlightTask::None && _task_chain && _current_task_index < _task_chain->size();
+        // Either call below may let go of the last owner: the reset of the stream takes the context out of its session's table,
+        // and the task's cancel() is the program's.
+        const auto self = _stream_begun || under_a_task ? hold_internal() : nullptr;
         if (_stream_begun)
             tell_stream_cancelled_internal(); // a producer is told; a streamed head on the wire closes the connection
 
-        if (_lc.task_in_flight != InFlightTask::None && _task_chain && _current_task_index < _task_chain->size()) {
-            const auto self      = hold_internal(); // its cancel() is the program's: it may let go of the last owner
+        if (under_a_task) {
             const auto in_flight = std::exchange(_lc.task_in_flight, InFlightTask::None);
             if (in_flight == InFlightTask::SelectedChild) {
                 try {

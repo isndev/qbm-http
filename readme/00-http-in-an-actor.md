@@ -262,7 +262,7 @@ It is set in exactly the places the session knows the response can no longer be 
 | Your own code | `ctx->cancel()`; under a streamed head, the connection closes too |
 
 <!-- src: qbm/http/src/qbm/http/1.1/http.h:612-620 (disconnected: a live stream, then the incomplete request, cancelled), :560 (extracted: the watcher stops), :564-567 (extracted: cancel then reset), :182-183 (the detector befriended whole, for the probe on the concrete session), :1276-1290 (the server runs it when a session class's own on() hides it); qbm/http/src/qbm/http/2/http2.h:1237-1248 (HTTP/2 extracted: the watcher stops, every stream's context cancelled), :1615-1630 (the HTTP/2 server runs it when a session class's own on() hides it) -->
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:563 (extracted: a live stream cancelled), :932-941 (stream_abort: cancel, then disconnect); qbm/http/src/qbm/http/routing/context.h:1787-1793 (begin_stream: a head the session cannot write cancels), :1584-1585 (cancel: a streamed head keeps its status) -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:563 (extracted: a live stream cancelled), :932-941 (stream_abort: cancel, then disconnect); qbm/http/src/qbm/http/routing/context.h:1791-1797 (begin_stream: a head the session cannot write cancels), :1588-1589 (cancel: a streamed head keeps its status) -->
 
 So `is_cancelled()` tells a long-running handler that nobody waits for its answer any more. Until 3.3, an HTTP/1.1 request
 outlived a connection that its own side ended, by `disconnect()` or by the inactivity timeout: only the peer's end cancelled it.

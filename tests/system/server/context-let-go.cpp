@@ -189,6 +189,34 @@ TYPED_TEST(ContextLetGo, ByAHookOfItsBeginStreamThatLetsBothOwnersGo) {
     }
 }
 
+// The end of a stream takes the context from its session: the cancellation that ends it holds it to its own end. The
+// program lets its stream go with the request: a stream it kept would keep the context's memory, and hide a late read.
+TYPED_TEST(ContextLetGo, ByItsOwnCancellationThatEndsItsStream) {
+    using deed    = typename TestFixture::deed;
+    using verdict = typename qb::http::ResponseStream<typename TypeParam::Session>::write_result;
+    for (const bool completed : {false, true}) {
+        SCOPED_TRACE(completed ? "complete(CANCELLED)" : "cancel()");
+        ASSERT_NO_FATAL_FAILURE(this->request(HookPoint::REQUEST_COMPLETE, deed::drops_its_own));
+        this->stream = this->kept->begin_stream();
+        ASSERT_NE(this->stream, nullptr);
+        ASSERT_EQ(this->stream->write("a piece"), verdict::taken);
+        this->kept->add_lifecycle_hook([this](auto &, HookPoint const point) {
+            if (point == HookPoint::REQUEST_COMPLETE)
+                this->stream.reset();
+        });
+        auto *const held_by_its_session = this->kept.get();
+        this->kept.reset();
+        if (completed) // through a reference that owns nothing
+            held_by_its_session->complete(qb::http::AsyncTaskResult::CANCELLED);
+        else
+            held_by_its_session->cancel();
+        EXPECT_TRUE(pump([this] { return this->ends() == 1; }));
+        EXPECT_EQ(this->stream, nullptr);
+        this->TearDown();
+        EXPECT_EQ(this->ends(), 1);
+    }
+}
+
 // One owner of two, and a session that disconnects: on HTTP/3 its connection's end takes the context there and then.
 TYPED_TEST(ContextLetGo, ByAHookThatLetsOneGoOrDisconnects) {
     using deed = typename TestFixture::deed;
