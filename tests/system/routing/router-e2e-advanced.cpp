@@ -69,7 +69,7 @@ using namespace std::chrono_literals;
 namespace {
 
 /// Bounded client timeout — a stuck server surfaces as 504, never a hang.
-constexpr auto kClientTimeout = 7s;
+constexpr auto kClientTimeout = 30s;
 
 qb::io::async::task<qb::http::async::Reply>
 fetch_one(std::string target) {
@@ -126,26 +126,26 @@ write_all(qb::io::tcp::socket &socket, std::string_view bytes) {
     return sent == bytes.size();
 }
 
+/// Everything the server writes until it ends the connection, which every caller has it do: a request that asks to close,
+/// or one that is refused.
 std::string
 read_wire_response(qb::io::tcp::socket &socket) {
     std::string response;
-    const auto  deadline  = std::chrono::steady_clock::now() + kClientTimeout;
-    auto        last_byte = std::chrono::steady_clock::now();
+    const auto  deadline = std::chrono::steady_clock::now() + 30s;
     while (std::chrono::steady_clock::now() < deadline) {
         char      buffer[1024];
         const int n = socket.read(buffer, sizeof(buffer));
         if (n > 0) {
             response.append(buffer, static_cast<std::size_t>(n));
-            last_byte = std::chrono::steady_clock::now();
-        } else if (n == 0) {
-            break;
-        } else {
-            if (response.find("\r\n\r\n") != std::string::npos && std::chrono::steady_clock::now() - last_byte >= 200ms) {
-                break;
-            }
-            std::this_thread::sleep_for(1ms);
+            continue;
         }
+        // tcp::socket::read() answers -1 at the end too, with the error cleared to 0
+        const int error = n == 0 ? 0 : qb::io::socket::get_last_errno();
+        if (error == 0 || !qb::io::socket::not_recv_error(error))
+            return response;
+        std::this_thread::sleep_for(1ms);
     }
+    ADD_FAILURE() << "the server did not end the connection: " << response;
     return response;
 }
 

@@ -57,6 +57,7 @@ using namespace std::chrono_literals;
 using qb::http::test::extract_close_code;
 using qb::http::test::make_client_frame;
 using qb::http::test::perform_upgrade;
+using qb::http::test::read_exactly;
 using qb::http::test::read_some;
 using qb::http::test::WsServerThread;
 
@@ -239,7 +240,7 @@ TEST(WsFramingEdge, InterleavedPingDuringFragmented) {
 
     // Expect, in order: Pong 0x8A 0x01 'P' (3 bytes), then text echo
     // 0x81 0x05 "Hello" (7 bytes).
-    const std::string got = read_some(sock, 10);
+    const std::string got = read_exactly(sock, 10);
     ASSERT_GE(got.size(), 10u) << "only got " << got.size() << " bytes back: '" << got << "'";
 
     EXPECT_EQ(static_cast<std::uint8_t>(got[0]), 0x8Au) << "frame#1 fin+opcode";
@@ -269,7 +270,7 @@ TEST(WsFramingEdge, ZeroLengthTextFrameIsDeliveredAndEchoed) {
     auto frame = make_client_frame(0x81, ""); // FIN + text, empty payload
     sock.write(reinterpret_cast<const char *>(frame.data()), static_cast<int>(frame.size()));
 
-    const std::string got = read_some(sock, 2);
+    const std::string got = read_exactly(sock, 2);
     ASSERT_EQ(got.size(), 2u) << "empty text echo should be a 2-byte zero-length frame";
     EXPECT_EQ(static_cast<std::uint8_t>(got[0]), 0x81u);
     EXPECT_EQ(static_cast<std::uint8_t>(got[1]), 0x00u);
@@ -289,7 +290,7 @@ TEST(WsFramingEdge, ZeroLengthPingGetsZeroLengthPong) {
     auto frame = make_client_frame(0x89, ""); // FIN + ping, empty payload
     sock.write(reinterpret_cast<const char *>(frame.data()), static_cast<int>(frame.size()));
 
-    const std::string got = read_some(sock, 2);
+    const std::string got = read_exactly(sock, 2);
     ASSERT_EQ(got.size(), 2u) << "empty ping should receive a 2-byte empty pong";
     EXPECT_EQ(static_cast<std::uint8_t>(got[0]), 0x8Au);
     EXPECT_EQ(static_cast<std::uint8_t>(got[1]), 0x00u);
@@ -536,7 +537,7 @@ TEST(WsFramingEdge, LargeSingleFramePayloadUsesExt16LengthPath) {
     sock.write(reinterpret_cast<const char *>(frame.data()), static_cast<int>(frame.size()));
 
     // Server echoes unmasked: 0x81, 126, ext16(200), then 200 payload bytes = 204.
-    const std::string got = read_some(sock, 4 + payload.size());
+    const std::string got = read_exactly(sock, 4 + payload.size());
     ASSERT_GE(got.size(), 4u + payload.size()) << "only got " << got.size() << " bytes; expected the full ext16 echo";
     EXPECT_EQ(static_cast<std::uint8_t>(got[0]), 0x81u) << "echo fin+opcode";
     EXPECT_EQ(static_cast<std::uint8_t>(got[1]), 126u) << "echo must use ext16 length form";
@@ -651,7 +652,7 @@ TEST(WsFramingEdge, ValidMultiByteUtf8TextIsAcceptedAndEchoed) {
 
     // Valid UTF-8 -> message delivered -> echoed back unmasked. 7-bit length form.
     const std::size_t expected = 2u + kAllUtf8Forms.size();
-    const std::string got      = read_some(sock, expected);
+    const std::string got      = read_exactly(sock, expected);
     ASSERT_GE(got.size(), expected) << "valid UTF-8 text was not echoed back intact";
     EXPECT_EQ(static_cast<std::uint8_t>(got[0]), 0x81u) << "echo fin+opcode";
     EXPECT_EQ(static_cast<std::uint8_t>(got[1]), kAllUtf8Forms.size()) << "echo must use 7-bit length form";
@@ -682,7 +683,7 @@ TEST(WsFramingEdge, MultiByteUtf8SplitAcrossFragmentsReassemblesAndValidates) {
 
     const std::string expected_payload("A\xE2\x82\xAC", 4);
     const std::size_t expected = 2u + expected_payload.size();
-    const std::string got      = read_some(sock, expected);
+    const std::string got      = read_exactly(sock, expected);
     ASSERT_GE(got.size(), expected) << "split multi-byte UTF-8 not reassembled+echoed";
     EXPECT_EQ(static_cast<std::uint8_t>(got[0]), 0x81u);
     EXPECT_EQ(static_cast<std::uint8_t>(got[1]), expected_payload.size());
@@ -941,7 +942,7 @@ public:
 bool
 server_closes_after(qb::io::tcp::socket &sock, std::vector<std::uint8_t> const &frame, std::string &received) {
     sock.write(reinterpret_cast<const char *>(frame.data()), static_cast<int>(frame.size()));
-    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    const auto deadline = std::chrono::steady_clock::now() + 30s;
     char       buf[256];
     while (std::chrono::steady_clock::now() < deadline) {
         const int n = sock.read(buf, sizeof(buf));

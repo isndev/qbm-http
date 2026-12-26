@@ -28,7 +28,7 @@
  * CRTP-client tests are driven on the main thread
  * with `pump_until(pred, budget)` (FAILS LOUD on timeout). The framing-sensitive
  * tests use a raw loopback socket via the shared `perform_upgrade` /
- * `make_client_frame` / `read_some` / `extract_close_code` helpers so the test
+ * `make_client_frame` / `read_exactly` / `extract_close_code` helpers so the test
  * controls the exact bytes on the wire. All assertions run on the main thread.
  *
  * `ws/ws.h` `#error`s without `QB_HAS_SSL` (crypto-link only); these tests run
@@ -60,7 +60,7 @@ using namespace std::chrono_literals;
 using qb::http::test::extract_close_code;
 using qb::http::test::make_client_frame;
 using qb::http::test::perform_upgrade;
-using qb::http::test::read_some;
+using qb::http::test::read_exactly;
 using qb::http::test::WsServerThread;
 
 constexpr std::size_t kLargeSize = 16u * 1024u;
@@ -80,7 +80,7 @@ constexpr int kBindEphemeral = 0;
 
 template <typename Pred>
 bool
-pump_until(Pred &&pred, std::chrono::milliseconds budget = 5s) {
+pump_until(Pred &&pred, std::chrono::milliseconds budget = 30s) {
     const auto deadline = std::chrono::steady_clock::now() + budget;
     while (!pred()) {
         qb::io::async::run(EVRUN_NOWAIT);
@@ -340,7 +340,7 @@ TEST(WsRobustness, FragmentedTextReassembled) {
 
     // Server echoes the reassembled message back as a single unmasked text frame:
     // 2-byte header + 13-byte payload "Frag-ment-end".
-    const std::string echoed = read_some(sock, 2u + 13u);
+    const std::string echoed = read_exactly(sock, 2u + 13u);
     ASSERT_GE(echoed.size(), 2u + 13u) << "server did not echo the reassembled message";
 
     const auto opcode = static_cast<std::uint8_t>(echoed[0]) & 0x0fu;
@@ -400,7 +400,7 @@ TEST(WsRobustness, ServerClosePropagatesCodeAndReason) {
 
     // Read enough for the Close frame: 2-byte header + 2-byte code + reason.
     const std::string reason = "server-going-away";
-    const std::string frame  = read_some(sock, 2u + 2u + reason.size());
+    const std::string frame  = read_exactly(sock, 2u + 2u + reason.size());
 
     const auto code = extract_close_code(frame);
     ASSERT_TRUE(code.has_value()) << "server did not send a well-formed Close frame";

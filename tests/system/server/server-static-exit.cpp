@@ -143,11 +143,10 @@ run_http3(owner const o, where const w) {
     qb::io::async::init();
     auto &server = make<qb::http3::Server<>>(o);
     wire<qb::http3::DefaultSession>(server, w);
-    const auto        port   = qb::http::test::ephemeral_udp_port();
-    const std::string origin = "https://127.0.0.1:" + std::to_string(port);
-    if (!server.listen(qb::io::uri(origin), qb::http::test::ssl_cert_path(), qb::http::test::ssl_key_path()))
+    if (!server.listen(qb::io::uri("https://127.0.0.1:0"), qb::http::test::ssl_cert_path(), qb::http::test::ssl_key_path()))
         std::exit(5);
-    auto client = std::make_shared<qb::http3::Client>(origin);
+    const std::string origin = "https://127.0.0.1:" + std::to_string(server.local_endpoint().port());
+    auto              client = std::make_shared<qb::http3::Client>(origin);
     client->set_verify_peer(false);
     client->push_request(qb::http::Request{qb::io::uri(origin + "/x/go")}, [](qb::http::Response) {});
     bool gone = false;

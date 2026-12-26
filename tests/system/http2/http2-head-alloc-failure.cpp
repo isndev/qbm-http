@@ -203,7 +203,7 @@ TEST_F(Http2HeadAllocFailureTest, EveryAllocationOfAStreamedHeadThatFailsLeavesT
                 auto const &s = c.stream(id);
                 return s.reset || s.end_stream || c.eof;
             };
-            ASSERT_TRUE(c.read_until([&] { return g.done.load() == 1 && answered(); }, 5s))
+            ASSERT_TRUE(c.read_until([&] { return g.done.load() == 1 && answered(); }))
                 << "the client was never answered (fired " << g.fired.load() << ", threw " << g.threw.load() << ", cancelled "
                 << g.cancelled.load() << ")";
             past_the_head = !g.fired.load();

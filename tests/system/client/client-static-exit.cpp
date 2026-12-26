@@ -932,10 +932,9 @@ start_h3_server() {
     g_h3_server->router().get("/also-held", [](auto ctx) { g_h3_also_held = ctx; });
     g_h3_server->router().get("/all-held", [](auto ctx) { g_h3_all_held.push_back(ctx); });
     g_h3_server->router().compile();
-    const std::string url = "https://127.0.0.1:" + std::to_string(qb::http::test::ephemeral_udp_port());
-    if (!g_h3_server->listen(qb::io::uri(url), qb::http::test::ssl_cert_path(), qb::http::test::ssl_key_path()))
+    if (!g_h3_server->listen(qb::io::uri("https://127.0.0.1:0"), qb::http::test::ssl_cert_path(), qb::http::test::ssl_key_path()))
         setup_failed("the HTTP/3 server did not start");
-    return url;
+    return "https://127.0.0.1:" + std::to_string(g_h3_server->local_endpoint().port());
 }
 
 enum class h3 {

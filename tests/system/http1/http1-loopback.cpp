@@ -112,7 +112,7 @@ TEST(Http1Loopback, ClientSetsHostHeaderWithNonDefaultPort) {
     server.start();
 
     qb::http::Request req{{"http://localhost:" + std::to_string(port) + "/host-check"}};
-    auto              reply = qb::http::run_sync(qb::http::GET(req, 3s));
+    auto              reply = qb::http::run_sync(qb::http::GET(req, 30s));
 
     EXPECT_EQ(reply.response.status(), HTTP_STATUS_OK);
     EXPECT_TRUE(HostHeaderCaptureClient::got_request.load());

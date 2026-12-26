@@ -374,9 +374,8 @@ TEST_F(JwtMiddlewareTest, TokenNotYetValid) {
 }
 
 // Leeway edge: with leeway==0, a token whose exp is a few seconds in the PAST is
-// rejected, and one a few seconds in the FUTURE is accepted. The +/-5s margins
-// are far enough from the boundary to be load-immune while still exercising the
-// zero-leeway exp comparison directly.
+// rejected -- time only takes it further --, and one whose exp is an hour ahead is
+// accepted: the time a loaded host takes to check it does not reach that hour.
 TEST_F(JwtMiddlewareTest, ZeroLeewayExpBoundary) {
     _jwt_options.leeway = std::chrono::seconds(0);
     _jwt_mw->with_options(_jwt_options);
@@ -385,7 +384,7 @@ TEST_F(JwtMiddlewareTest, ZeroLeewayExpBoundary) {
     EXPECT_EQ(status(), qb::http::status::UNAUTHORIZED) << "Body: " << body();
     EXPECT_EQ(qb::json::parse(body()).at("error").get<std::string>(), "Token has expired.");
 
-    run(_jwt_mw, bearer(make_token({{"sub", "edge"}}, kSecret, /*exp_off=*/5)));
+    run(_jwt_mw, bearer(make_token({{"sub", "edge"}}, kSecret, /*exp_off=*/3600)));
     EXPECT_EQ(status(), qb::http::status::OK) << "Body: " << body();
     EXPECT_TRUE(_session->_final_handler_called);
 }

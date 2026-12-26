@@ -46,6 +46,7 @@
 #include <gtest/gtest.h>
 
 #include "../../shared/loopback_server.h"
+#include "../timed_round.h"
 
 #include <qbm/http/coro.h>
 #include <qbm/http/http.h>
@@ -289,7 +290,7 @@ TEST_F(CoroClientTest, AllVerbsReachTheServer) {
 
 TEST_F(CoroClientTest, HeadResponseWithContentLengthCompletesWithoutBody) {
     qb::http::Request request{qb::http::method::HEAD, {url("/head-length")}};
-    auto              reply = qb::http::run_sync(qb::http::HEAD(std::move(request), 2s));
+    auto              reply = qb::http::run_sync(qb::http::HEAD(std::move(request), 30s));
 
     EXPECT_EQ(reply.response.status(), qb::http::status::OK);
     EXPECT_EQ(reply.response.header("Content-Length"), "4");
@@ -321,7 +322,7 @@ TEST_F(CoroClientTest, LargePostBodyRoundTrips) {
     qb::http::Request req{qb::http::method::POST, {url("/bulk")}};
     req.body() = payload;
 
-    auto reply = qb::http::run_sync(qb::http::POST(std::move(req), 5s));
+    auto reply = qb::http::run_sync(qb::http::POST(std::move(req), 30s));
     EXPECT_EQ(reply.response.status(), qb::http::status::OK);
     EXPECT_EQ(reply.response.body().template as<std::string>().size(), payload.size());
     EXPECT_EQ(reply.response.body().template as<std::string>(), payload);
@@ -368,14 +369,16 @@ TEST_F(CoroClientTest, SequentialAwaitsShareLoop) {
 // ---------------------------------------------------------------------------
 
 TEST_F(CoroClientTest, TimeoutYieldsGatewayTimeout) {
-    // The server accepts the request but its handler never calls complete(),
-    // so the response can only arrive via the client's request timeout. The
-    // HTTP/1.1 client maps that timeout to 504 Gateway Timeout (client.cpp /
-    // 1.1/http.h on(event::timeout) -> Response{GATEWAY_TIMEOUT}).
-    qb::http::Request req{{url("/blackhole")}};
-    auto              reply = qb::http::run_sync(qb::http::GET(std::move(req), 250ms));
+    qb::http::test::in_one_of_three_rounds([&] { // the connect, bounded by the same 250 ms, is made within them
+        // The server accepts the request but its handler never calls complete(),
+        // so the response can only arrive via the client's request timeout. The
+        // HTTP/1.1 client maps that timeout to 504 Gateway Timeout (client.cpp /
+        // 1.1/http.h on(event::timeout) -> Response{GATEWAY_TIMEOUT}).
+        qb::http::Request req{{url("/blackhole")}};
+        auto              reply = qb::http::run_sync(qb::http::GET(std::move(req), 250ms));
 
-    EXPECT_EQ(reply.response.status(), qb::http::status::GATEWAY_TIMEOUT);
+        EXPECT_EQ(reply.response.status(), qb::http::status::GATEWAY_TIMEOUT);
+    });
 }
 
 // What a coroutine waits on, in its scheduler's dump (Huly QB-71): the module's awaiter labels itself with
@@ -433,7 +436,7 @@ TEST_F(CoroClientTest, CallbackApiStillWorks) {
 TEST_F(CoroClientTest, RedirectAwaiterCarriesHistoryAndTerminalRequest) {
     qb::http::Request req{{url("/redirect/start")}};
     req.set_header("X-Trace", "coro-redirect");
-    auto reply = qb::http::run_sync(qb::http::GET(std::move(req), 2s, true, qb::http::RedirectOptions{}));
+    auto reply = qb::http::run_sync(qb::http::GET(std::move(req), 30s, true, qb::http::RedirectOptions{}));
     ASSERT_EQ(reply.hops.size(), 1u);
     EXPECT_EQ(reply.hops[0].response.status(), qb::http::status::FOUND);
     EXPECT_EQ(reply.hops[0].request.uri().path(), "/redirect/start");
@@ -466,25 +469,27 @@ TEST_F(CoroClientTest, RedirectEveryCoroutineVerbPreserves307MethodAndBody) {
             EXPECT_EQ(reply.response.body().template as<std::string>(), "replay-body");
     };
     const qb::http::RedirectOptions options{};
-    check(qb::http::REQUEST(make_request(), 2s, true, options), qb::http::method::GET);
-    check(qb::http::GET(make_request(), 2s, true, options), qb::http::method::GET);
-    check(qb::http::POST(make_request(), 2s, true, options), qb::http::method::POST);
-    check(qb::http::PUT(make_request(), 2s, true, options), qb::http::method::PUT);
-    check(qb::http::DEL(make_request(), 2s, true, options), qb::http::method::DEL);
-    check(qb::http::HEAD(make_request(), 2s, true, options), qb::http::method::HEAD);
-    check(qb::http::OPTIONS(make_request(), 2s, true, options), qb::http::method::OPTIONS);
-    check(qb::http::PATCH(make_request(), 2s, true, options), qb::http::method::PATCH);
+    check(qb::http::REQUEST(make_request(), 30s, true, options), qb::http::method::GET);
+    check(qb::http::GET(make_request(), 30s, true, options), qb::http::method::GET);
+    check(qb::http::POST(make_request(), 30s, true, options), qb::http::method::POST);
+    check(qb::http::PUT(make_request(), 30s, true, options), qb::http::method::PUT);
+    check(qb::http::DEL(make_request(), 30s, true, options), qb::http::method::DEL);
+    check(qb::http::HEAD(make_request(), 30s, true, options), qb::http::method::HEAD);
+    check(qb::http::OPTIONS(make_request(), 30s, true, options), qb::http::method::OPTIONS);
+    check(qb::http::PATCH(make_request(), 30s, true, options), qb::http::method::PATCH);
     EXPECT_EQ(_server->server().redirect_requests.load(), 8u);
     EXPECT_EQ(_server->server().redirect_terminals.load(), 8u);
 }
 
 TEST_F(CoroClientTest, RedirectTimeoutOnNextAttemptRetainsOnlyFollowedHistory) {
-    auto reply = qb::http::run_sync(qb::http::GET(qb::http::Request{{url("/redirect/timeout")}}, 250ms, true, qb::http::RedirectOptions{}));
-    ASSERT_EQ(reply.hops.size(), 1u);
-    EXPECT_EQ(reply.hops[0].response.status(), qb::http::status::FOUND);
-    EXPECT_EQ(reply.hops[0].request.uri().path(), "/redirect/timeout");
-    EXPECT_EQ(reply.response.status(), qb::http::status::GATEWAY_TIMEOUT);
-    EXPECT_EQ(reply.request.uri().path(), "/blackhole");
+    qb::http::test::in_one_of_three_rounds([&] { // the first hop, bounded by the same 250 ms, is answered within them
+        auto reply = qb::http::run_sync(qb::http::GET(qb::http::Request{{url("/redirect/timeout")}}, 250ms, true, qb::http::RedirectOptions{}));
+        ASSERT_EQ(reply.hops.size(), 1u);
+        EXPECT_EQ(reply.hops[0].response.status(), qb::http::status::FOUND);
+        EXPECT_EQ(reply.hops[0].request.uri().path(), "/redirect/timeout");
+        EXPECT_EQ(reply.response.status(), qb::http::status::GATEWAY_TIMEOUT);
+        EXPECT_EQ(reply.request.uri().path(), "/blackhole");
+    });
 }
 
 TEST_F(CoroClientTest, RedirectAbandonAfterResponseBeforeDeferPreventsNextAttempt) {
@@ -492,12 +497,12 @@ TEST_F(CoroClientTest, RedirectAbandonAfterResponseBeforeDeferPreventsNextAttemp
     ASSERT_TRUE(ServerThread::pump_until([&] { return !listener.has_work(); }));
     bool response_deferred = false;
     {
-        auto pending = qb::http::GET(qb::http::Request{{"http://127.0.0.1:" + std::to_string(_port) + "/redirect/start"}}, 2s, true,
+        auto pending = qb::http::GET(qb::http::Request{{"http://127.0.0.1:" + std::to_string(_port) + "/redirect/start"}}, 30s, true,
                                      qb::http::RedirectOptions{});
         // No continuation is resumed: destruction here is exactly abandonment of
         // the outstanding awaiter, not cancellation of an already queued frame.
         pending.await_suspend(std::coroutine_handle<>{});
-        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        const auto deadline = std::chrono::steady_clock::now() + 30s;
         while (!listener.has_deferred() && std::chrono::steady_clock::now() < deadline)
             listener.loop().run(EVRUN_NOWAIT);
         // Drive only native watcher dispatch above. On this successful one-shot

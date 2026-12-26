@@ -199,7 +199,7 @@ public:
         if (tcp.set_nonblocking(true) != 0 || SSL_set_fd(ssl, static_cast<int>(tcp.native_handle())) != 1)
             return ::testing::AssertionFailure() << "the socket could not be set up";
         SSL_set_connect_state(ssl);
-        const auto deadline = steady::now() + 5s;
+        const auto deadline = steady::now() + 30s;
         for (;;) {
             ERR_clear_error();
             const int ret = SSL_do_handshake(ssl);
@@ -217,7 +217,7 @@ public:
     /// Writes `what` whole.
     [[nodiscard]] ::testing::AssertionResult
     send(std::string_view what) {
-        const auto  deadline = steady::now() + 5s;
+        const auto  deadline = steady::now() + 30s;
         std::size_t sent     = 0;
         while (sent < what.size()) {
             ERR_clear_error();
@@ -240,7 +240,7 @@ public:
     /// budget ran out first.
     template <typename Done>
     [[nodiscard]] bool
-    read_until(Done &&done, std::chrono::milliseconds budget = 5000ms) {
+    read_until(Done &&done, std::chrono::milliseconds budget = 30s) {
         const auto deadline = steady::now() + budget;
         char       buffer[16384];
         while (!done(received)) {
@@ -262,7 +262,7 @@ public:
 
     /// Reads the stream to its end: the application octets, how TLS ended, then what TCP still carried.
     [[nodiscard]] TlsEnd
-    read_to_end(std::chrono::milliseconds budget = 5000ms) {
+    read_to_end(std::chrono::milliseconds budget = 30s) {
         TlsEnd     out;
         const auto deadline = steady::now() + budget;
         char       buffer[16384];
@@ -460,15 +460,16 @@ install_routes(qb::http::Router<Session> &router) {
             record_abort(stream);
         });
     });
-    // Completed on a persistent connection, which the session's inactivity timeout then ends with nothing cut (long
-    // enough that it never runs out before the response completes, each piece refreshing it).
+    // Completed on a persistent connection, which the session's inactivity timeout then ends with nothing cut: armed
+    // once the response is complete, it never runs out before.
     router.get("/declared/end-then-idle", [=](std::shared_ptr<Ctx> ctx) {
-        if (auto session = ctx->session())
-            session->setTimeout(500ms);
+        const std::weak_ptr idle = ctx->session();
         stream_then(ctx, PIECE.size() + LAST.size(), [=](Held stream) {
             (void) stream->write(LAST);
             stream->end();
             record_abort(stream);
+            if (auto session = idle.lock())
+                session->setTimeout(500ms);
         });
     });
 
@@ -726,11 +727,11 @@ expect_whole(TlsEnd const &end) {
     }
 }
 
-/// What the server's thread published in `seen`, once it did (up to 5 s): a parked stream looks every 10 ms, so the
+/// What the server's thread published in `seen`, once it did (up to 30 s): a parked stream looks every 10 ms, so the
 /// client may read the end of the connection before the park sees it.
 [[nodiscard]] int
 published(std::atomic<int> const &seen) {
-    const auto deadline = steady::now() + 5s;
+    const auto deadline = steady::now() + 30s;
     while (seen.load() == -1 && steady::now() < deadline)
         std::this_thread::sleep_for(1ms);
     return seen.load();

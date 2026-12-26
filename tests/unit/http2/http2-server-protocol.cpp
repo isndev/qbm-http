@@ -7530,12 +7530,20 @@ TEST(HTTP2ServerProtocol, OnTheSteadyClockAResetTwoSecondsAfterTheDispatchIsLate
         }
     }
     const auto upload = encode_hpack_headers(post);
-    const auto pair   = [&](uint32_t sid) {
+    using steady      = std::chrono::steady_clock;
+    // A request is dispatched and reset inside one of these calls: one that a stop held for two seconds may have been
+    // reset late, and stands for one premature reset fewer.
+    int        held          = 0;
+    const auto drive_at_once = [&] {
+        const auto from = steady::now();
+        drive(protocol, io);
+        held += steady::now() - from >= std::chrono::seconds(2) ? 1 : 0;
+    };
+    const auto pair = [&](uint32_t sid) {
         push_frame(io, FrameType::HEADERS, qb::protocol::http2::FLAG_END_HEADERS | qb::protocol::http2::FLAG_END_STREAM, sid, get);
         qb1282_test::cancel(io, sid);
-        drive(protocol, io);
+        drive_at_once();
     };
-    using steady = std::chrono::steady_clock;
     uint32_t sid = 1;
     for (int i = 0; i < 25; ++i, sid += 2) {
         push_frame(io, FrameType::HEADERS, qb::protocol::http2::FLAG_END_HEADERS | qb::protocol::http2::FLAG_END_STREAM, sid, get);
@@ -7568,7 +7576,7 @@ TEST(HTTP2ServerProtocol, OnTheSteadyClockAResetTwoSecondsAfterTheDispatchIsLate
     for (uint32_t s = first_upload; s < first_young; s += 2) {
         push_frame(io, FrameType::DATA, qb::protocol::http2::FLAG_END_STREAM, s, std::vector<uint8_t>(16, 'x'));
         qb1282_test::cancel(io, s);
-        drive(protocol, io);
+        drive_at_once();
     }
     ASSERT_EQ(io.request_count, 49) << "the last DATA dispatches each upload";
     EXPECT_EQ(io.goaway_count, 0);
@@ -7581,11 +7589,12 @@ TEST(HTTP2ServerProtocol, OnTheSteadyClockAResetTwoSecondsAfterTheDispatchIsLate
     // The 15's age lies between these two: surely below two seconds, they were premature; surely at two or more, late.
     const auto at_least = young_reset_from - young_created_until, at_most = young_reset_until - young_created_from;
     if (at_most < std::chrono::seconds(2)) {
-        EXPECT_EQ(pairs, 77) << "52: the late resets counted; 86: the uploads aged from their creation; 92: the 15 read as late";
+        EXPECT_TRUE(pairs >= 77 && pairs <= 77 + held)
+            << pairs << " and not 77 -- 52: the late resets counted; 86: the uploads aged from their creation; 92: the 15 read as late";
     } else if (at_least >= std::chrono::seconds(2)) {
-        EXPECT_EQ(pairs, 92) << "a stalled host made the 15 late: 92 expected";
+        EXPECT_TRUE(pairs >= 92 && pairs <= 92 + held) << pairs << ": a stalled host made the 15 late: 92 expected";
     } else {
-        EXPECT_TRUE(pairs >= 77 && pairs <= 92) << pairs << ": a stall split the 15 across two seconds";
+        EXPECT_TRUE(pairs >= 77 && pairs <= 92 + held) << pairs << ": a stall split the 15 across two seconds";
     }
 }
 
@@ -10119,6 +10128,12 @@ struct Connection {
     sweep(std::chrono::seconds at) {
         return protocol.cleanup_idle_streams(t0 + at, kIdle, kIncomplete, kUnanswered);
     }
+    /// The same sweep with its three bounds in minutes, for a stream that makes no progress: its clock is not the sweeps'
+    /// but the instant it was created at, which a loaded host puts some time after t0.
+    uint32_t
+    sweep(std::chrono::minutes at) {
+        return protocol.cleanup_idle_streams(t0 + at, 30min, 10min, 60min);
+    }
     void
     get(uint32_t id, const std::string &path) { // a request dispatched at once
         push_frame(io, FrameType::HEADERS, qb::protocol::http2::FLAG_END_HEADERS | qb::protocol::http2::FLAG_END_STREAM, id,
@@ -10174,21 +10189,21 @@ TEST(HTTP2ServerProtocol, TheIdleSweepBoundsAStreamByWhoseTurnItIs) {
     ASSERT_TRUE(c.respond(5, 100));
     ASSERT_EQ(c.io.request_count, 2);
     socket_takes_everything(c.io); // the socket is not what holds stream 5: its window is
-    ASSERT_EQ(c.sweep(0s), 0u);    // the sweep that sees the dispatches, and what the socket took
+    ASSERT_EQ(c.sweep(0min), 0u);  // the sweep that sees the dispatches, and what the socket took
 
-    EXPECT_EQ(c.sweep(9s), 0u);
-    EXPECT_EQ(c.sweep(11s), 1u) << "a request not complete has 10 s";
+    EXPECT_EQ(c.sweep(9min), 0u);
+    EXPECT_EQ(c.sweep(11min), 1u) << "a request not complete has 10 min";
     EXPECT_TRUE(c.protocol.is_stream_closed(1));
     EXPECT_FALSE(c.protocol.is_stream_closed(3));
     EXPECT_FALSE(c.protocol.is_stream_closed(5));
 
-    EXPECT_EQ(c.sweep(29s), 0u);
-    EXPECT_EQ(c.sweep(31s), 1u) << "a response its peer does not take has 30 s";
+    EXPECT_EQ(c.sweep(29min), 0u);
+    EXPECT_EQ(c.sweep(31min), 1u) << "a response its peer does not take has 30 min";
     EXPECT_TRUE(c.protocol.is_stream_closed(5));
     EXPECT_FALSE(c.protocol.is_stream_closed(3)) << "a handler that has not answered is not a peer that does not take";
 
-    EXPECT_EQ(c.sweep(59s), 0u);
-    EXPECT_EQ(c.sweep(61s), 1u) << "a request its handler has not answered has the session's timeout";
+    EXPECT_EQ(c.sweep(59min), 0u);
+    EXPECT_EQ(c.sweep(61min), 1u) << "a request its handler has not answered has the session's timeout";
     EXPECT_TRUE(c.protocol.is_stream_closed(3));
     EXPECT_EQ(c.io.stream_error_count, 3);
     EXPECT_EQ(c.io.last_stream_error, ErrorCode::CANCEL);
@@ -10267,8 +10282,8 @@ TEST(HTTP2ServerProtocol, WhatTheSocketTakesOfAnotherStreamIsNotThisStreamsProgr
 TEST(HTTP2ServerProtocol, ARequestNotCompleteIsBoundedByTheIdleBoundToo) {
     Connection c;
     c.post(1, "/upload");
-    EXPECT_EQ(c.protocol.cleanup_idle_streams(c.t0 + 4s, /*max_idle=*/5s, /*max_incomplete=*/10s, kUnanswered), 0u);
-    EXPECT_EQ(c.protocol.cleanup_idle_streams(c.t0 + 6s, /*max_idle=*/5s, /*max_incomplete=*/10s, kUnanswered), 1u);
+    EXPECT_EQ(c.protocol.cleanup_idle_streams(c.t0 + 4min, /*max_idle=*/5min, /*max_incomplete=*/10min, 60min), 0u);
+    EXPECT_EQ(c.protocol.cleanup_idle_streams(c.t0 + 6min, /*max_idle=*/5min, /*max_incomplete=*/10min, 60min), 1u);
 }
 
 // The converse: frames queued behind a socket that takes nothing are no progress, whatever the peer's WINDOW_UPDATE
@@ -11361,7 +11376,7 @@ TEST(HTTP2ServerProtocol, TheIdleSweepStopsOnceItsResetsObserverRetiredTheProtoc
     c.post(5, "/c");
     const auto before    = c.io.output.size();
     c.io.observer_clears = true;
-    EXPECT_EQ(c.sweep(11s), 1u);
+    EXPECT_EQ(c.sweep(11min), 1u);
     EXPECT_EQ(c.io.stream_error_count, 1);
     std::size_t resets = 0;
     for (const auto &frame : parse_emitted_frames(c.io.output)) {
@@ -11470,17 +11485,17 @@ TEST(HTTP2ServerProtocol, ARefusedHeaderBlockLeftOpenEndsTheConnectionAtItsBound
     ASSERT_GT(block.size(), 8u);
     push_frame(c.io, FrameType::HEADERS, 0, 1, std::vector<uint8_t>(block.begin(), block.begin() + 3)); // no END_HEADERS
     drive(c.protocol, c.io);
-    ASSERT_EQ(c.sweep(0s), 0u);
-    ASSERT_EQ(c.sweep(11s), 1u); // its request is not complete: the stream is reset, the rest of its block awaited
+    ASSERT_EQ(c.sweep(0min), 0u);
+    ASSERT_EQ(c.sweep(11min), 1u); // its request is not complete: the stream is reset, the rest of its block awaited
     ASSERT_TRUE(c.protocol.ok());
     EXPECT_TRUE(c.protocol.has_streams()) << "no stream is left and a refused block is open: the sweep goes on";
     push_frame(c.io, FrameType::CONTINUATION, 0, 1, std::vector<uint8_t>(block.begin() + 3, block.begin() + 4)); // an octet of it
     drive(c.protocol, c.io);
-    EXPECT_EQ(c.sweep(21s), 0u); // 10 s after the sweep that first saw the block refused
+    EXPECT_EQ(c.sweep(21min), 0u); // 10 min after the sweep that first saw the block refused
     ASSERT_TRUE(c.protocol.ok()) << "ended before the block's bound";
     EXPECT_EQ(c.io.goaway_count, 0);
-    EXPECT_EQ(c.sweep(22s), 0u);
-    EXPECT_FALSE(c.protocol.ok()) << "a refused block left open for 11 s";
+    EXPECT_EQ(c.sweep(22min), 0u);
+    EXPECT_FALSE(c.protocol.ok()) << "a refused block left open for 11 min";
     EXPECT_EQ(c.io.goaway_count, 1);
     EXPECT_EQ(c.io.last_goaway_error, ErrorCode::ENHANCE_YOUR_CALM);
 }

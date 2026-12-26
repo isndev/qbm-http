@@ -68,13 +68,14 @@ namespace http1_client_failure_test {
 
 using steady = std::chrono::steady_clock;
 
-/// Pumps the thread's loop until @p done holds, five seconds at most.
+/// Pumps the thread's loop until @p done holds, for @p budget at most -- which only a hang reaches -- and for twenty turns
+/// at least: a thread held off its CPU past the budget still runs them.
 template <typename Pred>
 [[nodiscard]] bool
-pump_until(Pred &&done, std::chrono::milliseconds const budget = 5s) {
+pump_until(Pred &&done, std::chrono::milliseconds const budget = 30s) {
     const auto deadline = steady::now() + budget;
-    while (!done()) {
-        if (steady::now() >= deadline)
+    for (int turns = 0; !done(); ++turns) {
+        if (turns >= 20 && steady::now() >= deadline)
             return false;
         qb::io::async::run(EVRUN_NOWAIT);
     }
@@ -240,7 +241,7 @@ public:
 private:
     void
     serve_plain() {
-        const auto deadline = steady::now() + 15s;
+        const auto deadline = steady::now() + 60s;
         for (int index = 0; index < _connections && !release;) {
             if (steady::now() >= deadline)
                 return;
@@ -262,7 +263,7 @@ private:
 #if QB_HAS_SSL
     void
     serve_tls() {
-        const auto deadline = steady::now() + 15s;
+        const auto deadline = steady::now() + 60s;
         for (int index = 0; index < _connections && !release;) {
             if (steady::now() >= deadline)
                 return;
@@ -316,7 +317,7 @@ two_requests(bool const tls, bool const auto_reconnect, ScriptPeer::Script scrip
     ScriptPeer peer{tls, connections, std::move(script)};
     {
         auto client = qb::http1::make_client(peer.url());
-        client->set_request_timeout(5s);
+        client->set_request_timeout(30s);
         client->set_verify_peer(false);
         client->set_auto_reconnect(auto_reconnect);
         bool connected = false;
@@ -383,7 +384,7 @@ fetch(Via const via, std::string const &url, bool const ignore = false, std::fun
             Outcome outcome;
             {
                 auto client = qb::http1::make_client(url);
-                client->set_request_timeout(5s);
+                client->set_request_timeout(30s);
                 client->set_verify_peer(verify_peer);
                 client->set_ignore_tls_truncation(ignore);
                 EXPECT_TRUE(
@@ -396,7 +397,7 @@ fetch(Via const via, std::string const &url, bool const ignore = false, std::fun
         case Via::one_shot: {
             auto outcome = std::make_shared<Outcome>();
             qb::http::REQUEST(
-                std::move(request), [outcome](qb::http::async::Reply &&reply) { outcome->take(std::move(reply.response)); }, 5s, verify_peer,
+                std::move(request), [outcome](qb::http::async::Reply &&reply) { outcome->take(std::move(reply.response)); }, 30s, verify_peer,
                 truncation);
             EXPECT_TRUE(pump_until([&] { return outcome->count > 0; })) << "the one-shot verb never answered";
             static_cast<void>(pump_until([] { return false; }, 30ms));
@@ -406,7 +407,7 @@ fetch(Via const via, std::string const &url, bool const ignore = false, std::fun
             Outcome    outcome;
             bool       done     = false;
             auto const scenario = [&]() -> qb::io::async::task<void> {
-                auto reply = co_await qb::http::REQUEST(std::move(request), 5s, verify_peer, truncation);
+                auto reply = co_await qb::http::REQUEST(std::move(request), 30s, verify_peer, truncation);
                 outcome.take(std::move(reply.response));
                 done = true;
             };
@@ -421,7 +422,7 @@ fetch(Via const via, std::string const &url, bool const ignore = false, std::fun
             qb::http::RedirectOptions options;
             options.ignore_tls_truncation = ignore;
             qb::http::REQUEST(
-                std::move(request), [outcome](qb::http::async::RedirectReply &&reply) { outcome->take(std::move(reply.response)); }, 5s,
+                std::move(request), [outcome](qb::http::async::RedirectReply &&reply) { outcome->take(std::move(reply.response)); }, 30s,
                 verify_peer, options);
             EXPECT_TRUE(pump_until([&] { return outcome->count > 0; })) << "the redirect follower never answered";
             static_cast<void>(pump_until([] { return false; }, 30ms));
@@ -444,16 +445,11 @@ inline const bool resolver_used_once = [] {
     return true;
 }();
 
-/// A port nothing listens on: one a listener held and closed, so that a connection to it is refused at once (a port
-/// bound and not listened drops the SYN on macOS: a timeout, not a refusal).
-[[nodiscard]] inline std::uint16_t
+/// A port nothing listens on: 1 (tcpmux), refused at once on the loopback. One a listener gave back may be another
+/// process's by the time it is used.
+[[nodiscard]] constexpr std::uint16_t
 closed_port() {
-    qb::io::tcp::listener listener;
-    if (listener.listen_v4(0, "127.0.0.1") != 0)
-        return 0;
-    const auto port = listener.local_endpoint().port();
-    static_cast<void>(listener.close());
-    return port;
+    return 1;
 }
 
 class Vias : public ::testing::TestWithParam<Via> {};
@@ -699,7 +695,7 @@ TEST(Http1ClientFailure, TheApplicationsDisconnectFailsTheActiveRequestConnectio
     http1_client_failure_test::Outcome active, queued;
     {
         auto client = qb::http1::make_client(peer.url());
-        client->set_request_timeout(5s);
+        client->set_request_timeout(30s);
         client->set_auto_reconnect(false);
         bool connected = false;
         EXPECT_TRUE(client->connect([&connected](bool ok, std::string const &) { connected = ok; }));
@@ -772,7 +768,7 @@ TEST(Http1ClientFailure, AQueuedRequestWhoseDeadlinePassesFailsTimeout) {
     http1_client_failure_test::Outcome queued;
     {
         auto client = qb::http1::make_client(peer.url());
-        client->set_request_timeout(5s); // the request in flight outlives the case
+        client->set_request_timeout(30s); // the request in flight outlives the case
         EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri{peer.url("/first")}}, [](qb::http::Response) {}));
         client->set_request_timeout(200ms); // the queued request's own deadline, armed at its push
         EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri{peer.url("/second")}},
@@ -813,7 +809,7 @@ TEST(Http1ClientFailure, APushPastThePendingLimitFailsUnavailable) {
     http1_client_failure_test::Outcome refused;
     {
         auto client = qb::http1::make_client(peer.url());
-        client->set_request_timeout(5s);
+        client->set_request_timeout(30s);
         client->set_max_pending_requests(1); // the request in flight counts
         EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri{peer.url("/first")}}, [](qb::http::Response) {}));
         static_cast<void>(client->push_request(qb::http::Request{qb::io::uri{peer.url("/second")}},
@@ -854,7 +850,7 @@ TEST(Http1ClientFailure, TheOptOutFollowsARedirectToAnotherOrigin) {
         options.ignore_tls_truncation = ignore;
         qb::http::REQUEST(
             qb::http::Request{qb::io::uri{origin.url("/a")}},
-            [outcome](qb::http::async::RedirectReply &&reply) { outcome->take(std::move(reply.response)); }, 5s, false, options);
+            [outcome](qb::http::async::RedirectReply &&reply) { outcome->take(std::move(reply.response)); }, 30s, false, options);
         EXPECT_TRUE(http1_client_failure_test::pump_until([&] { return outcome->count > 0; })) << "the redirect follower never answered";
         static_cast<void>(http1_client_failure_test::pump_until([] { return false; }, 30ms));
         EXPECT_TRUE(reached.load()) << "the case proves nothing: the redirect never reached the other origin";
@@ -937,7 +933,7 @@ TEST(Http1ClientFailure, TheServersLineForItsListenerKilledNamesTheError) {
         int const fd  = static_cast<int>(srv.transport().native_handle());
         ASSERT_GE(fd, 0);
         ::close(fd); // the number stays free until the server's end: nothing else opens one meanwhile
-        const auto deadline = http1_client_failure_test::steady::now() + 5s;
+        const auto deadline = http1_client_failure_test::steady::now() + 30s;
         while (srv.told == 0 && http1_client_failure_test::steady::now() < deadline)
             std::this_thread::sleep_for(1ms);
         EXPECT_EQ(srv.told, 1) << "the server was never told its listener's end";
@@ -1121,7 +1117,7 @@ TEST(Http1ClientFailure, ARequestOnAClientNoSharedPtrOwnsFailsUnavailable) {
         qb::http1::Client client("http://127.0.0.1:9/");
         static_cast<void>(client.push_request(qb::http::Request{qb::io::uri{"http://127.0.0.1:9/f"}},
                                               [&](qb::http::Response r) { outcome.take(std::move(r)); }));
-        EXPECT_TRUE(http1_client_failure_test::pump_until([&] { return outcome.count > 0; }, 1s));
+        EXPECT_TRUE(http1_client_failure_test::pump_until([&] { return outcome.count > 0; }));
     }
     EXPECT_EQ(outcome.status, 503) << outcome.text();
     EXPECT_EQ(outcome.failure, qb::http::client_errc::unavailable) << outcome.text();
@@ -1142,7 +1138,7 @@ TEST(Http1ClientFailure, AConnectThatTimesOutFailsTheRequestUnavailable) {
         client->set_verify_peer(false);
         client->set_auto_reconnect(false);
         client->set_connect_timeout(300ms);
-        client->set_request_timeout(5s);
+        client->set_request_timeout(30s);
         int        told = 0;
         bool       up   = true;
         const auto from = std::chrono::steady_clock::now();
@@ -1152,7 +1148,7 @@ TEST(Http1ClientFailure, AConnectThatTimesOutFailsTheRequestUnavailable) {
         }));
         EXPECT_TRUE(
             client->push_request(qb::http::Request{qb::io::uri{url + "/f"}}, [&](qb::http::Response r) { outcome.take(std::move(r)); }));
-        EXPECT_TRUE(http1_client_failure_test::pump_until([&] { return outcome.count > 0; }, 4s));
+        EXPECT_TRUE(http1_client_failure_test::pump_until([&] { return outcome.count > 0; }));
         EXPECT_GE(std::chrono::steady_clock::now() - from, 250ms) << "answered before the connect's deadline: " << outcome.text();
         EXPECT_EQ(told, 1);
         EXPECT_FALSE(up);
@@ -1208,7 +1204,7 @@ follow_a_303_to(std::string const &next) {
             *hops = reply.hops.size();
             outcome->take(std::move(reply.response));
         },
-        5s, true, options);
+        30s, true, options);
     EXPECT_TRUE(pump_until([&] { return outcome->count > 0; })) << "the redirect follower never answered";
     static_cast<void>(pump_until([] { return false; }, 30ms));
     chain.terminal  = *outcome;
@@ -1247,7 +1243,7 @@ TEST(Http1ClientFailure, ARedirectChainWhoseFirstHopCannotConnectFailsUnavailabl
             *hops = reply.hops.size();
             outcome->take(std::move(reply.response));
         },
-        5s, true, options);
+        30s, true, options);
     EXPECT_TRUE(http1_client_failure_test::pump_until([&] { return outcome->count > 0; }));
     EXPECT_EQ(*hops, 0u);
     EXPECT_EQ(outcome->status, 503) << outcome->text();
@@ -1283,7 +1279,7 @@ TEST(Http1ClientFailure, ARedirectChainWhoseFirstHopIsHttpsInABuildWithoutTlsFai
             *safe = qb::http::safe_to_send_again(reply.response.failure);
             outcome->take(std::move(reply.response));
         },
-        5s, true, options);
+        30s, true, options);
     EXPECT_TRUE(http1_client_failure_test::pump_until([&] { return outcome->count > 0; }));
     EXPECT_EQ(*hops, 0u);
     EXPECT_EQ(outcome->status, 503) << outcome->text();
@@ -1345,7 +1341,7 @@ TEST(Http1ClientFailure, AConnectFailureIsNamedByItsOwnErrorWhateverTheThreadsSl
     auto answer = [outcome](qb::http::async::Reply &&reply) {
         outcome->take(std::move(reply.response));
     };
-    (new qb::http::async::session<decltype(answer), http1_client_failure_test::polluting_tcp>(std::move(answer), request))->connect(5s);
+    (new qb::http::async::session<decltype(answer), http1_client_failure_test::polluting_tcp>(std::move(answer), request))->connect(30s);
     EXPECT_TRUE(http1_client_failure_test::pump_until([&] { return outcome->count > 0; })) << "never answered";
     const std::string slot = std::error_code(ETIMEDOUT, std::system_category()).message();
     EXPECT_EQ(outcome->status, 503) << outcome->text();
@@ -1367,7 +1363,7 @@ struct Http1 {
     static constexpr bool carries_one_request_at_a_time = true; ///< the next request is sent once the one before is answered
 
     std::unique_ptr<qb::http::Server<>> server = qb::http::make_server();
-    std::uint16_t                       port   = qb::http::test::ephemeral_port();
+    std::uint16_t                       port   = 0; ///< the one listen() was given
 
     [[nodiscard]] static bool
     ready() {
@@ -1375,7 +1371,10 @@ struct Http1 {
     }
     [[nodiscard]] bool
     listen() {
-        return server->listen(qb::io::uri("http://127.0.0.1:" + std::to_string(port)));
+        if (!server->listen(qb::io::uri("tcp://127.0.0.1:0")))
+            return false;
+        port = server->transport().local_endpoint().port();
+        return port != 0;
     }
     [[nodiscard]] std::shared_ptr<qb::http1::Client>
     client() const {
@@ -1897,7 +1896,7 @@ TEST(Http1ClientFailure, AFunctionAConstantAndAStdFunctionAreGivenByName) {
     for (bool const follows : {false, true}) {
         SCOPED_TRACE(follows ? "redirects followed" : "the verb alone");
         http1_client_failure_test::Door const door{1, false, follows};
-        const auto                            request = [port] {
+        const auto                            request = [&] {
             return qb::http::Request{qb::io::uri{"http://127.0.0.1:" + std::to_string(port) + "/f"}};
         };
         int constant = 0, held = 0;

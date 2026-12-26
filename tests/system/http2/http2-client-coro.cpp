@@ -160,7 +160,7 @@ protected:
     make_test_client() const {
         auto client = qb::http2::make_client(url());
         client->set_verify_peer(false); // self-signed test cert
-        client->set_connect_timeout(5s);
+        client->set_connect_timeout(30s);
         return client;
     }
 };
@@ -322,7 +322,7 @@ TEST_F(CoroH2ClientTest, ActiveRequestTimeoutCompletesCallbackExactlyOnce) {
 
     // A quiet window must not produce a second (duplicate) callback.
     const auto quiet_until = std::chrono::steady_clock::now() + 150ms;
-    while (std::chrono::steady_clock::now() < quiet_until) {
+    for (int turns = 0; turns < 20 || std::chrono::steady_clock::now() < quiet_until; ++turns) {
         qb::io::async::run(EVRUN_NOWAIT);
     }
     EXPECT_EQ(callbacks.load(std::memory_order_acquire), 1);

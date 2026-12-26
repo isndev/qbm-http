@@ -53,6 +53,7 @@
 
 #include "../../shared/loopback_server.h"
 #include "../../shared/ssl_test_resource.h"
+#include "loop_budget.h"
 #include "qb_test_global_allocation.h" // qb's tests/shared: the twenty global allocation forms, replaced
 
 #include <qbm/http/3/client.h>
@@ -210,9 +211,9 @@ protected:
 
 template <typename Pred>
 bool
-pump(Pred pred, std::chrono::milliseconds const limit = 5000ms) {
-    const auto end = std::chrono::steady_clock::now() + limit;
-    while (!pred() && std::chrono::steady_clock::now() < end)
+pump(Pred pred, std::chrono::milliseconds const limit = 30s) { // of the loop's own time: loop_budget
+    qb::http::test::loop_budget time(limit);
+    while (!pred() && time.left())
         qb::io::async::run(EVRUN_NOWAIT);
     return pred();
 }
@@ -346,8 +347,13 @@ struct Planted {
         if (!client->push_request(qb::http::Request{qb::io::uri(origin(port) + "/held")},
                                   [this](qb::http::Response response) { in_flight.take(std::move(response)); }))
             return (why = "the request was refused"), false;
+        // The request's timer reads the timeout when it fires, and is armed again for what is left: it is raised until the
+        // server holds the request, however long the connection took.
+        if (timeout > qb::duration::zero())
+            client->set_request_timeout(10s);
         if (!pump([&] { return held != nullptr; }))
             return (why = "the request never reached the server"), false;
+        client->set_request_timeout(timeout);
         if (!fill_the_queue_to_its_block_end())
             return (why = "no defer() allocated: the queue's blocks cannot be found"), false;
         client->armed = true;
@@ -586,7 +592,7 @@ TEST_F(Http3ClientAllocFailure, ADisconnectPaysTheOwedEnd) {
 TEST_F(Http3ClientAllocFailure, ARequestsTimeoutPaysTheOwedEnd) {
     Planted planted;
     ASSERT_TRUE(planted.plant(500ms)) << planted.why;
-    ASSERT_TRUE(pump([&] { return planted.in_flight.count > 0; }, 3000ms)) << planted.in_flight.text();
+    ASSERT_TRUE(pump([&] { return planted.in_flight.count > 0; })) << planted.in_flight.text();
     static_cast<void>(pump([] { return false; }, 100ms));
     std::cout << "[owed end] a request's timeout: in flight " << planted.in_flight.text() << std::endl;
     EXPECT_EQ(planted.in_flight.count, 1);

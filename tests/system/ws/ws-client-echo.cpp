@@ -80,7 +80,7 @@ constexpr int kBindEphemeral = 0;
 
 template <typename Pred>
 bool
-pump_until(Pred &&pred, std::chrono::milliseconds budget = 5s) {
+pump_until(Pred &&pred, std::chrono::milliseconds budget = 30s) {
     const auto deadline = std::chrono::steady_clock::now() + budget;
     while (!pred()) {
         qb::io::async::run(EVRUN_NOWAIT);

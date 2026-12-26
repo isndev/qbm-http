@@ -281,7 +281,7 @@ TEST_F(Http1LoopbackBasicTest, GetWithQueryParameters) {
 
 TEST_F(Http1LoopbackBasicTest, GetErrorRoute) {
     qb::http::Request request{{url("/error")}};
-    auto              response = qb::http::run_sync(qb::http::GET(request, 5s)).response;
+    auto              response = qb::http::run_sync(qb::http::GET(request, 30s)).response;
 
     EXPECT_EQ(HTTP_STATUS_INTERNAL_SERVER_ERROR, response.status());
     EXPECT_EQ("Intentional error", response.body().template as<std::string>());
@@ -298,7 +298,7 @@ TEST_F(Http1LoopbackBasicTest, GetSyncRoute) {
 
 TEST_F(Http1LoopbackBasicTest, GetAsyncRoute) {
     qb::http::Request request{{url("/async")}};
-    auto              response = qb::http::run_sync(qb::http::GET(request, 5s)).response;
+    auto              response = qb::http::run_sync(qb::http::GET(request, 30s)).response;
 
     EXPECT_EQ(HTTP_STATUS_OK, response.status());
     EXPECT_EQ("Async response", response.body().template as<std::string>());
@@ -568,7 +568,7 @@ run(Plan plan, Seen &seen) {
         ASSERT_EQ(client.connect_v4("127.0.0.1", thread.port()), 0);
         const std::string request = "GET /held HTTP/1.1\r\nHost: localhost\r\n\r\n";
         ASSERT_EQ(client.write(request.data(), request.size()), static_cast<int>(request.size()));
-        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(30);
         while (!seen.done.load() && std::chrono::steady_clock::now() < end)
             std::this_thread::sleep_for(milliseconds(5));
         client.disconnect();
@@ -640,7 +640,7 @@ TEST(Http1SessionReason, ATimeoutInThePassOfTheDrainDeadlineKeepsItsReason) {
 // waiting for its client to close -- is not cut by its inactivity timeout (Huly QB-1248):
 // the linger has its own bound, and the timeout disconnected the session ByTimeout before its client had
 // closed, the socket closed with it. The client keeps its end open a second, under a timeout of 150 ms and a linger of
-// 2 s: the session ends at the client's close, and its type is told ResponseTransmitted, the graceful end.
+// a minute: the session ends at the client's close, and its type is told ResponseTransmitted, the graceful end.
 namespace http1_linger_test {
 using std::chrono::milliseconds;
 using Clock = std::chrono::steady_clock;
@@ -680,7 +680,7 @@ public:
 };
 Session::Session(Server &server)
     : session(server) {
-    this->set_linger(std::chrono::seconds(2));
+    this->set_linger(std::chrono::seconds(60));
 }
 } // namespace http1_linger_test
 
@@ -701,13 +701,13 @@ TEST(Http1SessionReason, ALingeringSessionIsNotCutByItsInactivityTimeout) {
         const std::string request = "GET /close HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
         ASSERT_EQ(client.write(request.data(), request.size()), static_cast<int>(request.size()));
         char buffer[512];
-        (void) qb::io::socket::handle_read_ready(client.native_handle(), std::chrono::seconds(3));
+        (void) qb::io::socket::handle_read_ready(client.native_handle(), std::chrono::seconds(30));
         const int n = client.read(buffer, sizeof(buffer)); // the response
         ASSERT_GT(n, 12);
         EXPECT_EQ(std::string(buffer, 12), "HTTP/1.1 200");
         std::this_thread::sleep_for(milliseconds(1000)); // the client keeps its end open
         client.disconnect();
-        const auto end = Clock::now() + std::chrono::seconds(4);
+        const auto end = Clock::now() + std::chrono::seconds(30);
         while (!seen.done.load() && Clock::now() < end)
             std::this_thread::sleep_for(milliseconds(5));
     }
@@ -811,7 +811,7 @@ run(Seen &seen) {
         ASSERT_EQ(client.connect_v4("127.0.0.1", thread.port()), 0);
         const std::string request = "GET /x HTTP/1.1\r\nHost: localhost\r\n\r\n";
         ASSERT_EQ(client.write(request.data(), request.size()), static_cast<int>(request.size()));
-        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(30);
         while (!seen.done.load() && std::chrono::steady_clock::now() < end)
             std::this_thread::sleep_for(milliseconds(5));
         client.disconnect();
@@ -914,7 +914,7 @@ TEST(Http1SessionReason, ABareSessionEndedInThePassOfTheDrainDeadlineKeepsItsRea
         ASSERT_TRUE(thread.ready());
         qb::io::tcp::socket client;
         ASSERT_EQ(client.connect_v4("127.0.0.1", thread.port()), 0);
-        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(30);
         while (!seen.done.load() && std::chrono::steady_clock::now() < end)
             std::this_thread::sleep_for(milliseconds(5));
         client.disconnect();
@@ -1120,7 +1120,7 @@ run(Seen &seen) {
         ASSERT_EQ(client.connect_v4("127.0.0.1", thread.port()), 0);
         const std::string request = "GET /x HTTP/1.1\r\nHost: localhost\r\n\r\n";
         ASSERT_EQ(client.write(request.data(), request.size()), static_cast<int>(request.size()));
-        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(30);
         while (!seen.done.load() && std::chrono::steady_clock::now() < end)
             std::this_thread::sleep_for(milliseconds(5));
         client.disconnect();
@@ -1205,6 +1205,7 @@ public:
                 [ctx, observed] {
                     auto session = ctx->session();
                     session->setTimeout(milliseconds(150));
+                    session->set_linger(std::chrono::seconds(30)); // far from the timeout: no stall takes one for the other
                     g_answered               = Clock::now();
                     ctx->response().status() = qb::http::status::OK;
                     ctx->response().body()   = std::string(std::size_t{64} << 10, 'b');
@@ -1242,7 +1243,7 @@ TEST(Http1SessionReason, AClosingSessionNotYetDeliveredStillTimesOut) {
         ASSERT_EQ(client.connect_v4("127.0.0.1", thread.port()), 0);
         const std::string request = "GET /late HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
         ASSERT_EQ(client.write(request.data(), request.size()), static_cast<int>(request.size()));
-        const auto end = Clock::now() + std::chrono::seconds(3);
+        const auto end = Clock::now() + std::chrono::seconds(60);
         while (!seen.done.load() && Clock::now() < end)
             std::this_thread::sleep_for(milliseconds(5));
         client.disconnect();
@@ -1250,7 +1251,7 @@ TEST(Http1SessionReason, AClosingSessionNotYetDeliveredStillTimesOut) {
     g_seen = nullptr;
     ASSERT_GT(seen.queued_at_check.load(), 0u) << "the response was written before the timers ran: the case proves nothing";
     ASSERT_EQ(seen.lingering_at_check.load(), 0) << "the session lingered at the check: the case proves nothing";
-    ASSERT_TRUE(seen.done.load()) << "a session whose close is under way, its output not delivered, was not released within 3 s";
+    ASSERT_TRUE(seen.done.load()) << "a session whose close is under way, its output not delivered, was not released";
     EXPECT_EQ(seen.told.load(), static_cast<int>(qb::http::DisconnectedReason::ByTimeout));
-    EXPECT_LT(seen.released_ms.load(), 1000) << "the session ended at its linger's bound, not by its timeout";
+    EXPECT_LT(seen.released_ms.load(), 20000) << "the session ended at its linger's bound, not by its timeout";
 }

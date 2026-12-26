@@ -794,10 +794,13 @@ TEST_F(StaticFilesMiddlewareTest, AFileWhoseTimeNoDateHoldsIsServedWithoutOne) {
 TEST_F(StaticFilesMiddlewareTest, NewEncodingCannotAliasAnOlderDecimalValidatorForDifferentMetadata) {
     const auto path = _test_root_dir / "file1.txt";
     create_test_file(path, std::string(22, 'x'));
-    const auto desired  = std::chrono::system_clock::time_point{} + std::chrono::seconds(291) + std::chrono::milliseconds(500);
-    const auto modified = std::filesystem::file_time_type::clock::now()
-                          + std::chrono::duration_cast<std::filesystem::file_time_type::duration>(desired - std::chrono::system_clock::now());
-    std::filesystem::last_write_time(path, modified);
+    const auto desired = std::chrono::system_clock::time_point{} + std::chrono::seconds(291) + std::chrono::milliseconds(500);
+#if defined(__cpp_lib_chrono) && __cpp_lib_chrono >= 201907L
+    const auto modified = std::chrono::clock_cast<std::filesystem::file_time_type::clock>(desired);
+#else // libc++ has the clock's own conversion and no clock_cast
+    const auto modified = std::filesystem::file_time_type::clock::from_sys(desired);
+#endif
+    std::filesystem::last_write_time(path, std::chrono::time_point_cast<std::filesystem::file_time_type::duration>(modified));
     auto sf_mw = make_mw(qb::http::StaticFilesOptions(_test_root_dir));
     // Hex 22/291 would be "16-123" with the old delimiter: exactly an old
     // decimal tag for DIFFERENT metadata. It must not authorize a 304.

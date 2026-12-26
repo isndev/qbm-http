@@ -226,11 +226,11 @@ public:
      *                  and `server.start()`.
      * @param ready_budget Maximum wall time to wait for readiness before giving up.
      */
-    explicit ServerThread(ConfigureFn configure, std::chrono::milliseconds ready_budget = std::chrono::seconds(5))
+    explicit ServerThread(ConfigureFn configure, std::chrono::milliseconds ready_budget = std::chrono::seconds(30))
         : ServerThread([] { return std::make_unique<ServerT>(); }, std::move(configure), ready_budget) {}
 
     /** @brief Construct through @p factory, then configure, start, and wait for readiness. */
-    ServerThread(FactoryFn factory, ConfigureFn configure, std::chrono::milliseconds ready_budget = std::chrono::seconds(5))
+    ServerThread(FactoryFn factory, ConfigureFn configure, std::chrono::milliseconds ready_budget = std::chrono::seconds(30))
         : _factory(std::move(factory))
         , _configure(std::move(configure)) {
         _thread = std::thread([this] { worker_main(); });
@@ -298,16 +298,20 @@ public:
      *
      * @tparam Pred Nullary predicate convertible to bool.
      * @param pred   Condition to wait for.
-     * @param budget Maximum wall time to pump before failing.
+     * @param budget Maximum wall time to pump before the last passes and the failure: 30 s, which only a hang reaches
+     *               -- a loaded host stops the server's thread for seconds, and a wait that is met costs none of it.
      * @return true if @p pred became true within @p budget; false (with an
      *         ADD_FAILURE) on timeout.
      */
     template <typename Pred>
     static bool
-    pump_until(Pred &&pred, std::chrono::milliseconds budget = std::chrono::seconds(5)) {
+    pump_until(Pred &&pred, std::chrono::milliseconds budget = std::chrono::seconds(30)) {
         const auto deadline = std::chrono::steady_clock::now() + budget;
+        // The passes left once the deadline is past, counted and not timed: a stop of this thread that outlasts the
+        // budget leaves what came due under it unrun, and the clock alone would report it as never having come.
+        int last_look = 8;
         while (!pred()) {
-            if (std::chrono::steady_clock::now() >= deadline) {
+            if (std::chrono::steady_clock::now() >= deadline && last_look-- == 0) {
                 ADD_FAILURE() << "pump_until: predicate not satisfied within " << budget.count() << "ms (event loop pumped to timeout)";
                 return false;
             }

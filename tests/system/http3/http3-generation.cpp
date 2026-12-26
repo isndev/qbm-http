@@ -53,6 +53,7 @@
 
 #include "../../shared/loopback_server.h"
 #include "../../shared/ssl_test_resource.h"
+#include "loop_budget.h"
 #include "qb_test_private_member.h"
 
 using namespace std::chrono_literals;
@@ -205,12 +206,13 @@ namespace http3_generation_test {
 
 using steady = std::chrono::steady_clock;
 
-/// Runs the thread's loop until @p done holds, @p budget at most.
+/// Runs the thread's loop -- the server's and the client's -- until @p done holds, @p budget of its own time at most
+/// (loop_budget): a thread the host holds does not spend it.
 inline bool
-pump(std::function<bool()> const &done, std::chrono::milliseconds const budget = 5s) {
-    const auto deadline = steady::now() + budget;
+pump(std::function<bool()> const &done, std::chrono::milliseconds const budget = 30s) {
+    qb::http::test::loop_budget time(budget);
     while (!done()) {
-        if (steady::now() >= deadline)
+        if (!time.left())
             return false;
         if (!qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT))
             std::this_thread::sleep_for(1ms);
@@ -733,8 +735,8 @@ TEST_F(Http3Generation, ABackendReplacedUnderAClientEndsItsConnectionOnItsTurn) 
             EXPECT_EQ(carried.in_flight.count + carried.waiting.count, 0) << "told from inside set_backend()";
             EXPECT_FALSE(client.is_connected());
             EXPECT_FALSE(ClientTestPeer::holds_a_connection(client));
-            ASSERT_TRUE(pump([&] { return carried.in_flight.count > 0 && carried.waiting.count > 0; }, 4s))
-                << carried.in_flight.text() << " / " << carried.waiting.text();
+            ASSERT_TRUE(pump([&] { return carried.in_flight.count > 0 && carried.waiting.count > 0; }, 1s))
+                << "not told by the end of the connection: " << carried.in_flight.text() << " / " << carried.waiting.text();
             const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(http3_generation_test::steady::now() - replaced);
             static_cast<void>(pump([] { return false; }, 200ms));
             std::cout << "[generation] client, reconnects " << reconnects << ", timeout " << timeout.count() << ": in flight "
@@ -745,7 +747,6 @@ TEST_F(Http3Generation, ABackendReplacedUnderAClientEndsItsConnectionOnItsTurn) 
             EXPECT_EQ(carried.waiting.count, 1);
             EXPECT_EQ(carried.waiting.failure, qb::http::client_errc::unavailable) << carried.waiting.text();
             EXPECT_TRUE(qb::http::safe_to_send_again(carried.waiting.failure));
-            EXPECT_LT(took, 1s) << "told by a timeout, not by the end of the connection";
             EXPECT_EQ(ClientTestPeer::attempts(client), attempts) << "a reconnection ran with nothing to send";
             EXPECT_FALSE(client.is_connected());
             server->held.clear();

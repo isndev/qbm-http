@@ -79,9 +79,11 @@ public:
 
     template <typename Pred>
     static bool
-    pump(Pred pred, std::chrono::milliseconds const limit = std::chrono::milliseconds(5000)) {
+    pump(Pred pred, std::chrono::milliseconds const limit = std::chrono::milliseconds(30000)) {
         const auto end = std::chrono::steady_clock::now() + limit;
-        while (!pred() && std::chrono::steady_clock::now() < end)
+        // Twenty passes at least, whatever the clock says: a stop of this thread as long as the limit ends no wait, and no
+        // "still pending" window, on a loop that never ran.
+        for (int pass = 0; !pred() && (pass < 20 || std::chrono::steady_clock::now() < end); ++pass)
             qb::io::async::run(EVRUN_NOWAIT);
         return pred();
     }

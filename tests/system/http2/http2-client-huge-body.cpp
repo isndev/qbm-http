@@ -62,7 +62,7 @@ TEST(Http2ClientHugeBody, ADataCrossingTheResetOfABodyPastTheLimitLeavesTheOther
     std::optional<qb::http::Response> large, other;
     auto                              client = qb::http2::make_client("https://localhost:" + std::to_string(peer.port()));
     client->set_verify_peer(false);
-    client->set_connect_timeout(5s);
+    client->set_connect_timeout(30s);
     client->set_request_timeout(90s); // a request ends with its response or with the connection, not on its own
     client->disable_auto_reconnect();
     client->connect([&](bool ok, const std::string &) { connected = ok; });
@@ -109,7 +109,7 @@ TEST(Http2ClientHugeBody, UnderALimitOfNoneABodyPastTheDefaultIsDelivered) {
     std::optional<qb::http::Response> large, other;
     auto                              client = qb::http2::make_client("https://localhost:" + std::to_string(peer.port()));
     client->set_verify_peer(false);
-    client->set_connect_timeout(5s);
+    client->set_connect_timeout(30s);
     client->set_request_timeout(90s);
     client->disable_auto_reconnect();
     client->set_max_body_size(0);

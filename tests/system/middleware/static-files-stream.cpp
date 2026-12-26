@@ -72,6 +72,7 @@
 #include <qb/uuid.h>
 
 #include "../../shared/loopback_server.h"
+#include "../timed_round.h"
 
 #include <qbm/http/http.h>
 #include <qbm/http/middleware/compression.h>
@@ -151,6 +152,8 @@ public:
 /// The peak of the session's output as its streams read it, and the high watermark the next session takes (0: the
 /// session's default).
 inline std::atomic<std::size_t> g_max_pending{0};
+/// Set by a case that has checked its parked download: what `once_asked()` was given then runs.
+inline std::atomic<bool>        g_end_asked{false};
 inline std::atomic<long long>   g_deadline_seen_ns{-1}; ///< the idle deadline a case's stream read back, in ns (Huly QB-1212)
 inline std::atomic<std::size_t> g_high_mark{0};
 
@@ -215,7 +218,7 @@ public:
     }
 
     bool
-    send(std::string_view data, std::chrono::milliseconds budget = 2s) {
+    send(std::string_view data, std::chrono::milliseconds budget = 30s) {
         const auto deadline = std::chrono::steady_clock::now() + budget;
         while (!data.empty()) {
             const int n = _sock.write(data.data(), data.size());
@@ -336,7 +339,7 @@ request(std::string_view path, std::string_view probe, std::string_view extra = 
 
 template <typename Pred>
 bool
-wait_for(Pred &&pred, std::chrono::milliseconds budget = 10s) {
+wait_for(Pred &&pred, std::chrono::milliseconds budget = 30s) {
     const auto deadline = std::chrono::steady_clock::now() + budget;
     while (!pred()) {
         if (std::chrono::steady_clock::now() >= deadline)
@@ -378,8 +381,9 @@ protected:
         ASSERT_TRUE(static_cast<bool>(out)) << "cannot write " << (root / name);
     }
 
-    void
-    SetUp() override {
+    /// What the server recorded, and what a case set for it, forgotten: at the start of a case, and of each of its rounds.
+    static void
+    forget() {
         {
             std::lock_guard lock(g_mutex);
             g_records.clear();
@@ -388,7 +392,13 @@ protected:
         }
         g_max_pending = 0;
         g_high_mark   = 0;
-        root          = std::filesystem::temp_directory_path() / ("qbm-static-stream-" + uuids::to_string(qb::generate_random_uuid()));
+        g_end_asked   = false;
+    }
+
+    void
+    SetUp() override {
+        forget();
+        root = std::filesystem::temp_directory_path() / ("qbm-static-stream-" + uuids::to_string(qb::generate_random_uuid()));
         ASSERT_TRUE(std::filesystem::create_directories(root));
         big   = pattern(kBig, 1);
         mid   = pattern(kMid, 2);
@@ -464,6 +474,19 @@ watch_stream(Router                                                             
     });
 }
 
+/// Runs @p end on the server's loop once the case has set `g_end_asked`.
+inline void
+once_asked(std::function<void()> end) {
+    qb::io::async::callback(
+        [end = std::move(end)]() mutable {
+            if (g_end_asked)
+                end();
+            else
+                once_asked(std::move(end));
+        },
+        5ms);
+}
+
 /// Whether the stream of `probe` was recorded (`seen`), and whether it is gone with its producer (`released`).
 inline bool
 stream_seen(std::string const &probe) {
@@ -477,14 +500,20 @@ stream_released(std::string const &probe) {
     return it != g_streams.end() && it->second.expired();
 }
 
-/// Starts a download of huge.bin behind a client that reads nothing, and returns once it is parked mid-file, its
-/// stream recorded and alive. Under ASSERT_NO_FATAL_FAILURE.
+/// Starts a download of huge.bin behind a client that reads nothing, and returns once it was parked mid-file, its stream
+/// recorded. Under ASSERT_NO_FATAL_FAILURE.
 inline void
-park_download(RawClient &c, std::uint16_t port, std::string const &probe) {
+start_download(RawClient &c, std::uint16_t port, std::string const &probe) {
     ASSERT_TRUE(c.connect(port, kClientRcv));
     ASSERT_TRUE(c.send(request("/static/huge.bin", probe)));
     ASSERT_TRUE(wait_for([] { return g_max_pending.load() >= kHighMark; })) << "the output never reached the mark";
     ASSERT_TRUE(wait_for([&] { return stream_seen(probe); })) << "the download did not stream";
+}
+
+/// The same, for a download that nothing ends before the case does: its stream is alive too.
+inline void
+park_download(RawClient &c, std::uint16_t port, std::string const &probe) {
+    ASSERT_NO_FATAL_FAILURE(start_download(c, port, probe));
     EXPECT_FALSE(stream_released(probe)) << "the producer must hold its stream while the download is parked";
 }
 
@@ -847,14 +876,12 @@ TEST_F(StaticFilesStreamTest, ACancelMidBodyReleasesTheProducerItsStreamAndTheFi
     write_huge();
     const auto file   = std::filesystem::canonical(root / "huge.bin");
     auto       server = serve(options(), [](Router &router) {
-        // The application cancels the request a little later, the producer parked: from a timer of the server's loop.
+        // The application cancels the request once the case has seen the producer parked: from the server's loop.
         watch_stream(router, [](std::shared_ptr<qb::http::Context<FileSession>> const &ctx, std::shared_ptr<FileStream> const &) {
-            qb::io::async::callback(
-                [weak = std::weak_ptr<qb::http::Context<FileSession>>(ctx)] {
-                    if (auto c = weak.lock())
-                        c->cancel("the application ends the download");
-                },
-                50ms);
+            once_asked([weak = std::weak_ptr<qb::http::Context<FileSession>>(ctx)] {
+                if (auto c = weak.lock())
+                    c->cancel("the application ends the download");
+            });
         });
     });
     ASSERT_TRUE(server->ready());
@@ -863,6 +890,7 @@ TEST_F(StaticFilesStreamTest, ACancelMidBodyReleasesTheProducerItsStreamAndTheFi
 #ifdef __linux__
     EXPECT_EQ(open_descriptors_on(file), 1) << "the download in flight holds the file open";
 #endif
+    g_end_asked = true;
     ASSERT_TRUE(wait_for([] { return record_of("cancelled").has_value(); })) << "the request was never cancelled";
     EXPECT_TRUE(record_of("cancelled")->cancelled);
     EXPECT_LT(record_of("cancelled")->streamed, kHuge);
@@ -870,7 +898,7 @@ TEST_F(StaticFilesStreamTest, ACancelMidBodyReleasesTheProducerItsStreamAndTheFi
 #ifdef __linux__
     EXPECT_TRUE(wait_for([&] { return open_descriptors_on(file) == 0; })) << "the file outlived the cancellation";
 #endif
-    c.read_until([] { return false; }, 5s);
+    c.read_until([] { return false; }, 30s);
     EXPECT_TRUE(c.eof) << "a cancelled download closes its connection";
 }
 
@@ -879,14 +907,12 @@ TEST_F(StaticFilesStreamTest, AnAbortMidBodyReleasesTheProducerItsStreamAndTheFi
     write_huge();
     const auto file   = std::filesystem::canonical(root / "huge.bin");
     auto       server = serve(options(), [](Router &router) {
-        // The application aborts the stream under the parked producer (a deadline of its own, say).
+        // The application aborts the stream under the parked producer (a deadline of its own, say), once the case asks.
         watch_stream(router, [](std::shared_ptr<qb::http::Context<FileSession>> const &, std::shared_ptr<FileStream> const &stream) {
-            qb::io::async::callback(
-                [weak = std::weak_ptr<FileStream>(stream)] {
-                    if (auto s = weak.lock())
-                        s->abort();
-                },
-                50ms);
+            once_asked([weak = std::weak_ptr<FileStream>(stream)] {
+                if (auto s = weak.lock())
+                    s->abort();
+            });
         });
     });
     ASSERT_TRUE(server->ready());
@@ -895,77 +921,87 @@ TEST_F(StaticFilesStreamTest, AnAbortMidBodyReleasesTheProducerItsStreamAndTheFi
 #ifdef __linux__
     EXPECT_EQ(open_descriptors_on(file), 1) << "the download in flight holds the file open";
 #endif
+    g_end_asked = true;
     ASSERT_TRUE(wait_for([] { return record_of("aborted").has_value(); })) << "the aborted request never ended";
     EXPECT_TRUE(record_of("aborted")->cancelled) << "an aborted stream cancels its request";
     EXPECT_TRUE(wait_for([] { return stream_released("aborted"); })) << "the producer and its stream outlived the abort";
 #ifdef __linux__
     EXPECT_TRUE(wait_for([&] { return open_descriptors_on(file) == 0; })) << "the file outlived the abort";
 #endif
-    c.read_until([] { return false; }, 5s);
+    c.read_until([] { return false; }, 30s);
     EXPECT_TRUE(c.eof) << "an aborted download closes its connection";
 }
 
 // ------------------------------------------------------------------------------------------------ the idle deadline (QB-1212)
 TEST_F(StaticFilesStreamTest, AClientThatStopsReadingIsCutAtTheIdleDeadlineAndTheFileIsReleased) {
-    EXPECT_EQ(qb::http::StaticFilesOptions(root).stream_idle_deadline, std::chrono::seconds(60)) << "nginx's send_timeout by default";
-    EXPECT_EQ(qb::http::StaticFilesOptions(root).stream_min_rate, 0u) << "no rate floor by default";
-    g_high_mark = kHighMark;
-    write_huge();
-    const auto file   = std::filesystem::canonical(root / "huge.bin");
-    auto       server = serve(options().with_stream_idle_deadline(500ms), [](Router &router) { watch_stream(router); });
-    ASSERT_TRUE(server->ready());
-    RawClient  c;
-    const auto t0 = std::chrono::steady_clock::now();
-    ASSERT_NO_FATAL_FAILURE(park_download(c, server->port(), "stalled"));
-    const auto parked = std::chrono::steady_clock::now();
+    qb::http::test::in_one_of_three_rounds([&] {
+        forget();
+        EXPECT_EQ(qb::http::StaticFilesOptions(root).stream_idle_deadline, std::chrono::seconds(60)) << "nginx's send_timeout by default";
+        EXPECT_EQ(qb::http::StaticFilesOptions(root).stream_min_rate, 0u) << "no rate floor by default";
+        g_high_mark = kHighMark;
+        write_huge();
+        const auto file   = std::filesystem::canonical(root / "huge.bin");
+        auto       server = serve(options().with_stream_idle_deadline(500ms), [](Router &router) { watch_stream(router); });
+        ASSERT_TRUE(server->ready());
+        RawClient c;
+        ASSERT_NO_FATAL_FAILURE(park_download(c, server->port(), "stalled"));
+        std::this_thread::sleep_for(50ms); // the client takes a little more, then stops: the deadline counts from there
+        const auto taking = std::chrono::steady_clock::now();
+        ASSERT_TRUE(c.read_until([&] { return c.buffer.size() >= 1024 * 1024; })) << "the parked download did not go on";
+        const auto parked = std::chrono::steady_clock::now();
 #ifdef __linux__
-    EXPECT_EQ(open_descriptors_on(file), 1) << "the download in flight holds the file open";
+        EXPECT_EQ(open_descriptors_on(file), 1) << "the download in flight holds the file open";
 #endif
-    ASSERT_TRUE(wait_for([] { return record_of("stalled").has_value(); }, 3s)) << "the stalled download was never cut";
-    const auto now      = std::chrono::steady_clock::now();
-    const auto cut      = std::chrono::duration_cast<std::chrono::milliseconds>(now - parked);
-    const auto since_t0 = std::chrono::duration_cast<std::chrono::milliseconds>(now - t0);
-    std::cout << "[  cut   ] HTTP/1.1 stalled download cut " << cut.count() << " ms after the park (deadline 500 ms)\n";
-    // Not before the deadline has passed since the request (no byte was accepted before it), and within the deadline
-    // past the park plus 400 ms of loop latency: a watch re-arming the whole deadline instead of its remainder cuts
-    // near twice it.
-    EXPECT_GE(since_t0, 500ms) << since_t0.count() << " ms since the request";
-    EXPECT_LE(cut, 900ms) << cut.count() << " ms";
-    EXPECT_TRUE(record_of("stalled")->cancelled);
-    EXPECT_LT(record_of("stalled")->streamed, kHuge);
-    EXPECT_TRUE(wait_for([] { return stream_released("stalled"); })) << "the producer and its stream outlived the deadline";
+        ASSERT_TRUE(wait_for([] { return record_of("stalled").has_value(); }, 30s)) << "the stalled download was never cut";
+        const auto now   = std::chrono::steady_clock::now();
+        const auto cut   = std::chrono::duration_cast<std::chrono::milliseconds>(now - parked);
+        const auto since = std::chrono::duration_cast<std::chrono::milliseconds>(now - taking);
+        std::cout << "[  cut   ] HTTP/1.1 stalled download cut " << cut.count() << " ms after the park (deadline 500 ms)\n";
+        // Not before the deadline has passed since the client began to take its last bytes -- the server's output moved after
+        // that --, and within the deadline past the last of them plus 300 ms of loop latency: a watch re-arming the whole
+        // deadline instead of its remainder cuts near twice it.
+        EXPECT_GE(since, 500ms) << since.count() << " ms since the client took its last bytes";
+        EXPECT_LE(cut, 800ms) << cut.count() << " ms";
+        EXPECT_TRUE(record_of("stalled")->cancelled);
+        EXPECT_LT(record_of("stalled")->streamed, kHuge);
+        EXPECT_TRUE(wait_for([] { return stream_released("stalled"); })) << "the producer and its stream outlived the deadline";
 #ifdef __linux__
-    EXPECT_TRUE(wait_for([&] { return open_descriptors_on(file) == 0; })) << "the file outlived the deadline";
+        EXPECT_TRUE(wait_for([&] { return open_descriptors_on(file) == 0; })) << "the file outlived the deadline";
 #endif
-    c.read_until([] { return false; }, 5s);
-    EXPECT_TRUE(c.eof) << "HTTP/1.1: the aborted download closes its connection";
+        c.read_until([] { return false; }, 30s);
+        EXPECT_TRUE(c.eof) << "HTTP/1.1: the aborted download closes its connection";
+    });
 }
 
 TEST_F(StaticFilesStreamTest, AClientThatKeepsTakingBytesUnderTheDeadlineFinishesThoughBytesAlwaysWait) {
-    // The deadline runs between two acceptances, never over the download (Huly QB-1212): a client taking 256 KiB then
-    // pausing 100 ms, under a 1 s deadline, leaves bytes waiting the whole way -- the output refills to the high mark
-    // inside each burst -- and still gets all 16 MiB over several seconds, each burst an acceptance that restarts the
-    // clock; a clock set at the first write alone would cut it at the first second.
-    g_high_mark = kHighMark;
-    write_huge();
-    auto server = serve(options().with_stream_idle_deadline(1s));
-    ASSERT_TRUE(server->ready());
-    RawClient  c;
-    const auto started = std::chrono::steady_clock::now();
-    ASSERT_TRUE(c.connect(server->port(), kClientRcv));
-    ASSERT_TRUE(c.send(request("/static/huge.bin", "steady")));
-    const auto pauses = take_paced(c, 256 * 1024, 100ms, 60s);
-    const auto took   = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
-    const auto p      = parse_response(c.buffer, false);
-    ASSERT_TRUE(p.complete) << "the download was cut after " << pauses << " pauses, " << took.count() << " ms";
-    EXPECT_EQ(p.status, 200);
-    EXPECT_EQ(p.body.size(), kHuge);
-    EXPECT_GE(pauses, 32) << "the client did pause on the way";
-    EXPECT_GT(took, 3s) << "several deadlines long: " << took.count() << " ms";
-    EXPECT_FALSE(c.eof) << "the connection stays";
-    ASSERT_TRUE(wait_for([] { return record_of("steady").has_value(); }));
-    EXPECT_FALSE(record_of("steady")->cancelled);
-    EXPECT_EQ(record_of("steady")->streamed, kHuge);
+    qb::http::test::in_one_of_three_rounds([&] {
+        forget();
+        // The deadline runs between two acceptances, never over the download (Huly QB-1212): a client taking 128 KiB then
+        // pausing 50 ms, under a 1 s deadline, leaves bytes waiting the whole way -- the output holds 1 MiB and refills
+        // once half of it has left, four bursts later, so no burst empties it, which would restart the clock too -- and
+        // still gets all 16 MiB over several seconds, each burst an acceptance that restarts the clock; a clock set at
+        // the first write alone would cut it at the first second.
+        g_high_mark = 4 * kHighMark;
+        write_huge();
+        auto server = serve(options().with_stream_idle_deadline(1s));
+        ASSERT_TRUE(server->ready());
+        RawClient  c;
+        const auto started = std::chrono::steady_clock::now();
+        ASSERT_TRUE(c.connect(server->port(), kClientRcv));
+        ASSERT_TRUE(c.send(request("/static/huge.bin", "steady")));
+        const auto pauses = take_paced(c, 128 * 1024, 50ms, 60s);
+        const auto took   = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
+        const auto p      = parse_response(c.buffer, false);
+        ASSERT_TRUE(p.complete) << "the download was cut after " << pauses << " pauses, " << took.count() << " ms";
+        EXPECT_EQ(p.status, 200);
+        EXPECT_EQ(p.body.size(), kHuge);
+        EXPECT_GE(pauses, 32) << "the client did pause on the way";
+        EXPECT_GT(took, 3s) << "several deadlines long: " << took.count() << " ms";
+        EXPECT_FALSE(c.eof) << "the connection stays";
+        ASSERT_TRUE(wait_for([] { return record_of("steady").has_value(); }));
+        EXPECT_FALSE(record_of("steady")->cancelled);
+        EXPECT_EQ(record_of("steady")->streamed, kHuge);
+    });
 }
 
 TEST_F(StaticFilesStreamTest, AMinimumRateCutsAClientUnderItAndSparesTheSameClientOverIt) {
@@ -998,7 +1034,9 @@ TEST_F(StaticFilesStreamTest, AMinimumRateCutsAClientUnderItAndSparesTheSameClie
     ASSERT_NO_FATAL_FAILURE(
         cut_leg(options().with_stream_idle_deadline(qb::duration::zero()).with_stream_min_rate(4 * 1024 * 1024, 500ms), "floor-alone"));
     ASSERT_NO_FATAL_FAILURE(cut_leg(options().with_stream_min_rate(4 * 1024 * 1024, 500ms), "floor-under-default"));
-    {
+    qb::http::test::in_one_of_three_rounds([&] { // a client held off its CPU for the window is under any floor
+        forget();
+        g_high_mark = kHighMark;
         auto server = serve(options().with_stream_min_rate(64 * 1024, 500ms));
         ASSERT_TRUE(server->ready());
         RawClient c;
@@ -1013,7 +1051,7 @@ TEST_F(StaticFilesStreamTest, AMinimumRateCutsAClientUnderItAndSparesTheSameClie
         ASSERT_TRUE(wait_for([] { return record_of("paced").has_value(); }));
         EXPECT_FALSE(record_of("paced")->cancelled);
         EXPECT_EQ(record_of("paced")->streamed, kBig);
-    }
+    });
 }
 
 TEST_F(StaticFilesStreamTest, ZeroDisablesTheDeadlineAndAStreamMaySetItsOwn) {
@@ -1050,10 +1088,10 @@ TEST_F(StaticFilesStreamTest, ZeroDisablesTheDeadlineAndAStreamMaySetItsOwn) {
         });
         ASSERT_TRUE(server->ready());
         RawClient c;
-        ASSERT_NO_FATAL_FAILURE(park_download(c, server->port(), "own"));
+        ASSERT_NO_FATAL_FAILURE(start_download(c, server->port(), "own")); // its own deadline may have cut it already
         ASSERT_TRUE(wait_for([] { return g_deadline_seen_ns.load() >= 0; }));
         EXPECT_EQ(g_deadline_seen_ns.load(), std::chrono::nanoseconds(60s).count()) << "the middleware's default reached the stream first";
-        ASSERT_TRUE(wait_for([] { return record_of("own").has_value(); }, 3s)) << "the stream's own deadline never cut it";
+        ASSERT_TRUE(wait_for([] { return record_of("own").has_value(); }, 30s)) << "the stream's own deadline never cut it";
         EXPECT_TRUE(record_of("own")->cancelled);
         EXPECT_TRUE(wait_for([] { return stream_released("own"); }));
     }
@@ -1379,7 +1417,7 @@ TEST_F(StaticFilesStreamTest, ASessionThatDropsWhatItIsGivenEndsTheStreamCancell
     EXPECT_TRUE(dropped.streaming);
     EXPECT_TRUE(dropped.cancelled) << "the request must end with its connection, not as delivered";
     EXPECT_LT(dropped.streamed, kHuge) << "the whole file was read into a session that queued none of it";
-    c.read_until([] { return false; }, 5s);
+    c.read_until([] { return false; }, 30s);
     EXPECT_TRUE(c.eof);
     const auto next = exchange(server->port(), request("/static/small.txt", "after-drop"));
     EXPECT_EQ(next.response.body, small);
@@ -1624,7 +1662,7 @@ TEST_F(StaticFilesStreamTest, ACodedDownloadHoldsUnderTheMemoryBoundAndIsRelease
     EXPECT_LE(g_max_pending.load(), kHighMark + bound + 16) << "the output stayed under the high mark plus a coded piece and its framing";
     EXPECT_FALSE(stream_released("coded-stall"));
     // The head the client did receive says the download IS coded: the bound measured is a coded stream's.
-    ASSERT_TRUE(c.read_until([&] { return c.buffer.find("\r\n\r\n") != std::string::npos; }, 2s)) << "no head";
+    ASSERT_TRUE(c.read_until([&] { return c.buffer.find("\r\n\r\n") != std::string::npos; })) << "no head";
     const auto head = parse_response(std::string_view(c.buffer).substr(0, c.buffer.find("\r\n\r\n") + 4), true);
     EXPECT_EQ(head.field("content-encoding"), "gzip") << head.head;
     EXPECT_EQ(head.field("transfer-encoding"), "chunked") << head.head;

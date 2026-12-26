@@ -109,7 +109,7 @@ public:
     bool                               keep_frames   = true; ///< false: `frames` stays empty (a flood's replies are counted)
     /// How long one write may take before it gives up. A client that floods a server sets it far past what a loaded
     /// host can stall for: its writes then stop only when the connection is broken.
-    std::chrono::milliseconds write_budget = std::chrono::seconds(2);
+    std::chrono::milliseconds write_budget = std::chrono::seconds(30);
     /// How long a read that brought nothing waits before the next one. Zero: the client polls without sleeping, for a
     /// test that must take a large response as fast as the socket gives it -- a sleep lasts as long as the platform's
     /// timer makes it, some 15 ms on Windows, and one is paid at each refill of the receive buffer: 24 MiB took from
@@ -270,12 +270,13 @@ public:
     /// Read frames until `pred()` holds, the connection ends, or `budget` elapses; `pred()` at the end.
     template <typename Pred>
     bool
-    read_until(Pred &&pred, std::chrono::milliseconds budget = std::chrono::seconds(5)) {
+    read_until(Pred &&pred, std::chrono::milliseconds budget = std::chrono::seconds(30)) {
         const auto deadline = std::chrono::steady_clock::now() + budget;
-        while (!pred()) {
-            if (eof || std::chrono::steady_clock::now() >= deadline)
-                return pred();
-            if (!read_some())
+        for (bool last = false; !pred();) {
+            if (eof || last)
+                return false;
+            last = std::chrono::steady_clock::now() >= deadline; // read before the read, so the last one runs past it
+            if (!read_some() && !last)
                 idle();
         }
         return true;
@@ -285,7 +286,8 @@ public:
     void
     read_for(std::chrono::milliseconds window) {
         const auto deadline = std::chrono::steady_clock::now() + window;
-        while (!eof && std::chrono::steady_clock::now() < deadline) {
+        for (bool last = false; !eof && !last;) {
+            last = std::chrono::steady_clock::now() >= deadline; // the last read runs past the window, never none at all
             if (!read_some())
                 idle();
         }

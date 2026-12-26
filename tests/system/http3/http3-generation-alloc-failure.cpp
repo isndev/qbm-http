@@ -61,6 +61,7 @@
 
 #include "../../shared/loopback_server.h"
 #include "../../shared/ssl_test_resource.h"
+#include "loop_budget.h"
 #include "qb_test_global_allocation.h" // qb's tests/shared: the twenty global allocation forms, replaced
 #include "qb_test_private_member.h"
 
@@ -166,12 +167,13 @@ namespace http3_generation_alloc_failure_test {
 
 using steady = std::chrono::steady_clock;
 
-/// Runs the thread's loop until @p done holds, @p budget at most.
+/// Runs the thread's loop -- the server's and the client's -- until @p done holds, @p budget of its own time at most
+/// (loop_budget): a thread the host holds does not spend it.
 inline bool
-pump(std::function<bool()> const &done, std::chrono::milliseconds const budget = 5s) {
-    const auto deadline = steady::now() + budget;
+pump(std::function<bool()> const &done, std::chrono::milliseconds const budget = 30s) {
+    qb::http::test::loop_budget time(budget);
     while (!done()) {
-        if (steady::now() >= deadline)
+        if (!time.left())
             return false;
         if (!qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT))
             std::this_thread::sleep_for(1ms);

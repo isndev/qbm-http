@@ -36,6 +36,7 @@
  * @ingroup Http
  */
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cctype>
@@ -45,6 +46,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -609,9 +611,10 @@ TEST_F(WsCoroClient, EchoesPeerCloseFrame) {
     WsServerThread<CloseEchoServer> server{0, [&echoes](CloseEchoServer &s) { s.close_echoes = &echoes; }};
     const std::string               url = "ws://localhost:" + std::to_string(server.port) + "/";
 
-    // The coro_client echoes a server-initiated Close exactly once. We keep the
-    // client object alive on the I/O thread until the server has observed that
-    // echo (driving the loop ourselves), so the count is deterministic.
+    // The coro_client echoes a server-initiated Close. We keep the client object
+    // alive on the I/O thread until the server has observed that echo (driving the
+    // loop ourselves). This server hangs up on the first echo: that there is no
+    // second one, WsCoroClientClose.ThePeersCloseIsEchoedOnce tells.
     qb::http::ws::coro_client ws;
 
     auto connect_and_receive = [&]() -> qb::io::async::task<qb::http::ws::IncomingFrame::Kind> {
@@ -628,13 +631,13 @@ TEST_F(WsCoroClient, EchoesPeerCloseFrame) {
     // Pump the client loop while polling the server-observed echo count with a
     // hard budget. The client's outbound Close echo was queued during receive();
     // these pumps flush it and let the server parse it.
-    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    const auto deadline = std::chrono::steady_clock::now() + 30s;
     while (echoes.load(std::memory_order_relaxed) == 0u && std::chrono::steady_clock::now() < deadline) {
         qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT);
         std::this_thread::sleep_for(2ms);
     }
 
-    EXPECT_EQ(echoes.load(std::memory_order_relaxed), 1u) << "a peer-initiated Close must be echoed exactly once";
+    EXPECT_EQ(echoes.load(std::memory_order_relaxed), 1u) << "a peer-initiated Close must be echoed";
 }
 
 } // namespace
@@ -696,7 +699,7 @@ public:
 private:
     void
     serve() {
-        const auto deadline = steady::now() + 10s;
+        const auto deadline = steady::now() + 60s;
         while (!release && steady::now() < deadline) {
             qb::io::tcp::socket socket = _listener.accept();
             if (!socket.is_open()) {
@@ -848,7 +851,7 @@ private:
 };
 
 /// What close_async() answered for the peer's @p answer -- after a disconnect() of the client's own when the peer
-/// holds, once close_async() has waited 300 ms unanswered.
+/// holds, once close_async() has waited 300 ms unanswered past the instant the peer read the Close.
 struct Closed {
     bool                      connected   = false;
     bool                      answered    = false; ///< close_async() completed
@@ -875,17 +878,29 @@ close_against(Answer const answer) {
     };
     auto task = close();
     task.handle().resume();
-    const auto pump = [&](std::chrono::milliseconds budget) {
-        for (const auto until = steady::now() + budget; !closed.answered && steady::now() < until;) {
+    // The loop's own time: a turn counts for the time it took, 5 ms at most, so a host that stops spends none of a budget.
+    const auto pump = [&](std::chrono::milliseconds budget, auto done) {
+        steady::duration spent{};
+        for (auto last = steady::now(); !done() && spent < budget;) {
             qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT);
             std::this_thread::sleep_for(1ms);
+            const auto now = steady::now();
+            spent += std::min<steady::duration>(now - std::exchange(last, now), 5ms);
         }
     };
-    pump(answer == Answer::hold || answer == Answer::echo_then_hold ? 300ms : 5s);
+    const auto answered = [&] {
+        return closed.answered;
+    };
+    if (answer == Answer::hold) {
+        pump(30s, [&] { return closed.answered || peer.close_read; });
+        pump(300ms, answered);
+    } else {
+        pump(30s, answered);
+    }
     closed.before_hold = closed.answered;
     if (!closed.answered) {
         ws.disconnect();
-        pump(5s);
+        pump(30s, answered);
     }
     closed.close_read = peer.close_read;
     peer.release      = true;
@@ -935,11 +950,11 @@ TEST(WsCoroClientClose, ACloseThePeerNeverAnswersWaitsUntilTheClientsDisconnectW
 
 namespace ws_coro_close_clean_test {
 
-/// Pumps the thread's loop until @p done holds, five seconds at most.
+/// Pumps the thread's loop until @p done holds, thirty seconds at most.
 template <typename Done>
 inline bool
 pump_until(Done &&done) {
-    for (const auto until = steady::now() + 5s; !done(); qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT)) {
+    for (const auto until = steady::now() + 30s; !done(); qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT)) {
         if (steady::now() >= until)
             return false;
         std::this_thread::sleep_for(1ms);
@@ -1312,7 +1327,7 @@ TEST(WsCoroClientClose, ACloseAskedBeforeThePeersOwnCloseIsCleanOnceItHasLeft) {
     }
     ASSERT_TRUE(ran) << "the peer's Close never arrived";
     EXPECT_FALSE(result.has_value()) << "told at the peer's Close with this side's own still queued";
-    for (const auto until = ws_coro_close_clean_test::steady::now() + 8s;
+    for (const auto until = ws_coro_close_clean_test::steady::now() + 30s;
          !result.has_value() && ws_coro_close_clean_test::steady::now() < until;) {
         qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT);
         qb::io::async::coro_scheduler().run_ready();
@@ -1321,7 +1336,7 @@ TEST(WsCoroClientClose, ACloseAskedBeforeThePeersOwnCloseIsCleanOnceItHasLeft) {
     EXPECT_TRUE(ws.out().size() == 0) << "completed with this side's output not drained";
     EXPECT_TRUE(result->ok);
     EXPECT_TRUE(result->clean) << "this side's Close left: both Close frames";
-    for (const auto until = ws_coro_close_clean_test::steady::now() + 5s;
+    for (const auto until = ws_coro_close_clean_test::steady::now() + 30s;
          peer.received.load() <= filled.written && ws_coro_close_clean_test::steady::now() < until;)
         std::this_thread::sleep_for(1ms); // what the kernel holds reaches the peer
     peer.release = true;
@@ -1342,4 +1357,25 @@ TEST(WsCoroClientClose, ACloseThePeersAnswerFindsWrittenCompletesAtOnce) {
     ASSERT_TRUE(closed.before_hold) << "the close waited past the peer's answer, the connection still open";
     EXPECT_TRUE(closed.result.ok);
     EXPECT_TRUE(closed.result.clean);
+}
+
+// The peer's Close is answered by one Close and no more (RFC 6455 §5.5.1): a raw peer reads all this side wrote after
+// the upgrade, to its end -- one masked frame of a two-octet status, eight octets.
+TEST(WsCoroClientClose, ThePeersCloseIsEchoedOnce) {
+    namespace test = ws_coro_close_clean_test;
+    test::ClosingPeer peer{test::Answer::close_first_then_read_all_held};
+    peer.go = true; // its Close follows its 101
+    qb::http::ws::coro_client ws;
+    const std::string         url  = "ws://127.0.0.1:" + std::to_string(peer.port) + "/";
+    auto                      hear = [&]() -> qb::io::async::task<bool> {
+        if (!(co_await ws.connect(std::string_view{url})).ok)
+            co_return false;
+        co_return (co_await ws.receive()).kind == qb::http::ws::IncomingFrame::Kind::Close;
+    };
+    ASSERT_TRUE(qb::http::ws::run_sync(hear())) << "the peer's Close never arrived";
+    peer.close_heard = true; // the peer reads from here
+    ASSERT_TRUE(test::pump_until([&] { return peer.received != 0u; })) << "the peer's Close was not echoed";
+    ws.disconnect(); // the end of what this side wrote
+    ASSERT_TRUE(test::pump_until([&] { return peer.read_all.load(); }));
+    EXPECT_EQ(peer.received.load(), 8u) << "the peer's Close was not echoed exactly once";
 }

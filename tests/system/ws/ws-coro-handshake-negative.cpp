@@ -60,21 +60,27 @@ public:
     explicit NoVersionSession(NoVersionServer &s)
         : client(s) {}
 
-    void
-    on(Protocol::request &&) {
-        qb::http::Response response;
-        response.status() = qb::http::status::BAD_REQUEST;
-        response.body()   = "missing upgrade";
-        *this << response;
-        this->disconnect();
-    }
+    void on(Protocol::request &&);
 };
 
 class NoVersionServer : public qb::io::use<NoVersionServer>::tcp::server<NoVersionSession> {
 public:
+    std::atomic<int> *requests = nullptr; ///< upgrade requests read, each counted before its 400 leaves
+
     void
     on(IOSession &) {}
 };
+
+inline void
+NoVersionSession::on(Protocol::request &&) {
+    if (auto *requests = this->server().requests)
+        requests->fetch_add(1, std::memory_order_release);
+    qb::http::Response response;
+    response.status() = qb::http::status::BAD_REQUEST;
+    response.body()   = "missing upgrade";
+    *this << response;
+    this->disconnect();
+}
 
 // ---------------------------------------------------------------------------
 // Real coroutine-session server used to prove the SERVER refuses a malformed
@@ -147,7 +153,8 @@ protected:
 };
 
 TEST_F(WsCoroHandshakeNegative, ClientRefusesHandshakeWithoutVersion) {
-    WsServerThread<NoVersionServer> server{0};
+    std::atomic<int>                requests{0};
+    WsServerThread<NoVersionServer> server{0, [&](NoVersionServer &s) { s.requests = &requests; }};
 
     const std::string url = "ws://localhost:" + std::to_string(server.port) + "/";
 
@@ -158,6 +165,7 @@ TEST_F(WsCoroHandshakeNegative, ClientRefusesHandshakeWithoutVersion) {
     };
 
     EXPECT_FALSE(qb::http::ws::run_sync(scenario()));
+    EXPECT_EQ(requests.load(std::memory_order_acquire), 1) << "the case proves nothing: the server never read the upgrade request";
 }
 
 TEST_F(WsCoroHandshakeNegative, ServerRefusesHandshakeWithoutVersion) {

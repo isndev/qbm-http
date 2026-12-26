@@ -285,11 +285,11 @@ TEST(HttpServerBodyCap, TheCapIsTheServersSetMaxBodySize) {
     ASSERT_TRUE(server.ready());
     const auto url = "http://localhost:" + std::to_string(server.port()) + "/echo";
 
-    const auto at_cap = qb::http::run_sync(qb::http::POST(post_of(url, kBodyCap), 5s)).response;
+    const auto at_cap = qb::http::run_sync(qb::http::POST(post_of(url, kBodyCap), 30s)).response;
     EXPECT_EQ(at_cap.status(), qb::http::status::OK);
     EXPECT_EQ(at_cap.body().as<std::string>(), std::to_string(kBodyCap));
-    EXPECT_EQ(qb::http::run_sync(qb::http::POST(post_of(url, kBodyCap + 1), 5s)).response.status(), qb::http::status::PAYLOAD_TOO_LARGE);
-    EXPECT_EQ(qb::http::run_sync(qb::http::POST(post_of(url, 4 * 1024 * 1024), 5s)).response.status(), qb::http::status::PAYLOAD_TOO_LARGE);
+    EXPECT_EQ(qb::http::run_sync(qb::http::POST(post_of(url, kBodyCap + 1), 30s)).response.status(), qb::http::status::PAYLOAD_TOO_LARGE);
+    EXPECT_EQ(qb::http::run_sync(qb::http::POST(post_of(url, 4 * 1024 * 1024), 30s)).response.status(), qb::http::status::PAYLOAD_TOO_LARGE);
 }
 
 /// A request target of exactly @p size bytes on @p origin: `/limits?q=` padded.
@@ -322,7 +322,7 @@ TEST(HttpServerRequestLimits, TheLimitsAreTheServersAndEachBreachIsAnswered) {
     ASSERT_TRUE(server.ready());
     const auto origin = "http://localhost:" + std::to_string(server.port());
     const auto get    = [](qb::http::Request request) {
-        return qb::http::run_sync(qb::http::GET(std::move(request), 5s)).response;
+        return qb::http::run_sync(qb::http::GET(std::move(request), 30s)).response;
     };
 
     EXPECT_EQ(get(qb::http::Request{{target_of(origin, 64)}}).status(), qb::http::status::OK);
@@ -353,7 +353,7 @@ TEST(HttpServerRequestLimits, TheDefaultLimitsAreAnswered) {
     ASSERT_TRUE(server.ready());
     const auto origin = "http://localhost:" + std::to_string(server.port());
     const auto get    = [](qb::http::Request request) {
-        return qb::http::run_sync(qb::http::GET(std::move(request), 5s)).response;
+        return qb::http::run_sync(qb::http::GET(std::move(request), 30s)).response;
     };
 
     EXPECT_EQ(get(qb::http::Request{{target_of(origin, qb::http::protocol_limits::MAX_URL_LENGTH)}}).status(), qb::http::status::OK);
@@ -504,11 +504,12 @@ TEST_F(HttpsMakeServerTest, PingDefaultSessionHttpsServer) {
 // The same cap over TLS: the 413 reaches a client still uploading 4 MiB (Huly QB-168).
 TEST_F(HttpsMakeServerTest, TheCapIsTheServersSetMaxBodySize) {
     const auto url    = base_url() + "/echo_ssl";
-    const auto at_cap = qb::http::run_sync(qb::http::POST(post_of(url, kBodyCap), 5s, /*verify_peer=*/false)).response;
+    const auto at_cap = qb::http::run_sync(qb::http::POST(post_of(url, kBodyCap), 30s, /*verify_peer=*/false)).response;
     EXPECT_EQ(at_cap.status(), qb::http::status::OK);
     EXPECT_EQ(at_cap.body().as<std::string>(), std::to_string(kBodyCap));
-    EXPECT_EQ(qb::http::run_sync(qb::http::POST(post_of(url, kBodyCap + 1), 5s, false)).response.status(), qb::http::status::PAYLOAD_TOO_LARGE);
-    EXPECT_EQ(qb::http::run_sync(qb::http::POST(post_of(url, 4 * 1024 * 1024), 5s, false)).response.status(),
+    EXPECT_EQ(qb::http::run_sync(qb::http::POST(post_of(url, kBodyCap + 1), 30s, false)).response.status(),
+              qb::http::status::PAYLOAD_TOO_LARGE);
+    EXPECT_EQ(qb::http::run_sync(qb::http::POST(post_of(url, 4 * 1024 * 1024), 30s, false)).response.status(),
               qb::http::status::PAYLOAD_TOO_LARGE);
 }
 
@@ -516,7 +517,7 @@ TEST_F(HttpsMakeServerTest, MixedCaseHttpsOneShotUsesTlsTransport) {
     std::string origin = base_url();
     origin.replace(0, 5, "HtTpS");
     qb::http::Request request{{origin + "/ping_ssl"}};
-    auto              response = qb::http::run_sync(qb::http::GET(request, std::chrono::seconds(2), /*verify_peer=*/false)).response;
+    auto              response = qb::http::run_sync(qb::http::GET(request, std::chrono::seconds(30), /*verify_peer=*/false)).response;
 
     EXPECT_EQ(qb::http::status::OK, response.status());
     EXPECT_EQ("pong_https_default", response.body().as<std::string>());
@@ -625,7 +626,7 @@ TEST_F(Http2MakeServerTest, PingHttp2Server) {
     qb::http::Response response;
     auto               client = std::make_shared<qb::http2::Client>(base_url());
     client->set_verify_peer(false); // self-signed test cert
-    client->set_connect_timeout(5s);
+    client->set_connect_timeout(30s);
 
     qb::http::Request request{{base_url() + "/ping_http2"}};
     request.method() = qb::http::Method::GET;
@@ -655,7 +656,7 @@ TEST_F(Http2MakeServerTest, FactoryServerStreamsLargeFlowControlledResponse) {
     qb::http::Response response;
     auto               client = std::make_shared<qb::http2::Client>(base_url());
     client->set_verify_peer(false);
-    client->set_connect_timeout(5s);
+    client->set_connect_timeout(30s);
 
     qb::http::Request request{{base_url() + "/big_http2"}};
     request.method() = qb::http::Method::GET;
@@ -686,7 +687,7 @@ TEST_F(Http2MakeServerTest, FactoryServerMultiplexesConcurrentStreams) {
     std::vector<qb::http::Response> responses(2);
     auto                            client = std::make_shared<qb::http2::Client>(base_url());
     client->set_verify_peer(false);
-    client->set_connect_timeout(5s);
+    client->set_connect_timeout(30s);
 
     for (int i = 0; i < 2; ++i) {
         qb::http::Request request{{base_url() + "/ping_http2"}};
@@ -727,8 +728,8 @@ TEST_F(Http2MakeServerTest, FactoryServerServesHttp1FallbackOverAlpn) {
 TEST_F(Http2MakeServerTest, TheCapIsTheServersSetMaxBodySizeAndTheConnectionGoesOn) {
     auto client = std::make_shared<qb::http2::Client>(base_url());
     client->set_verify_peer(false);
-    client->set_connect_timeout(5s);
-    client->set_request_timeout(5s);
+    client->set_connect_timeout(30s);
+    client->set_request_timeout(30s);
     const auto url        = base_url() + "/echo_http2";
     const auto connection = [&] {
         return qb::http::run_sync(client->push_request(qb::http::Request{{base_url() + "/session_http2"}})).body().as<std::string>();
@@ -751,8 +752,8 @@ TEST_F(Http2MakeServerTest, TheCapIsTheServersSetMaxBodySizeAndTheConnectionGoes
 // `Connection: close` -- read by a client still uploading (Huly QB-168).
 TEST_F(Http2MakeServerTest, TheHttp1FallbackAnswersOverTheCapWith413) {
     const auto url = base_url() + "/echo_http2";
-    EXPECT_EQ(qb::http::run_sync(qb::http::POST(post_of(url, kBodyCap), 5s, false)).response.status(), qb::http::status::OK);
-    EXPECT_EQ(qb::http::run_sync(qb::http::POST(post_of(url, 4 * 1024 * 1024), 5s, false)).response.status(),
+    EXPECT_EQ(qb::http::run_sync(qb::http::POST(post_of(url, kBodyCap), 30s, false)).response.status(), qb::http::status::OK);
+    EXPECT_EQ(qb::http::run_sync(qb::http::POST(post_of(url, 4 * 1024 * 1024), 30s, false)).response.status(),
               qb::http::status::PAYLOAD_TOO_LARGE);
 }
 
@@ -762,8 +763,8 @@ TEST_F(Http2MakeServerTest, TheHttp1FallbackAnswersOverTheCapWith413) {
 TEST_F(Http2MakeServerTest, TheRequestLimitsAreAnsweredOnTheStreamAndTheConnectionGoesOn) {
     auto client = std::make_shared<qb::http2::Client>(base_url());
     client->set_verify_peer(false);
-    client->set_connect_timeout(5s);
-    client->set_request_timeout(5s);
+    client->set_connect_timeout(30s);
+    client->set_request_timeout(30s);
     const auto send = [&](qb::http::Request request) {
         return qb::http::run_sync(client->push_request(std::move(request)));
     };
@@ -1139,7 +1140,7 @@ TEST(HttpMakeServerTeardown, Http2FactoryPendingContextKeepsNamesUntilServerTear
     server->start();
     auto client = qb::http2::make_client("https://localhost:" + std::to_string(server->transport().local_endpoint().port()));
     client->set_verify_peer(false);
-    client->set_request_timeout(5s);
+    client->set_request_timeout(30s);
     ASSERT_TRUE(client->push_request(qb::http::Request{qb::http::method::GET, qb::io::uri("/records/value")}, [](auto) {}));
     ASSERT_TRUE(Http2FactoryServerThread::pump_until([&] { return held != nullptr; }));
     auto session = held->session();

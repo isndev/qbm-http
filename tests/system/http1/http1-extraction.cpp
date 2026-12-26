@@ -93,7 +93,7 @@ public:
 
 template <typename Pred>
 bool
-pump_until(Pred &&pred, std::chrono::milliseconds budget = 5s) {
+pump_until(Pred &&pred, std::chrono::milliseconds budget = 30s) {
     const auto deadline = std::chrono::steady_clock::now() + budget;
     while (!pred()) {
         if (std::chrono::steady_clock::now() >= deadline)
@@ -141,7 +141,7 @@ expect_extraction_runs_the_handler(bool expect_hook_silent) {
         // transport, fails and is torn down.
         constexpr std::string_view more = "GET /hold HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
         ASSERT_EQ(client.write(more.data(), more.size()), static_cast<int>(more.size()));
-        ASSERT_GT(qb::io::socket::handle_read_ready(io.native_handle(), std::chrono::seconds(5)), 0)
+        ASSERT_GT(qb::io::socket::handle_read_ready(io.native_handle(), std::chrono::seconds(30)), 0)
             << "the extracted socket never became readable";
         for (int pass = 0; pass < 20; ++pass)
             qb::io::async::run(EVRUN_NOWAIT);

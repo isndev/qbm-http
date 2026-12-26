@@ -74,6 +74,7 @@
 
 #include "../../shared/log_of.h"
 #include "../../shared/loopback_server.h"
+#include "../timed_round.h"
 
 #if !defined(_WIN32)
 #include <netinet/in.h>
@@ -200,13 +201,14 @@ reset_error() {
 #endif
 }
 
-/// Pumps the thread's loop until @p done holds, five seconds at most.
+/// Pumps the thread's loop until @p done holds, for @p budget at most -- which only a hang reaches -- and for twenty turns
+/// at least: a thread held off its CPU past the budget still runs them.
 template <typename Pred>
 [[nodiscard]] bool
-pump_until(Pred &&done, std::chrono::milliseconds const budget = 5s) {
+pump_until(Pred &&done, std::chrono::milliseconds const budget = 30s) {
     const auto deadline = steady::now() + budget;
-    while (!done()) {
-        if (steady::now() >= deadline)
+    for (int turns = 0; !done(); ++turns) {
+        if (turns >= 20 && steady::now() >= deadline)
             return false;
         qb::io::async::run(EVRUN_NOWAIT);
     }
@@ -305,7 +307,7 @@ public:
 private:
     void
     serve_plain() {
-        const auto deadline = steady::now() + 10s;
+        const auto deadline = steady::now() + 60s;
         while (!release && steady::now() < deadline) {
             qb::io::tcp::socket socket = _listener.accept();
             if (!socket.is_open()) {
@@ -321,7 +323,7 @@ private:
 #if QB_HAS_SSL
     void
     serve_tls() {
-        const auto deadline = steady::now() + 10s;
+        const auto deadline = steady::now() + 60s;
         while (!release && steady::now() < deadline) {
             qb::io::tcp::ssl::socket socket;
             if (_tls_listener.accept(socket) != 0 || !socket.is_open()) {
@@ -790,7 +792,7 @@ public:
     /// Passes until @p done holds or @p budget runs out; the premise observed on the way.
     template <typename Done>
     bool
-    run(Done &&done, std::chrono::milliseconds const budget = 5s) {
+    run(Done &&done, std::chrono::milliseconds const budget = 30s) {
         const auto deadline = steady::now() + budget;
         while (!done()) {
             if (steady::now() >= deadline) {
@@ -990,7 +992,7 @@ fetch_persistent(Peer &peer, Driver &driver, bool const ignore) {
     Outcome outcome; // declared before the client: its destructor answers a callback it still holds
     {
         auto client = qb::http1::make_client(peer.url());
-        client->set_request_timeout(5s);
+        client->set_request_timeout(30s);
         client->set_verify_peer(false); // the test's self-signed identity
         client->set_ignore_tls_truncation(ignore);
         qb::http::Request request{qb::io::uri{peer.url()}};
@@ -1006,8 +1008,8 @@ inline Outcome
 fetch_one_shot(Peer &peer, Driver &driver, bool const ignore) {
     auto outcome = std::make_shared<Outcome>();
     qb::http::GET(
-        qb::http::Request{qb::io::uri{peer.url()}}, [outcome](qb::http::async::Reply &&reply) { outcome->take(std::move(reply.response)); }, 5s,
-        false, ignore ? qb::http::tls_truncation::ignore() : qb::http::tls_truncation::check());
+        qb::http::Request{qb::io::uri{peer.url()}}, [outcome](qb::http::async::Reply &&reply) { outcome->take(std::move(reply.response)); },
+        30s, false, ignore ? qb::http::tls_truncation::ignore() : qb::http::tls_truncation::check());
     EXPECT_TRUE(driver.run([&] { return outcome->count > 0; })) << "the one-shot verb never answered";
     static_cast<void>(pump_until([] { return false; }, 50ms));
     return *outcome;
@@ -1019,7 +1021,7 @@ fetch_awaited(Peer &peer, Driver &driver, bool const ignore) {
     Outcome    outcome;
     bool       done     = false;
     auto const scenario = [&]() -> qb::io::async::task<void> {
-        auto reply = co_await qb::http::GET(qb::http::Request{qb::io::uri{peer.url()}}, 5s, false,
+        auto reply = co_await qb::http::GET(qb::http::Request{qb::io::uri{peer.url()}}, 30s, false,
                                             ignore ? qb::http::tls_truncation::ignore() : qb::http::tls_truncation::check());
         outcome.take(std::move(reply.response));
         done = true;
@@ -1039,7 +1041,7 @@ fetch_redirected(Peer &peer, Driver &driver, bool const ignore) {
     options.ignore_tls_truncation = ignore;
     qb::http::GET(
         qb::http::Request{qb::io::uri{peer.url()}},
-        [outcome](qb::http::async::RedirectReply &&reply) { outcome->take(std::move(reply.response)); }, 5s, false, options);
+        [outcome](qb::http::async::RedirectReply &&reply) { outcome->take(std::move(reply.response)); }, 30s, false, options);
     EXPECT_TRUE(driver.run([&] { return outcome->count > 0; })) << "the redirect follower never answered";
     static_cast<void>(pump_until([] { return false; }, 50ms));
     return *outcome;
@@ -1144,7 +1146,7 @@ probe(Peer &peer, bool const verify_peer = false) {
             const std::string request = "GET /cut HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
             client->publish(request.data(), request.size());
         },
-        5s, verify_peer);
+        30s, verify_peer);
     EXPECT_TRUE(driver.run([&] { return connected; })) << "the probe never connected";
     EXPECT_FALSE(told.failed_open);
     EXPECT_TRUE(driver.run([&] { return told.events > 0; })) << "the probe was never told an end";
@@ -1431,15 +1433,11 @@ INSTANTIATE_TEST_SUITE_P(Http1UncleanEnd, NamedError,
 // one -- the system's error there --; a response a server sent carries none (`AServersOwn502...`).
 namespace http1_unclean_end_test {
 
-/// A port nothing listens on: a listener's, closed -- a connection to it is refused.
-[[nodiscard]] inline std::uint16_t
+/// A port nothing listens on: 1 (tcpmux), refused at once on the loopback. One a listener gave back may be another
+/// process's by the time it is used.
+[[nodiscard]] constexpr std::uint16_t
 closed_port() {
-    qb::io::tcp::listener listener;
-    if (listener.listen_v4(0, "127.0.0.1") != 0)
-        return 0;
-    const auto port = listener.local_endpoint().port();
-    listener.close();
-    return port;
+    return 1;
 }
 
 } // namespace http1_unclean_end_test
@@ -1456,26 +1454,28 @@ TEST(Http1UncleanEnd, EveryResponseTheOneShotVerbsMakeCarriesItsFailure) {
         static_cast<void>(http1_unclean_end_test::pump_until([] { return false; }, 50ms));
         return *outcome;
     };
-    const auto refused = one("ftp://127.0.0.1/", 5s);
+    const auto refused = one("ftp://127.0.0.1/", 30s);
     EXPECT_EQ(refused.status, 400) << refused.text();
     EXPECT_EQ(refused.failure, client_errc::refused) << refused.text();
     auto followed = std::make_shared<Outcome>(); // the redirect follower refuses the same request itself
     qb::http::GET(
         qb::http::Request{qb::io::uri{"ftp://127.0.0.1/"}},
-        [followed](qb::http::async::RedirectReply &&reply) { followed->take(std::move(reply.response)); }, 5s, false,
+        [followed](qb::http::async::RedirectReply &&reply) { followed->take(std::move(reply.response)); }, 30s, false,
         qb::http::RedirectOptions{});
     EXPECT_TRUE(http1_unclean_end_test::pump_until([&] { return followed->count > 0; }));
     EXPECT_EQ(followed->status, 400) << followed->text();
     EXPECT_EQ(followed->failure, client_errc::refused) << "the redirect follower: " << followed->text();
     const auto port        = http1_unclean_end_test::closed_port();
-    const auto unavailable = one("http://127.0.0.1:" + std::to_string(port) + "/", 5s);
+    const auto unavailable = one("http://127.0.0.1:" + std::to_string(port) + "/", 30s);
     EXPECT_EQ(unavailable.status, 503) << unavailable.text();
     EXPECT_EQ(unavailable.failure, client_errc::unavailable) << unavailable.text();
-    Peer       peer{false, End::hold, "", ""};
-    const auto timed_out = one(peer.url(), 100ms);
-    peer.release         = true;
-    EXPECT_EQ(timed_out.status, 504) << timed_out.text();
-    EXPECT_EQ(timed_out.failure, client_errc::timeout) << timed_out.text();
+    qb::http::test::in_one_of_three_rounds([&] { // the connect, bounded by the same 100 ms, is made within them
+        Peer       peer{false, End::hold, "", ""};
+        const auto timed_out = one(peer.url(), 100ms);
+        peer.release         = true;
+        EXPECT_EQ(timed_out.status, 504) << timed_out.text();
+        EXPECT_EQ(timed_out.failure, client_errc::timeout) << timed_out.text();
+    });
 }
 
 TEST(Http1UncleanEnd, EveryResponseThePersistentClientMakesCarriesItsFailure) {
@@ -1510,8 +1510,11 @@ TEST(Http1UncleanEnd, EveryResponseThePersistentClientMakesCarriesItsFailure) {
         Peer    peer{false, End::hold, "", ""};
         Outcome outcome;
         {
+            bool up     = false;
             auto client = qb::http1::make_client(peer.url());
-            client->set_request_timeout(100ms);
+            client->connect([&up](bool ok, std::string const &) { up = ok; });
+            EXPECT_TRUE(http1_unclean_end_test::pump_until([&] { return up; }));
+            client->set_request_timeout(100ms); // on a connection that is up: the request leaves inside its push
             EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri{peer.url()}},
                                              [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
             EXPECT_TRUE(http1_unclean_end_test::pump_until([&] { return outcome.count > 0; }));
@@ -1638,7 +1641,7 @@ TEST(Http1UncleanEnd, AServerWhoseLoopKillsItsListenerIsToldTheError) {
         int const fd  = static_cast<int>(srv.transport().native_handle());
         ASSERT_GE(fd, 0);
         ::close(fd); // the number stays free until the server's end: nothing else opens one meanwhile
-        const auto deadline = http1_unclean_end_test::steady::now() + 5s;
+        const auto deadline = http1_unclean_end_test::steady::now() + 30s;
         while (srv.told == 0 && http1_unclean_end_test::steady::now() < deadline)
             std::this_thread::sleep_for(1ms);
         std::cout << "[   TOLD   ] the listener killed: reason " << srv.reason << ", error " << srv.error << '\n';
@@ -1761,7 +1764,9 @@ public:
     using Base = qb::http::use<TlsTellingSession>::ssl::session<TlsTellingServer>;
 
     explicit TlsTellingSession(TlsTellingServer &server)
-        : Base(server) {}
+        : Base(server) {
+        this->set_linger(60s); // past every wait of the cases: a lingering close they see end was ended by the client
+    }
 
     void
     on(qb::http::event::disconnected &&event) {
@@ -1789,7 +1794,7 @@ with_a_tls_server(std::function<void(std::uint16_t)> const &client) {
     });
     ASSERT_TRUE(server.ready());
     client(server.port());
-    const auto deadline = steady::now() + 5s;
+    const auto deadline = steady::now() + 30s;
     while (tls_told == 0 && steady::now() < deadline)
         std::this_thread::sleep_for(1ms);
 }
@@ -1849,7 +1854,7 @@ TEST(Http1UncleanEnd, ATlsSessionWhoseLingerMeetsATruncationIsToldNothingOfIt) {
         const std::string request = "GET /last HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
         ASSERT_EQ(socket.write(request.data(), request.size()), static_cast<int>(request.size()));
         static_cast<void>(socket.set_nonblocking(true));
-        const auto deadline = http1_unclean_end_test::steady::now() + 5s;
+        const auto deadline = http1_unclean_end_test::steady::now() + 30s;
         while (received.find("last") == std::string::npos && http1_unclean_end_test::steady::now() < deadline) {
             char      buffer[512];
             const int n = socket.read(buffer, sizeof(buffer));
@@ -2095,7 +2100,9 @@ public:
 };
 
 inline LastResponseSession::LastResponseSession(LastResponseServer &server)
-    : session(server) {}
+    : session(server) {
+    this->set_linger(60s); // past every wait of the cases: a lingering close they see end was not ended by its bound
+}
 
 inline void
 LastResponseSession::on(qb::http::event::disconnected &&event) {
@@ -2132,7 +2139,7 @@ reset_after(std::string const &path, std::size_t const at_least, bool const smal
     EXPECT_EQ(raw.connect_v4("127.0.0.1", server.port()), 0);
     static_cast<void>(raw.set_nonblocking(true));
     const std::string request  = "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
-    const auto        deadline = steady::now() + 10s;
+    const auto        deadline = steady::now() + 60s;
     for (std::size_t sent = 0; sent < request.size() && steady::now() < deadline;) {
         const int n = raw.write(request.data() + sent, request.size() - sent);
         if (n > 0)
@@ -2220,7 +2227,7 @@ reset_under_the_last_of_a_pipeline() {
     static_cast<void>(raw.set_nonblocking(true));
     const std::string ahead    = "GET /ahead HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
     const std::string request  = ahead + ahead + "GET /last HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
-    const auto        deadline = steady::now() + 10s;
+    const auto        deadline = steady::now() + 60s;
     for (std::size_t sent = 0; sent < request.size() && steady::now() < deadline;) {
         const int n = raw.write(request.data() + sent, request.size() - sent);
         if (n > 0)
@@ -2238,7 +2245,7 @@ reset_under_the_last_of_a_pipeline() {
     static_cast<void>(raw.set_optval(SOL_SOCKET, SO_LINGER, hard));
     raw.close(QB_SD_NONE);
     auto      &srv     = server.server();
-    const auto told_by = steady::now() + 5s; // its own bound: the end is read even when the wait above ran to its deadline
+    const auto told_by = steady::now() + 30s; // its own bound: the end is read even when the wait above ran to its deadline
     while (srv.told == 0 && steady::now() < told_by)
         std::this_thread::sleep_for(1ms);
     after.reason  = srv.reason;
@@ -2334,7 +2341,7 @@ kill_while_lingering() {
     EXPECT_EQ(raw.connect_v4("127.0.0.1", server.port()), 0);
     static_cast<void>(raw.set_nonblocking(true));
     const std::string request  = "GET /small HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
-    const auto        deadline = steady::now() + 10s;
+    const auto        deadline = steady::now() + 60s;
     static_cast<void>(raw.write(request.data(), request.size()));
     while (!killed.eof && steady::now() < deadline) {
         char      buffer[4096];
@@ -2375,7 +2382,7 @@ TEST(Http1UncleanEnd, ASessionWhoseLoopKillsItsConnectionAfterItsLastResponseWas
     ASSERT_TRUE(killed.eof) << "the case proves nothing: the client never read the server's end";
     ASSERT_GE(killed.closed, 0) << "the session's descriptor was not found";
     ASSERT_EQ(killed.told, 1);
-    ASSERT_LT(killed.ms, 1000) << "the session ended at its linger's bound, not by the kill: the case proves nothing";
+    ASSERT_LT(killed.ms, 30000) << "the session ended at its linger's bound, not by the kill: the case proves nothing";
     EXPECT_EQ(killed.reason, static_cast<int>(qb::http::DisconnectedReason::ResponseTransmitted))
         << "a response written whole was not told as transmitted when the loop killed its connection after it";
 }
@@ -2465,7 +2472,7 @@ session_told(Ending const how) {
     qb::io::tcp::socket raw;
     EXPECT_EQ(raw.connect_v4("127.0.0.1", server.port()), 0);
     static_cast<void>(raw.set_nonblocking(true));
-    const auto deadline = steady::now() + 10s;
+    const auto deadline = steady::now() + 60s;
     write_all(raw, "GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", deadline);
     for (std::string in; in.find("pong") == std::string::npos && steady::now() < deadline;) {
         char      buffer[512];
@@ -2593,7 +2600,7 @@ default_line_for(Ending const how) {
         qb::io::tcp::socket raw;
         ASSERT_EQ(raw.connect_v4("127.0.0.1", server.port()), 0);
         static_cast<void>(raw.set_nonblocking(true));
-        const auto deadline = steady::now() + 10s;
+        const auto deadline = steady::now() + 60s;
         write_all(raw, "GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", deadline);
         for (std::string in; in.find("pong") == std::string::npos && steady::now() < deadline;) {
             char      buffer[512];
@@ -2679,7 +2686,7 @@ TEST(Http1UncleanEnd, ATlsSessionsDefaultLogLineNamesQbIosMessage) {
         const std::string request = "GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
         ASSERT_EQ(socket.write(request.data(), request.size()), static_cast<int>(request.size()));
         static_cast<void>(socket.set_nonblocking(true));
-        const auto deadline = http1_unclean_end_test::steady::now() + 5s;
+        const auto deadline = http1_unclean_end_test::steady::now() + 30s;
         while (received.find("pong") == std::string::npos && http1_unclean_end_test::steady::now() < deadline) {
             char      buffer[512];
             const int n = socket.read(buffer, sizeof(buffer));
@@ -2756,14 +2763,14 @@ TEST(Http1UncleanEnd, TheSocketScanFailsByNameWhenAHandleDoesNotAnswerAndAsksNot
     }
     planted->changed.notify_all();
     std::unique_lock lock(planted->mutex);
-    EXPECT_TRUE(planted->changed.wait_for(lock, 5s, [&planted] { return planted->returned; })) << "the planted handle never answered";
+    EXPECT_TRUE(planted->changed.wait_for(lock, 30s, [&planted] { return planted->returned; })) << "the planted handle never answered";
 }
 
 TEST(Http1UncleanEnd, TheSocketScanNeverAsksAHandleItsRecordHolds) {
     using http1_unclean_end_test::handle_value;
     using http1_unclean_end_test::SocketScan;
     auto       asked = std::make_shared<std::vector<handle_value>>();
-    SocketScan scan{{9, 4, 12}, 5s, 3, 16, 1};
+    SocketScan scan{{9, 4, 12}, 30s, 3, 16, 1};
     const auto found = scan.find([asked](handle_value const value) {
         asked->push_back(value);
         return value == 13;

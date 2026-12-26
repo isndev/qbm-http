@@ -87,7 +87,7 @@ template <typename Pred>
 bool
 pump_until(Pred pred, std::chrono::milliseconds budget) {
     const auto deadline = std::chrono::steady_clock::now() + budget;
-    while (std::chrono::steady_clock::now() < deadline) {
+    for (int turns = 0; turns < 20 || std::chrono::steady_clock::now() < deadline; ++turns) { // twenty turns, whatever the clock says
         if (pred())
             return true;
         qb::io::async::run_for(5ms);
@@ -125,7 +125,7 @@ TEST_F(ListenStartParity, HttpListenBindsAndAccepts) {
     qb::io::tcp::socket client;
     ASSERT_EQ(client.connect_v4("127.0.0.1", port), qb::io::SocketStatus::Done);
 
-    EXPECT_TRUE(pump_until([&] { return server.session_count() > 0; }, 3s))
+    EXPECT_TRUE(pump_until([&] { return server.session_count() > 0; }, 30s))
         << "listen() must register the accept watcher, exactly like the base acceptor's listen()";
     EXPECT_GE(server.session_count(), 1u);
 
@@ -144,7 +144,7 @@ TEST_F(ListenStartParity, BaseAcceptorListenAlsoAutoStarts) {
     qb::io::tcp::socket client;
     ASSERT_EQ(client.connect_v4("127.0.0.1", port), qb::io::SocketStatus::Done);
 
-    EXPECT_TRUE(pump_until([&] { return server.session_count() > 0; }, 3s))
+    EXPECT_TRUE(pump_until([&] { return server.session_count() > 0; }, 30s))
         << "qb::io::async::tcp::acceptor::listen() is documented to auto-start";
     EXPECT_GE(server.session_count(), 1u);
 
@@ -172,7 +172,7 @@ TEST_F(ListenStartParity, ListenNoStartDefersTheAcceptWatcher) {
     EXPECT_EQ(server.session_count(), 0u);
 
     server.start();
-    EXPECT_TRUE(pump_until([&] { return server.session_count() > 0; }, 3s))
+    EXPECT_TRUE(pump_until([&] { return server.session_count() > 0; }, 30s))
         << "start() must arm the watcher and pick up the pending connection";
     EXPECT_GE(server.session_count(), 1u);
 
@@ -198,7 +198,7 @@ TEST_F(ListenStartParity, RedundantStartAfterListenIsHarmless) {
     qb::io::tcp::socket client;
     ASSERT_EQ(client.connect_v4("127.0.0.1", port), qb::io::SocketStatus::Done);
 
-    EXPECT_TRUE(pump_until([&] { return server.session_count() > 0; }, 3s)) << "a redundant start() must not disarm the accept watcher";
+    EXPECT_TRUE(pump_until([&] { return server.session_count() > 0; }, 30s)) << "a redundant start() must not disarm the accept watcher";
     EXPECT_GE(server.session_count(), 1u);
 
     client.disconnect();

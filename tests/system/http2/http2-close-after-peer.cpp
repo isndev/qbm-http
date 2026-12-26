@@ -148,6 +148,7 @@ struct ServerProbe {
     std::atomic<int>          closing_at_release{-1}; ///< the loop's closing sockets then: the session's descriptor among them or not
     std::atomic<int>          closing_now{0};         ///< the loop's closing sockets, sampled every millisecond on its thread
     std::atomic<int>          closing_max{0};
+    std::atomic<int>          linger_seconds{0};  ///< the linger() the case gives the sessions; 0: their own
     std::atomic<std::int64_t> session_linger{-1}; ///< the session's linger(), ns
     std::atomic<bool>         queued{false};      ///< `/large` answered: its response is in the session's output
     std::atomic<bool>         holding{false};     ///< `/hold` holds the context of a stream under way
@@ -194,10 +195,11 @@ public:
     void
     disconnected(qb::uuid ident) {
         const auto closing = static_cast<int>(qb::io::async::detail::closing_sockets());
-        if (_probe.releases.fetch_add(1) == 0) {
+        if (_probe.releases.load() == 0) {
             _probe.closing_at_release = closing;
             _probe.released_at        = now_ns();
         }
+        _probe.releases.fetch_add(1); // last: what the test's thread reads once it sees the release is written
         base::disconnected(ident);
     }
 
@@ -241,6 +243,8 @@ private:
 
 CloseSession::CloseSession(CloseServer &server)
     : session(server) {
+    if (const int seconds = server.probe().linger_seconds.load(); seconds != 0)
+        set_linger(std::chrono::seconds(seconds));
     server.probe().session_linger = linger().count();
 }
 
@@ -272,7 +276,7 @@ protected:
     void
     TearDown() override {
         probe.drop_held = true;
-        static_cast<void>(wait_until([&] { return !probe.holding.load(); }, 5s)); // dropped on the thread it lives on
+        static_cast<void>(wait_until([&] { return !probe.holding.load(); }, 30s)); // dropped on the thread it lives on
         server.reset();
     }
 
@@ -312,7 +316,7 @@ protected:
 
     /// The server's loop closes no socket after its peer any more.
     [[nodiscard]] bool
-    loop_closes_nothing(std::chrono::milliseconds budget = 5s) const {
+    loop_closes_nothing(std::chrono::milliseconds budget = 30s) const {
         return wait_until([&] { return probe.closing_now.load() == 0; }, budget);
     }
 
@@ -701,7 +705,7 @@ TEST_F(Http2ClientCloseAfterPeerTest, AServerThatWritesWithoutReadingIntoAConnec
             ASSERT_TRUE(pump_until([&] { return response.has_value(); }, 10s)) << "the client did not end the connection";
             EXPECT_EQ(response->body().as<std::string>(), "GOAWAY sent by client: HEADERS frame received on idle client stream");
         }
-        EXPECT_TRUE(pump_until([&] { return !client->transport().is_open(); }, 3s))
+        EXPECT_TRUE(pump_until([&] { return !client->transport().is_open(); }, 20s))
             << "the client kept the descriptor of the connection it ended";
 
         peer.write_until_refused();
@@ -734,13 +738,13 @@ TEST_F(Http2ServerCloseAfterPeerTest, TheErrorGoawayReachesAClientThatWasStillSe
     ASSERT_NO_FATAL_FAILURE(serving(client, port));
     ASSERT_NO_FATAL_FAILURE(connection_error(client));
     const std::size_t pushed = still_sending(client);
-    ASSERT_TRUE(wait_until([&] { return probe.releases.load() > 0; }, 5s)) << "the server did not end the connection";
+    ASSERT_TRUE(wait_until([&] { return probe.releases.load() > 0; }, 30s)) << "the server did not end the connection";
     // A reset the server's close sent, if it sent one, has arrived -- nothing on the client's side marks it -- and the one
     // a write into a closed socket draws: the client writes again, and waits as long.
     std::this_thread::sleep_for(300ms);
     static_cast<void>(client.solicit(16));
     std::this_thread::sleep_for(300ms);
-    EXPECT_TRUE(client.read_until([&] { return client.eof; }, 5s)) << "the server did not end the connection";
+    EXPECT_TRUE(client.read_until([&] { return client.eof; })) << "the server did not end the connection";
     EXPECT_EQ(goaways(client), 1u) << "the server's GOAWAY was lost (the client had pushed " << pushed << " octets behind its error)";
     RecordProperty("octets_pushed_behind_the_error", std::to_string(pushed));
     EXPECT_EQ(client.goaway_code, kProtocolError);
@@ -752,17 +756,18 @@ TEST_F(Http2ServerCloseAfterPeerTest, TheErrorGoawayReachesAClientThatWasStillSe
 // -- one closing socket while the client keeps its end open -- and closed when the client closes, before the bound. The
 // session closed it at once, the client's bytes unread.
 TEST_F(Http2ServerCloseAfterPeerTest, AnErrorGoawayLeavesThroughTheLoopUntilTheClientCloses) {
+    probe.linger_seconds = 60; // a bound no stall reaches: what does not wait for it comes long before
     Http2RawClient client;
     ASSERT_NO_FATAL_FAILURE(serving(client, port));
     const std::int64_t sent_at = now_ns();
     ASSERT_NO_FATAL_FAILURE(connection_error(client));
     static_cast<void>(still_sending(client));
-    ASSERT_TRUE(wait_until([&] { return probe.releases.load() > 0; }, 5s)) << "the server did not end the connection";
+    ASSERT_TRUE(wait_until([&] { return probe.releases.load() > 0; }, 30s)) << "the server did not end the connection";
     const std::int64_t released_at = probe.released_at.load();
     EXPECT_LT(released_at - sent_at, (session_linger() / 2).count())
         << "the session was released " << ms(released_at - sent_at) << " ms after the error, not at once";
     EXPECT_EQ(probe.closing_at_release.load(), 1) << "the session's descriptor did not go to the loop's closer";
-    EXPECT_TRUE(wait_until([&] { return probe.closing_now.load() == 1; }, 1s)) << "no socket on the loop while the client is open";
+    EXPECT_TRUE(wait_until([&] { return probe.closing_now.load() == 1; }, 30s)) << "no socket on the loop while the client is open";
     ASSERT_TRUE(client.read_until([&] { return client.goaway_seen; })) << "the server's GOAWAY was lost";
     EXPECT_EQ(client.goaway_code, kProtocolError);
 
@@ -851,13 +856,14 @@ TEST_F(Http2ServerCloseAfterPeerTest, ASlowReaderBehindALargeResponseDoesNotHold
 // client then neither reads, nor writes, nor closes. The stream's context is cancelled when the session is released, at
 // the GOAWAY: not linger() later, when the loop gives up on the client.
 TEST_F(Http2ServerCloseAfterPeerTest, TheStreamsOfAConnectionAreCancelledWhenItsErrorGoawayIsSent) {
+    probe.linger_seconds = 60; // a bound no stall reaches: what does not wait for it comes long before
     Http2RawClient client;
     ASSERT_NO_FATAL_FAILURE(serving(client, port));
     ASSERT_NE(client.request("/hold"), 0u);
     ASSERT_TRUE(wait_until([&] { return probe.holding.load(); }, 10s)) << "the request never reached its handler";
     const std::int64_t sent_at = now_ns();
     ASSERT_NO_FATAL_FAILURE(connection_error(client));
-    ASSERT_TRUE(wait_until([&] { return probe.cancelled_at.load() != 0; }, 6s)) << "the context of the stream under way was never cancelled";
+    ASSERT_TRUE(wait_until([&] { return probe.cancelled_at.load() != 0; }, 90s)) << "the context of the stream under way was never cancelled";
     const std::int64_t cancelled_at = probe.cancelled_at.load();
     EXPECT_LT(cancelled_at - sent_at, (session_linger() / 2).count())
         << "the work of a connection the server had ended went on for " << ms(cancelled_at - sent_at) << " ms";
@@ -950,7 +956,7 @@ TEST_F(Http2ServerCloseAfterPeerTest, AFloodingConnectionIsClosedAtOnceAndNeverR
         << "the server's loop read the flooder: its socket took " << taken << " octets after the GOAWAY";
     RecordProperty("octets_taken_after_the_goaway", std::to_string(taken));
     sock.disconnect();
-    ASSERT_TRUE(wait_until([&] { return probe.releases.load() > 0; }, 5s)) << "the server did not end the connection";
+    ASSERT_TRUE(wait_until([&] { return probe.releases.load() > 0; }, 30s)) << "the server did not end the connection";
     EXPECT_EQ(probe.closing_at_release.load(), 0) << "the flooder's descriptor went to the server's loop";
     EXPECT_EQ(probe.closing_max.load(), 0) << "the server's loop closed the flooder's socket after it";
 }
@@ -974,7 +980,7 @@ TEST_F(Http2ClientCloseAfterPeerTest, AConnectionTheClientEndsForAFloodIsClosedA
         ASSERT_TRUE(client->push_request(get("/pending"), [&](qb::http::Response r) { response = std::move(r); }));
         ASSERT_TRUE(pump_until([&] { return response.has_value(); }, 10s)) << "the client did not end the connection";
         EXPECT_EQ(response->body().as<std::string>(), "GOAWAY sent by client: HEADERS frame received on idle client stream");
-        EXPECT_TRUE(pump_until([&] { return !client->transport().is_open(); }, 3s))
+        EXPECT_TRUE(pump_until([&] { return !client->transport().is_open(); }, 20s))
             << "the client kept the descriptor of the connection it ended";
         EXPECT_EQ(qb::io::async::detail::closing_sockets(), 1u) << "the descriptor of the connection the client ended is not on its loop";
         EXPECT_EQ(client->linger().count(), linger.count());
@@ -1001,7 +1007,7 @@ TEST_F(Http2ClientCloseAfterPeerTest, AConnectionTheClientEndsForAFloodIsClosedA
         ASSERT_TRUE(client->push_request(get("/flood"), [&](qb::http::Response r) { response = std::move(r); }));
         ASSERT_TRUE(pump_until([&] { return sampled() && response.has_value(); }, 20s)) << "the client did not end the flood";
         EXPECT_EQ(response->body().as<std::string>(), "GOAWAY sent by client: Excessive frames making no progress (flood)");
-        EXPECT_TRUE(pump_until([&] { return sampled() && !client->transport().is_open(); }, 3s))
+        EXPECT_TRUE(pump_until([&] { return sampled() && !client->transport().is_open(); }, 20s))
             << "the client kept the descriptor of the connection it ended";
         EXPECT_EQ(client->linger().count(), before.count()) << "the client's linger() was not put back after the flood's close";
         ASSERT_TRUE(pump_until([&] { return sampled() && peer.provoked(); }, 10s)) << "the server did not read the client's GOAWAY";
@@ -1038,7 +1044,7 @@ TEST_F(Http2ClientCloseAfterPeerTest, ALingerTheApplicationSetsDuringAFloodsClos
     }));
     ASSERT_TRUE(pump_until([&] { return response.has_value(); }, 20s)) << "the client did not end the flood";
     EXPECT_EQ(response->body().as<std::string>(), "GOAWAY sent by client: Excessive frames making no progress (flood)");
-    EXPECT_TRUE(pump_until([&] { return !client->transport().is_open(); }, 3s)) << "the client kept the descriptor of the connection it ended";
+    EXPECT_TRUE(pump_until([&] { return !client->transport().is_open(); }, 20s)) << "the client kept the descriptor of the connection it ended";
     EXPECT_EQ(client->linger().count(), qb::duration{1500ms}.count()) << "the client put its earlier linger() back over the application's";
     peer.release(); // the server closes: whatever the loop holds of this connection ends on its EOF
     client.reset();

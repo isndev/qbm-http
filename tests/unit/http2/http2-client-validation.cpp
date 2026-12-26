@@ -85,7 +85,7 @@ struct ClientTestPeer {
         auto context        = std::make_unique<RequestContext>();
         context->callback   = std::move(callback);
         context->created_at = pushed_at;
-        context->timeout    = 60s;
+        context->timeout    = client._request_timeout;
         client.include_timeout(context->timeout);
         context->stream_id = stream_id;
         client._active_requests.hold(key, std::move(context));
@@ -96,7 +96,7 @@ struct ClientTestPeer {
         auto context        = std::make_unique<RequestContext>();
         context->callback   = std::move(callback);
         context->created_at = pushed_at;
-        context->timeout    = 60s;
+        context->timeout    = client._request_timeout;
         client.include_timeout(context->timeout);
         context->id = client._next_request_id++;
         client._pending_requests.push_back(std::move(context));
@@ -175,7 +175,7 @@ struct ClientTestPeer {
         auto context        = std::make_unique<RequestContext>();
         context->callback   = std::move(callback);
         context->created_at = pushed_at;
-        context->timeout    = 60s;
+        context->timeout    = client._request_timeout;
         client.include_timeout(context->timeout);
         context->stream_id = stream_id;
         context->id        = client._next_request_id++;
@@ -195,7 +195,7 @@ struct ClientTestPeer {
         for (std::size_t i = 0; i < members; ++i) {
             auto context        = std::make_unique<RequestContext>();
             context->created_at = pushed_at;
-            context->timeout    = 60s;
+            context->timeout    = client._request_timeout;
             client.include_timeout(context->timeout);
             context->batch_id    = batch_id;
             context->batch_index = i;
@@ -795,17 +795,18 @@ TEST(Http2ClientStepReads, ArmingTheTimeoutReadsTwoRequestsWhateverTheRegistryGr
 }
 
 // The timer is armed for the earliest deadline: the oldest request in flight's, whichever request is answered -- the
-// oldest, or another --, then with none in flight the queue's first; and for nothing once no request is left.
+// oldest, or another --, then with none in flight the queue's first; and for nothing once no request is left. The ages
+// are minutes apart: what the case itself takes makes no other request due.
 TEST(Http2ClientStepReads, TheTimeoutIsArmedForTheOldestRequestInFlightThenForTheQueuesFirst) {
     using namespace http2_client_validation_test;
     qb::io::async::init();
     Heard heard;
     auto  client = qb::http2::make_client("https://localhost:1");
-    client->set_request_timeout(60s);
+    client->set_request_timeout(60min);
     const auto now = std::chrono::steady_clock::now();
-    // In the order they were sent, which is the order they were pushed: 50, 40 and 10 seconds ago; two more wait.
-    const std::array<instant, 3> sent{now - 50s, now - 40s, now - 10s};
-    const std::array<instant, 2> waiting{now - 5s, now - 1s};
+    // In the order they were sent, which is the order they were pushed: 50, 40 and 10 minutes ago; two more wait.
+    const std::array<instant, 3> sent{now - 50min, now - 40min, now - 10min};
+    const std::array<instant, 2> waiting{now - 5min, now - 1min};
     // Their keys are not in that order: the order is the sending's, not the keys'.
     peer::hold(*client, 30, 1, sent[0], heard.by(30));
     peer::hold(*client, 10, 3, sent[1], heard.by(10));
@@ -817,7 +818,7 @@ TEST(Http2ClientStepReads, TheTimeoutIsArmedForTheOldestRequestInFlightThenForTh
         const auto before = std::chrono::steady_clock::now();
         step();
         const auto after = std::chrono::steady_clock::now();
-        return armed_for_the_request_pushed_at(*client, expected, 60s, before, after);
+        return armed_for_the_request_pushed_at(*client, expected, 60min, before, after);
     };
     EXPECT_TRUE(armed_after([&] { peer::arm(*client); }, sent[0])) << "three in flight: the oldest's deadline";
     EXPECT_TRUE(armed_after([&] { peer::answer(*client, 20); }, sent[0])) << "the newest answered: still the oldest's";
@@ -828,33 +829,33 @@ TEST(Http2ClientStepReads, TheTimeoutIsArmedForTheOldestRequestInFlightThenForTh
 
     // A request held after one pushed later -- a callback under a send that sent another first -- is still the first
     // due: the timer is armed for it, and it alone is answered when it alone is due.
-    peer::hold(*client, 41, 7, now - 12s, heard.by(41));
-    peer::hold(*client, 42, 9, now - 3s, heard.by(42));
+    peer::hold(*client, 41, 7, now - 12min, heard.by(41));
+    peer::hold(*client, 42, 9, now - 3min, heard.by(42));
     EXPECT_TRUE(armed_after(
         [&] {
-            peer::hold(*client, 43, 11, now - 55s, heard.by(43));
+            peer::hold(*client, 43, 11, now - 55min, heard.by(43));
             peer::arm(*client);
         },
-        now - 55s))
+        now - 55min))
         << "held last, pushed first: its deadline";
-    peer::hold(*client, 44, 13, now - 61s, heard.by(44)); // due
+    peer::hold(*client, 44, 13, now - 61min, heard.by(44)); // due
     peer::fire(*client);
-    ASSERT_EQ(heard.answers.size(), 4u) << "the request pushed 61 s ago under a timeout of 60 s was not answered, or not alone";
+    ASSERT_EQ(heard.answers.size(), 4u) << "the request pushed 61 min ago under a timeout of 60 min was not answered, or not alone";
     EXPECT_EQ(heard.answers.back(), (std::pair<std::uint32_t, int>{44u, 408}));
-    EXPECT_TRUE(armed_after([&] { peer::arm(*client); }, now - 55s));
-    EXPECT_TRUE(armed_after([&] { peer::answer(*client, 43); }, now - 12s));
-    EXPECT_TRUE(armed_after([&] { peer::answer(*client, 42); }, now - 12s));
+    EXPECT_TRUE(armed_after([&] { peer::arm(*client); }, now - 55min));
+    EXPECT_TRUE(armed_after([&] { peer::answer(*client, 43); }, now - 12min));
+    EXPECT_TRUE(armed_after([&] { peer::answer(*client, 42); }, now - 12min));
     EXPECT_TRUE(armed_after([&] { peer::answer(*client, 41); }, waiting[0])) << "none in flight: the queue's first";
     ASSERT_EQ(heard.answers.size(), 7u);
     EXPECT_EQ(peer::indexed(*client), 0u);
 
     // The queue's requests time out in their turn; with none left the timer is not armed.
-    peer::age_queue(*client, 58s); // now 63 and 59 seconds old under the original 60-second limit
+    peer::age_queue(*client, 58min); // now 63 and 59 minutes old under a limit of 60
     peer::fire(*client);
-    ASSERT_EQ(heard.answers.size(), 8u) << "the first queued request was due after 60 seconds";
+    ASSERT_EQ(heard.answers.size(), 8u) << "the first queued request was due after 60 minutes";
     EXPECT_EQ(heard.answers.back(), (std::pair<std::uint32_t, int>{0u, 408}));
     EXPECT_EQ(peer::queued(*client), 1u);
-    peer::age_queue(*client, 2s);
+    peer::age_queue(*client, 2min);
     peer::fire(*client);
     ASSERT_EQ(heard.answers.size(), 9u);
     EXPECT_EQ(peer::queued(*client), 0u);

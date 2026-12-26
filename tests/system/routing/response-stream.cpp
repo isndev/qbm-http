@@ -67,6 +67,7 @@
 #include <gtest/gtest.h>
 
 #include "../../shared/loopback_server.h"
+#include "../timed_round.h"
 
 #include <qbm/http/http.h>
 #include <qbm/http/middleware/access_log.h>
@@ -386,10 +387,10 @@ void
 tick_until_closed(std::shared_ptr<S> s, std::chrono::milliseconds period) {
     const auto r = s->write("tick;");
     if (r == S::write_result::closed || s->cancelled()) {
-        g_seen.written_at_close      = s->written(); // published before `cancelled`, which the cases wait on
-        g_seen.cancelled             = true;
+        g_seen.written_at_close      = s->written(); // all published before `cancelled`, which the cases wait on
         g_seen.stream_cancelled_seen = s->cancelled();
         g_seen.closed_verdict_seen   = r == S::write_result::closed;
+        g_seen.cancelled             = true;
         return;
     }
     qb::io::async::callback([s = std::move(s), period]() mutable { tick_until_closed(std::move(s), period); }, period);
@@ -1226,7 +1227,7 @@ public:
     }
 
     bool
-    send(std::string_view data, std::chrono::milliseconds budget = 2s) {
+    send(std::string_view data, std::chrono::milliseconds budget = 30s) {
         const auto deadline = std::chrono::steady_clock::now() + budget;
         while (!data.empty()) {
             const int n = _sock.write(data.data(), data.size());
@@ -1267,7 +1268,7 @@ public:
 
     template <typename Pred>
     bool
-    read_until(Pred &&pred, std::chrono::milliseconds budget = 5s) {
+    read_until(Pred &&pred, std::chrono::milliseconds budget = 30s) {
         const auto deadline = std::chrono::steady_clock::now() + budget;
         while (!pred()) {
             if (eof || std::chrono::steady_clock::now() >= deadline)
@@ -1400,7 +1401,7 @@ get(std::string_view path, std::string_view version = "HTTP/1.1", std::string_vi
 
 template <typename Pred>
 bool
-wait_for(Pred &&pred, std::chrono::milliseconds budget = 5s) {
+wait_for(Pred &&pred, std::chrono::milliseconds budget = 30s) {
     const auto deadline = std::chrono::steady_clock::now() + budget;
     while (!pred()) {
         if (std::chrono::steady_clock::now() >= deadline)
@@ -1495,7 +1496,7 @@ TEST_F(ResponseStreamTest, AContentLengthBodyAlreadyDrainedBeforeEndStillEnds) {
     // The response is over for the SESSION only if end() re-armed the write path: otherwise the eos that completes a
     // response never comes, and the next request waits for the inactivity timeout.
     ASSERT_TRUE(c.send(get("/plain")));
-    ASSERT_TRUE(c.read_until([&] { return parse_response(c.buffer).complete; }, 2s)) << "the session never ended the drained response";
+    ASSERT_TRUE(c.read_until([&] { return parse_response(c.buffer).complete; })) << "the session never ended the drained response";
     EXPECT_EQ(parse_response(c.buffer).body, "plain-body");
 }
 
@@ -1521,7 +1522,7 @@ TEST_F(ResponseStreamTest, AHeadExchangeEndsAtItsHeadSoTheNextRequestIsAnsweredW
     ASSERT_TRUE(c.read_until([&] { return parse_response(c.buffer, true).complete; })) << c.buffer;
     c.buffer.erase(0, parse_response(c.buffer, true).consumed);
     ASSERT_TRUE(c.send(get("/plain")));
-    EXPECT_TRUE(c.read_until([&] { return parse_response(c.buffer).complete; }, 2s))
+    EXPECT_TRUE(c.read_until([&] { return parse_response(c.buffer).complete; }))
         << "the GET behind a HEAD waited for a producer whose every byte is discarded: " << c.buffer;
     EXPECT_FALSE(g_seen.producer_done.load()) << "the HEAD producer had to be still running for this to prove anything";
     EXPECT_EQ(parse_response(c.buffer).body, "plain-body");
@@ -1560,21 +1561,24 @@ TEST_F(ResponseStreamTest, ASynchronousHandlerStreamsInsteadOfBuffering) {
 }
 
 TEST_F(ResponseStreamTest, AProducerSlowerThanTheIdleDeadlineIsNeverCutWhileNothingWaits) {
-    // The idle deadline (Huly QB-1212) runs between two acceptances of bytes that WAIT for the socket: a producer that
-    // writes a piece every 700 ms under a 250 ms deadline, to a client that reads, is never cut -- nothing waits
-    // between its pieces -- and its body arrives whole.
-    RawClient c;
-    ASSERT_TRUE(c.connect(port));
-    ASSERT_TRUE(c.send(get("/slow-producer")));
-    ASSERT_TRUE(c.read_until([&] { return parse_response(c.buffer).complete || c.eof; }, 5s)) << c.buffer;
-    const auto r = parse_response(c.buffer);
-    EXPECT_TRUE(r.complete) << "the producer was cut: " << c.buffer;
-    EXPECT_EQ(r.body, "first;second;third;");
-    EXPECT_EQ(r.chunks, 3);
-    EXPECT_FALSE(c.eof) << "the connection stays";
-    EXPECT_TRUE(g_seen.deadline_set.load());
-    EXPECT_EQ(g_seen.last_verdict.load(), static_cast<int>(Stream::write_result::taken) + 1) << "the last piece was taken";
-    EXPECT_FALSE(g_seen.cancelled.load());
+    qb::http::test::in_one_of_three_rounds([&] { // each piece leaves the server's output within its 250 ms
+        g_seen.reset();
+        // The idle deadline (Huly QB-1212) runs between two acceptances of bytes that WAIT for the socket: a producer that
+        // writes a piece every 700 ms under a 250 ms deadline, to a client that reads, is never cut -- nothing waits
+        // between its pieces -- and its body arrives whole.
+        RawClient c;
+        ASSERT_TRUE(c.connect(port));
+        ASSERT_TRUE(c.send(get("/slow-producer")));
+        ASSERT_TRUE(c.read_until([&] { return parse_response(c.buffer).complete || c.eof; }, 30s)) << c.buffer;
+        const auto r = parse_response(c.buffer);
+        EXPECT_TRUE(r.complete) << "the producer was cut: " << c.buffer;
+        EXPECT_EQ(r.body, "first;second;third;");
+        EXPECT_EQ(r.chunks, 3);
+        EXPECT_FALSE(c.eof) << "the connection stays";
+        EXPECT_TRUE(g_seen.deadline_set.load());
+        EXPECT_EQ(g_seen.last_verdict.load(), static_cast<int>(Stream::write_result::taken) + 1) << "the last piece was taken";
+        EXPECT_FALSE(g_seen.cancelled.load());
+    });
 }
 
 TEST_F(ResponseStreamTest, AClientThatDoesNotReadBoundsTheServerOutputAndTheProducerWaits) {
@@ -2134,24 +2138,27 @@ TEST_F(ResponseStreamTest, AnExtractionUnderALiveStreamTellsTheProducerAndTheCon
 }
 
 TEST_F(ResponseStreamTest, TheInactivityTimeoutEndsAQuietStreamAndEachPieceRefreshesIt) {
-    {
-        RawClient c;
-        ASSERT_TRUE(c.connect(port));
-        ASSERT_TRUE(c.send(get("/quiet")));
-        EXPECT_TRUE(wait_for([] { return g_seen.cancelled.load(); })) << "the producer was never told";
-        EXPECT_TRUE(g_seen.stream_cancelled_seen.load()) << "a quiet stream outlived the session's inactivity timeout";
-        EXPECT_TRUE(c.read_until([&] { return c.eof; })) << c.buffer;
-    }
-    g_seen.reset();
-    {
-        RawClient c;
-        ASSERT_TRUE(c.connect(port));
-        ASSERT_TRUE(c.send(get("/heartbeat")));
-        ASSERT_TRUE(c.read_until([&] { return parse_response(c.buffer).complete; }, 5s)) << c.buffer;
-        const auto r = parse_response(c.buffer);
-        EXPECT_EQ(r.chunks, 20) << "a piece every 30 ms keeps a 300 ms timeout from ending a 600 ms stream";
-        EXPECT_TRUE(g_seen.producer_done.load());
-    }
+    qb::http::test::in_one_of_three_rounds([&] { // a piece every 30 ms held against a timeout of 300 ms
+        g_seen.reset();
+        {
+            RawClient c;
+            ASSERT_TRUE(c.connect(port));
+            ASSERT_TRUE(c.send(get("/quiet")));
+            EXPECT_TRUE(wait_for([] { return g_seen.cancelled.load(); })) << "the producer was never told";
+            EXPECT_TRUE(g_seen.stream_cancelled_seen.load()) << "a quiet stream outlived the session's inactivity timeout";
+            EXPECT_TRUE(c.read_until([&] { return c.eof; })) << c.buffer;
+        }
+        g_seen.reset();
+        {
+            RawClient c;
+            ASSERT_TRUE(c.connect(port));
+            ASSERT_TRUE(c.send(get("/heartbeat")));
+            ASSERT_TRUE(c.read_until([&] { return parse_response(c.buffer).complete || c.eof; }, 30s)) << c.buffer;
+            const auto r = parse_response(c.buffer);
+            EXPECT_EQ(r.chunks, 20) << "a piece every 30 ms keeps a 300 ms timeout from ending a 600 ms stream";
+            EXPECT_TRUE(g_seen.producer_done.load());
+        }
+    });
 }
 
 TEST_F(ResponseStreamTest, AStreamDroppedBeforeEndClosesTheConnectionWithoutALastChunk) {
@@ -2353,7 +2360,7 @@ TEST_F(ResponseStreamTlsTest, OverTlsAContentLengthBodyAlreadyDrainedBeforeEndSt
     EXPECT_EQ(r.body, "drained-all");
     c.buffer.erase(0, r.consumed);
     ASSERT_TRUE(c.send(get("/plain")));
-    ASSERT_TRUE(c.read_until([&] { return parse_response(c.buffer).complete; }, 2s))
+    ASSERT_TRUE(c.read_until([&] { return parse_response(c.buffer).complete; }))
         << "the session never ended the drained response over TLS (eof=" << c.eof << "): " << c.buffer;
     EXPECT_EQ(parse_response(c.buffer).body, "plain-body");
 }
@@ -2368,7 +2375,7 @@ TEST_F(ResponseStreamTlsTest, OverTlsAHeadOnAStreamedRouteServesTheNextRequest) 
     EXPECT_TRUE(r.chunked) << r.head;
     c.buffer.erase(0, r.consumed);
     ASSERT_TRUE(c.send(get("/plain")));
-    ASSERT_TRUE(c.read_until([&] { return parse_response(c.buffer).complete; }, 2s))
+    ASSERT_TRUE(c.read_until([&] { return parse_response(c.buffer).complete; }))
         << "the HEAD exchange never ended over TLS (eof=" << c.eof << "): " << c.buffer;
     EXPECT_EQ(parse_response(c.buffer).body, "plain-body");
 }

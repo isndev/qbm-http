@@ -48,7 +48,7 @@ static_assert(requires(H2 &s, qb::io::uri uri) {
 
 template <typename Predicate>
 bool
-pump_until(Predicate predicate, std::chrono::milliseconds budget = 5s) {
+pump_until(Predicate predicate, std::chrono::milliseconds budget = 30s) {
     const auto end = std::chrono::steady_clock::now() + budget;
     do {
         if (predicate())

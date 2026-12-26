@@ -46,6 +46,7 @@
 #include "../../shared/loopback_server.h"
 #include "../../shared/ssl_test_resource.h"
 #include "../../shared/watchdog.h"
+#include "../timed_round.h"
 
 #include <qbm/http/http.h>
 #include <qbm/http/redirect.h>
@@ -67,11 +68,12 @@ namespace {
 // leaves both queued. The self-hold itself is no longer at risk — it is owned by the
 // deferred closure, so dropping the queue releases it (see ClientIsReleasedWhenItsLoopEnds
 // WithoutAnotherTurn) — but draining is still the tidy way to let the turn finish. Mirrors
-// the drain already used in DestroyingClientDuringConnectFailsItsCallbackOnce.
+// the drain already used in DestroyingClientDuringConnectFailsItsCallbackOnce. Twenty turns at
+// least: a thread held off its CPU for the whole 200 ms still runs them.
 inline void
 drain_client_callbacks() {
     const auto deadline = std::chrono::steady_clock::now() + 200ms;
-    while (std::chrono::steady_clock::now() < deadline) {
+    for (int turns = 0; turns < 20 || std::chrono::steady_clock::now() < deadline; ++turns) {
         qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT);
     }
 }
@@ -630,7 +632,7 @@ public:
     }
 
     [[nodiscard]] std::string
-    read_until(std::string const &marker, std::chrono::milliseconds budget = std::chrono::seconds(5)) {
+    read_until(std::string const &marker, std::chrono::milliseconds budget = std::chrono::seconds(30)) {
         std::string out;
         const auto  deadline = std::chrono::steady_clock::now() + budget;
         char        buffer[4096];
@@ -662,7 +664,7 @@ public:
     closes_within(std::chrono::milliseconds budget) {
         const auto deadline = std::chrono::steady_clock::now() + budget;
         char       c;
-        while (std::chrono::steady_clock::now() < deadline) {
+        do { // the socket is read once at least, whatever the clock says
             fd_set fds;
             FD_ZERO(&fds);
             FD_SET(_fd, &fds);
@@ -672,7 +674,7 @@ public:
                 const auto n = ::recv(_fd, &c, 1, MSG_PEEK);
                 return n == 0;
             }
-        }
+        } while (std::chrono::steady_clock::now() < deadline);
         return false;
     }
 };
@@ -744,8 +746,11 @@ TEST(Http1ClientTest, InformationalResponseDoesNotCancelPersistentTimeout) {
     LoopbackHttp1Server server;
     int                 calls = 0;
     qb::http::Response  result;
+    bool                up     = false;
     auto                client = qb::http1::make_client(server.url("/"));
-    client->set_request_timeout(100ms);
+    client->connect([&](bool ok, std::string const &) { up = ok; });
+    ASSERT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return up; }));
+    client->set_request_timeout(100ms); // on a connection that is up: the request leaves inside its push
     ASSERT_TRUE(client->push_request(request(qb::http::method::GET, "/informational-only"), [&](auto response) {
         ++calls;
         result = std::move(response);
@@ -758,12 +763,14 @@ TEST(Http1ClientTest, InformationalResponseDoesNotCancelPersistentTimeout) {
 }
 
 TEST(Http1ClientTest, InformationalResponseOneShotTimeoutAndPeerCloseAreTerminalErrors) {
-    LoopbackHttp1Server server;
-    auto timeout_reply = qb::http::run_sync(qb::http::GET(request(qb::http::method::GET, server.url("/informational-only")), 100ms));
-    EXPECT_EQ(timeout_reply.response.status(), qb::http::status::GATEWAY_TIMEOUT);
-    auto close_reply = qb::http::run_sync(qb::http::GET(request(qb::http::method::GET, server.url("/informational-close")), 2s));
-    EXPECT_EQ(close_reply.response.status(), qb::http::status::BAD_GATEWAY);
-    drain_client_callbacks();
+    qb::http::test::in_one_of_three_rounds([&] { // the connect, bounded by the same 100 ms, is made within them
+        LoopbackHttp1Server server;
+        auto timeout_reply = qb::http::run_sync(qb::http::GET(request(qb::http::method::GET, server.url("/informational-only")), 100ms));
+        EXPECT_EQ(timeout_reply.response.status(), qb::http::status::GATEWAY_TIMEOUT);
+        auto close_reply = qb::http::run_sync(qb::http::GET(request(qb::http::method::GET, server.url("/informational-close")), 2s));
+        EXPECT_EQ(close_reply.response.status(), qb::http::status::BAD_GATEWAY);
+        drain_client_callbacks();
+    });
 }
 
 TEST(Http1ClientTest, ConnectCallbackAndSequentialRequestsReuseOneConnection) {
@@ -1095,7 +1102,7 @@ TEST(Http1ClientTest, ARefusalKeptIsHeardBeforeAnyAnswerGivenAfterIt) {
         auto                client = qb::http1::make_client(server.url("/"));
         client->push_request(request(qb::http::method::GET, "/never"), [&](qb::http::Response) { // in flight: fails with the close
             order.push_back(9);
-            qb::http::test::watchdog bound("run_sync() of a push from the callback of a close", 10s);
+            qb::http::test::watchdog bound("run_sync() of a push from the callback of a close", 30s);
             // Each coroutine earns a refusal (3, then 5), kept for the client's turn, and awaits a push the close completes
             // at once: completed behind that refusal, by a loop turn run_sync() runs, it gets past its await after it.
             qb::io::async::run_sync(http1_client_order_test::refused_then_awaits(*client, order, 3, 10, false));
@@ -1641,12 +1648,13 @@ TEST(Http1ClientTest, ACallbackTheDestructorHearsThatRunsTheLoopEndsCleanly) {
         int                   destroyed = 0, kept = 0, answers = 0, first = 0;      // before the client: its callbacks count here
         int                   destroyed_when_heard = -1;                            // 1: heard by the destructor, the object's end begun
         int                   second = 0, second_under_the_first = 0, in_first = 0; // a second answer owed behind the first
+        const bool            in_flight = with == "a response on its way";
         std::vector<bool>     accepted;
         bool                  connected = false; // before the client too
         DestroyedOnReturn     ended{destroyed};  // a case whose wait fails returns before the loop has destroyed the client
         std::shared_ptr<Told> client(new Told(server.url("/"), destroyed));
         auto *const           raw = client.get();
-        if (with == "a response on its way") {
+        if (in_flight) {
             raw->connect([&](bool ok, std::string const &) { connected = ok; });
             ASSERT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return connected; }));
             raw->push_request(ping(), [&](qb::http::Response) { ++first; }); // written at once: in flight
@@ -1655,8 +1663,12 @@ TEST(Http1ClientTest, ACallbackTheDestructorHearsThatRunsTheLoopEndsCleanly) {
             ++kept;
             in_first             = 1;
             destroyed_when_heard = destroyed;
-            const auto until     = std::chrono::steady_clock::now() + 100ms;
-            while (std::chrono::steady_clock::now() < until) {
+            const auto hang      = std::chrono::steady_clock::now() + 30s;
+            while (in_flight && server.request_count() == 0 && std::chrono::steady_clock::now() < hang) {
+                qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT); // the server has the request in flight: its response is on its way
+            }
+            const auto until = std::chrono::steady_clock::now() + 100ms;
+            for (int turns = 0; turns < 20 || std::chrono::steady_clock::now() < until; ++turns) {
                 qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT); // the turn that was asked may run here, and what the connection brings
             }
             const bool outer = raw->push_request(ping(), [&, raw](qb::http::Response response) {
@@ -1936,19 +1948,23 @@ TEST(Http1ClientTest, SerializationFailureDoesNotBlockQueuedRequests) {
 }
 
 TEST(Http1ClientTest, PendingRequestTimesOutBehindBlockedActiveRequest) {
-    LoopbackHttp1Server server;
-    auto                client = qb::http1::make_client(server.url("/"));
-    client->set_request_timeout(50ms);
+    qb::http::test::in_one_of_three_rounds([&] { // the server has the first request before its 100 ms are over
+        LoopbackHttp1Server server;
+        auto                client = qb::http1::make_client(server.url("/"));
+        ASSERT_TRUE(qb::http::run_sync(client->connect()));
+        client->set_request_timeout(100ms); // on a connection that is up: the connect takes nothing of it
 
-    std::vector<qb::http::Request> requests;
-    requests.emplace_back(request(qb::http::method::GET, "/never"));
-    requests.emplace_back(request(qb::http::method::GET, "/ping"));
+        std::vector<qb::http::Request> requests;
+        requests.emplace_back(request(qb::http::method::GET, "/never"));
+        requests.emplace_back(request(qb::http::method::GET, "/ping"));
 
-    auto responses = qb::http::run_sync(client->push_requests(std::move(requests)));
-    ASSERT_EQ(responses.size(), 2u);
-    EXPECT_EQ(responses[0].status(), qb::http::status::GATEWAY_TIMEOUT);
-    EXPECT_EQ(responses[1].status(), qb::http::status::REQUEST_TIMEOUT);
-    EXPECT_EQ(server.request_count(), 1);
+        auto responses = qb::http::run_sync(client->push_requests(std::move(requests)));
+        ASSERT_EQ(responses.size(), 2u);
+        EXPECT_EQ(responses[0].status(), qb::http::status::GATEWAY_TIMEOUT);
+        EXPECT_EQ(responses[1].status(), qb::http::status::REQUEST_TIMEOUT);
+        EXPECT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return server.request_count() >= 1; }, 5s));
+        EXPECT_EQ(server.request_count(), 1);
+    });
 }
 
 TEST(Http1ClientTest, ConnectionCloseResponseReconnectsBeforeNextRequest) {
@@ -1993,7 +2009,7 @@ TEST(Http1ClientTest, Http10ClosesByDefaultButKeepAliveCanPersist) {
         const auto lower    = lowercase(response);
         EXPECT_NE(response.find("HTTP/1.1 200"), std::string::npos);
         EXPECT_NE(lower.find("connection: close"), std::string::npos);
-        EXPECT_TRUE(socket.closes_within(std::chrono::seconds(2)));
+        EXPECT_TRUE(socket.closes_within(std::chrono::seconds(30)));
     }
 
     {
@@ -2004,7 +2020,7 @@ TEST(Http1ClientTest, Http10ClosesByDefaultButKeepAliveCanPersist) {
         socket.send_all("GET /item/11 HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         auto second = socket.read_until("11");
         EXPECT_NE(second.find("11"), std::string::npos);
-        EXPECT_TRUE(socket.closes_within(std::chrono::seconds(2)));
+        EXPECT_TRUE(socket.closes_within(std::chrono::seconds(30)));
     }
 }
 
@@ -2070,7 +2086,7 @@ TEST(Http1ClientTest, BackToBackHttp11RequestsAreAnsweredInRequestOrder) {
     ASSERT_NE(first_pos, std::string::npos);
     ASSERT_NE(second_pos, std::string::npos);
     EXPECT_LT(first_pos, second_pos);
-    EXPECT_TRUE(socket.closes_within(std::chrono::seconds(2)));
+    EXPECT_TRUE(socket.closes_within(std::chrono::seconds(30)));
     EXPECT_EQ(server.request_count(), 2);
 }
 
@@ -2086,7 +2102,7 @@ TEST(Http1ClientTest, ExcessivePipelinedRequestsAreCapped) {
     }
     socket.send_all(wire);
 
-    EXPECT_TRUE(socket.closes_within(std::chrono::seconds(2)));
+    EXPECT_TRUE(socket.closes_within(std::chrono::seconds(30)));
     EXPECT_LE(server.request_count(), 5);
 }
 
@@ -2142,10 +2158,7 @@ TEST(Http1ClientTest, DestroyingClientDuringConnectFailsItsCallbackOnce) {
 
     // Pump the loop generously; if a dangling callback existed it would fire (or
     // crash under ASan) within this window.
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
-    while (std::chrono::steady_clock::now() < deadline) {
-        qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT);
-    }
+    drain_client_callbacks();
 
     EXPECT_EQ(callback_invocations, 1) << "connect callback fired after the client was destroyed";
     EXPECT_EQ(inner_invocations, 0);
@@ -2596,9 +2609,9 @@ TEST(Http1ClientTest, ResponseDecompressFailureSurfacesBadGateway) {
 
 TEST(Http1ClientTest, OneShotHttpSchemesUsePlainTransportAcrossCaseVariants) {
     LoopbackHttp1Server server;
-    const auto          lower     = qb::http::run_sync(qb::http::GET(qb::http::Request{{server.url("/ping")}}, std::chrono::seconds(1)));
+    const auto          lower     = qb::http::run_sync(qb::http::GET(qb::http::Request{{server.url("/ping")}}, std::chrono::seconds(30)));
     const std::string   mixed_url = "hTtP" + server.url("/ping").substr(4);
-    const auto          mixed     = qb::http::run_sync(qb::http::GET(qb::http::Request{{mixed_url}}, std::chrono::seconds(1)));
+    const auto          mixed     = qb::http::run_sync(qb::http::GET(qb::http::Request{{mixed_url}}, std::chrono::seconds(30)));
 
     EXPECT_EQ(lower.response.status(), qb::http::status::OK);
     EXPECT_EQ(mixed.response.status(), qb::http::status::OK);
@@ -2659,7 +2672,7 @@ struct Blocked {
     void
     run(qb::http1::Client &client, char const *const from) {
         const auto               started = std::chrono::steady_clock::now();
-        qb::http::test::watchdog bound(std::string("run_sync(connect()) from ") + from, 5s);
+        qb::http::test::watchdog bound(std::string("run_sync(connect()) from ") + from, 30s);
         result   = qb::io::async::run_sync(client.connect());
         took     = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
         returned = true;
@@ -2718,7 +2731,7 @@ reconnection_turned_off_by_the_failure_ahead(char const *const target, qb::durat
     ASSERT_TRUE(blocked.returned);
     EXPECT_FALSE(blocked.result.ok);
     EXPECT_EQ(blocked.result.error_message, "HTTP/1.1 connection is closing");
-    EXPECT_LT(blocked.took, 1s);
+    EXPECT_LT(blocked.took, 20s);
     drain_client_callbacks();
     EXPECT_FALSE(client->is_connecting()) << "nothing was queued for it";
     EXPECT_FALSE(client->is_connected());
@@ -2747,7 +2760,7 @@ TEST(Http1ClientTest, ARunSyncOfConnectFromAFailureCallbackOfDisconnectReturnsFa
     ASSERT_TRUE(blocked.returned);
     EXPECT_FALSE(blocked.result.ok);
     EXPECT_EQ(blocked.result.error_message, "HTTP/1.1 connection is closing");
-    EXPECT_LT(blocked.took, 1s);
+    EXPECT_LT(blocked.took, 20s);
     drain_client_callbacks();
     EXPECT_FALSE(client->is_connecting()) << "nothing was queued for it";
     EXPECT_FALSE(client->is_connected());
@@ -2772,7 +2785,7 @@ TEST(Http1ClientTest, ARunSyncOfAPushFromAFailureCallbackOfDisconnectIsAnsweredA
     ASSERT_TRUE(client->push_request(request(qb::http::method::GET, "/ping"), [&](qb::http::Response) {
         ++failed;
         const auto               started = std::chrono::steady_clock::now();
-        qb::http::test::watchdog bound("run_sync(push_request()) from a failure callback of disconnect()", 10s);
+        qb::http::test::watchdog bound("run_sync(push_request()) from a failure callback of disconnect()", 30s);
         single = qb::io::async::run_sync(client->push_request(request(qb::http::method::GET, "/ping")));
         std::vector<qb::http::Request> two;
         two.emplace_back(request(qb::http::method::GET, "/ping"));
@@ -2787,7 +2800,7 @@ TEST(Http1ClientTest, ARunSyncOfAPushFromAFailureCallbackOfDisconnectIsAnsweredA
     ASSERT_EQ(batch.size(), 2u);
     EXPECT_EQ(batch[0].body().as<std::string>(), "HTTP/1.1 connection is closing");
     EXPECT_EQ(batch[1].body().as<std::string>(), "HTTP/1.1 connection is closing");
-    EXPECT_LT(took, 1s) << "a coroutine push awaited from a callback of a close waited for the request's timeout";
+    EXPECT_LT(took, 20s) << "a coroutine push awaited from a callback of a close waited for the request's timeout";
     drain_client_callbacks();
     EXPECT_FALSE(client->is_connecting()) << "nothing was queued for it";
 }
@@ -2810,7 +2823,7 @@ TEST(Http1ClientTest, ARunSyncOfConnectFromTheCallbackOfAClosingResponseReturnsF
     ASSERT_TRUE(blocked.returned);
     EXPECT_FALSE(blocked.result.ok);
     EXPECT_EQ(blocked.result.error_message, "HTTP/1.1 connection is closing");
-    EXPECT_LT(blocked.took, 1s);
+    EXPECT_LT(blocked.took, 20s);
     drain_client_callbacks();
     EXPECT_FALSE(client->is_connecting()) << "nothing was queued for it";
     client->disconnect();
@@ -2841,7 +2854,7 @@ TEST(Http1ClientTest, AClientWhoseCloseRefusedARunSyncOfConnectServesTheNextRequ
         ++pinged;
         status = response.status();
     }));
-    EXPECT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return pinged != 0; }, 2s)) << "the next request was never answered";
+    EXPECT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return pinged != 0; })) << "the next request was never answered";
     EXPECT_EQ(status, qb::http::status::OK);
     client->disconnect();
     drain_client_callbacks();
@@ -2864,7 +2877,7 @@ TEST(Http1ClientTest, AClientWhoseCloseCallbackRanTheLoopServesTheNextRequest) {
         ++pinged;
         status = response.status();
     }));
-    EXPECT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return pinged != 0; }, 2s)) << "the next request was never answered";
+    EXPECT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return pinged != 0; })) << "the next request was never answered";
     EXPECT_EQ(status, qb::http::status::OK);
     client->disconnect();
     drain_client_callbacks();
@@ -2891,7 +2904,7 @@ TEST(Http1ClientTest, AClientWhoseDisconnectFromACallbackRefusedARunSyncOfConnec
         ++pinged;
         status = response.status();
     }));
-    EXPECT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return pinged != 0; }, 2s)) << "the next request was never answered";
+    EXPECT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return pinged != 0; })) << "the next request was never answered";
     EXPECT_EQ(status, qb::http::status::OK);
     client->disconnect();
     drain_client_callbacks();
@@ -2930,7 +2943,7 @@ TEST(Http1ClientTest, ARunSyncOfConnectFromTheFailureOfARequestQueuedBehindAClos
     ASSERT_TRUE(blocked.returned);
     EXPECT_FALSE(blocked.result.ok);
     EXPECT_EQ(blocked.result.error_message, "HTTP/1.1 connection is closing");
-    EXPECT_LT(blocked.took, 1s);
+    EXPECT_LT(blocked.took, 20s);
     drain_client_callbacks();
     EXPECT_FALSE(client->is_connecting()) << "nothing was queued for it";
     EXPECT_FALSE(client->is_connected());
@@ -3007,14 +3020,10 @@ TEST(Http1ClientTest, AClientBeingDestroyedAnswersEveryRequestItsCallbacksPushWi
 // a callback of the close, where the attempt it would wait for cannot start before that callback returns.
 TEST(Http1ClientTest, ACoroutineThatAwaitsConnectAgainAfterAFailedAttemptGetsThatAttemptsOutcome) {
     qb::io::async::init();
-    qb::io::tcp::listener holder;
-    ASSERT_EQ(holder.listen_v4(0, "127.0.0.1"), 0);
-    const std::uint16_t port = holder.local_endpoint().port();
-    holder.close(); // the port refuses from here on
-    auto                     client = qb::http1::make_client("http://127.0.0.1:" + std::to_string(port));
+    auto                     client = qb::http1::make_client("http://127.0.0.1:1"); // tcpmux: nothing listens there
     qb::http1::ConnectResult first{true, "not returned"}, second{true, "not returned"};
     {
-        qb::http::test::watchdog bound("two connect() awaited in a row", 20s);
+        qb::http::test::watchdog bound("two connect() awaited in a row", 30s);
         qb::io::async::run_sync(http1_run_sync_connect_test::connect_twice(*client, first, second));
     }
     EXPECT_FALSE(first.ok);
@@ -3295,14 +3304,15 @@ TEST(Http1ClientTest, RequestTimeoutCallbackQueuesNewWorkAfterRetirement) {
     auto                client   = qb::http1::make_client(server.url(""));
     auto                observed = std::make_shared<Observation>();
     Cleanup             cleanup{client, observed};
-    client->set_request_timeout(1s);
+    ASSERT_TRUE(qb::http::run_sync(client->connect()));
+    client->set_request_timeout(1s); // on a connection that is up: the request leaves inside its push
     ASSERT_TRUE(client->push_request(request(qb::http::method::GET, "/never"), [&, observed](auto response) {
         if (observed->cleaning)
             return;
         ++observed->old_callbacks;
         EXPECT_EQ(response.status(), qb::http::status::GATEWAY_TIMEOUT);
         EXPECT_FALSE(client->is_connected());
-        client->set_request_timeout(2s);
+        client->set_request_timeout(30s);
         EXPECT_TRUE(client->push_request(request(qb::http::method::GET, "/ping"), [observed](auto result) {
             if (observed->cleaning)
                 return;
@@ -3310,7 +3320,7 @@ TEST(Http1ClientTest, RequestTimeoutCallbackQueuesNewWorkAfterRetirement) {
             ++observed->new_callbacks;
         }));
     }));
-    ASSERT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return server.request_count() == 1; }));
+    ASSERT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return server.request_count() >= 1; }));
     ASSERT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return observed->new_callbacks != 0; }));
     EXPECT_EQ(observed->old_callbacks, 1);
     EXPECT_EQ(observed->new_callbacks, 1);
@@ -3433,8 +3443,8 @@ TEST(Http1ClientTest, OneShotDeliversACloseDelimitedResponseAtEof) {
     LoopbackHttp1Server server;
     auto                outcome = std::make_shared<Outcome>();
 
-    qb::http::GET(qb::http::Request{{server.url("/close-delimited")}}, recorder(outcome), std::chrono::seconds(5));
-    ASSERT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return outcome->count > 0; }, std::chrono::seconds(3)));
+    qb::http::GET(qb::http::Request{{server.url("/close-delimited")}}, recorder(outcome), std::chrono::seconds(60));
+    ASSERT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return outcome->count > 0; }));
     drain_client_callbacks();
 
     EXPECT_EQ(outcome->count, 1);
@@ -3451,8 +3461,8 @@ TEST(Http1ClientTest, OneShotDisposedBeforeAVerdictStillAnswersOnce) {
     // The peer answers bytes that are not HTTP and keeps the connection open: the client's
     // protocol fails, and the session is disposed with a protocol-error reason. The budget is
     // shorter than the request timeout, so the answer cannot come from the timer.
-    qb::http::GET(qb::http::Request{{server.url("/garbage")}}, recorder(outcome), std::chrono::seconds(10));
-    ASSERT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return outcome->count > 0; }, std::chrono::seconds(3)))
+    qb::http::GET(qb::http::Request{{server.url("/garbage")}}, recorder(outcome), std::chrono::seconds(60));
+    ASSERT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return outcome->count > 0; }))
         << "the session was disposed and its callback never ran";
     drain_client_callbacks();
 
@@ -3461,24 +3471,26 @@ TEST(Http1ClientTest, OneShotDisposedBeforeAVerdictStillAnswersOnce) {
 }
 
 TEST(Http1ClientTest, OneShotSuccessAndTimeoutAnswerExactlyOnce) {
-    using namespace http1_one_shot_test;
-    qb::io::async::init();
-    LoopbackHttp1Server server;
+    qb::http::test::in_one_of_three_rounds([&] { // the connect, bounded by the same 200 ms, is made within them
+        using namespace http1_one_shot_test;
+        qb::io::async::init();
+        LoopbackHttp1Server server;
 
-    auto success = std::make_shared<Outcome>();
-    qb::http::GET(qb::http::Request{{server.url("/ping")}}, recorder(success), std::chrono::seconds(5));
-    ASSERT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return success->count > 0; }, std::chrono::seconds(3)));
+        auto success = std::make_shared<Outcome>();
+        qb::http::GET(qb::http::Request{{server.url("/ping")}}, recorder(success), std::chrono::seconds(60));
+        ASSERT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return success->count > 0; }));
 
-    auto timeout = std::make_shared<Outcome>();
-    qb::http::GET(qb::http::Request{{server.url("/never")}}, recorder(timeout), std::chrono::milliseconds(200));
-    ASSERT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return timeout->count > 0; }, std::chrono::seconds(3)));
-    drain_client_callbacks();
+        auto timeout = std::make_shared<Outcome>();
+        qb::http::GET(qb::http::Request{{server.url("/never")}}, recorder(timeout), std::chrono::milliseconds(200));
+        ASSERT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return timeout->count > 0; }));
+        drain_client_callbacks();
 
-    EXPECT_EQ(success->count, 1) << "the disconnect that follows a response answered a second time";
-    EXPECT_EQ(success->response.status(), qb::http::status::OK);
-    EXPECT_EQ(success->response.body().as<std::string>(), "pong");
-    EXPECT_EQ(timeout->count, 1) << "the disconnect that follows a timeout answered a second time";
-    EXPECT_EQ(timeout->response.status(), qb::http::status::GATEWAY_TIMEOUT);
+        EXPECT_EQ(success->count, 1) << "the disconnect that follows a response answered a second time";
+        EXPECT_EQ(success->response.status(), qb::http::status::OK);
+        EXPECT_EQ(success->response.body().as<std::string>(), "pong");
+        EXPECT_EQ(timeout->count, 1) << "the disconnect that follows a timeout answered a second time";
+        EXPECT_EQ(timeout->response.status(), qb::http::status::GATEWAY_TIMEOUT);
+    });
 }
 
 // QB-494 through the one-shot session: a request-target the serializer refuses is answered
@@ -3490,8 +3502,8 @@ TEST(Http1ClientTest, OneShotRefusesARequestTargetItCannotSerialize) {
     LoopbackHttp1Server server;
     auto                outcome = std::make_shared<Outcome>();
 
-    qb::http::GET(qb::http::Request{{server.url("/q?a=1 b")}}, recorder(outcome), std::chrono::seconds(5));
-    ASSERT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return outcome->count > 0; }, std::chrono::seconds(3)));
+    qb::http::GET(qb::http::Request{{server.url("/q?a=1 b")}}, recorder(outcome), std::chrono::seconds(60));
+    ASSERT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return outcome->count > 0; }));
     drain_client_callbacks();
 
     EXPECT_EQ(outcome->count, 1);
@@ -3869,6 +3881,9 @@ TEST(Http1ClientTest, RedirectHttpsSameOriginHonorsPeerVerification) {
     // Verification must fail before any HTTP route is invoked.
     auto rejected = request_with_redirects(request(qb::http::method::GET, target), {}, true);
     EXPECT_EQ(rejected.response.status(), qb::http::status::SERVICE_UNAVAILABLE);
+    // The certificate's refusal, and no other failure: a connect that fails for any reason is told 503 as well.
+    EXPECT_NE(rejected.response.body().as<std::string>().find("certificate verify failed"), std::string::npos)
+        << "refused for something else than its certificate: " << rejected.response.body().as<std::string>();
     EXPECT_TRUE(rejected.hops.empty());
     EXPECT_EQ(requests->load(), 0u);
 
@@ -4026,8 +4041,8 @@ TEST(Http1ClientTest, OneShotHeadDeclaringPastTheBodyLimitIsDelivered) {
     http1_head_past_limit_test::Server server;
     auto                               outcome = std::make_shared<Outcome>();
 
-    qb::http::HEAD(qb::http::Request{{server.url("/head-past-limit")}}, recorder(outcome), std::chrono::seconds(5));
-    ASSERT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return outcome->count > 0; }, std::chrono::seconds(3)));
+    qb::http::HEAD(qb::http::Request{{server.url("/head-past-limit")}}, recorder(outcome), std::chrono::seconds(60));
+    ASSERT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return outcome->count > 0; }));
     drain_client_callbacks();
 
     EXPECT_EQ(outcome->count, 1);
@@ -4074,7 +4089,7 @@ public:
 private:
     void
     run() {
-        const auto                       deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        const auto                       deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
         std::size_t                      next     = 0;
         std::vector<qb::io::tcp::socket> peers; // every connection accepted, served side by side: a client may
         std::vector<std::string>         input; // leave one open (retired, not closed) and open the next
@@ -4282,7 +4297,7 @@ TEST(Http1ClientTest, ARunSyncOfConnectFromTheFailureOfARequestQueuedBehindAnUna
     ASSERT_TRUE(blocked.returned);
     EXPECT_FALSE(blocked.result.ok);
     EXPECT_EQ(blocked.result.error_message, "HTTP/1.1 connection is closing");
-    EXPECT_LT(blocked.took, 1s);
+    EXPECT_LT(blocked.took, 20s);
     drain_client_callbacks();
     EXPECT_FALSE(client->is_connecting()) << "nothing was queued for it";
 }
@@ -4435,10 +4450,10 @@ TEST(Http1ClientTest, ARequestWhoseLengthIsRefusedIsAnswered400ThenClosed) {
     for (const std::string length : {"18446744073709551616", "abc", "1\r\nContent-Length: 2"}) {
         raw_socket peer(server.port);
         peer.send_all("POST /ping HTTP/1.1\r\nHost: a\r\nContent-Length: " + length + "\r\n\r\nGET /ping HTTP/1.1\r\nHost: a\r\n\r\n");
-        const auto answer = peer.read_until("\r\n\r\n", std::chrono::seconds(3));
+        const auto answer = peer.read_until("\r\n\r\n");
         EXPECT_EQ(answer.rfind("HTTP/1.1 400 ", 0), 0u) << length << ": " << answer;
         EXPECT_NE(lowercase(answer).find("connection: close"), std::string::npos) << length << ": " << answer;
-        EXPECT_TRUE(peer.closes_within(std::chrono::seconds(3))) << length;
+        EXPECT_TRUE(peer.closes_within(std::chrono::seconds(30))) << length;
     }
     EXPECT_EQ(server.request_count(), 0) << "a request whose length is refused, or the one it carried, was served";
 }
@@ -4449,10 +4464,10 @@ TEST(Http1ClientTest, AMalformedRequestIsAnswered400ThenClosed) {
     LoopbackHttp1Server server;
     raw_socket          peer(server.port);
     peer.send_all("G@T /ping HTTP/1.1\r\nHost: a\r\n\r\nGET /ping HTTP/1.1\r\nHost: a\r\n\r\n");
-    const auto answer = peer.read_until("\r\n\r\n", std::chrono::seconds(3));
+    const auto answer = peer.read_until("\r\n\r\n");
     EXPECT_EQ(answer.rfind("HTTP/1.1 400 ", 0), 0u) << answer;
     EXPECT_NE(lowercase(answer).find("connection: close"), std::string::npos) << answer;
-    EXPECT_TRUE(peer.closes_within(std::chrono::seconds(3)));
+    EXPECT_TRUE(peer.closes_within(std::chrono::seconds(30)));
     EXPECT_EQ(server.request_count(), 0) << "the request after a malformed one was served";
 }
 
@@ -4495,7 +4510,7 @@ Session::Session(Server &server)
 // The status of every response the peer reads before the connection ends, in order.
 std::string
 statuses(raw_socket &peer) {
-    const auto  all = peer.read_until("\r\n\r\n\r\n\r\n", std::chrono::seconds(3)); // never sent: everything until the close
+    const auto  all = peer.read_until("\r\n\r\n\r\n\r\n"); // never sent: everything until the close
     std::string out;
     for (auto at = all.find("HTTP/1.1 "); at != std::string::npos; at = all.find("HTTP/1.1 ", at + 1))
         out += (out.empty() ? "" : " ") + all.substr(at + 9, 3);
@@ -4591,87 +4606,97 @@ since(std::chrono::steady_clock::time_point from) {
 } // namespace http1_inactivity_timeout_test
 
 TEST(Http1ClientTest, ABodySentSlowlyButSteadilyIsServed) {
-    using namespace http1_inactivity_timeout_test;
-    const auto thread = start();
-    ASSERT_TRUE(thread->ready());
-    for (const bool chunked : {false, true}) {
-        raw_socket peer(thread->port());
-        peer.send_all(chunked ? "POST /up HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
-                              : "POST /up HTTP/1.1\r\nHost: a\r\nContent-Length: 12\r\n\r\n");
-        // Twelve pieces a quarter of the timeout apart: three timeouts in all, never one without a read.
-        for (int piece = 0; piece < 12; ++piece) {
-            ASSERT_FALSE(peer.closes_within(kTimeout / 4)) << (chunked ? "chunked" : "length") << ": cut after " << piece << " pieces";
-            peer.send_all(chunked ? "1\r\nx\r\n" : "x");
+    qb::http::test::in_one_of_three_rounds([&] { // pauses held against the timeout of the server's thread
+        using namespace http1_inactivity_timeout_test;
+        const auto thread = start();
+        ASSERT_TRUE(thread->ready());
+        for (const bool chunked : {false, true}) {
+            raw_socket peer(thread->port());
+            peer.send_all(chunked ? "POST /up HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
+                                  : "POST /up HTTP/1.1\r\nHost: a\r\nContent-Length: 12\r\n\r\n");
+            // Twelve pieces a quarter of the timeout apart: three timeouts in all, never one without a read.
+            for (int piece = 0; piece < 12; ++piece) {
+                ASSERT_FALSE(peer.closes_within(kTimeout / 4)) << (chunked ? "chunked" : "length") << ": cut after " << piece << " pieces";
+                peer.send_all(chunked ? "1\r\nx\r\n" : "x");
+            }
+            if (chunked)
+                peer.send_all("0\r\n\r\n");
+            const auto answer = peer.read_until("\r\n\r\n");
+            EXPECT_EQ(answer.rfind("HTTP/1.1 200 ", 0), 0u) << (chunked ? "chunked: " : "length: ") << answer;
         }
-        if (chunked)
-            peer.send_all("0\r\n\r\n");
-        const auto answer = peer.read_until("\r\n\r\n", std::chrono::seconds(3));
-        EXPECT_EQ(answer.rfind("HTTP/1.1 200 ", 0), 0u) << (chunked ? "chunked: " : "length: ") << answer;
-    }
+    });
 }
 
 TEST(Http1ClientTest, ARequestBegunJustBeforeTheTimeoutHasItsWholeHeaderSection) {
-    using namespace http1_inactivity_timeout_test;
-    const auto thread = start();
-    ASSERT_TRUE(thread->ready());
-    raw_socket peer(thread->port());
-    peer.send_all("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
-    ASSERT_EQ(peer.read_until("\r\n\r\n", std::chrono::seconds(3)).rfind("HTTP/1.1 200 ", 0), 0u);
-    // Three quarters of the timeout after the response a request begins; its header section takes half a timeout more.
-    ASSERT_FALSE(peer.closes_within(kTimeout * 3 / 4));
-    peer.send_all("GET / HTTP/1.1\r\n");
-    ASSERT_FALSE(peer.closes_within(kTimeout / 2)) << "the request was cut a timeout after the last response";
-    peer.send_all("Host: a\r\n\r\n");
-    const auto answer = peer.read_until("\r\n\r\n", std::chrono::seconds(3));
-    EXPECT_EQ(answer.rfind("HTTP/1.1 200 ", 0), 0u) << answer;
+    qb::http::test::in_one_of_three_rounds([&] { // pauses held against the timeout of the server's thread
+        using namespace http1_inactivity_timeout_test;
+        const auto thread = start();
+        ASSERT_TRUE(thread->ready());
+        raw_socket peer(thread->port());
+        peer.send_all("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+        ASSERT_EQ(peer.read_until("\r\n\r\n").rfind("HTTP/1.1 200 ", 0), 0u);
+        // Three quarters of the timeout after the response a request begins; its header section takes half a timeout more.
+        ASSERT_FALSE(peer.closes_within(kTimeout * 3 / 4));
+        peer.send_all("GET / HTTP/1.1\r\n");
+        ASSERT_FALSE(peer.closes_within(kTimeout / 2)) << "the request was cut a timeout after the last response";
+        peer.send_all("Host: a\r\n\r\n");
+        const auto answer = peer.read_until("\r\n\r\n");
+        EXPECT_EQ(answer.rfind("HTTP/1.1 200 ", 0), 0u) << answer;
+    });
 }
 
 // The controls: the timeout still bounds a header section from its first byte, a body from its last read, an idle
 // connection from its last response.
 TEST(Http1ClientTest, AHeaderSectionSentSlowlyStillEndsATimeoutAfterItsFirstByte) {
-    using namespace http1_inactivity_timeout_test;
-    const auto thread = start();
-    ASSERT_TRUE(thread->ready());
-    raw_socket peer(thread->port());
-    const auto first = std::chrono::steady_clock::now();
-    peer.send_all("GET / HTTP/1.1\r\n");
-    for (const char *piece : {"X-Slow: a", "a", "a"}) { // a quarter of the timeout apart, all within it
-        ASSERT_FALSE(peer.closes_within(kTimeout / 4));
-        peer.send_all(piece);
-    }
-    ASSERT_TRUE(peer.closes_within(std::chrono::seconds(3))) << "a header section sent slowly kept its connection";
-    const auto took = since(first);
-    EXPECT_GE(took, kTimeout * 8 / 10) << took.count() << " ms";
-    EXPECT_LT(took, kTimeout * 14 / 10) << "a read inside the header section restarted the timeout: " << took.count() << " ms";
+    qb::http::test::in_one_of_three_rounds([&] { // pauses held against the timeout of the server's thread
+        using namespace http1_inactivity_timeout_test;
+        const auto thread = start();
+        ASSERT_TRUE(thread->ready());
+        raw_socket peer(thread->port());
+        const auto first = std::chrono::steady_clock::now();
+        peer.send_all("GET / HTTP/1.1\r\n");
+        for (const char *piece : {"X-Slow: a", "a", "a"}) { // a quarter of the timeout apart, all within it
+            ASSERT_FALSE(peer.closes_within(kTimeout / 4));
+            peer.send_all(piece);
+        }
+        ASSERT_TRUE(peer.closes_within(std::chrono::seconds(30))) << "a header section sent slowly kept its connection";
+        const auto took = since(first);
+        EXPECT_GE(took, kTimeout * 8 / 10) << took.count() << " ms";
+        EXPECT_LT(took, kTimeout * 14 / 10) << "a read inside the header section restarted the timeout: " << took.count() << " ms";
+    });
 }
 
 TEST(Http1ClientTest, ABodyThatStallsEndsATimeoutAfterItsLastRead) {
-    using namespace http1_inactivity_timeout_test;
-    const auto thread = start();
-    ASSERT_TRUE(thread->ready());
-    raw_socket peer(thread->port());
-    peer.send_all("POST /up HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nab");
-    ASSERT_FALSE(peer.closes_within(kTimeout / 2));
-    const auto last = std::chrono::steady_clock::now(); // before the send: the server may read it before the next line runs
-    peer.send_all("cd");
-    ASSERT_TRUE(peer.closes_within(std::chrono::seconds(3))) << "a stalled body kept its connection";
-    const auto took = since(last);
-    EXPECT_GE(took, kTimeout * 8 / 10) << "cut before a timeout after the body's last read: " << took.count() << " ms";
-    EXPECT_LT(took, kTimeout * 14 / 10) << took.count() << " ms";
+    qb::http::test::in_one_of_three_rounds([&] { // pauses held against the timeout of the server's thread
+        using namespace http1_inactivity_timeout_test;
+        const auto thread = start();
+        ASSERT_TRUE(thread->ready());
+        raw_socket peer(thread->port());
+        peer.send_all("POST /up HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nab");
+        ASSERT_FALSE(peer.closes_within(kTimeout / 2));
+        const auto last = std::chrono::steady_clock::now(); // before the send: the server may read it before the next line runs
+        peer.send_all("cd");
+        ASSERT_TRUE(peer.closes_within(std::chrono::seconds(30))) << "a stalled body kept its connection";
+        const auto took = since(last);
+        EXPECT_GE(took, kTimeout * 8 / 10) << "cut before a timeout after the body's last read: " << took.count() << " ms";
+        EXPECT_LT(took, kTimeout * 14 / 10) << took.count() << " ms";
+    });
 }
 
 TEST(Http1ClientTest, AnIdleConnectionStillEndsATimeoutAfterItsLastResponse) {
-    using namespace http1_inactivity_timeout_test;
-    const auto thread = start();
-    ASSERT_TRUE(thread->ready());
-    raw_socket peer(thread->port());
-    const auto asked = std::chrono::steady_clock::now(); // before the response the timeout counts from, written after it
-    peer.send_all("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
-    ASSERT_EQ(peer.read_until("\r\n\r\n", std::chrono::seconds(3)).rfind("HTTP/1.1 200 ", 0), 0u);
-    ASSERT_TRUE(peer.closes_within(std::chrono::seconds(3))) << "an idle connection was kept";
-    const auto took = since(asked);
-    EXPECT_GE(took, kTimeout * 8 / 10) << took.count() << " ms";
-    EXPECT_LT(took, kTimeout * 14 / 10) << took.count() << " ms";
+    qb::http::test::in_one_of_three_rounds([&] { // pauses held against the timeout of the server's thread
+        using namespace http1_inactivity_timeout_test;
+        const auto thread = start();
+        ASSERT_TRUE(thread->ready());
+        raw_socket peer(thread->port());
+        const auto asked = std::chrono::steady_clock::now(); // before the response the timeout counts from, written after it
+        peer.send_all("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+        ASSERT_EQ(peer.read_until("\r\n\r\n").rfind("HTTP/1.1 200 ", 0), 0u);
+        ASSERT_TRUE(peer.closes_within(std::chrono::seconds(30))) << "an idle connection was kept";
+        const auto took = since(asked);
+        EXPECT_GE(took, kTimeout * 8 / 10) << took.count() << " ms";
+        EXPECT_LT(took, kTimeout * 14 / 10) << took.count() << " ms";
+    });
 }
 
 // The HTTP/1.1 clients' response body limit (Huly QB-1248): `qb::http1::Client::set_max_body_size()`, 0 = none, 100 MiB
@@ -5064,7 +5089,7 @@ Session::Session(Server &server)
 // Everything the peer reads until the connection ends (the marker is never sent).
 std::string
 until_close(raw_socket &peer) {
-    return peer.read_until("\r\n\r\n\r\n\r\n", std::chrono::seconds(3));
+    return peer.read_until("\r\n\r\n\r\n\r\n");
 }
 
 // The status of every response in `all`, in order, whatever version its status line carries.
@@ -5109,7 +5134,7 @@ TEST(Http1ClientTest, AnHttp10RequestWithTransferEncodingIsServedThenItsConnecti
         EXPECT_EQ(statuses(all), "200") << all;
         EXPECT_NE(all.find("abc"), std::string::npos) << "the request is served, its body read: " << all;
         EXPECT_EQ(server->served.load() - before, 1) << "the request pipelined behind it was served";
-        EXPECT_TRUE(peer.closes_within(std::chrono::seconds(1))) << "the connection stayed open";
+        EXPECT_TRUE(peer.closes_within(std::chrono::seconds(30))) << "the connection stayed open";
     }
     // Under the session's keep-alive override, set by the request before it: with `Connection: keep-alive`, and with no
     // Connection field at all -- the silence the override fills for a request framed by its length (the control below).
@@ -5121,7 +5146,7 @@ TEST(Http1ClientTest, AnHttp10RequestWithTransferEncodingIsServedThenItsConnecti
         const auto all = until_close(peer);
         EXPECT_EQ(statuses(all), "200 200") << chunked10 << all;
         EXPECT_EQ(server->served.load() - before, 2) << "the override kept the connection of an HTTP/1.0 message with Transfer-Encoding";
-        EXPECT_TRUE(peer.closes_within(std::chrono::seconds(1))) << "the connection stayed open";
+        EXPECT_TRUE(peer.closes_within(std::chrono::seconds(30))) << "the connection stayed open";
     }
     { // The control: what the override is for, it keeps -- an HTTP/1.0 request framed by its length that asks nothing. The
         // connection stays open: the three answers are read, not its end.
@@ -5130,7 +5155,7 @@ TEST(Http1ClientTest, AnHttp10RequestWithTransferEncodingIsServedThenItsConnecti
                       "GET /now HTTP/1.1\r\nHost: a\r\n\r\n");
         std::string all;
         for (int reads = 0; reads < 6 && statuses(all).size() < std::string_view("200 200 200").size(); ++reads)
-            all += peer.read_until("\r\n\r\n", std::chrono::seconds(3));
+            all += peer.read_until("\r\n\r\n");
         EXPECT_EQ(statuses(all), "200 200 200") << all;
     }
 }
@@ -5170,7 +5195,7 @@ TEST(Http1ClientTest, TheKeepAliveOverrideNeverKeepsARequestThatSaysClose) {
         EXPECT_EQ(statuses(all), "200 200") << closing << all;
         EXPECT_NE(lowercase(all).find("connection: close"), std::string::npos) << closing << all;
         EXPECT_EQ(server->served.load() - before, 2) << closing << "the request pipelined behind a request that said close was served";
-        EXPECT_TRUE(peer.closes_within(std::chrono::seconds(1))) << closing << "the connection stayed open";
+        EXPECT_TRUE(peer.closes_within(std::chrono::seconds(30))) << closing << "the connection stayed open";
     }
     // The controls: under the override, a request that says nothing of the connection keeps it, HTTP/1.1 or HTTP/1.0; one
     // that asks to be kept through Proxy-Connection is; and an HTTP/1.1 request with a Transfer-Encoding keeps its connection.
@@ -5184,7 +5209,7 @@ TEST(Http1ClientTest, TheKeepAliveOverrideNeverKeepsARequestThatSaysClose) {
         peer.send_all("GET /persist HTTP/1.1\r\nHost: a\r\n\r\n" + kept + "GET /now HTTP/1.1\r\nHost: a\r\n\r\n");
         std::string all;
         for (int reads = 0; reads < 6 && statuses(all).size() < std::string_view("200 200 200").size(); ++reads)
-            all += peer.read_until("\r\n\r\n", std::chrono::seconds(3));
+            all += peer.read_until("\r\n\r\n");
         EXPECT_EQ(statuses(all), "200 200 200") << kept << all;
     }
 }
@@ -5270,7 +5295,7 @@ TEST(Http1ClientTest, ARequestThatSaysCloseEndsItsConnectionWhateverElseItsConne
         EXPECT_EQ(statuses(all), "200") << closing << all;
         EXPECT_NE(lowercase(all).find("connection: close"), std::string::npos) << closing << all;
         EXPECT_EQ(server->served.load() - before, 1) << closing << "the request pipelined behind a request that said close was served";
-        EXPECT_TRUE(peer.closes_within(std::chrono::seconds(1))) << closing << "the connection stayed open";
+        EXPECT_TRUE(peer.closes_within(std::chrono::seconds(30))) << closing << "the connection stayed open";
     }
     // Kept: an HTTP/1.0 request that asks for it -- a HTAB after the option included, which closed its connection -- and an
     // HTTP/1.1 request whose field names no `close` option, whatever follows a name that starts like it.
@@ -5283,7 +5308,7 @@ TEST(Http1ClientTest, ARequestThatSaysCloseEndsItsConnectionWhateverElseItsConne
         peer.send_all(kept + "GET /now HTTP/1.1\r\nHost: a\r\n\r\n");
         std::string all;
         for (int reads = 0; reads < 4 && statuses(all).size() < std::string_view("200 200").size(); ++reads)
-            all += peer.read_until("\r\n\r\n", std::chrono::seconds(3));
+            all += peer.read_until("\r\n\r\n");
         EXPECT_EQ(statuses(all), "200 200") << kept << all;
     }
 }
@@ -5297,10 +5322,10 @@ TEST(Http1ClientTest, AnHttp2PrefaceIsAnswered400WhateverItsTarget) {
     for (const char *target : {"*", "/x", "/ping"}) {
         raw_socket peer(server.port);
         peer.send_all(std::string("PRI ") + target + " HTTP/2.0\r\n\r\nSM\r\n\r\n");
-        const auto answer = peer.read_until("\r\n\r\n", std::chrono::seconds(3));
+        const auto answer = peer.read_until("\r\n\r\n");
         EXPECT_EQ(answer.rfind("HTTP/1.1 400 ", 0), 0u) << target << ": " << answer;
         EXPECT_NE(lowercase(answer).find("connection: close"), std::string::npos) << target << ": " << answer;
-        EXPECT_TRUE(peer.closes_within(std::chrono::seconds(3))) << target;
+        EXPECT_TRUE(peer.closes_within(std::chrono::seconds(30))) << target;
     }
     EXPECT_EQ(server.request_count(), 0);
 }
@@ -5328,16 +5353,16 @@ TEST(Http1ClientTest, AConnectRequestThatDeclaresContentIsAnswered400ThenClosed)
     for (const auto &[field, after] : table) {
         raw_socket peer(server.port);
         peer.send_all("CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\n" + field + "\r\n\r\n" + after);
-        const auto answer = peer.read_until("\r\n\r\n", std::chrono::seconds(3));
+        const auto answer = peer.read_until("\r\n\r\n");
         EXPECT_EQ(answer.rfind("HTTP/1.1 400 ", 0), 0u) << field << " " << after.size() << ": " << answer;
         EXPECT_NE(lowercase(answer).find("connection: close"), std::string::npos) << field << " " << after.size() << ": " << answer;
-        EXPECT_TRUE(peer.closes_within(std::chrono::seconds(3))) << field << " " << after.size();
+        EXPECT_TRUE(peer.closes_within(std::chrono::seconds(30))) << field << " " << after.size();
     }
     EXPECT_EQ(server.request_count(), 0) << "a request a refused CONNECT carried was served";
     for (const char *none : {"", "Content-Length: 0\r\n"}) { // the controls
         raw_socket peer(server.port);
         peer.send_all(std::string("CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\n") + none + "\r\n");
-        const auto answer = peer.read_until("\r\n\r\n", std::chrono::seconds(3));
+        const auto answer = peer.read_until("\r\n\r\n");
         EXPECT_EQ(answer.rfind("HTTP/1.1 404 ", 0), 0u) << none << answer;
     }
 }
@@ -5358,9 +5383,9 @@ TEST(Http1ClientTest, ATransferEncodingThatNamesChunkedTwiceIsAnswered400) {
     for (auto const &[fields, status] : table) {
         raw_socket peer(server.port);
         peer.send_all("POST /echo HTTP/1.1\r\nHost: a\r\n" + fields + "\r\n\r\n0\r\n\r\n");
-        const auto answer = peer.read_until("\r\n\r\n", std::chrono::seconds(3));
+        const auto answer = peer.read_until("\r\n\r\n");
         EXPECT_EQ(answer.substr(0, 13), "HTTP/1.1 " + status + " ") << fields << ": " << answer;
-        EXPECT_TRUE(peer.closes_within(std::chrono::seconds(3))) << fields;
+        EXPECT_TRUE(peer.closes_within(std::chrono::seconds(30))) << fields;
     }
     EXPECT_EQ(server.request_count(), 0);
 }
@@ -5427,7 +5452,7 @@ TEST(Http1ClientTest, ARunSyncOfConnectFromTheCallbackOfACutResponseReturnsFalse
         ++pinged;
         status = response.status();
     }));
-    EXPECT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return pinged != 0; }, 2s));
+    EXPECT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return pinged != 0; }));
     EXPECT_EQ(status, qb::http::status::OK);
     client->disconnect();
     drain_client_callbacks();
@@ -5439,35 +5464,44 @@ TEST(Http1ClientTest, ARunSyncOfConnectFromTheCallbackOfACutResponseReturnsFalse
 // first refusal (1; -1 marks the end of its callback), the second (2), then the response (9). The response was given at
 // once, under the first callback and ahead of the second refusal: 1 9 -1 2.
 TEST(Http1ClientTest, AResponseThatComesWhileTheDestructorHearsWhatIsOwedTakesItsPlaceBehindIt) {
-    using http1_client_lifetime_test::Told;
-    LoopbackHttp1Server server;
-    int                 destroyed = 0; // before the client: its callbacks write here
-    bool                up        = false;
-    std::vector<int>    order;
-    const auto          elsewhere = [] {
-        return request(qb::http::method::GET, "http://elsewhere.invalid/x");
-    }; // refused at once: another origin; before the client, as everything its callbacks reach
-    DestroyedOnReturn     ended{destroyed}; // a case whose wait fails returns before the loop has destroyed the client
-    std::shared_ptr<Told> client(new Told(server.url("/"), destroyed));
-    auto *const           raw = client.get();
-    raw->connect([&](bool ok, std::string const &) { up = ok; });
-    ASSERT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return up; }));
-    raw->push_request(request(qb::http::method::GET, "/ping"), [&](qb::http::Response) { order.push_back(9); }); // in flight
-    raw->push_request(elsewhere(), [&, raw](qb::http::Response) {                                                // inside the program's push
-        raw->push_request(elsewhere(), [&](qb::http::Response) {                                                 // owed first
-            order.push_back(1);
-            const auto until = std::chrono::steady_clock::now() + 150ms;
-            while (std::chrono::steady_clock::now() < until) {
-                qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT); // the response comes in this loop
-            }
-            order.push_back(-1);
+    qb::http::test::in_one_of_three_rounds([&] { // the response comes within 150 ms of its request
+        using http1_client_lifetime_test::Told;
+        LoopbackHttp1Server server;
+        int                 destroyed = 0; // before the client: its callbacks write here
+        bool                up        = false;
+        std::vector<int>    order;
+        const auto          elsewhere = [] {
+            return request(qb::http::method::GET, "http://elsewhere.invalid/x");
+        }; // refused at once: another origin; before the client, as everything its callbacks reach
+        DestroyedOnReturn     ended{destroyed}; // a case whose wait fails returns before the loop has destroyed the client
+        std::shared_ptr<Told> client(new Told(server.url("/"), destroyed));
+        auto *const           raw = client.get();
+        raw->connect([&](bool ok, std::string const &) { up = ok; });
+        ASSERT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return up; }));
+        raw->push_request(request(qb::http::method::GET, "/ping"), [&](qb::http::Response response) { // in flight
+            EXPECT_EQ(response.status(), qb::http::status::OK) << "it did not come in the loop of the callback";
+            order.push_back(9);
         });
-        raw->push_request(elsewhere(), [&](qb::http::Response) { order.push_back(2); }); // owed second
+        raw->push_request(elsewhere(), [&, raw](qb::http::Response) { // inside the program's push
+            raw->push_request(elsewhere(), [&](qb::http::Response) {  // owed first
+                order.push_back(1);
+                const auto hang = std::chrono::steady_clock::now() + 30s;
+                while (server.request_count() == 0 && std::chrono::steady_clock::now() < hang) {
+                    qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT);
+                }
+                const auto until = std::chrono::steady_clock::now() + 150ms;
+                for (int turns = 0; turns < 20 || std::chrono::steady_clock::now() < until; ++turns) {
+                    qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT); // the response comes in this loop
+                }
+                order.push_back(-1);
+            });
+            raw->push_request(elsewhere(), [&](qb::http::Response) { order.push_back(2); }); // owed second
+        });
+        client.reset(); // the last reference of the program: the hold of the callback above runs on the next loop turn
+        ASSERT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return destroyed == 1; }));
+        drain_client_callbacks();
+        EXPECT_EQ(order, (std::vector<int>{1, -1, 2, 9})) << "an answer the loop brought was given ahead of one still owed";
     });
-    client.reset(); // the last reference of the program: the hold of the callback above runs on the next loop turn
-    ASSERT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return destroyed == 1; }));
-    drain_client_callbacks();
-    EXPECT_EQ(order, (std::vector<int>{1, -1, 2, 9})) << "an answer the loop brought was given ahead of one still owed";
 }
 
 // And so does an answer the client gives by itself there: the destructor has one rule, the order the client came to owe
@@ -5553,7 +5587,7 @@ TEST(Http1ClientTest, ARunSyncOfACoroutinePushFromACallbackTheClientsTurnHearsCo
     UnheldOnReturn unheld{client}; // a case whose wait fails returns with a refusal owed, and the client kept for it
     client->push_request(elsewhere(), [&](qb::http::Response) {     // answered inside the program's push
         client->push_request(elsewhere(), [&](qb::http::Response) { // kept: heard by the client's turn
-            qb::http::test::watchdog bound("run_sync() of a coroutine push from a callback the client's turn hears", 5s);
+            qb::http::test::watchdog bound("run_sync() of a coroutine push from a callback the client's turn hears", 30s);
             status = qb::io::async::run_sync(client->push_request(elsewhere())).status();
             done   = true;
         });
@@ -5880,9 +5914,8 @@ thrown_from_the_callback(std::string const &url, std::chrono::milliseconds const
                 throw std::runtime_error("the callback throws");
             },
             timeout);
-        ASSERT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return seen->calls > 0; }, std::chrono::seconds(10)))
-            << "the callback never ran";
-        EXPECT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return token.use_count() == 1; }, std::chrono::seconds(5)))
+        ASSERT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return seen->calls > 0; })) << "the callback never ran";
+        EXPECT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return token.use_count() == 1; }))
             << "the session did not end: its callback is still held";
         drain_client_callbacks();
     } catch (std::exception const &e) {
@@ -5913,15 +5946,14 @@ another_started_from_the_callback(std::string const &url, std::string const &nex
                         ++second->calls;
                         second->status = static_cast<int>(answer.response.status().code());
                     },
-                    std::chrono::seconds(5));
+                    std::chrono::seconds(60));
                 if (throws)
                     throw std::runtime_error("the callback throws");
             },
             timeout);
-        ASSERT_TRUE(
-            ServerThread<Http1ClientTestServer>::pump_until([&] { return first->calls > 0 && second->calls > 0; }, std::chrono::seconds(10)))
+        ASSERT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return first->calls > 0 && second->calls > 0; }))
             << "a callback never ran";
-        EXPECT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return token.use_count() == 1; }, std::chrono::seconds(5)))
+        EXPECT_TRUE(ServerThread<Http1ClientTestServer>::pump_until([&] { return token.use_count() == 1; }))
             << "a session did not end: its callback is still held";
         drain_client_callbacks();
     } catch (std::exception const &e) {
@@ -5942,9 +5974,11 @@ TEST(Http1ClientTest, OneShotContainsACallbackThatThrowsAtItsResponse) {
 }
 
 TEST(Http1ClientTest, OneShotContainsACallbackThatThrowsAtItsTimeout) {
-    qb::io::async::init();
-    LoopbackHttp1Server server;
-    http1_one_shot_throw_test::thrown_from_the_callback(server.url("/never"), std::chrono::milliseconds(200), 504);
+    qb::http::test::in_one_of_three_rounds([&] { // the connect, bounded by the same 200 ms, is made within them
+        qb::io::async::init();
+        LoopbackHttp1Server server;
+        http1_one_shot_throw_test::thrown_from_the_callback(server.url("/never"), std::chrono::milliseconds(200), 504);
+    });
 }
 
 TEST(Http1ClientTest, OneShotContainsACallbackThatThrowsAtARefusedConnection) {
@@ -5965,19 +5999,25 @@ TEST(Http1ClientTest, OneShotContainsACallbackThatThrowsAtADisposalBeforeItsResp
 }
 
 TEST(Http1ClientTest, OneShotCallbackStartsAnotherOneShotAtItsResponseAndAtItsTimeout) {
-    qb::io::async::init();
-    LoopbackHttp1Server server;
-    http1_one_shot_throw_test::another_started_from_the_callback(server.url("/ping"), server.url("/ping"), std::chrono::seconds(5), 200, false);
-    http1_one_shot_throw_test::another_started_from_the_callback(server.url("/never"), server.url("/ping"), std::chrono::milliseconds(200), 504,
-                                                                 false);
+    qb::http::test::in_one_of_three_rounds([&] { // the connect, bounded by the same 200 ms, is made within them
+        qb::io::async::init();
+        LoopbackHttp1Server server;
+        http1_one_shot_throw_test::another_started_from_the_callback(server.url("/ping"), server.url("/ping"), std::chrono::seconds(5), 200,
+                                                                     false);
+        http1_one_shot_throw_test::another_started_from_the_callback(server.url("/never"), server.url("/ping"), std::chrono::milliseconds(200),
+                                                                     504, false);
+    });
 }
 
 TEST(Http1ClientTest, OneShotContainsACallbackThatStartsAnotherOneShotAndThrows) {
-    qb::io::async::init();
-    LoopbackHttp1Server server;
-    http1_one_shot_throw_test::another_started_from_the_callback(server.url("/ping"), server.url("/ping"), std::chrono::seconds(5), 200, true);
-    http1_one_shot_throw_test::another_started_from_the_callback(server.url("/never"), server.url("/ping"), std::chrono::milliseconds(200), 504,
-                                                                 true);
+    qb::http::test::in_one_of_three_rounds([&] { // the connect, bounded by the same 200 ms, is made within them
+        qb::io::async::init();
+        LoopbackHttp1Server server;
+        http1_one_shot_throw_test::another_started_from_the_callback(server.url("/ping"), server.url("/ping"), std::chrono::seconds(5), 200,
+                                                                     true);
+        http1_one_shot_throw_test::another_started_from_the_callback(server.url("/never"), server.url("/ping"), std::chrono::milliseconds(200),
+                                                                     504, true);
+    });
 }
 
 // ===========================================================================

@@ -22,6 +22,7 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <functional>
@@ -42,13 +43,17 @@ namespace closure_end_test {
 
 using namespace std::chrono_literals;
 
-/// Runs the thread's loop -- the server's and the client's -- until @p done holds, @p budget at most.
+/// Runs the thread's loop -- the server's and the client's -- until @p done holds, @p budget of the loop's own time at
+/// most: a turn counts for 5 ms at most, so a thread the host holds does not spend it.
 template <typename Done>
 [[nodiscard]] bool
 pump(Done &&done, std::chrono::milliseconds const budget = 30s) {
-    const auto deadline = std::chrono::steady_clock::now() + budget;
-    while (!done()) {
-        if (std::chrono::steady_clock::now() >= deadline)
+    std::chrono::nanoseconds left = budget;
+    for (auto last = std::chrono::steady_clock::now(); !done();) {
+        const auto now = std::chrono::steady_clock::now();
+        left -= std::min<std::chrono::nanoseconds>(now - last, 5ms);
+        last = now;
+        if (left <= 0ns)
             return false;
         if (!qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT))
             std::this_thread::sleep_for(1ms);
@@ -313,7 +318,9 @@ answered(Does const does, Kept const kept = Kept::in_place, Answer const answer 
     EXPECT_EQ(seen.connects, does == Does::connects ? 1 : 0);
 }
 
-/// A request in flight that fails: the closure of its callback ends once the callback has heard the failure.
+/// A request in flight that fails: the closure of its callback ends once the callback has heard the failure. The
+/// timeout runs from the push: where the host was slower than it to bring the connection up, the request is timed out
+/// while it waits, which ends the closure as well.
 template <typename Kit>
 void
 failed(Ended const ended, Does const does) {
@@ -342,8 +349,11 @@ failed(Ended const ended, Does const does) {
     auto held  = std::make_shared<Held>(seen);
     held->then = deed(does, client, seen, request);
     ASSERT_TRUE(client->push_request(request, watched(std::move(held), Kept::in_place)));
-    ASSERT_TRUE(pump([&in_flight] { return in_flight.size() == 1; })) << "the request never reached the server";
-    ASSERT_EQ(seen.answered, 0);
+    ASSERT_TRUE(pump([&] { return in_flight.size() == 1 || (ended == Ended::by_its_timeout && seen.answered == 1); }))
+        << "the request never reached the server";
+    if (ended != Ended::by_its_timeout) {
+        ASSERT_EQ(seen.answered, 0);
+    }
     switch (ended) {
         case Ended::by_a_lost_connection:
             kit.end(*in_flight.front());

@@ -300,7 +300,7 @@ preface_then_end(std::uint16_t port, int const how, std::function<bool()> const 
     if (socket.write(bytes.data(), bytes.size()) != static_cast<int>(bytes.size()))
         return false;
     static_cast<void>(socket.set_nonblocking(true));
-    const auto  deadline = steady::now() + 5s;
+    const auto  deadline = steady::now() + 30s;
     std::string in;
     bool        acked = false, settings = false;
     while (!(acked && settings) && steady::now() < deadline) {
@@ -361,7 +361,7 @@ TEST(Http2UncleanEnd, TheServerSessionLogsTheErrorItsConnectionEndedWith) {
             ASSERT_TRUE(server.ready());
             auto &srv = server.server();
             ASSERT_TRUE(http2_unclean_end_test::preface_then_end(server.port(), how, [&] { return srv.created.load() == 1; }));
-            const auto deadline = http2_unclean_end_test::steady::now() + 5s;
+            const auto deadline = http2_unclean_end_test::steady::now() + 30s;
             while (srv.destroyed.load() == 0 && http2_unclean_end_test::steady::now() < deadline)
                 std::this_thread::sleep_for(1ms);
             EXPECT_EQ(srv.destroyed.load(), 1) << "the session never ended";
@@ -405,7 +405,7 @@ TEST(Http2UncleanEnd, TheServerSessionTellsItsOwnCloseAfterDeliveringApartFromTh
         const std::string request = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
         ASSERT_EQ(socket.write(request.data(), request.size()), static_cast<int>(request.size()));
         static_cast<void>(socket.set_nonblocking(true));
-        const auto deadline = http2_unclean_end_test::steady::now() + 5s;
+        const auto deadline = http2_unclean_end_test::steady::now() + 30s;
         // Read to the server's end: its response, then its close (the session closes after delivering it).
         for (bool ended = false; !ended && http2_unclean_end_test::steady::now() < deadline;) {
             char      buffer[1024];
@@ -482,7 +482,7 @@ TEST(Http2UncleanEnd, TheServerSessionTellsItsOwnCloseAfterARefusedHttp1Request)
         ASSERT_EQ(socket.connect_v4("127.0.0.1", server.port()), 0);
         const std::string request = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Large: " + std::string(256 * 1024, 'h') + "\r\n\r\n";
         static_cast<void>(socket.set_nonblocking(true));
-        const auto deadline = http2_unclean_end_test::steady::now() + 5s;
+        const auto deadline = http2_unclean_end_test::steady::now() + 30s;
         for (std::size_t sent = 0; sent < request.size() && http2_unclean_end_test::steady::now() < deadline;) {
             const int n = socket.write(request.data() + sent, request.size() - sent);
             if (n > 0)
@@ -574,7 +574,7 @@ TEST(Http2UncleanEnd, AServerWhoseLoopKillsItsListenerIsToldTheError) {
         int const fd  = static_cast<int>(srv.transport().native_handle());
         ASSERT_GE(fd, 0);
         ::close(fd); // the number stays free until the server's end: nothing else opens one meanwhile
-        const auto deadline = http2_unclean_end_test::steady::now() + 5s;
+        const auto deadline = http2_unclean_end_test::steady::now() + 30s;
         while (srv.told == 0 && http2_unclean_end_test::steady::now() < deadline)
             std::this_thread::sleep_for(1ms);
         std::cout << "[   TOLD   ] the listener killed: reason " << srv.reason << ", error " << srv.error << '\n';

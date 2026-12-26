@@ -291,7 +291,7 @@ TEST(Http3InteropCommandRunner, PumpsLoopWhileWindowsChildRuns) {
     std::atomic<bool> timer_fired{false};
     qb::io::async::callback([&] { timer_fired = true; }, 10ms);
 
-    const auto result = run_command_while_pumping("ping.exe -n 2 127.0.0.1 >NUL", 3s);
+    const auto result = run_command_while_pumping("ping.exe -n 2 127.0.0.1 >NUL", 60s);
 
     EXPECT_FALSE(result.timed_out);
     EXPECT_EQ(result.exit_code, 0);
@@ -310,7 +310,7 @@ TEST(Http3InteropCommandRunner, TerminatesWindowsChildAtDeadline) {
 
 TEST(Http3InteropCommandRunner, ReportsMissingWindowsCommandWithoutTimingOut) {
     qb::io::async::init();
-    const auto result = run_command_while_pumping("qb-http3-command-that-does-not-exist.exe", 2s);
+    const auto result = run_command_while_pumping("qb-http3-command-that-does-not-exist.exe", 60s);
 
     EXPECT_FALSE(result.timed_out);
     EXPECT_NE(result.exit_code, 0);
@@ -347,7 +347,7 @@ TEST(Http3InteropTest, HomebrewCurlCanCallQbHttp3ServerWhenAvailable) {
 
     const auto command = "\"" + curl.string()
                          + "\""
-                           " --http3-only --insecure --silent --show-error --max-time 5"
+                           " --http3-only --insecure --silent --show-error --max-time 60"
                            " --output \""
                          + body_path
                          + "\""
@@ -358,7 +358,7 @@ TEST(Http3InteropTest, HomebrewCurlCanCallQbHttp3ServerWhenAvailable) {
                            " 2> \""
                          + err_path + "\"";
 
-    const auto result = run_command_while_pumping(command, 6s);
+    const auto result = run_command_while_pumping(command, 70s);
 
     const auto body = read_file(body_path);
     const auto code = read_file(code_path);
@@ -407,7 +407,7 @@ TEST(Http3InteropTest, ConfiguredNghttp3ClientCanCallQbHttp3Server) {
                            " 2> \""
                          + err_path + "\"";
 
-    const auto result = run_command_while_pumping(command, 6s);
+    const auto result = run_command_while_pumping(command, 70s);
 
     const auto out = read_file(out_path);
     const auto err = read_file(err_path);

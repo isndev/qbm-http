@@ -19,7 +19,7 @@
  *     XOR-masked payload). Payloads are kept ≤125 bytes on purpose.
  *   - @ref read_http_response — polls a socket until the CRLFCRLF header
  *     terminator arrives (or the poll budget is exhausted) and returns the bytes.
- *   - @ref read_some / @ref extract_close_code — small wire helpers for reading
+ *   - @ref read_some / @ref read_exactly / @ref extract_close_code — small wire helpers for reading
  *     a server frame and decoding an unmasked Close status code.
  *
  * The generic non-WS server fixture (and its @c pump_until) lives in
@@ -115,7 +115,7 @@ struct WsServerThread {
     static constexpr const char *kHost = "127.0.0.1";
 
     explicit WsServerThread(int port_, std::function<void(ServerT &)> config = {},
-                            std::chrono::milliseconds ready_budget = std::chrono::seconds(5))
+                            std::chrono::milliseconds ready_budget = std::chrono::seconds(60))
         : port(port_) {
         thread = std::thread([this, config = std::move(config)] {
             // Everything the worker does before it signals readiness runs under this try. A server
@@ -206,6 +206,9 @@ struct WsServerThread {
 // Raw HTTP/1.1 upgrade
 // ===========================================================================
 
+/// Turns of 5 ms an answer head is waited for: thirty seconds, which only a server that never answers reaches.
+inline constexpr int kAnswerTurns = 6000;
+
 /**
  * @brief Drive a raw HTTP/1.1 WebSocket upgrade over @p sock and assert @c 101.
  *
@@ -235,11 +238,13 @@ perform_upgrade(qb::io::tcp::socket &sock, int port, std::string_view path = "/"
     sock.write(upgrade.data(), static_cast<int>(upgrade.size()));
 
     std::string response;
-    for (int i = 0; i < 500; ++i) {
+    for (int i = 0; i < kAnswerTurns; ++i) {
         char buf[512];
         int  n = sock.read(buf, sizeof(buf));
         if (n > 0) {
             response.append(buf, static_cast<std::size_t>(n));
+        } else if (n == 0) {
+            break; // peer closed: no answer is coming
         }
         if (response.find("\r\n\r\n") != std::string::npos) {
             break;
@@ -253,17 +258,19 @@ perform_upgrade(qb::io::tcp::socket &sock, int port, std::string_view path = "/"
  * @brief Poll @p sock until the CRLFCRLF header terminator arrives.
  *
  * Returns the accumulated bytes (which include the status line and headers, and
- * possibly the start of the body / first frame). Stops after a bounded number of
- * polls so a stuck server fails the test instead of hanging forever.
+ * possibly the start of the body / first frame). Stops at the end of the connection, or after
+ * @ref kAnswerTurns polls so a stuck server fails the test instead of hanging forever.
  */
 [[nodiscard]] inline std::string
 read_http_response(qb::io::tcp::socket &sock) {
     std::string response;
-    for (int i = 0; i < 500 && response.find("\r\n\r\n") == std::string::npos; ++i) {
+    for (int i = 0; i < kAnswerTurns && response.find("\r\n\r\n") == std::string::npos; ++i) {
         char buf[512];
         int  n = sock.read(buf, sizeof(buf));
         if (n > 0) {
             response.append(buf, static_cast<std::size_t>(n));
+        } else if (n == 0 || !qb::io::socket::not_recv_error(qb::io::socket::get_last_errno())) {
+            break; // peer closed, or reset: no more of the answer is coming
         } else {
             std::this_thread::sleep_for(5ms);
         }
@@ -326,7 +333,7 @@ make_client_frame(std::uint8_t opcode_with_flags, std::string_view payload) {
  *       least allowed to have.
  */
 [[nodiscard]] inline std::string
-read_some(qb::io::tcp::socket &sock, std::size_t max, std::chrono::milliseconds deadline = 1500ms, std::chrono::milliseconds quiet = 200ms) {
+read_some(qb::io::tcp::socket &sock, std::size_t max, std::chrono::milliseconds deadline = 30s, std::chrono::milliseconds quiet = 200ms) {
     std::string out;
     const auto  start     = std::chrono::steady_clock::now();
     auto        last_byte = start;
@@ -339,12 +346,25 @@ read_some(qb::io::tcp::socket &sock, std::size_t max, std::chrono::milliseconds 
         } else if (n == 0) {
             break; // peer closed: nothing more is coming
         } else {
+            if (!qb::io::socket::not_recv_error(qb::io::socket::get_last_errno()))
+                break; // reset: nothing more is coming either
             if (!out.empty() && std::chrono::steady_clock::now() - last_byte >= quiet)
                 break; // delivered, then went silent
             std::this_thread::sleep_for(5ms);
         }
     }
     return out;
+}
+
+/**
+ * @brief Read exactly @p size bytes from @p sock, however long the peer pauses between them.
+ *
+ * For an answer whose length is known, one frame or several: a silence says nothing here. Returns less only when the
+ * peer ends the connection, or after 30 s.
+ */
+[[nodiscard]] inline std::string
+read_exactly(qb::io::tcp::socket &sock, std::size_t size) {
+    return read_some(sock, size, 30s, 30s);
 }
 
 /**

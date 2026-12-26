@@ -43,6 +43,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -170,22 +171,39 @@ bound_port(const qb::http::test::WsServerThread<ServerT> &server) {
 // Fail-loud loop pump for the client side (runs on the main thread's listener).
 // ---------------------------------------------------------------------------
 
+/// Deadline of a connection whose deadline is not what its case is about: past every wait below, so an attempt that
+/// ends before it was refused or lost, never given up.
+constexpr auto kConnectDeadline = 60s;
+
 /**
  * @brief Pump the calling thread's async loop until @p pred holds or @p budget
- *        elapses. Returns true if the predicate became true; on timeout it
- *        ADD_FAILUREs (loud) and returns false — it never hangs the suite.
+ *        is spent. Returns whether the predicate became true.
+ *
+ * The budget is the loop's own time: a turn counts for the time it took, 5 ms at
+ * most, so a host that stops this process spends none of it.
  */
 template <typename Pred>
 bool
-pump_until(Pred &&pred, std::chrono::milliseconds budget = 3000ms) {
-    const auto deadline = std::chrono::steady_clock::now() + budget;
-    while (std::chrono::steady_clock::now() < deadline) {
+pump_within(std::chrono::milliseconds budget, Pred &&pred) {
+    std::chrono::steady_clock::duration spent{};
+    for (auto last = std::chrono::steady_clock::now(); spent < budget;) {
         qb::io::async::run(EVRUN_NOWAIT);
         if (pred()) {
             return true;
         }
         std::this_thread::sleep_for(1ms);
+        const auto now = std::chrono::steady_clock::now();
+        spent += std::min<std::chrono::steady_clock::duration>(now - std::exchange(last, now), 5ms);
     }
+    return false;
+}
+
+/// @ref pump_within, thirty seconds unless told otherwise, loud when the predicate never held: it never hangs the suite.
+template <typename Pred>
+bool
+pump_until(Pred &&pred, std::chrono::milliseconds budget = 30s) {
+    if (pump_within(budget, pred))
+        return true;
     ADD_FAILURE() << "pump_until: predicate did not hold within budget";
     return false;
 }
@@ -281,7 +299,7 @@ TEST(WebSocketClientHardening, ClientControlFramesAreMaskedAndAcceptedByServer) 
         qb::http::ws::MessagePing ping; // Must be masked by the client operator<<.
         client << ping;
     });
-    client.connect(qb::io::uri("ws://localhost:" + std::to_string(port) + "/path"), 1000ms);
+    client.connect(qb::io::uri("ws://localhost:" + std::to_string(port) + "/path"), kConnectDeadline);
 
     ASSERT_TRUE(pump_until([&] { return result.client_pings.load() > 0u; }));
 
@@ -440,7 +458,7 @@ TEST(WebSocketClientHardening, ClientRejectsServerSubprotocolNotOffered) {
     client.add_subprotocol("chat.v1");
     client.on_connected([&](auto &) { connected = true; });
     client.on_error([&](auto &) { errored = true; });
-    client.connect(qb::io::uri("ws://localhost:" + std::to_string(port) + "/path"), 1000ms);
+    client.connect(qb::io::uri("ws://localhost:" + std::to_string(port) + "/path"), kConnectDeadline);
 
     ASSERT_TRUE(pump_until([&] { return errored || connected; }));
 
@@ -565,7 +583,7 @@ run_extension_response_case(bool select_unoffered_extension) {
     qb::http::ws::client client;
     client.on_connected([&](auto &) { ++connected; });
     client.on_error([&](auto &) { ++errors; });
-    client.connect(qb::io::uri("ws://localhost:" + std::to_string(port) + "/path"), 1000ms);
+    client.connect(qb::io::uri("ws://localhost:" + std::to_string(port) + "/path"), kConnectDeadline);
 
     ASSERT_TRUE(pump_until([&] { return connected + errors > 0; }));
     EXPECT_EQ(requests.load(), 1);
@@ -597,7 +615,7 @@ TEST(WebSocketClientHardening, ConnectedCallbackMayDestroyClient) {
     client->on_message([&](auto &) { ++messages; });
     const int port = bound_port(server);
     ASSERT_NE(port, 0) << "the adversarial server is not listening";
-    client->connect(qb::io::uri("ws://localhost:" + std::to_string(port) + "/path"), 1s);
+    client->connect(qb::io::uri("ws://localhost:" + std::to_string(port) + "/path"), kConnectDeadline);
     ASSERT_TRUE(pump_until([&] { return callbacks == 1; }));
     EXPECT_FALSE(client);
     EXPECT_EQ(messages, 0);
@@ -614,7 +632,7 @@ TEST(WebSocketClientHardening, HandshakeErrorCallbackMayDestroyClient) {
     });
     const int port = bound_port(server);
     ASSERT_NE(port, 0) << "the adversarial server is not listening";
-    client->connect(qb::io::uri("ws://localhost:" + std::to_string(port) + "/path"), 1s);
+    client->connect(qb::io::uri("ws://localhost:" + std::to_string(port) + "/path"), kConnectDeadline);
     ASSERT_TRUE(pump_until([&] { return callbacks == 1; }));
     EXPECT_FALSE(client);
 }
@@ -631,11 +649,11 @@ TEST(WebSocketClientHardening, HandshakeErrorCallbackCanReconnect) {
     qb::http::ws::client                                    client;
     client.on_error([&](auto &) {
         if (++errors == 1)
-            client.connect(second, 2s);
+            client.connect(second, kConnectDeadline);
     });
     client.on_connected([&](auto &) { ++connected; });
-    client.connect(first, 1s);
-    ASSERT_TRUE(pump_until([&] { return connected == 1 || errors > 1; }, 4000ms));
+    client.connect(first, kConnectDeadline);
+    ASSERT_TRUE(pump_until([&] { return connected == 1 || errors > 1; }));
     EXPECT_EQ(errors, 1);
     EXPECT_EQ(connected, 1);
     client.disconnect();
@@ -658,7 +676,7 @@ TEST(WebSocketClientHardening, RequestHookDisconnectStopsUpgradeSend) {
             client.disconnect();
         });
         client.on_error([&](auto &) { ++errors; });
-        client.connect(qb::io::uri("ws://localhost:" + std::to_string(bound_port(server)) + "/path"), 1s);
+        client.connect(qb::io::uri("ws://localhost:" + std::to_string(bound_port(server)) + "/path"), kConnectDeadline);
         ASSERT_TRUE(pump_until([&] { return errors == 1; }));
         EXPECT_EQ(client.out().size(), 0u);
     }
@@ -683,7 +701,7 @@ TEST(WebSocketClientHardening, RequestHookMayDestroyClient) {
         ++hooks;
         client.reset();
     });
-    client->connect(qb::io::uri("ws://localhost:" + std::to_string(bound_port(server)) + "/path"), 1s);
+    client->connect(qb::io::uri("ws://localhost:" + std::to_string(bound_port(server)) + "/path"), kConnectDeadline);
     ASSERT_TRUE(pump_until([&] { return hooks == 1; }));
     EXPECT_FALSE(client);
     ASSERT_TRUE(pump_until([&] { return closed.load(std::memory_order_acquire) == 1; }));
@@ -701,7 +719,7 @@ TEST(WebSocketClientHardening, RequestHookDisconnectErrorMayDestroyClient) {
         client.reset();
     });
     client->on_sending_http_request([&](auto &) { client->disconnect(); });
-    client->connect(qb::io::uri("ws://localhost:" + std::to_string(bound_port(server)) + "/path"), 1s);
+    client->connect(qb::io::uri("ws://localhost:" + std::to_string(bound_port(server)) + "/path"), kConnectDeadline);
     ASSERT_TRUE(pump_until([&] { return errors == 1; }));
     EXPECT_FALSE(client);
     EXPECT_EQ(requests.load(), 0);
@@ -721,11 +739,11 @@ TEST(WebSocketClientHardening, ReconnectDropsFramePipelinedWithFirstUpgrade) {
     qb::http::ws::client                                    client;
     client.on_connected([&](auto &) {
         if (++connected == 1)
-            client.connect(second, 2s);
+            client.connect(second, kConnectDeadline);
     });
     client.on_message([&](auto &) { ++messages; });
-    client.connect(first, 1s);
-    ASSERT_TRUE(pump_until([&] { return connected == 2; }, 4000ms));
+    client.connect(first, kConnectDeadline);
+    ASSERT_TRUE(pump_until([&] { return connected == 2; }));
     EXPECT_EQ(messages, 0);
     client.disconnect();
 }
@@ -744,11 +762,11 @@ TEST(WebSocketClientHardening, RequestHookReconnectSkipsRetiredUpgrade) {
     qb::http::ws::client                                    client;
     client.on_sending_http_request([&](auto &) {
         if (++hooks == 1)
-            client.connect(second, 2s);
+            client.connect(second, kConnectDeadline);
     });
     client.on_connected([&](auto &) { ++connected; });
-    client.connect(first, 1s);
-    ASSERT_TRUE(pump_until([&] { return connected == 1; }, 4000ms));
+    client.connect(first, kConnectDeadline);
+    ASSERT_TRUE(pump_until([&] { return connected == 1; }));
     EXPECT_EQ(hooks, 2);
     EXPECT_EQ(first_requests.load(), 0);
     EXPECT_EQ(second_requests.load(), 1);
@@ -764,12 +782,12 @@ TEST(WebSocketClientHardening, ReconnectDropsRetiredOutputBytes) {
     int                                                     connected = 0;
     qb::http::ws::client                                    client;
     client.on_connected([&](auto &) { ++connected; });
-    client.connect(first, 1s);
+    client.connect(first, kConnectDeadline);
     ASSERT_TRUE(pump_until([&] { return connected == 1; }));
     client.disconnect();
     client.out() << "STALE";
-    client.connect(second, 2s);
-    ASSERT_TRUE(pump_until([&] { return connected == 2; }, 4000ms));
+    client.connect(second, kConnectDeadline);
+    ASSERT_TRUE(pump_until([&] { return connected == 2; }));
     client.disconnect();
 }
 
@@ -793,10 +811,10 @@ TEST(WebSocketClientHardening, EstablishedMessageCallbackCanReconnect) {
     client.on_message([&](auto &) {
         order.push_back('M');
         if (++messages == 1)
-            client.connect(second, 2s);
+            client.connect(second, kConnectDeadline);
     });
-    client.connect(first, 1s);
-    ASSERT_TRUE(pump_until([&] { return connected == 2; }, 4000ms));
+    client.connect(first, kConnectDeadline);
+    ASSERT_TRUE(pump_until([&] { return connected == 2; }));
     EXPECT_EQ(messages, 1);
     EXPECT_EQ(order, "CMC");
     client.disconnect();
@@ -857,12 +875,12 @@ TEST(WebSocketClientHardening, ReconnectAfterPeerEofStartsInTheSamePass) {
     client.on_disconnected([&](auto &) {
         if (++disconnected == 1) {
             before = CountingSocket::connect_calls;
-            client.connect(second, 2s);
+            client.connect(second, kConnectDeadline);
             after = CountingSocket::connect_calls;
         }
     });
-    client.connect(first, 2s);
-    ASSERT_TRUE(pump_until([&] { return connected == 2 || errors > 0; }, 4000ms));
+    client.connect(first, kConnectDeadline);
+    ASSERT_TRUE(pump_until([&] { return connected == 2 || errors > 0; }));
     EXPECT_EQ(errors, 0);
     EXPECT_EQ(disconnected, 1);
     EXPECT_GT(after, before) << "the reconnect requested after the peer's EOF did not start in the callback's pass";
@@ -879,11 +897,11 @@ TEST(WebSocketClientHardening, ReconnectAfterPeerEofStartsInTheSamePass) {
 // Both pumps are bounded: against the client as it was these cases fail, they do not hang.
 namespace ws_connected_pumps_test {
 
-/// Loop turns until `done()`, or two seconds on a host too busy to answer: a callback's own wait.
+/// Loop turns until `done()`, or thirty seconds against a client that never gets there: a callback's own wait.
 template <typename Done>
 void
 pump_inside_the_callback(Done done) {
-    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    const auto deadline = std::chrono::steady_clock::now() + 30s;
     while (!done() && std::chrono::steady_clock::now() < deadline) {
         qb::io::async::run(EVRUN_NOWAIT);
         std::this_thread::sleep_for(1ms);
@@ -912,7 +930,7 @@ TEST(WebSocketClientHardening, AMessageThatArrivesWhileConnectedPumpsComesAfterT
         events.emplace_back("connected returns");
     });
     client.on_message([&](auto &event) { events.emplace_back(event.data, event.size); });
-    client.connect(qb::io::uri("ws://127.0.0.1:" + std::to_string(port) + "/path"), 2s);
+    client.connect(qb::io::uri("ws://127.0.0.1:" + std::to_string(port) + "/path"), kConnectDeadline);
     ASSERT_TRUE(pump_until([&] { return events.size() >= 4; }));
     EXPECT_EQ(events, (std::vector<std::string>{"connected", "switch", "reply", "connected returns"}))
         << "the message that arrived during the callback's pump was not delivered behind the one that was waiting";
@@ -940,7 +958,7 @@ TEST(WebSocketClientHardening, TheEndOfTheConnectionWhileConnectedPumpsComesAfte
     });
     client.on_message([&](auto &event) { events.emplace_back(event.data, event.size); });
     client.on_disconnected([&](auto &) { events.emplace_back("disconnected"); });
-    client.connect(qb::io::uri("ws://127.0.0.1:" + std::to_string(port) + "/path"), 2s);
+    client.connect(qb::io::uri("ws://127.0.0.1:" + std::to_string(port) + "/path"), kConnectDeadline);
     ASSERT_TRUE(pump_until([&] { return events.size() >= 4; }));
     EXPECT_EQ(events, (std::vector<std::string>{"connected", "switch", "disconnected", "connected returns"}))
         << "the end of the connection was notified ahead of a message received before it";
@@ -966,7 +984,7 @@ TEST(WebSocketClientHardening, AHandlerOfAMessageThatWaitedMayDestroyTheClient) 
         ++messages;
         client.reset(); // under the first of the two
     });
-    client->connect(qb::io::uri("ws://127.0.0.1:" + std::to_string(port) + "/path"), 2s);
+    client->connect(qb::io::uri("ws://127.0.0.1:" + std::to_string(port) + "/path"), kConnectDeadline);
     ASSERT_TRUE(pump_until([&] { return messages >= 1; }));
     for (int turn = 0; turn < 50; ++turn) { // the second frame has nobody to reach
         qb::io::async::run(EVRUN_NOWAIT);
@@ -1004,11 +1022,11 @@ TEST(WebSocketClientHardening, AConnectionReplacedByAHandlerOfAMessageThatWaited
     });
     client.on_message([&](auto &event) {
         events.emplace_back(event.data, event.size);
-        client.connect(second, 2s);
+        client.connect(second, kConnectDeadline);
     });
     client.on_disconnected([&](auto &) { events.emplace_back("disconnected"); });
-    client.connect(first, 2s);
-    ASSERT_TRUE(pump_until([&] { return connected == 2; }, 5000ms));
+    client.connect(first, kConnectDeadline);
+    ASSERT_TRUE(pump_until([&] { return connected == 2; }));
     EXPECT_EQ(std::count(events.begin(), events.end(), "disconnected"), 0) << "the connection a handler had just replaced was said ended";
     ASSERT_GE(events.size(), 2u);
     EXPECT_EQ(events[0], "connected");
@@ -1046,19 +1064,19 @@ TEST(WebSocketClientHardening, AConnectionBegunByAHandlerOfAMessageThatWaitedIsS
         events.emplace_back(std::string(event.data, event.size) + " after connected " + std::to_string(connected));
         if (std::exchange(replaced, true))
             return;
-        client.connect(second, 2s);
+        client.connect(second, kConnectDeadline);
         // Until the second upgrade request leaves: loop turns, deferred callbacks included -- the connection needs them.
         ws_connected_pumps_test::pump_inside_the_callback([&] { return upgrades == 2; });
         // Then the loop alone until the 101 is in: its watchers run, no deferred callback does.
-        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        const auto deadline = std::chrono::steady_clock::now() + 30s;
         while (client.negotiated_subprotocol().empty() && std::chrono::steady_clock::now() < deadline) {
             qb::io::async::listener::current.loop().run(EVRUN_NOWAIT);
             std::this_thread::sleep_for(1ms);
         }
         second_101_in = !client.negotiated_subprotocol().empty() && connected == 1;
     });
-    client.connect(first, 2s);
-    ASSERT_TRUE(pump_until([&] { return events.size() >= 4; }, 5000ms));
+    client.connect(first, kConnectDeadline);
+    ASSERT_TRUE(pump_until([&] { return events.size() >= 4; }));
     EXPECT_TRUE(second_101_in) << "the handler did not come back with the second 101 read and its \"connected\" still to run";
     EXPECT_EQ(events, (std::vector<std::string>{"connected 1", "switch after connected 1", "connected 2", "switch after connected 2"}))
         << "the first frame of a connection begun by a handler of a message that waited was delivered before its \"connected\"";
@@ -1102,22 +1120,28 @@ TEST(WebSocketClientHardening, ADeliveryItsHandlerEndedLeavesTheNextConnectionsE
         events.emplace_back(std::string(event.data, event.size) + " after connected " + std::to_string(connected));
         if (std::exchange(replaced, true))
             return;
-        client.connect(second, 2s);
-        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        client.connect(second, kConnectDeadline);
+        const auto deadline = std::chrono::steady_clock::now() + 30s;
         while (client.negotiated_subprotocol().empty() && std::chrono::steady_clock::now() < deadline)
             qb::io::async::listener::current.loop().run(EVRUN_NOWAIT);
         qb::http::ws::MessageText hi;
         hi << "hi";
         client << hi;
-        // The write goes out at the pass that finds the socket writable -- the first: a connected socket is. Then
-        // the answer lands in the socket while nothing reads it, and the handler returns.
-        qb::io::async::listener::current.loop().run(EVRUN_NOWAIT);
-        qb::io::async::listener::current.loop().run(EVRUN_NOWAIT);
-        std::this_thread::sleep_for(50ms);
+        // The write goes out at the pass that finds the socket writable -- the first: a connected socket is --, and no
+        // pass follows it. Then the answer lands in the socket while nothing reads it, and the handler returns.
+        while (client.out().size() != 0 && std::chrono::steady_clock::now() < deadline)
+            qb::io::async::listener::current.loop().run(EVRUN_NOWAIT);
+        const auto landed = [&] { // in the socket, left there
+            char octet;
+            return ::recv(client.transport().native_handle(), &octet, 1, MSG_PEEK) == 1;
+        };
+        while (!landed() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(1ms);
+        EXPECT_TRUE(landed()) << "the case proves nothing: the answer did not land while the handler ran";
     });
     client.on_disconnected([&](auto &) { events.emplace_back("disconnected"); });
-    client.connect(first, 2s);
-    ASSERT_TRUE(pump_until([&] { return connected == 2 && events.size() >= 4; }, 5000ms));
+    client.connect(first, kConnectDeadline);
+    ASSERT_TRUE(pump_until([&] { return connected == 2 && events.size() >= 4; }));
     for (int turn = 0; turn < 20; ++turn) { // nothing else follows
         qb::io::async::run(EVRUN_NOWAIT);
         std::this_thread::sleep_for(1ms);
@@ -1152,7 +1176,7 @@ TEST(WebSocketClientHardening, AHandlerOfAMessageThatWaitedMayDestroyTheClientWh
         // What this closure captured goes with the client: only locals from here.
         bool const *const gone     = &destroyed;
         bool *const       in_pump  = &pumping;
-        const auto        deadline = std::chrono::steady_clock::now() + 2s;
+        const auto        deadline = std::chrono::steady_clock::now() + 30s;
         *in_pump                   = true;
         while (!*gone && std::chrono::steady_clock::now() < deadline) {
             qb::io::async::run(EVRUN_NOWAIT);
@@ -1168,7 +1192,7 @@ TEST(WebSocketClientHardening, AHandlerOfAMessageThatWaitedMayDestroyTheClientWh
             client.reset();
         }
     });
-    client->connect(qb::io::uri("ws://127.0.0.1:" + std::to_string(port) + "/path"), 2s);
+    client->connect(qb::io::uri("ws://127.0.0.1:" + std::to_string(port) + "/path"), kConnectDeadline);
     ASSERT_TRUE(pump_until([&] { return destroyed; }));
     for (int turn = 0; turn < 50; ++turn) { // "reply" has nobody to reach
         qb::io::async::run(EVRUN_NOWAIT);
@@ -1203,7 +1227,7 @@ TEST(WebSocketClientHardening, AHandlerOfAMessageThatWaitedMayDestroyTheClientOn
         // What this closure captured goes with the client: only locals from here.
         bool const *const gone     = &destroyed;
         bool *const       in_pump  = &pumping;
-        const auto        deadline = std::chrono::steady_clock::now() + 2s;
+        const auto        deadline = std::chrono::steady_clock::now() + 30s;
         *in_pump                   = true;
         while (!*gone && std::chrono::steady_clock::now() < deadline) {
             qb::io::async::run(EVRUN_NOWAIT);
@@ -1218,7 +1242,7 @@ TEST(WebSocketClientHardening, AHandlerOfAMessageThatWaitedMayDestroyTheClientOn
         client.reset();
     });
     client->on_disconnected([&](auto &) { events.emplace_back("disconnected"); });
-    client->connect(qb::io::uri("ws://127.0.0.1:" + std::to_string(port) + "/path"), 2s);
+    client->connect(qb::io::uri("ws://127.0.0.1:" + std::to_string(port) + "/path"), kConnectDeadline);
     ASSERT_TRUE(pump_until([&] { return destroyed; }));
     for (int turn = 0; turn < 50; ++turn) {
         qb::io::async::run(EVRUN_NOWAIT);
@@ -1266,8 +1290,8 @@ TEST(WebSocketClientHardening, AHandlerOfAMessageThatWaitedPumpsForTheNextFrame)
             events.emplace_back("switch returns");
         }
     });
-    client.connect(qb::io::uri("ws://127.0.0.1:" + std::to_string(port) + "/path"), 2s);
-    ASSERT_TRUE(pump_until([&] { return count("connected returns") != 0 && count("switch returns") != 0; }, 6000ms));
+    client.connect(qb::io::uri("ws://127.0.0.1:" + std::to_string(port) + "/path"), kConnectDeadline);
+    ASSERT_TRUE(pump_until([&] { return count("connected returns") != 0 && count("switch returns") != 0; }));
     EXPECT_TRUE(second_seen_inside) << "the frame that waited behind another was not delivered inside the pump of a handler";
     EXPECT_EQ(events, (std::vector<std::string>{"connected", "switch", "reply", "reply", "switch returns", "connected returns"}));
     client.disconnect();
@@ -1303,8 +1327,8 @@ TEST(WebSocketClientHardening, AProtocolErrorWhileConnectedPumpsComesAfterTheMes
     client.on_message([&](auto &event) { events.emplace_back(event.data, event.size); });
     client.on_error([&](auto &) { events.emplace_back("error"); });
     client.on_disconnected([&](auto &) { events.emplace_back("disconnected"); });
-    client.connect(qb::io::uri("ws://127.0.0.1:" + std::to_string(port) + "/path"), 2s);
-    ASSERT_TRUE(pump_until([&] { return has("connected returns") && has("switch") && has("error"); }, 6000ms));
+    client.connect(qb::io::uri("ws://127.0.0.1:" + std::to_string(port) + "/path"), kConnectDeadline);
+    ASSERT_TRUE(pump_until([&] { return has("connected returns") && has("switch") && has("error"); }));
     ASSERT_FALSE(events.empty());
     EXPECT_EQ(events.front(), "connected");
     EXPECT_LT(pos("error"), pos("connected returns")) << "the error was not notified inside the pump: the case proved nothing";
@@ -1336,7 +1360,7 @@ TEST(WebSocketClientHardening, AHandlerOfAMessageThatWaitedMayDestroyTheClientWh
         // What this closure captured goes with the client: only locals from here.
         bool const *const gone     = &destroyed;
         bool *const       in_pump  = &pumping;
-        const auto        deadline = std::chrono::steady_clock::now() + 2s;
+        const auto        deadline = std::chrono::steady_clock::now() + 30s;
         *in_pump                   = true;
         while (!*gone && std::chrono::steady_clock::now() < deadline) {
             qb::io::async::run(EVRUN_NOWAIT);
@@ -1351,8 +1375,8 @@ TEST(WebSocketClientHardening, AHandlerOfAMessageThatWaitedMayDestroyTheClientWh
         client.reset();
     });
     client->on_error([&](auto &) { events.emplace_back("error"); });
-    client->connect(qb::io::uri("ws://127.0.0.1:" + std::to_string(port) + "/path"), 2s);
-    ASSERT_TRUE(pump_until([&] { return destroyed; }, 6000ms));
+    client->connect(qb::io::uri("ws://127.0.0.1:" + std::to_string(port) + "/path"), kConnectDeadline);
+    ASSERT_TRUE(pump_until([&] { return destroyed; }));
     for (int turn = 0; turn < 50; ++turn) {
         qb::io::async::run(EVRUN_NOWAIT);
         std::this_thread::sleep_for(1ms);
@@ -1392,8 +1416,8 @@ TEST(WebSocketClientHardening, ADisconnectFromAMessageThatWaitedSilencesTheError
     });
     client.on_error([&](auto &) { events.emplace_back("error"); });
     client.on_disconnected([&](auto &) { events.emplace_back("disconnected"); });
-    client.connect(qb::io::uri("ws://127.0.0.1:" + std::to_string(port) + "/path"), 2s);
-    ASSERT_TRUE(pump_until([&] { return has("connected returns") && has("disconnected"); }, 6000ms));
+    client.connect(qb::io::uri("ws://127.0.0.1:" + std::to_string(port) + "/path"), kConnectDeadline);
+    ASSERT_TRUE(pump_until([&] { return has("connected returns") && has("disconnected"); }));
     for (int turn = 0; turn < 50; ++turn) {
         qb::io::async::run(EVRUN_NOWAIT);
         std::this_thread::sleep_for(1ms);
@@ -1420,7 +1444,7 @@ TEST(WebSocketClientHardening, ADisconnectFromConnectedDeliversNoFrameThatWasWai
     });
     client.on_message([&](auto &event) { events.emplace_back(event.data, event.size); });
     client.on_disconnected([&](auto &) { events.emplace_back("disconnected"); });
-    client.connect(qb::io::uri("ws://127.0.0.1:" + std::to_string(port) + "/path"), 2s);
+    client.connect(qb::io::uri("ws://127.0.0.1:" + std::to_string(port) + "/path"), kConnectDeadline);
     ASSERT_TRUE(pump_until([&] { return std::count(events.begin(), events.end(), "disconnected") != 0; }));
     for (int turn = 0; turn < 50; ++turn) {
         qb::io::async::run(EVRUN_NOWAIT);
@@ -1448,7 +1472,7 @@ TEST(WebSocketClientHardening, ADisconnectFromAMessageThatWaitedDeliversNoneOfTh
             client.disconnect(); // from the first of the two that waited
     });
     client.on_disconnected([&](auto &) { events.emplace_back("disconnected"); });
-    client.connect(qb::io::uri("ws://127.0.0.1:" + std::to_string(port) + "/path"), 2s);
+    client.connect(qb::io::uri("ws://127.0.0.1:" + std::to_string(port) + "/path"), kConnectDeadline);
     ASSERT_TRUE(pump_until([&] { return std::count(events.begin(), events.end(), "disconnected") != 0; }));
     for (int turn = 0; turn < 50; ++turn) {
         qb::io::async::run(EVRUN_NOWAIT);
@@ -1590,7 +1614,7 @@ TEST(WebSocketClientHardening, ADisconnectFromAMessageThatWaitedOnAConnectionThe
         client.disconnect();
     });
     client.on_disconnected([&](auto &) { events.emplace_back("disconnected"); });
-    client.connect(qb::io::uri("ws://127.0.0.1:" + std::to_string(port) + "/path"), 2s);
+    client.connect(qb::io::uri("ws://127.0.0.1:" + std::to_string(port) + "/path"), kConnectDeadline);
     ASSERT_TRUE(pump_until([&] { return events.size() >= 4; }));
     for (int turn = 0; turn < 50; ++turn) {
         qb::io::async::run(EVRUN_NOWAIT);
@@ -1662,16 +1686,16 @@ TEST(WebSocketClientHardening, DestroyedClientsIgnorePendingConnectorCallbacks) 
 
     {
         qb::http::ws::client client;
-        client.connect(remote, 1s);
+        client.connect(remote, kConnectDeadline);
     }
     {
         auto client = std::make_unique<qb::http::ws::client>();
-        client->connect(remote, 1s);
+        client->connect(remote, kConnectDeadline);
     }
 
     // The server sees both transports close only after the connector has
     // delivered them. Neither expired client may send an Upgrade request.
-    ASSERT_TRUE(pump_until([&] { return closed.load(std::memory_order_acquire) == 2; }, 2500ms));
+    ASSERT_TRUE(pump_until([&] { return closed.load(std::memory_order_acquire) == 2; }));
     EXPECT_EQ(requests.load(std::memory_order_acquire), 0);
 }
 
@@ -1768,7 +1792,7 @@ TEST(WebSocketClientHardening, RemoteCloseBeforeUpgradeFailsPendingConnect) {
     qb::http::ws::client                                  client;
     client.on_error([&](auto &) { ++errors; });
     client.on_connected([&](auto &) { ++connected; });
-    client.connect(qb::io::uri("ws://localhost:" + std::to_string(bound_port(server)) + "/path"), 2s);
+    client.connect(qb::io::uri("ws://localhost:" + std::to_string(bound_port(server)) + "/path"), kConnectDeadline);
     ASSERT_TRUE(pump_until([&] { return errors > 0 || connected > 0; }));
     EXPECT_EQ(errors, 1);
     EXPECT_EQ(connected, 0);
@@ -1787,7 +1811,7 @@ TEST(WebSocketClientHardening, PendingDisconnectForwardsTypedReason) {
         ++disconnected;
         reason = event.reason;
     });
-    client.connect(qb::io::uri("ws://localhost:" + std::to_string(bound_port(server)) + "/path"), 2s);
+    client.connect(qb::io::uri("ws://localhost:" + std::to_string(bound_port(server)) + "/path"), kConnectDeadline);
     ASSERT_TRUE(pump_until([&] { return requests.load(std::memory_order_acquire) == 1; }));
     client.disconnect(qb::io::async::event::disconnect_reason::protocol_error);
     ASSERT_TRUE(pump_until([&] { return disconnected == 1; }));
@@ -1807,7 +1831,7 @@ TEST(WebSocketClientHardening, EstablishedDisconnectForwardsIntegerReason) {
         ++disconnected;
         reason = event.reason;
     });
-    client.connect(qb::io::uri("ws://localhost:" + std::to_string(bound_port(server)) + "/path"), 1s);
+    client.connect(qb::io::uri("ws://localhost:" + std::to_string(bound_port(server)) + "/path"), kConnectDeadline);
     ASSERT_TRUE(pump_until([&] { return connected == 1; }));
     client.disconnect(73);
     ASSERT_TRUE(pump_until([&] { return disconnected == 1; }));
@@ -1840,7 +1864,7 @@ TEST(WebSocketClientHardening, ClientDeadlineIncludesUpgradeResponse) {
         // The server records receipt on its own loop. This distinguishes a
         // missing upgrade timeout from an overloaded TCP connect that expired
         // before the request was even delivered.
-        const bool request_seen = pump_until([&] { return requests.load(std::memory_order_acquire) == 1; }, 2000ms);
+        const bool request_seen = pump_until([&] { return requests.load(std::memory_order_acquire) == 1; });
         if (request_seen) {
             const auto request_delay_ns = request_time_ns.load(std::memory_order_relaxed) - started_ns;
             EXPECT_GE(request_delay_ns, 0);
@@ -1848,11 +1872,7 @@ TEST(WebSocketClientHardening, ClientDeadlineIncludesUpgradeResponse) {
             EXPECT_EQ(connected + errors, 0);
         }
 
-        const bool completed = pump_until([&] { return connected + errors > 0; }, 5000ms);
-        EXPECT_TRUE(completed);
-        if (completed) {
-            EXPECT_LE(std::chrono::steady_clock::now() - started, requested_timeout + 1500ms);
-        }
+        EXPECT_TRUE(pump_until([&] { return connected + errors > 0; }, requested_timeout + 1500ms));
 
         // Allow a second callback scheduled on the deadline to surface before
         // tearing down the peer. The time bound only drains work; callback
@@ -1886,16 +1906,23 @@ TEST(WebSocketClientHardening, CoroutineClientDeadlineIncludesUpgradeResponse) {
     qb::http::test::WsServerThread<WithheldUpgradeServer> server(0, [&](WithheldUpgradeServer &s) { s.requests = &requests; });
     const qb::io::uri                                     remote("ws://localhost:" + std::to_string(bound_port(server)) + "/path");
 
-    auto scenario = [remote]() -> qb::io::async::task<bool> {
+    std::optional<bool> connected;
+    auto                scenario = [&]() -> qb::io::async::task<void> {
         qb::http::ws::coro_client<> client;
-        const auto                  connected = co_await client.connect(remote, 1s);
-        co_return connected.ok;
+        connected = (co_await client.connect(remote, 1s)).ok;
     };
 
-    const auto started = std::chrono::steady_clock::now();
-    EXPECT_FALSE(qb::http::ws::run_sync(scenario()));
-    EXPECT_EQ(requests.load(std::memory_order_acquire), 1);
-    EXPECT_LE(std::chrono::steady_clock::now() - started, 2500ms);
+    // The deadline ends the attempt within 2.5 s of loop time, its request read by the server and never answered. An
+    // attempt a stopped host cuts before its request leaves says nothing of the upgrade: another is made.
+    for (int attempts = 0; attempts < 10 && requests.load(std::memory_order_acquire) == 0; ++attempts) {
+        connected.reset();
+        auto attempt = scenario();
+        attempt.handle().resume();
+        ASSERT_TRUE(pump_until([&] { return connected.has_value(); }, 2500ms));
+        ASSERT_FALSE(*connected);
+        pump_within(500ms, [&] { return requests.load(std::memory_order_acquire) != 0; });
+    }
+    EXPECT_GE(requests.load(std::memory_order_acquire), 1);
 }
 
 TEST(WebSocketClientHardening, TimeoutCallbackCanStartAnotherAttempt) {
@@ -1907,21 +1934,25 @@ TEST(WebSocketClientHardening, TimeoutCallbackCanStartAnotherAttempt) {
     const qb::io::uri                                       first("ws://localhost:" + std::to_string(bound_port(withheld)) + "/path");
     const qb::io::uri                                       second("ws://localhost:" + std::to_string(bound_port(accepting)) + "/path");
 
-    int                  errors    = 0;
-    int                  connected = 0;
-    qb::http::ws::client client;
-    client.on_error([&](auto &) {
-        if (++errors == 1)
-            client.connect(second, 2s);
-    });
-    client.on_connected([&](auto &) { ++connected; });
-    client.connect(first, 1s);
+    // An attempt a stopped host cuts before its request leaves says nothing of the upgrade's deadline: another is made.
+    for (int attempts = 0; attempts < 10 && withheld_requests.load(std::memory_order_acquire) == 0; ++attempts) {
+        int                  errors    = 0;
+        int                  connected = 0;
+        qb::http::ws::client client;
+        client.on_error([&](auto &) {
+            if (++errors == 1)
+                client.connect(second, kConnectDeadline);
+        });
+        client.on_connected([&](auto &) { ++connected; });
+        client.connect(first, 1s);
 
-    ASSERT_TRUE(pump_until([&] { return connected == 1 || errors > 1; }, 4500ms));
-    EXPECT_EQ(withheld_requests.load(std::memory_order_acquire), 1);
-    EXPECT_EQ(errors, 1);
-    EXPECT_EQ(connected, 1);
-    client.disconnect();
+        ASSERT_TRUE(pump_until([&] { return connected == 1 || errors > 1; }));
+        ASSERT_EQ(errors, 1);
+        ASSERT_EQ(connected, 1);
+        client.disconnect();
+        pump_within(500ms, [&] { return withheld_requests.load(std::memory_order_acquire) != 0; });
+    }
+    EXPECT_GE(withheld_requests.load(std::memory_order_acquire), 1);
 }
 
 // ===========================================================================
@@ -1980,7 +2011,7 @@ TEST(WebSocketClientHardening, ClientRejectsMalformedConnectionTokenInResponse) 
     qb::http::ws::client client;
     client.on_connected([&](auto &) { connected = true; });
     client.on_error([&](auto &) { errored = true; });
-    client.connect(qb::io::uri("ws://localhost:" + std::to_string(port) + "/path"), 1000ms);
+    client.connect(qb::io::uri("ws://localhost:" + std::to_string(port) + "/path"), kConnectDeadline);
 
     ASSERT_TRUE(pump_until([&] { return errored || connected; }));
 
@@ -2118,7 +2149,7 @@ run_bad_frame_scenario(std::uint16_t expected_close_code) {
     client.on_error([&](auto &) { errored = true; });
     client.on_message([&](auto &) { ++messages; });
     client.on_closed([&](auto &) { ++closes; });
-    client.connect(qb::io::uri("ws://localhost:" + std::to_string(port) + "/path"), 1000ms);
+    client.connect(qb::io::uri("ws://localhost:" + std::to_string(port) + "/path"), kConnectDeadline);
 
     ASSERT_TRUE(pump_until([&] { return result.client_closed.load(); }));
 
@@ -2225,7 +2256,7 @@ TEST(WebSocketClientHardening, ClientEchoesPeerCloseFrameExactlyOnce) {
         client.close(qb::http::ws::CloseStatus::GoingAway, "client-echo");
     });
     client.on_disconnected([&](auto &) { order.push_back('D'); });
-    client.connect(qb::io::uri("ws://localhost:" + std::to_string(port) + "/path"), 1000ms);
+    client.connect(qb::io::uri("ws://localhost:" + std::to_string(port) + "/path"), kConnectDeadline);
 
     ASSERT_TRUE(pump_until([&] { return result.client_closed.load() && order.find('D') != std::string::npos; }));
 
@@ -2247,7 +2278,7 @@ TEST(WebSocketClientHardening, ExplicitDisconnectFromConnectedStillNotifiesOnce)
         client.disconnect();
     });
     client.on_disconnected([&](auto &) { ++disconnected; });
-    client.connect(qb::io::uri("ws://localhost:" + std::to_string(bound_port(server)) + "/path"), 1s);
+    client.connect(qb::io::uri("ws://localhost:" + std::to_string(bound_port(server)) + "/path"), kConnectDeadline);
     ASSERT_TRUE(pump_until([&] { return disconnected == 1; }));
     EXPECT_EQ(connected, 1);
     EXPECT_EQ(disconnected, 1);

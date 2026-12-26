@@ -603,7 +603,7 @@ TEST_F(Http2ClientControlRepliesWireTest, AServerThatPingsItsClientPastTheThousa
     bool connected = false;
     auto client    = qb::http2::make_client("https://localhost:" + std::to_string(peer.port()));
     client->set_verify_peer(false); // self-signed test cert
-    client->set_connect_timeout(5s);
+    client->set_connect_timeout(30s);
     client->connect([&](bool ok, const std::string &) { connected = ok; });
     ASSERT_TRUE(ServerThread<GuardServer>::pump_until([&] { return connected; }));
     ASSERT_TRUE(ServerThread<GuardServer>::pump_until([&] { return peer.done() || peer.goaway() || peer.eof(); }, 60s))
@@ -627,7 +627,7 @@ TEST_F(Http2ClientControlRepliesWireTest, AServerWhoseFramesFallOnAClosedStreamI
     bool answered  = false;
     auto client    = qb::http2::make_client("https://localhost:" + std::to_string(peer.port()));
     client->set_verify_peer(false); // self-signed test cert
-    client->set_connect_timeout(5s);
+    client->set_connect_timeout(30s);
     client->disable_auto_reconnect();
     client->connect([&](bool ok, const std::string &) { connected = ok; });
     ASSERT_TRUE(ServerThread<GuardServer>::pump_until([&] { return connected; }));
@@ -664,7 +664,7 @@ TEST_F(Http2ClientControlRepliesWireTest, AServerThatNeverReadsIsCutOnceAThousan
     std::optional<std::string> in_flight; // how the request the server never answers ended
     auto                       client = qb::http2::make_client("https://localhost:" + std::to_string(peer.port()));
     client->set_verify_peer(false); // self-signed test cert
-    client->set_connect_timeout(5s);
+    client->set_connect_timeout(30s);
     client->set_request_timeout(120s); // the request in flight ends with the connection, not on its own
     client->disable_auto_reconnect();
     client->connect([&](bool ok, const std::string &) { connected = ok; });

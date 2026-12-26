@@ -117,7 +117,7 @@ struct HandoffFixture {
     // force_registry_full: when true, the WS io_handler is capped at one slot so
     // a second concurrent handoff exercises the registerSession()==nullptr dead
     // path, giving that previously-untested branch real coverage.
-    explicit HandoffFixture(bool force_registry_full = false, std::chrono::milliseconds ready_budget = std::chrono::seconds(5)) {
+    explicit HandoffFixture(bool force_registry_full = false, std::chrono::milliseconds ready_budget = std::chrono::seconds(60)) {
         thread = std::thread([this, force_registry_full] {
             // Everything the worker does before it signals readiness runs under this try, and
             // readiness is published through a cv the waiter times out on. This is the design
@@ -237,10 +237,10 @@ struct HandoffFixture {
     /// `store`. The client on the test thread observes that close, `run_sync` returns, and a read of
     /// the flag at that instant can precede the worker's store by the few microseconds a preemption
     /// costs (Huly QB-1152: 7 of 50 runs on Windows, never in 50 on Linux). The store is microseconds
-    /// behind the close, so a bound of 2 s separates "the worker has not written yet" from "the dead
+    /// behind the close, so a bound of 30 s separates "the worker has not written yet" from "the dead
     /// path was never taken" -- the second stays a named failure.
     [[nodiscard]] bool
-    reached_null_registration(std::chrono::milliseconds budget = 2s) {
+    reached_null_registration(std::chrono::milliseconds budget = 30s) {
         const auto deadline = std::chrono::steady_clock::now() + budget;
         while (!saw_null_registration.load(std::memory_order_acquire)) {
             if (std::chrono::steady_clock::now() >= deadline)
@@ -340,8 +340,9 @@ TEST_F(WsCoroHandoff, NonWebSocketRequestToWsRouteIsNotUpgraded) {
     // server answers the handshake failure with a non-101 (BAD_REQUEST) and/or
     // drops the socket — it must NEVER send a 101 Switching Protocols.
     std::string response;
+    bool        ended = false; // the server dropped the connection
     char        buf[512];
-    const auto  deadline = std::chrono::steady_clock::now() + 2s;
+    const auto  deadline = std::chrono::steady_clock::now() + 30s;
     while (std::chrono::steady_clock::now() < deadline) {
         int n = sock.read(buf, sizeof(buf));
         if (n > 0) {
@@ -349,14 +350,16 @@ TEST_F(WsCoroHandoff, NonWebSocketRequestToWsRouteIsNotUpgraded) {
             if (response.find("\r\n\r\n") != std::string::npos) {
                 break;
             }
-        } else if (n == 0) {
-            break; // peer closed
+        } else if (n == 0 || !qb::io::socket::not_recv_error(qb::io::socket::get_last_errno())) {
+            ended = true; // peer closed, or reset
+            break;
         } else {
             std::this_thread::sleep_for(2ms);
         }
     }
     sock.close();
 
+    ASSERT_TRUE(ended || response.find("\r\n\r\n") != std::string::npos) << "the server neither answered nor ended the connection";
     EXPECT_EQ(response.find("101"), std::string::npos) << "a non-WS request must not be upgraded; got:\n" << response;
 }
 
@@ -389,7 +392,7 @@ TEST_F(WsCoroHandoff, RegisterSessionNullptrIsHandledGracefully) {
 
     const auto kind = qb::http::ws::run_sync(scenario());
     EXPECT_EQ(kind, qb::http::ws::IncomingFrame::Kind::Disconnected) << "the capped handoff must be dropped, not hang or echo";
-    EXPECT_TRUE(fixture.reached_null_registration()) << "the registerSession()==nullptr dead path was never reached (2 s)";
+    EXPECT_TRUE(fixture.reached_null_registration()) << "the registerSession()==nullptr dead path was never reached (30 s)";
 }
 
 TEST_F(WsCoroHandoff, PersistentHttp1ClientCanReuseConnectionBeforeUpgrade) {

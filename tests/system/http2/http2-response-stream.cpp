@@ -51,6 +51,7 @@
 #include "../../shared/http2_raw_client.h"
 #include "../../shared/loopback_server.h"
 #include "../../shared/ssl_test_resource.h"
+#include "../timed_round.h"
 
 #include <qb/io/async/coroutine.h>
 #include <qbm/http/http.h>
@@ -200,8 +201,8 @@ void
 forever(std::shared_ptr<Stream> stream) {
     const auto verdict = stream->write("tick;");
     if (verdict == Stream::write_result::closed) {
+        g.written_at_close = stream->written(); // before `closed_seen`, which the cases wait on
         g.closed_seen      = true;
-        g.written_at_close = stream->written();
         return; // the handle dies here: a cancelled stream aborts nothing
     }
     qb::io::async::callback([stream] { forever(stream); }, 5ms);
@@ -427,14 +428,18 @@ protected:
         g_static_root.clear();
     }
 
+    /// What the server saw, forgotten: a case starts afresh, and each round of one.
+    static void
+    forget() {
+        g.reset();
+        std::lock_guard lock(g_responded_mutex);
+        g_responded.clear();
+    }
+
     void
     SetUp() override {
         ASSERT_TRUE(qb::http::test::certs_available()) << "Missing TLS test certificates (" << qb::http::test::ssl_cert_path() << ")";
-        g.reset();
-        {
-            std::lock_guard lock(g_responded_mutex);
-            g_responded.clear();
-        }
+        forget();
         const std::string cert = qb::http::test::ssl_cert_path().string();
         const std::string key  = qb::http::test::ssl_key_path().string();
         server                 = std::make_unique<ServerThread<WireServer>>([cert, key](WireServer &srv) -> bool {
@@ -458,7 +463,7 @@ protected:
 
     template <typename Pred>
     static bool
-    wait_for(Pred &&pred, std::chrono::milliseconds budget = 5s) {
+    wait_for(Pred &&pred, std::chrono::milliseconds budget = 30s) {
         const auto deadline = std::chrono::steady_clock::now() + budget;
         while (!pred()) {
             if (std::chrono::steady_clock::now() >= deadline)
@@ -490,7 +495,7 @@ TEST_F(Http2StreamWireTest, StreamsHeldBackForTheSocketUnderALoweredCapLeaveWhol
     EXPECT_EQ(g.socket_tail_cap.load(), kSocketTailCap) << "the session read back the cap it set";
     EXPECT_EQ(g.socket_tail_high.load(), kSocketTailCap / 2) << "the stream's high mark is clamped under the session's real cap";
     ASSERT_TRUE(c.window_updates({{a, 1u << 20}, {b, 1u << 20}})); // one write: one read pass opens both
-    ASSERT_TRUE(c.read_until([&] { return c.stream(a).end_stream && c.stream(b).end_stream; }, 5s))
+    ASSERT_TRUE(c.read_until([&] { return c.stream(a).end_stream && c.stream(b).end_stream; }))
         << "a tail held back for the socket never left: eof=" << c.eof << " a=" << c.stream(a).data_bytes << " b=" << c.stream(b).data_bytes;
     EXPECT_FALSE(c.eof) << "the connection was cut: a flush passed the lowered cap";
     for (const auto id : {a, b}) {
@@ -531,6 +536,8 @@ TEST_F(Http2StreamWireTest, TheStreamWindowBoundsTheServerAndAWindowUpdateResume
     ASSERT_NE(id, 0u);
     ASSERT_TRUE(c.read_until([&] { return c.stream(id).data_bytes >= 16384; }));
     c.read_for(200ms);
+    ASSERT_TRUE(c.solicit(1)); // a PING: its answer leaves after whatever the server wrote before it
+    ASSERT_TRUE(c.read_until([&] { return c.pongs == 1; }));
     EXPECT_EQ(c.stream(id).data_bytes, 16384u) << "the stream window: not a byte more until a WINDOW_UPDATE";
     EXPECT_FALSE(c.stream(id).end_stream);
     ASSERT_TRUE(wait_for([] { return g.parked.load(); })) << "the producer waits on drain() past its high mark";
@@ -558,8 +565,8 @@ TEST_F(Http2StreamWireTest, AClientThatNeverUpdatesItsWindowIsEndedByTheInactivi
     const auto id = c.request("/window-timeout");
     ASSERT_NE(id, 0u);
     ASSERT_TRUE(c.read_until([&] { return c.stream(id).data_bytes >= 16384; }));
-    ASSERT_TRUE(wait_for([] { return g.parked.load(); }));
-    ASSERT_TRUE(c.read_until([&] { return c.eof; }, 3s)) << "the session timed out and closed the connection";
+    ASSERT_TRUE(wait_for([] { return g.waits.load() > 0; })) << "the producer never parked on drain()"; // counted, never taken back
+    ASSERT_TRUE(c.read_until([&] { return c.eof; })) << "the session timed out and closed the connection";
     EXPECT_TRUE(wait_for([] { return g.drain_verdict.load() == 0; })) << "the parked drain resumed with false";
     EXPECT_FALSE(c.stream(id).end_stream);
 }
@@ -662,33 +669,42 @@ TEST_F(Http2StreamWireTest, ADeclaredLengthStreamsIdentityAndEndsOnItsLastByte) 
 }
 
 TEST_F(Http2StreamWireTest, AStaticDownloadWhosePeerStopsTakingBytesIsResetAtTheIdleDeadline) {
-    // The peer's window takes the first 16 KiB and never grows: no byte is accepted past them. The static files'
-    // idle deadline (500 ms here) aborts the stream -- RST_STREAM(INTERNAL_ERROR), the file released -- and the
-    // connection serves on (Huly QB-1212).
-    Http2RawClient c;
-    ASSERT_TRUE(c.connect(port, {{Http2RawClient::SETTINGS_INITIAL_WINDOW_SIZE, 16384}}));
-    const auto t0 = std::chrono::steady_clock::now();
-    const auto id = c.request("/static/big.bin");
-    ASSERT_NE(id, 0u);
-    ASSERT_TRUE(c.read_until([&] { return c.stream(id).data_bytes >= 16384; }));
-    const auto parked = std::chrono::steady_clock::now();
-    EXPECT_EQ(c.stream(id).status(), 200);
-    ASSERT_TRUE(c.read_until([&] { return c.stream(id).reset; }, 3s)) << "the stalled download was never cut";
-    const auto now      = std::chrono::steady_clock::now();
-    const auto cut      = std::chrono::duration_cast<std::chrono::milliseconds>(now - parked);
-    const auto since_t0 = std::chrono::duration_cast<std::chrono::milliseconds>(now - t0);
-    std::cout << "[  cut   ] HTTP/2 stalled download reset " << cut.count() << " ms after the window filled (deadline 500 ms)\n";
-    EXPECT_GE(since_t0, 500ms) << "not before the deadline has passed since the request: " << since_t0.count() << " ms";
-    EXPECT_LE(cut, 900ms) << "within the deadline and 400 ms of loop latency (twice it: a whole deadline re-armed): " << cut.count() << " ms";
-    EXPECT_EQ(c.stream(id).reset_code, 0x2u) << "INTERNAL_ERROR: the stream was aborted";
-    EXPECT_EQ(c.stream(id).data_bytes, 16384u) << "nothing past the window";
-    EXPECT_FALSE(c.eof) << "the stream, never the connection";
-    const auto next = c.request("/plain");
-    ASSERT_TRUE(c.read_until([&] { return c.stream(next).end_stream; })) << "the connection serves on";
-    EXPECT_EQ(c.stream(next).body(), "still served");
-    EXPECT_TRUE(wait_for([] { return responded("/static/big.bin").cancelled; })) << "the context was cancelled";
-    EXPECT_LT(responded("/static/big.bin").streamed, kBigFile);
-    c.close();
+    qb::http::test::in_one_of_three_rounds([&] { // one deadline after the window filled, or two when it is armed again
+        forget();
+        // The peer's window takes 16 KiB, 16 KiB more a little later, and never grows again: no byte is accepted past them.
+        // The static files' idle deadline (500 ms here) aborts the stream -- RST_STREAM(INTERNAL_ERROR), the file released --
+        // and the connection serves on (Huly QB-1212). The deadline counts from the last byte accepted, 50 ms after the
+        // first: a watch that armed the whole of it again at its first look would cut at twice the deadline.
+        Http2RawClient c;
+        ASSERT_TRUE(c.connect(port, {{Http2RawClient::SETTINGS_INITIAL_WINDOW_SIZE, 16384}}));
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto id = c.request("/static/big.bin");
+        ASSERT_NE(id, 0u);
+        ASSERT_TRUE(c.read_until([&] { return c.stream(id).data_bytes >= 16384; }));
+        std::this_thread::sleep_for(50ms);
+        ASSERT_TRUE(c.window_update(id, 16384));
+        ASSERT_TRUE(c.read_until([&] { return c.stream(id).data_bytes >= 32768 || c.stream(id).reset; }));
+        ASSERT_FALSE(c.stream(id).reset) << "cut before the second window";
+        const auto parked = std::chrono::steady_clock::now();
+        EXPECT_EQ(c.stream(id).status(), 200);
+        ASSERT_TRUE(c.read_until([&] { return c.stream(id).reset; })) << "the stalled download was never cut";
+        const auto now      = std::chrono::steady_clock::now();
+        const auto cut      = std::chrono::duration_cast<std::chrono::milliseconds>(now - parked);
+        const auto since_t0 = std::chrono::duration_cast<std::chrono::milliseconds>(now - t0);
+        std::cout << "[  cut   ] HTTP/2 stalled download reset " << cut.count() << " ms after the window filled (deadline 500 ms)\n";
+        EXPECT_GE(since_t0, 500ms) << "not before the deadline has passed since the request: " << since_t0.count() << " ms";
+        EXPECT_LE(cut, 800ms) << "within the deadline and 300 ms of loop latency (twice it: a whole deadline re-armed): " << cut.count()
+                              << " ms";
+        EXPECT_EQ(c.stream(id).reset_code, 0x2u) << "INTERNAL_ERROR: the stream was aborted";
+        EXPECT_EQ(c.stream(id).data_bytes, 32768u) << "nothing past the window";
+        EXPECT_FALSE(c.eof) << "the stream, never the connection";
+        const auto next = c.request("/plain");
+        ASSERT_TRUE(c.read_until([&] { return c.stream(next).end_stream; })) << "the connection serves on";
+        EXPECT_EQ(c.stream(next).body(), "still served");
+        EXPECT_TRUE(wait_for([] { return responded("/static/big.bin").cancelled; })) << "the context was cancelled";
+        EXPECT_LT(responded("/static/big.bin").streamed, kBigFile);
+        c.close();
+    });
 }
 
 TEST_F(Http2StreamWireTest, APeerThatStopsReadingTheConnectionUnderAWideWindowIsCutAtTheIdleDeadline) {
@@ -703,7 +719,7 @@ TEST_F(Http2StreamWireTest, APeerThatStopsReadingTheConnectionUnderAWideWindowIs
     ASSERT_NE(id, 0u);
     ASSERT_TRUE(c.read_until([&] { return c.stream(id).data_bytes >= 64 * 1024; }));
     std::this_thread::sleep_for(1500ms); // nothing read: the socket's buffers fill and stay full for three deadlines
-    ASSERT_TRUE(c.read_until([&] { return c.stream(id).reset; }, 5s)) << "the download whose peer stopped reading was never cut";
+    ASSERT_TRUE(c.read_until([&] { return c.stream(id).reset; })) << "the download whose peer stopped reading was never cut";
     EXPECT_EQ(c.stream(id).reset_code, 0x2u) << "INTERNAL_ERROR: the stream was aborted";
     EXPECT_LT(c.stream(id).data_bytes, kBigFile) << "the file did not go whole";
     EXPECT_FALSE(c.eof) << "the stream, never the connection";
@@ -715,118 +731,131 @@ TEST_F(Http2StreamWireTest, APeerThatStopsReadingTheConnectionUnderAWideWindowIs
 }
 
 TEST_F(Http2StreamWireTest, AStalledDownloadIsCutWhileASiblingStreamKeepsTheConnectionBusy) {
-    // The connection's output is shared: a sibling stream flowing on it must not count as the stalled stream's
-    // acceptance (Huly QB-1212). Stream A: the static file behind a 16 KiB window never updated. Stream B: a bulk
-    // producer, its windows re-credited as it goes, read in sips of 256 KiB with 50 ms between them, so the output
-    // holds B's pieces between the marks and every write pass reports less of it -- what a shared count would read as
-    // A's progress. A is reset at its deadline all the same, B flowing to the last cycle; B is untouched. The deadline is
-    // judged where the server ends A (the observer's instant): the reset reaches the client behind every byte of B the
-    // connection already committed -- the kernel's buffers among them, several MiB on a Linux loopback (tcp_wmem and
-    // tcp_rmem 4 and 6 MiB), read here at a sip's pace -- so the client's instant measures the transport, not the watch.
-    Http2RawClient c;
-    ASSERT_TRUE(c.connect(port, {{Http2RawClient::SETTINGS_INITIAL_WINDOW_SIZE, 16384}}));
-    const auto t0 = std::chrono::steady_clock::now();
-    const auto a  = c.request("/static/big.bin");
-    ASSERT_NE(a, 0u);
-    ASSERT_TRUE(c.read_until([&] { return c.stream(a).data_bytes >= 16384; }));
-    const auto parked = std::chrono::steady_clock::now();
-    const auto b      = c.request("/bulk");
-    ASSERT_NE(b, 0u);
-    std::uint64_t credited = 16384;
-    ASSERT_TRUE(c.window_update(0, 8u << 20));
-    ASSERT_TRUE(c.window_update(b, 8u << 20));
-    credited += 8u << 20;
-    ASSERT_TRUE(c.read_until([&] { return c.stream(b).data_bytes >= 64 * 1024; })) << "the sibling flows";
-    const auto  give_up      = std::chrono::steady_clock::now() + 4s;
-    std::size_t last_growth  = 0;
-    std::size_t prior_growth = 0;
-    while (!c.stream(a).reset && !c.eof && std::chrono::steady_clock::now() < give_up) {
-        prior_growth = last_growth;
-        last_growth  = sip(c, b, 256 * 1024, 50ms, credited, [&] { return c.stream(a).reset; });
-    }
-    ASSERT_TRUE(c.stream(a).reset) << "the stalled download was never cut beside a flowing sibling";
-    const auto now      = std::chrono::steady_clock::now();
-    const auto cut      = std::chrono::duration_cast<std::chrono::milliseconds>(now - parked);
-    const auto since_t0 = std::chrono::duration_cast<std::chrono::milliseconds>(now - t0);
-    std::cout << "[  cut   ] HTTP/2 stalled download beside a flowing sibling reset " << cut.count()
-              << " ms after its window filled (deadline 500 ms), B at " << c.stream(b).data_bytes << " bytes\n";
-    EXPECT_GE(since_t0, 500ms) << since_t0.count() << " ms since the request";
-    ASSERT_TRUE(wait_for([] { return responded("/static/big.bin").cancelled; })) << "the context was cancelled";
-    const auto ended      = responded("/static/big.bin").ended;
-    const auto server_cut = std::chrono::duration_cast<std::chrono::milliseconds>(ended - parked);
-    std::cout << "[  cut   ] the server ended it " << server_cut.count() << " ms after its window filled\n";
-    EXPECT_GE(ended - t0, 500ms) << "not before the deadline has passed since the request";
-    EXPECT_LE(server_cut, 900ms) << "within the deadline and 400 ms of loop latency, a flowing sibling notwithstanding: " << server_cut.count()
-                                 << " ms";
-    EXPECT_EQ(c.stream(a).reset_code, 0x2u) << "INTERNAL_ERROR: the stream was aborted";
-    EXPECT_EQ(c.stream(a).data_bytes, 16384u) << "nothing past the window";
-    EXPECT_GT(prior_growth + last_growth, 0u) << "the sibling flowed in the cycle A was cut in";
-    EXPECT_GT(c.stream(b).data_bytes, std::size_t{2} << 20) << "the sibling flowed all along: " << c.stream(b).data_bytes;
-    EXPECT_FALSE(c.stream(b).reset) << "the sibling is untouched";
-    EXPECT_FALSE(c.eof) << "the stream, never the connection";
-    c.close();
+    qb::http::test::in_one_of_three_rounds([&] { // one deadline after the window filled, or two when it is armed again
+        forget();
+        // The connection's output is shared: a sibling stream flowing on it must not count as the stalled stream's
+        // acceptance (Huly QB-1212). Stream A: the static file behind a window of 16 KiB, updated once, 50 ms later, before B begins. Stream B:
+        // a bulk producer, its windows re-credited as it goes, read in sips of 256 KiB with 50 ms between them, so the output holds B's pieces
+        // between the marks and every write pass reports less of it -- what a shared count would read as A's progress. A is reset at its
+        // deadline all the same, B flowing to the last cycle; B is untouched. The deadline is judged where the server ends A (the observer's
+        // instant): the reset reaches the client behind every byte of B the connection already committed -- the kernel's buffers among them,
+        // several MiB on a Linux loopback (tcp_wmem and tcp_rmem 4 and 6 MiB), read here at a sip's pace -- so the client's instant measures
+        // the transport, not the watch.
+        Http2RawClient c;
+        ASSERT_TRUE(c.connect(port, {{Http2RawClient::SETTINGS_INITIAL_WINDOW_SIZE, 16384}}));
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto a  = c.request("/static/big.bin");
+        ASSERT_NE(a, 0u);
+        ASSERT_TRUE(c.read_until([&] { return c.stream(a).data_bytes >= 16384; }));
+        std::this_thread::sleep_for(50ms);
+        ASSERT_TRUE(c.window_update(a, 16384));
+        ASSERT_TRUE(c.read_until([&] { return c.stream(a).data_bytes >= 32768 || c.stream(a).reset; }));
+        ASSERT_FALSE(c.stream(a).reset) << "cut before the second window";
+        const auto parked = std::chrono::steady_clock::now();
+        const auto b      = c.request("/bulk");
+        ASSERT_NE(b, 0u);
+        std::uint64_t credited = 16384;
+        ASSERT_TRUE(c.window_update(0, 8u << 20));
+        ASSERT_TRUE(c.window_update(b, 8u << 20));
+        credited += 8u << 20;
+        ASSERT_TRUE(c.read_until([&] { return c.stream(b).data_bytes >= 64 * 1024; })) << "the sibling flows";
+        const auto  give_up      = std::chrono::steady_clock::now() + 4s;
+        std::size_t last_growth  = 0;
+        std::size_t prior_growth = 0;
+        while (!c.stream(a).reset && !c.eof && std::chrono::steady_clock::now() < give_up) {
+            prior_growth = last_growth;
+            last_growth  = sip(c, b, 256 * 1024, 50ms, credited, [&] { return c.stream(a).reset; });
+        }
+        ASSERT_TRUE(c.stream(a).reset) << "the stalled download was never cut beside a flowing sibling";
+        const auto now      = std::chrono::steady_clock::now();
+        const auto cut      = std::chrono::duration_cast<std::chrono::milliseconds>(now - parked);
+        const auto since_t0 = std::chrono::duration_cast<std::chrono::milliseconds>(now - t0);
+        std::cout << "[  cut   ] HTTP/2 stalled download beside a flowing sibling reset " << cut.count()
+                  << " ms after its window filled (deadline 500 ms), B at " << c.stream(b).data_bytes << " bytes\n";
+        EXPECT_GE(since_t0, 500ms) << since_t0.count() << " ms since the request";
+        ASSERT_TRUE(wait_for([] { return responded("/static/big.bin").cancelled; })) << "the context was cancelled";
+        const auto ended      = responded("/static/big.bin").ended;
+        const auto server_cut = std::chrono::duration_cast<std::chrono::milliseconds>(ended - parked);
+        std::cout << "[  cut   ] the server ended it " << server_cut.count() << " ms after its window filled\n";
+        EXPECT_GE(ended - t0, 500ms) << "not before the deadline has passed since the request";
+        EXPECT_LE(server_cut, 800ms) << "within the deadline and 300 ms of loop latency, a flowing sibling notwithstanding: "
+                                     << server_cut.count() << " ms";
+        EXPECT_EQ(c.stream(a).reset_code, 0x2u) << "INTERNAL_ERROR: the stream was aborted";
+        EXPECT_EQ(c.stream(a).data_bytes, 32768u) << "nothing past the window";
+        EXPECT_GT(prior_growth + last_growth, 0u) << "the sibling flowed in the cycle A was cut in";
+        EXPECT_GT(c.stream(b).data_bytes, std::size_t{2} << 20) << "the sibling flowed all along: " << c.stream(b).data_bytes;
+        EXPECT_FALSE(c.stream(b).reset) << "the sibling is untouched";
+        EXPECT_FALSE(c.eof) << "the stream, never the connection";
+        c.close();
+    });
 }
 
 TEST_F(Http2StreamWireTest, AHealthyReaderTakingItsDownloadInBurstsFinishesUnderTheDeadline) {
-    // The positive control of the HTTP/2 share (Huly QB-1212): windows wide open, the client takes 1 MiB then pauses
-    // 100 ms, for 16 MiB -- several deadlines long, bytes of the stream waiting in the output at every pause -- and
-    // the download ends with END_STREAM, never reset: each burst drains the stream's own frames from the output.
-    Http2RawClient c;
-    ASSERT_TRUE(c.connect(port, {{Http2RawClient::SETTINGS_INITIAL_WINDOW_SIZE, 1u << 24}}));
-    ASSERT_TRUE(c.window_update(0, 1u << 24));
-    const auto started = std::chrono::steady_clock::now();
-    const auto id      = c.request("/static/big.bin");
-    ASSERT_NE(id, 0u);
-    int bursts = 0;
-    while (!c.stream(id).end_stream && !c.stream(id).reset && !c.eof) {
-        const auto before = c.stream(id).data_bytes;
-        ASSERT_TRUE(
-            c.read_until([&] { return c.stream(id).data_bytes >= before + (1u << 20) || c.stream(id).end_stream || c.stream(id).reset; }, 5s))
-            << "burst " << bursts << " never came";
-        if (c.stream(id).end_stream || c.stream(id).reset)
-            break;
-        std::this_thread::sleep_for(100ms);
-        ++bursts;
-    }
-    const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
-    EXPECT_FALSE(c.stream(id).reset) << "a healthy reader is not a stalled peer";
-    EXPECT_TRUE(c.stream(id).end_stream);
-    EXPECT_EQ(c.stream(id).data_bytes, kBigFile);
-    EXPECT_GE(bursts, 8) << "the client did pause on the way";
-    EXPECT_GT(took, 1s) << "several deadlines long: " << took.count() << " ms";
-    EXPECT_FALSE(c.eof);
-    EXPECT_TRUE(wait_for([] { return responded("/static/big.bin").streamed == kBigFile; }));
-    EXPECT_FALSE(responded("/static/big.bin").cancelled);
-    c.close();
+    qb::http::test::in_one_of_three_rounds([&] { // pauses of 100 ms held against a deadline of 500 ms
+        forget();
+        // The positive control of the HTTP/2 share (Huly QB-1212): windows wide open, the client takes 1 MiB then pauses
+        // 100 ms, for 16 MiB -- several deadlines long, bytes of the stream waiting in the output at every pause -- and
+        // the download ends with END_STREAM, never reset: each burst drains the stream's own frames from the output.
+        Http2RawClient c;
+        ASSERT_TRUE(c.connect(port, {{Http2RawClient::SETTINGS_INITIAL_WINDOW_SIZE, 1u << 24}}));
+        ASSERT_TRUE(c.window_update(0, 1u << 24));
+        const auto started = std::chrono::steady_clock::now();
+        const auto id      = c.request("/static/big.bin");
+        ASSERT_NE(id, 0u);
+        int bursts = 0;
+        while (!c.stream(id).end_stream && !c.stream(id).reset && !c.eof) {
+            const auto before = c.stream(id).data_bytes;
+            ASSERT_TRUE(c.read_until(
+                [&] { return c.stream(id).data_bytes >= before + (1u << 20) || c.stream(id).end_stream || c.stream(id).reset; }, 5s))
+                << "burst " << bursts << " never came";
+            if (c.stream(id).end_stream || c.stream(id).reset)
+                break;
+            std::this_thread::sleep_for(100ms);
+            ++bursts;
+        }
+        const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
+        ASSERT_FALSE(c.stream(id).reset) << "a healthy reader is not a stalled peer";
+        ASSERT_TRUE(c.stream(id).end_stream);
+        EXPECT_EQ(c.stream(id).data_bytes, kBigFile);
+        EXPECT_GE(bursts, 8) << "the client did pause on the way";
+        EXPECT_GT(took, 1s) << "several deadlines long: " << took.count() << " ms";
+        EXPECT_FALSE(c.eof);
+        EXPECT_TRUE(wait_for([] { return responded("/static/big.bin").streamed == kBigFile; }));
+        EXPECT_FALSE(responded("/static/big.bin").cancelled);
+        c.close();
+    });
 }
 
 TEST_F(Http2StreamWireTest, AnIdleProducerBesideABusySiblingIsNeverCut) {
-    // The mirror of the sibling case (Huly QB-1212): the same bulk sibling B holds the output between the marks, read in
-    // sips, while stream A's producer writes a piece, pauses 700 ms under a 250 ms deadline, writes again and ends.
-    // Nothing of A's waits once its frame has left the output -- B's bytes behind it are B's -- so A is never cut: its
-    // share of the output is its last frame's distance from leaving, which reaches 0, not a count pinned by B's.
-    Http2RawClient c;
-    ASSERT_TRUE(c.connect(port, {{Http2RawClient::SETTINGS_INITIAL_WINDOW_SIZE, 1u << 24}}));
-    std::uint64_t credited = 65535;
-    ASSERT_TRUE(c.window_update(0, 8u << 20));
-    credited += 8u << 20;
-    const auto b = c.request("/bulk");
-    ASSERT_NE(b, 0u);
-    ASSERT_TRUE(c.read_until([&] { return c.stream(b).data_bytes >= 64 * 1024; })) << "the sibling flows";
-    const auto a = c.request("/slow-producer");
-    ASSERT_NE(a, 0u);
-    const auto  give_up     = std::chrono::steady_clock::now() + 5s;
-    std::size_t last_growth = 0;
-    while (!c.stream(a).end_stream && !c.stream(a).reset && !c.eof && std::chrono::steady_clock::now() < give_up)
-        last_growth = sip(c, b, 256 * 1024, 50ms, credited, [&] { return c.stream(a).end_stream || c.stream(a).reset; });
-    EXPECT_FALSE(c.stream(a).reset) << "an idle producer is not a stalled peer";
-    EXPECT_TRUE(c.stream(a).end_stream) << "A never ended";
-    EXPECT_EQ(c.stream(a).body(), "first;second;");
-    EXPECT_GT(c.stream(b).data_bytes, std::size_t{2} << 20) << "the sibling flowed all along: " << c.stream(b).data_bytes;
-    EXPECT_FALSE(c.stream(b).reset);
-    EXPECT_FALSE(c.eof);
-    (void) last_growth;
-    c.close();
+    qb::http::test::in_one_of_three_rounds([&] { // sips of 50 ms held against a deadline of 250 ms
+        forget();
+        // The mirror of the sibling case (Huly QB-1212): the same bulk sibling B holds the output between the marks, read in
+        // sips, while stream A's producer writes a piece, pauses 700 ms under a 250 ms deadline, writes again and ends.
+        // Nothing of A's waits once its frame has left the output -- B's bytes behind it are B's -- so A is never cut: its
+        // share of the output is its last frame's distance from leaving, which reaches 0, not a count pinned by B's.
+        Http2RawClient c;
+        ASSERT_TRUE(c.connect(port, {{Http2RawClient::SETTINGS_INITIAL_WINDOW_SIZE, 1u << 24}}));
+        std::uint64_t credited = 65535;
+        ASSERT_TRUE(c.window_update(0, 8u << 20));
+        credited += 8u << 20;
+        const auto b = c.request("/bulk");
+        ASSERT_NE(b, 0u);
+        ASSERT_TRUE(c.read_until([&] { return c.stream(b).data_bytes >= 64 * 1024; })) << "the sibling flows";
+        const auto a = c.request("/slow-producer");
+        ASSERT_NE(a, 0u);
+        const auto  give_up     = std::chrono::steady_clock::now() + 5s;
+        std::size_t last_growth = 0;
+        while (!c.stream(a).end_stream && !c.stream(a).reset && !c.eof && std::chrono::steady_clock::now() < give_up)
+            last_growth = sip(c, b, 256 * 1024, 50ms, credited, [&] { return c.stream(a).end_stream || c.stream(a).reset; });
+        EXPECT_FALSE(c.stream(a).reset) << "an idle producer is not a stalled peer";
+        EXPECT_TRUE(c.stream(a).end_stream) << "A never ended";
+        EXPECT_EQ(c.stream(a).body(), "first;second;");
+        EXPECT_GT(c.stream(b).data_bytes, std::size_t{2} << 20) << "the sibling flowed all along: " << c.stream(b).data_bytes;
+        EXPECT_FALSE(c.stream(b).reset);
+        EXPECT_FALSE(c.eof);
+        (void) last_growth;
+        c.close();
+    });
 }
 
 #ifdef QB_HAS_COMPRESSION

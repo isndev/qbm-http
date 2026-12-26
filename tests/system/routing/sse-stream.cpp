@@ -66,6 +66,15 @@ inline std::atomic<int>         g_begin_refused{0};       ///< begin_sse() retur
 inline std::atomic<int>         g_post_sent{0};           ///< POST_RESPONSE_SEND executions on /hooked (one per response, on every protocol)
 inline std::atomic<int>         g_post_sent_completed{0}; ///< ...of which saw the context completed
 
+/// Waits until the response-sent hooks have run @p n times: that count, and not one more.
+inline ::testing::AssertionResult
+post_sent(int const n) {
+    for (const auto deadline = std::chrono::steady_clock::now() + 30s; g_post_sent.load() < n && std::chrono::steady_clock::now() < deadline;)
+        std::this_thread::sleep_for(1ms);
+    const int ran = g_post_sent.load();
+    return ran == n ? ::testing::AssertionSuccess() : ::testing::AssertionFailure() << "the hook ran " << ran << " times, not " << n;
+}
+
 /// Holds the stream until the test releases it, then one more event and the end.
 template <typename Events>
 void
@@ -110,9 +119,9 @@ install_routes(Router &r) {
     const auto hooked = [](auto ctx) {
         ctx->add_lifecycle_hook([](auto &c, qb::http::HookPoint point) {
             if (point == qb::http::HookPoint::POST_RESPONSE_SEND) {
-                ++g_post_sent;
                 if (c.is_completed())
                     ++g_post_sent_completed;
+                ++g_post_sent; // last: what a case waits for
             }
         });
         auto events = ctx->begin_sse();
@@ -127,9 +136,9 @@ install_routes(Router &r) {
     const auto hooked_async = [](auto ctx) -> qb::io::async::task<void> {
         ctx->add_lifecycle_hook([](auto &c, qb::http::HookPoint point) {
             if (point == qb::http::HookPoint::POST_RESPONSE_SEND) {
-                ++g_post_sent;
                 if (c.is_completed())
                     ++g_post_sent_completed;
+                ++g_post_sent; // last: what a case waits for
             }
         });
         co_await qb::io::async::sleep(1ms);
@@ -234,7 +243,7 @@ struct RawH1 {
     bool
     send(std::string const &request) {
         std::string_view data(request);
-        const auto       deadline = std::chrono::steady_clock::now() + 2s;
+        const auto       deadline = std::chrono::steady_clock::now() + 30s;
         while (!data.empty()) {
             const int n = sock.write(data.data(), data.size());
             if (n > 0) {
@@ -288,7 +297,7 @@ struct RawH1 {
     }
     template <typename Pred>
     bool
-    read_until(Pred &&pred, std::chrono::milliseconds budget = 5s) {
+    read_until(Pred &&pred, std::chrono::milliseconds budget = 30s) {
         const auto deadline = std::chrono::steady_clock::now() + budget;
         while (!pred()) {
             if (eof || std::chrono::steady_clock::now() >= deadline)
@@ -407,7 +416,7 @@ TEST_F(SseHttp1Test, AHeadGetsTheHeadAloneAndTheProducerSeesAnEndedStream) {
     EXPECT_TRUE(c.header_is("content-type", "text/event-stream; charset=utf-8")) << c.head;
     c.read_for(50ms);
     EXPECT_TRUE(c.body.empty()) << "the head alone";
-    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    const auto deadline = std::chrono::steady_clock::now() + 30s;
     while (!g_events_probe_set && std::chrono::steady_clock::now() < deadline)
         std::this_thread::sleep_for(1ms);
     ASSERT_TRUE(g_events_probe_set.load()) << "the handler ran its sends";
@@ -454,6 +463,9 @@ TEST_F(SseHttp1Test, ARequestThatAsksToCloseGetsNoKeepAlive) {
     ASSERT_TRUE(c.read_until([&] { return c.eof; })) << "and it closes after the stream";
 }
 
+// The hook runs once the socket took the last byte (HTTP/1.1 at eos, HTTP/2 after the write), so a client may hold the
+// whole response before it ran: each count is waited for. One run too many would show at the next count, or at the last,
+// read once the server has answered one more exchange.
 TEST_F(SseHttp1Test, TheResponseSentHookRunsOnceForASynchronousStreamAndAHead) {
     g_post_sent = g_post_sent_completed = 0;
     RawH1 c;
@@ -461,31 +473,34 @@ TEST_F(SseHttp1Test, TheResponseSentHookRunsOnceForASynchronousStreamAndAHead) {
     ASSERT_TRUE(c.send(get("/hooked")));
     ASSERT_TRUE(c.read_until([&] { return c.complete; }));
     EXPECT_EQ(c.body, "data: once\n\n");
-    std::this_thread::sleep_for(50ms); // HTTP/1.1 runs the hook at eos, once the socket took the last byte
-    EXPECT_EQ(g_post_sent.load(), 1);
+    EXPECT_TRUE(post_sent(1));
     EXPECT_EQ(g_post_sent_completed.load(), 1) << "after the context completed";
     RawH1 h;
     ASSERT_TRUE(h.connect(port));
     ASSERT_TRUE(h.send("HEAD /hooked HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"));
     ASSERT_TRUE(h.read_until([&] { return !h.head.empty(); }));
     EXPECT_EQ(h.head.substr(0, 12), "HTTP/1.1 200") << h.head;
-    h.read_for(50ms);
-    EXPECT_TRUE(h.body.empty()) << "a HEAD: the head alone";
-    EXPECT_EQ(g_post_sent.load(), 2) << "once more for the HEAD";
+    EXPECT_TRUE(post_sent(2)) << "once more for the HEAD";
+    h.next_response();
+    ASSERT_TRUE(h.send(get("/last")));
+    ASSERT_TRUE(h.read_until([&] { return h.complete; }));
+    EXPECT_EQ(h.head.substr(0, 12), "HTTP/1.1 200") << "a HEAD: the head alone, then the next response, not " << h.head;
     // A coroutine that begins its stream after route() returned: the same count, after the completion.
     RawH1 a;
     ASSERT_TRUE(a.connect(port));
     ASSERT_TRUE(a.send(get("/hooked-async")));
     ASSERT_TRUE(a.read_until([&] { return a.complete; }));
     EXPECT_EQ(a.body, "data: once\n\n");
-    std::this_thread::sleep_for(50ms);
-    EXPECT_EQ(g_post_sent.load(), 3);
+    EXPECT_TRUE(post_sent(3));
     RawH1 ah;
     ASSERT_TRUE(ah.connect(port));
     ASSERT_TRUE(ah.send("HEAD /hooked-async HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"));
     ASSERT_TRUE(ah.read_until([&] { return !ah.head.empty(); }));
-    ah.read_for(50ms);
-    EXPECT_EQ(g_post_sent.load(), 4);
+    EXPECT_TRUE(post_sent(4));
+    ah.next_response();
+    ASSERT_TRUE(ah.send(get("/last")));
+    ASSERT_TRUE(ah.read_until([&] { return ah.complete; }));
+    EXPECT_EQ(g_post_sent.load(), 4) << "once each";
     EXPECT_EQ(g_post_sent_completed.load(), 4) << "every hook ran after its context completed";
 }
 
@@ -506,7 +521,7 @@ TEST_F(SseHttp1Test, TheHeartbeatWritesCommentsWhileIdleAndStopsWithTheStream) {
     RawH1 c;
     ASSERT_TRUE(c.connect(port));
     ASSERT_TRUE(c.send(get("/heartbeat")));
-    ASSERT_TRUE(c.read_until([&] { return c.count(": \n\n") >= 3; }, 2s)) << c.body;
+    ASSERT_TRUE(c.read_until([&] { return c.count(": \n\n") >= 3; }, 30s)) << c.body;
     EXPECT_EQ(c.body.substr(0, 13), "retry: 2500\n\n") << "the retry line first";
     g_release = true;
     ASSERT_TRUE(c.read_until([&] { return c.complete; }));
@@ -607,7 +622,7 @@ TEST_F(SseHttp2Test, TheHeartbeatBeatsAsDataFramesAndADroppedStreamResetsItsStre
     qb::http::test::Http2RawClient c;
     ASSERT_TRUE(c.connect(port));
     const auto beat = c.request("/heartbeat");
-    ASSERT_TRUE(c.read_until([&] { return c.stream(beat).data.size() >= 4; }, 2s)) << "the retry line, then comments while idle";
+    ASSERT_TRUE(c.read_until([&] { return c.stream(beat).data.size() >= 4; }, 30s)) << "the retry line, then comments while idle";
     EXPECT_EQ(c.stream(beat).data[0], "retry: 2500\n\n");
     EXPECT_EQ(c.stream(beat).data[1], ": \n\n") << "one DATA frame per comment";
     EXPECT_FALSE(c.stream(beat).end_stream);
@@ -634,23 +649,22 @@ TEST_F(SseHttp2Test, TheResponseSentHookRunsOnceForASynchronousStreamAndAHead) {
     const auto id = c.request("/hooked");
     ASSERT_TRUE(c.read_until([&] { return c.stream(id).end_stream; }));
     EXPECT_EQ(c.stream(id).body(), "data: once\n\n");
-    c.read_for(50ms);
-    EXPECT_EQ(g_post_sent.load(), 1);
+    EXPECT_TRUE(post_sent(1));
     EXPECT_EQ(g_post_sent_completed.load(), 1) << "after the context completed";
     const auto head = c.request("/hooked", "HEAD");
     ASSERT_TRUE(c.read_until([&] { return c.stream(head).end_stream; }));
     EXPECT_TRUE(c.stream(head).data.empty());
-    c.read_for(50ms);
-    EXPECT_EQ(g_post_sent.load(), 2) << "once more for the HEAD";
+    EXPECT_TRUE(post_sent(2)) << "once more for the HEAD";
     const auto async_id = c.request("/hooked-async");
     ASSERT_TRUE(c.read_until([&] { return c.stream(async_id).end_stream; }));
     EXPECT_EQ(c.stream(async_id).body(), "data: once\n\n");
-    c.read_for(50ms);
-    EXPECT_EQ(g_post_sent.load(), 3);
+    EXPECT_TRUE(post_sent(3));
     const auto async_head = c.request("/hooked-async", "HEAD");
     ASSERT_TRUE(c.read_until([&] { return c.stream(async_head).end_stream; }));
-    c.read_for(50ms);
-    EXPECT_EQ(g_post_sent.load(), 4);
+    EXPECT_TRUE(post_sent(4));
+    const auto last = c.request("/last");
+    ASSERT_TRUE(c.read_until([&] { return c.stream(last).end_stream; }));
+    EXPECT_EQ(g_post_sent.load(), 4) << "once each";
     EXPECT_EQ(g_post_sent_completed.load(), 4) << "every hook ran after its context completed";
     c.close();
 }
@@ -680,7 +694,7 @@ protected:
         g_probe   = nullptr;
     }
     static bool
-    pump(std::function<bool()> const &done, std::chrono::milliseconds budget = 5s) {
+    pump(std::function<bool()> const &done, std::chrono::milliseconds budget = 30s) {
         const auto deadline = std::chrono::steady_clock::now() + budget;
         while (!done()) {
             if (std::chrono::steady_clock::now() >= deadline) {
@@ -695,11 +709,10 @@ protected:
 };
 
 TEST_F(SseHttp3Test, EventsAreAcknowledgedBeforeTheEndAndTheBodyIsWhole) {
-    const auto        port   = qb::http::test::ephemeral_udp_port();
-    const std::string origin = "https://127.0.0.1:" + std::to_string(port);
-    auto              server = qb::http3::make_server();
+    auto server = qb::http3::make_server();
     install_routes(server->router());
-    ASSERT_TRUE(server->listen(qb::io::uri(origin), qb::http::test::ssl_cert_path(), qb::http::test::ssl_key_path()));
+    ASSERT_TRUE(server->listen(qb::io::uri("https://127.0.0.1:0"), qb::http::test::ssl_cert_path(), qb::http::test::ssl_key_path()));
+    const std::string                 origin = "https://127.0.0.1:" + std::to_string(server->local_endpoint().port());
     std::optional<qb::http::Response> response;
     bool                              pending_seen = false; // the pieces were in flight before the peer acknowledged them
     int                               framing      = -1;

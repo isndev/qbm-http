@@ -47,6 +47,7 @@
 #include "../../shared/loopback_server.h"
 #include "../../shared/quic_held_backend.h"
 #include "../../shared/ssl_test_resource.h"
+#include "loop_budget.h"
 
 using namespace std::chrono_literals;
 
@@ -85,12 +86,13 @@ struct Outcome {
     }
 };
 
-/// Runs the thread's loop -- the server's and the client's -- until @p done holds, @p budget at most.
+/// Runs the thread's loop -- the server's and the client's -- until @p done holds, @p budget of its own time at most
+/// (loop_budget): a thread the host holds does not spend it.
 inline bool
-pump(std::function<bool()> const &done, std::chrono::milliseconds const budget = 5s) {
-    const auto deadline = steady::now() + budget;
+pump(std::function<bool()> const &done, std::chrono::milliseconds const budget = 30s) {
+    qb::http::test::loop_budget time(budget);
     while (!done()) {
-        if (steady::now() >= deadline)
+        if (!time.left())
             return false;
         if (!qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT))
             std::this_thread::sleep_for(1ms);
@@ -230,12 +232,16 @@ TEST_F(Http3ClientFailure, ADeadlineInFlightFailsTimeout) {
     ASSERT_TRUE(server);
     Outcome outcome;
     auto    client = http3_client_failure_test::client_of(port);
+    ASSERT_TRUE(client->connect(nullptr));
+    ASSERT_TRUE(pump([&] { return client->is_connected(); }));
     client->set_request_timeout(250ms);
     ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri(http3_client_failure_test::origin(port) + "/hold")},
                                      [&](qb::http::Response response) { outcome.take(std::move(response)); }));
+    ASSERT_EQ(client->get_active_request_count(), 1u) << "the case proves nothing: the request waits";
     EXPECT_TRUE(pump([&] { return outcome.count > 0; })) << "the client never answered";
     EXPECT_EQ(outcome.status, 408) << outcome.text();
     EXPECT_EQ(outcome.failure, client_errc::timeout) << outcome.text();
+    EXPECT_EQ(outcome.body.find("while pending"), std::string::npos) << outcome.text();
     client->disconnect();
     server->close();
 }
@@ -697,11 +703,9 @@ TEST_F(Http3ClientFailure, AGoawayFailsAtOnceTheRequestsInFlightAtOrAboveItsIden
         ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri(http3_client_failure_test::origin(port) + "/later")},
                                          [&outcomes, i](qb::http::Response response) { outcomes[i].take(std::move(response)); }));
     ASSERT_TRUE(pump([] { return http3_client_failure_test::held.size() == 3; })) << "the server never held the three requests";
-    const auto at = http3_client_failure_test::steady::now();
     qb::http3::ClientTestPeer::goaway(*client, 4);
     ASSERT_TRUE(pump([&] { return outcomes[1].count > 0 && outcomes[2].count > 0 && outcomes[3].count > 0; }, 1s))
         << "the requests at or above the identifier were not failed at the GOAWAY";
-    EXPECT_LT(http3_client_failure_test::steady::now() - at, 1s) << "failed by their timer (5 s), not at the GOAWAY";
     for (const std::size_t i : {1u, 2u}) {
         EXPECT_EQ(outcomes[i].status, 503) << i << ": " << outcomes[i].text();
         EXPECT_EQ(outcomes[i].failure, client_errc::not_processed) << i << ": " << outcomes[i].text();
@@ -1349,7 +1353,7 @@ TEST_F(Http3ClientFailure, ARequestPushedFromTheConnectCallbackNeverThrowsAndWai
         std::optional<std::uint64_t>        credit_read       = 99;
         std::string                         thrown;
         auto                                client = http3_client_failure_test::client_of(port);
-        client->set_request_timeout(300ms);
+        client->set_request_timeout(credit != 0 ? 30s : 300ms); // the one that no credit ever comes for
         ASSERT_TRUE(client->connect([&](bool ok, std::string const &) {
             if (!ok)
                 return;
@@ -1362,7 +1366,7 @@ TEST_F(Http3ClientFailure, ARequestPushedFromTheConnectCallbackNeverThrowsAndWai
             }
             queued_after_push = qb::http3::ClientTestPeer::queued(*client);
         }));
-        EXPECT_TRUE(pump([&] { return outcome.count > 0; }, 2s)) << "the request was never answered";
+        EXPECT_TRUE(pump([&] { return outcome.count > 0; })) << "the request was never answered";
         EXPECT_EQ(thrown, "") << "the push threw";
         EXPECT_TRUE(pushed);
         EXPECT_EQ(credit_read, credit) << "the credit the callback read";

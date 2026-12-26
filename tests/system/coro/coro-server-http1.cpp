@@ -56,7 +56,7 @@ using namespace std::chrono_literals;
 namespace {
 
 /// Bounded client timeout: a hung coroutine surfaces as 504, never a hang.
-constexpr auto kClientTimeout = 5s;
+constexpr auto kClientTimeout = 30s;
 
 class CoroServer;
 

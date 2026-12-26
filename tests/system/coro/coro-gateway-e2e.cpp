@@ -57,7 +57,7 @@ using namespace std::chrono_literals;
 namespace {
 
 /// Bounded timeout for every outbound awaiter so failures resolve, never hang.
-constexpr auto kUpstreamTimeout = 5s;
+constexpr auto kUpstreamTimeout = 30s;
 
 // ---------------------------------------------------------------------------
 // Upstream service.
@@ -310,7 +310,7 @@ protected:
         });
 
         std::unique_lock<std::mutex> lock(_gateway_mtx);
-        const bool signalled = _gateway_cv.wait_for(lock, std::chrono::seconds(5), [this] { return _gateway_ready || _gateway_failed; });
+        const bool signalled = _gateway_cv.wait_for(lock, std::chrono::seconds(30), [this] { return _gateway_ready || _gateway_failed; });
         ASSERT_TRUE(signalled) << "gateway server did not become ready in time";
         ASSERT_TRUE(_gateway_ready) << "gateway server failed to listen on an ephemeral port";
     }

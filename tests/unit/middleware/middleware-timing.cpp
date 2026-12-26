@@ -108,16 +108,18 @@ TEST_F(TimingMiddlewareTest, ElapsedDurationMatchesSeededStart) {
     mw->process(ctx); // hook registered; start seeded to now
 
     // Steppable-clock equivalent: rewind the recorded start by a known offset so the
-    // hook measures a deterministic minimum elapsed time (end is captured at hook time,
-    // immediately after — the ceiling is generous and cannot race).
+    // hook measures a deterministic minimum elapsed time (end is captured at hook time;
+    // the ceiling is a clock read after it, whatever the hook took).
     constexpr auto offset = 50ms;
-    ctx->set(context_key, TimingMW::Clock::now() - offset);
+    const auto     start  = TimingMW::Clock::now() - offset;
+    ctx->set(context_key, start);
 
     ctx->execute_hook(qb::http::HookPoint::PRE_RESPONSE_SEND);
+    const auto ceiling = std::chrono::duration_cast<std::chrono::milliseconds>(TimingMW::Clock::now() - start);
 
     ASSERT_TRUE(_last_duration.has_value());
     EXPECT_GE(_last_duration->count(), 50);
-    EXPECT_LT(_last_duration->count(), 5000); // generous ceiling: never races
+    EXPECT_LE(_last_duration->count(), ceiling.count());
 
     auto parsed = parse_response_time_ms(std::string(ctx->response().header(std::string("X-Response-Time"))));
     ASSERT_TRUE(parsed.has_value());

@@ -106,7 +106,7 @@ TEST_F(RequestMetricsTest, AnAsynchronousRequestIsInFlightUntilAnswered) {
 
 TEST(RequestMetricsOptions, CustomBucketsAreUsedAndBadOnesRefused) {
     qb::http::Router<MockSession> router;
-    auto                          metrics = qb::http::request_metrics<MockSession>(qb::http::RequestMetricsOptions{}.with_buckets({1.0, 60.0}));
+    auto metrics = qb::http::request_metrics<MockSession>(qb::http::RequestMetricsOptions{}.with_buckets({3600.0, 7200.0}));
     router.add_observer(metrics);
     router.get("/x", [](std::shared_ptr<Ctx> ctx) { ctx->text("x"); });
     router.compile();
@@ -115,8 +115,8 @@ TEST(RequestMetricsOptions, CustomBucketsAreUsedAndBadOnesRefused) {
     qb::metrics::snapshot s;
     metrics->collect(s);
     const std::string t = qb::metrics::write_text(s);
-    EXPECT_TRUE(has_line(t, "qb_http_request_duration_seconds_bucket{method=\"GET\",route=\"/x\",le=\"1\"} 1")) << t;
-    EXPECT_TRUE(has_line(t, "qb_http_request_duration_seconds_bucket{method=\"GET\",route=\"/x\",le=\"60\"} 1")) << t;
+    EXPECT_TRUE(has_line(t, "qb_http_request_duration_seconds_bucket{method=\"GET\",route=\"/x\",le=\"3600\"} 1")) << t;
+    EXPECT_TRUE(has_line(t, "qb_http_request_duration_seconds_bucket{method=\"GET\",route=\"/x\",le=\"7200\"} 1")) << t;
     EXPECT_EQ(t.find("le=\"0.005\""), std::string::npos) << t;
 
     EXPECT_THROW((void) qb::http::request_metrics<MockSession>(qb::http::RequestMetricsOptions{}.with_buckets({})), std::invalid_argument);

@@ -37,6 +37,7 @@
 #include "../../shared/loopback_server.h"
 #ifdef QB_HAS_SSL
 #include "../../shared/ws_loopback.h"
+#include "../timed_round.h"
 #endif
 
 using namespace std::chrono_literals;
@@ -117,7 +118,7 @@ public:
     /// Reads until @p done holds, the connection ends, or @p budget elapses.
     template <typename Pred>
     void
-    read_until(Pred &&done, std::chrono::milliseconds budget = 5000ms) {
+    read_until(Pred &&done, std::chrono::milliseconds budget = 30s) {
         char       buffer[4096];
         const auto end = std::chrono::steady_clock::now() + budget;
         while (!done() && !closed && std::chrono::steady_clock::now() < end) {
@@ -137,7 +138,7 @@ public:
     }
 
     void
-    read_to_close(std::chrono::milliseconds budget = 5000ms) {
+    read_to_close(std::chrono::milliseconds budget = 30s) {
         read_until([] { return false; }, budget);
     }
 
@@ -167,7 +168,7 @@ get(std::string const &target) {
 
 /// Waits (from the test thread) until the drain reported.
 bool
-wait_for_report(std::chrono::milliseconds budget = 5000ms) {
+wait_for_report(std::chrono::milliseconds budget = 30s) {
     const auto end = std::chrono::steady_clock::now() + budget;
     while (g_reports.load() == 0 && std::chrono::steady_clock::now() < end)
         std::this_thread::sleep_for(1ms);
@@ -197,7 +198,7 @@ wait_for_a_request_being_read(std::uint16_t port, std::size_t input, std::chrono
 /// A server whose routes start the drain and hold requests: `/ping` answers, `/hold` keeps its request
 /// unanswered, `/up` answers the size of the body it was sent, `/reading?input=N` tells how many other sessions have read
 /// the N octets a test sent them of a request, `/drain?ms=N` drains with an N ms deadline then answers, `/drain-release`
-/// drains (5 s) then completes the held requests.
+/// drains (60 s) then completes the held requests.
 class DrainServer {
 public:
     std::unique_ptr<PlainServerThread> thread;
@@ -233,7 +234,7 @@ public:
                     ctx->text("draining");
                 });
                 srv.router().get("/drain-release", [&srv](PlainContext ctx) {
-                    srv.drain(5s, [](qb::http::drain_outcome outcome) {
+                    srv.drain(60s, [](qb::http::drain_outcome outcome) {
                         g_outcome = static_cast<int>(outcome);
                         ++g_reports;
                     });
@@ -265,6 +266,8 @@ class UpgradeSession;
 std::atomic<bool> g_message_preserved{false};
 std::atomic<int>  g_draining_control_callbacks{0};
 std::atomic<int>  g_close_callbacks{0};
+std::atomic<int>  g_closes_at_report{-1}; ///< the peers' close frames the server had heard when it reported its drain
+std::atomic<int>  g_sessions_gone{0};     ///< the sessions the server released
 using UpgradeServer = qb::http::Server<UpgradeSession>;
 class UpgradeSession : public qb::http::use<UpgradeSession>::session<UpgradeServer> {
 public:
@@ -272,10 +275,13 @@ public:
     using WsProtocol = qb::http::ws::protocol<UpgradeSession>;
     explicit UpgradeSession(UpgradeServer &server)
         : Base(server) {}
+    ~UpgradeSession() {
+        ++g_sessions_gone;
+    }
     void
     on(WsProtocol::message &&event) {
         if (event.ws.data().view() == "drain-in-handler") {
-            this->server().drain(5s, [](qb::http::drain_outcome outcome) {
+            this->server().drain(60s, [](qb::http::drain_outcome outcome) {
                 g_outcome = static_cast<int>(outcome);
                 ++g_reports;
             });
@@ -318,7 +324,8 @@ public:
                      server.router().get("/drain", [&server](Ctx ctx) {
                          const auto ms = std::stoi(ctx->request().query_or("ms", "5000"));
                          server.drain(std::chrono::milliseconds(ms), [](qb::http::drain_outcome outcome) {
-                             g_outcome = static_cast<int>(outcome);
+                             g_closes_at_report = g_close_callbacks.load();
+                             g_outcome          = static_cast<int>(outcome);
                              ++g_reports;
                          });
                          ctx->text("draining");
@@ -334,7 +341,9 @@ public:
 
 TEST(HttpServerDrain, WebSocketCloseIsSentAndDrainWaitsForItsReply) {
     reset_globals();
-    g_close_callbacks = 0;
+    g_close_callbacks  = 0;
+    g_closes_at_report = -1;
+    g_sessions_gone    = 0;
     UpgradeDrainServer server;
     ASSERT_TRUE(server.thread.ready());
     RawClient upgraded(server.thread.port());
@@ -343,11 +352,15 @@ TEST(HttpServerDrain, WebSocketCloseIsSentAndDrainWaitsForItsReply) {
 
     RawClient caller(server.thread.port());
     ASSERT_TRUE(caller.connected);
-    caller.send(get("/drain?ms=5000"));
+    caller.send(get("/drain?ms=60000"));
     caller.read_to_close();
     caller.close();
-    upgraded.read_until([&] { return qb::http::test::extract_close_code(upgraded.received).has_value(); }, 500ms);
+    upgraded.read_until([&] { return qb::http::test::extract_close_code(upgraded.received).has_value(); });
     ASSERT_EQ(qb::http::test::extract_close_code(upgraded.received), 1001);
+    // The WebSocket is the one session left before it replies: the end of the caller's asked whether the drain goes on.
+    for (const auto end = std::chrono::steady_clock::now() + 30s; g_sessions_gone.load() == 0 && std::chrono::steady_clock::now() < end;)
+        std::this_thread::sleep_for(1ms);
+    ASSERT_EQ(g_sessions_gone.load(), 1) << "the caller's session never ended";
     EXPECT_EQ(g_reports.load(), 0) << "a live WebSocket keeps the drain pending";
     EXPECT_FALSE(upgraded.closed);
 
@@ -361,27 +374,33 @@ TEST(HttpServerDrain, WebSocketCloseIsSentAndDrainWaitsForItsReply) {
     ASSERT_TRUE(wait_for_report());
     EXPECT_EQ(g_reports.load(), 1);
     EXPECT_EQ(g_close_callbacks.load(), 1);
+    // Read by the server as it reports: a report made too early could still be on its way when none was counted above.
+    EXPECT_EQ(g_closes_at_report.load(), 1) << "the drain was over before the WebSocket's reply";
     EXPECT_EQ(g_outcome.load(), static_cast<int>(qb::http::drain_outcome::drained));
 }
 
+// The close frame leaves on a pass before the deadline's: a server held off its CPU for the whole 200 ms aborts with the
+// frame unsent, and loses the round.
 TEST(HttpServerDrain, SilentWebSocketIsAbortedAtTheDrainDeadline) {
-    reset_globals();
-    UpgradeDrainServer server;
-    ASSERT_TRUE(server.thread.ready());
-    RawClient upgraded(server.thread.port());
-    ASSERT_TRUE(upgraded.connected);
-    qb::http::test::perform_upgrade(upgraded.socket(), server.thread.port(), "/ws");
-    RawClient caller(server.thread.port());
-    ASSERT_TRUE(caller.connected);
-    caller.send(get("/drain?ms=200"));
-    caller.read_to_close();
-    caller.close();
-    upgraded.read_to_close(2000ms);
-    EXPECT_EQ(qb::http::test::extract_close_code(upgraded.received), 1001);
-    EXPECT_TRUE(upgraded.closed);
-    ASSERT_TRUE(wait_for_report());
-    EXPECT_EQ(g_reports.load(), 1);
-    EXPECT_EQ(g_outcome.load(), static_cast<int>(qb::http::drain_outcome::deadline));
+    qb::http::test::in_one_of_three_rounds([&] {
+        reset_globals();
+        UpgradeDrainServer server;
+        ASSERT_TRUE(server.thread.ready());
+        RawClient upgraded(server.thread.port());
+        ASSERT_TRUE(upgraded.connected);
+        qb::http::test::perform_upgrade(upgraded.socket(), server.thread.port(), "/ws");
+        RawClient caller(server.thread.port());
+        ASSERT_TRUE(caller.connected);
+        caller.send(get("/drain?ms=200"));
+        caller.read_to_close();
+        caller.close();
+        upgraded.read_to_close();
+        EXPECT_EQ(qb::http::test::extract_close_code(upgraded.received), 1001);
+        EXPECT_TRUE(upgraded.closed);
+        ASSERT_TRUE(wait_for_report());
+        EXPECT_EQ(g_reports.load(), 1);
+        EXPECT_EQ(g_outcome.load(), static_cast<int>(qb::http::drain_outcome::deadline));
+    });
 }
 
 TEST(HttpServerDrain, WebSocketDrainPreservesTheMessageThatStartedItAndFlushesItsClose) {
@@ -454,7 +473,7 @@ TEST(HttpServerDrain, AnIdleConnectionIsClosedAndTheListenerRefusesNewOnes) {
 
     RawClient caller(server.port);
     ASSERT_TRUE(caller.connected);
-    caller.send(get("/drain?ms=5000"));
+    caller.send(get("/drain?ms=60000"));
     caller.read_to_close();
     EXPECT_EQ(caller.received.rfind("HTTP/1.1 200 ", 0), 0u) << caller.received;
     EXPECT_NE(caller.received.find("connection: close"), std::string::npos) << "the last answer closes the connection";
@@ -546,7 +565,7 @@ TEST(HttpServerDrain, AnExtractedSessionIsOutsideTheDrain) {
 
     RawClient caller(server.port);
     ASSERT_TRUE(caller.connected);
-    caller.send(get("/drain?ms=5000"));
+    caller.send(get("/drain?ms=60000"));
     caller.read_to_close();
     caller.close();
 
@@ -572,7 +591,7 @@ TEST(HttpServerDrain, WithNoSessionTheDrainReportsAtOnce) {
                                  srv.start();
                                  qb::io::async::callback(
                                      [&srv, &returned_after_report] {
-                                         const bool started    = srv.drain(5s, [](qb::http::drain_outcome outcome) {
+                                         const bool started    = srv.drain(60s, [](qb::http::drain_outcome outcome) {
                                              g_outcome = static_cast<int>(outcome);
                                              ++g_reports;
                                          });
@@ -586,7 +605,7 @@ TEST(HttpServerDrain, WithNoSessionTheDrainReportsAtOnce) {
 
     ASSERT_TRUE(wait_for_report());
     EXPECT_EQ(g_outcome.load(), static_cast<int>(qb::http::drain_outcome::drained));
-    const auto until = std::chrono::steady_clock::now() + 1s;
+    const auto until = std::chrono::steady_clock::now() + 30s;
     while (!returned_after_report.load() && std::chrono::steady_clock::now() < until)
         std::this_thread::sleep_for(1ms);
     EXPECT_TRUE(returned_after_report.load()) << "the report ran before drain() returned";

@@ -177,7 +177,7 @@ public:
 
 template <typename Pred>
 bool
-pump(Pred pred, std::chrono::milliseconds const limit = 5000ms) {
+pump(Pred pred, std::chrono::milliseconds const limit = 30s) {
     const auto end = std::chrono::steady_clock::now() + limit;
     while (!pred() && std::chrono::steady_clock::now() < end)
         qb::io::async::run(EVRUN_NOWAIT);
@@ -382,7 +382,7 @@ TEST(Http2ProtocolIdentity, AProtocolInstalledWhereTheSessionsWasIsNotTakenForIt
     std::optional<qb::http::drain_outcome> outcome;
     auto client = qb::http2::make_client("https://localhost:" + std::to_string(server.transport().local_endpoint().port()));
     client->set_verify_peer(false);
-    client->set_request_timeout(5s);
+    client->set_request_timeout(30s);
     ASSERT_TRUE(client->push_request(qb::http::Request{qb::http::method::GET, qb::io::uri("/replaced/hold")}, [](auto) {}));
     ASSERT_TRUE(pump([&] { return held != nullptr; })) << "the request never reached the server";
     auto session = held->session();
@@ -442,7 +442,7 @@ TEST(Http2ProtocolIdentity, AProtocolInstalledWhereTheFallbacksWasDoesNotSpeakHt
     ASSERT_EQ(sock.get_alpn_selected_protocol(), "http/1.1");
     const std::string request = "GET /swap HTTP/1.1\r\nHost: localhost\r\n\r\n";
     ASSERT_EQ(sock.write(request.data(), request.size()), static_cast<int>(request.size()));
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     while (!seen.done.load() && std::chrono::steady_clock::now() < deadline)
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     ASSERT_TRUE(seen.done.load()) << "the swap did not run";

@@ -521,24 +521,21 @@ TEST_F(CorsMiddlewareTest, OverlongOriginRejectedEvenWithWildcardAndCredentials)
 }
 
 TEST_F(CorsMiddlewareTest, ReDoSProtectionRegexTimeout) {
-    // A pattern that a matcher going back takes a time for that doubles with each octet ((a+)+$), and an over-length
-    // origin: the MAX_ORIGIN_LENGTH guard answers before the pattern is asked, and refuses.
+    // A pattern that a matcher going back takes a time for that doubles with each octet ((a+)+$), and an origin one octet
+    // over the length limit: the MAX_ORIGIN_LENGTH guard refuses it before the pattern is asked. The pattern matches such
+    // an origin, as the short one shows: a header for the long one would tell that it was asked.
     qb::http::CorsOptions options;
     options.origin_patterns({"^(a+)+$"});
     auto cors_mw = qb::http::cors_middleware<MockMiddlewareSession>(options);
 
-    std::string evil = std::string(qb::http::cors_security_limits::MAX_ORIGIN_LENGTH + 1, 'a');
-    evil += "!"; // ensure it cannot match, forcing maximal backtracking if it ran.
-    ASSERT_GT(evil.size(), qb::http::cors_security_limits::MAX_ORIGIN_LENGTH);
+    run_cors(cors_mw, cors_request(qb::http::method::GET, "aaaaaaaa"));
+    EXPECT_EQ(header("Access-Control-Allow-Origin"), "aaaaaaaa") << "the case proves nothing: the pattern does not match";
 
-    const auto start = std::chrono::steady_clock::now();
-    run_cors(cors_mw, cors_request(qb::http::method::GET, evil));
-    const auto elapsed = std::chrono::steady_clock::now() - start;
+    run_cors(cors_mw, cors_request(qb::http::method::GET, std::string(qb::http::cors_security_limits::MAX_ORIGIN_LENGTH + 1, 'a')));
 
     EXPECT_EQ(response().status(), qb::http::status::OK);
-    EXPECT_TRUE(header("Access-Control-Allow-Origin").empty()); // fail-closed.
+    EXPECT_TRUE(header("Access-Control-Allow-Origin").empty()) << "the over-length guard did not short-circuit the regex";
     EXPECT_TRUE(_session->_final_handler_called);
-    EXPECT_LT(elapsed, std::chrono::seconds(1)) << "Over-length guard did not short-circuit the pattern.";
 }
 
 TEST_F(CorsMiddlewareTest, RegexStrategyRejectsOverlongOriginInput) {

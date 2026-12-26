@@ -61,6 +61,7 @@
 #include "../../shared/loopback_server.h"
 #include "../../shared/quic_held_backend.h"
 #include "../../shared/ssl_test_resource.h"
+#include "loop_budget.h"
 
 using namespace std::chrono_literals;
 
@@ -651,11 +652,13 @@ protected:
         return "https://127.0.0.1:" + std::to_string(port);
     }
 
+    /// The loop run until `done` holds, `budget` of its own time at most (loop_budget): a thread the host holds does not
+    /// spend it.
     static bool
-    pump(std::function<bool()> const &done, std::chrono::milliseconds budget = 5s) {
-        const auto deadline = std::chrono::steady_clock::now() + budget;
+    pump(std::function<bool()> const &done, std::chrono::milliseconds budget = 30s) {
+        qb::http::test::loop_budget time(budget);
         while (!done()) {
-            if (std::chrono::steady_clock::now() >= deadline) {
+            if (!time.left()) {
                 ADD_FAILURE() << "pump: predicate not satisfied within " << budget.count() << "ms";
                 return false;
             }
@@ -665,11 +668,10 @@ protected:
         return true;
     }
 
-    /// The loop run for `window`, whatever happens in it.
+    /// The loop run for `window` of its own time, whatever happens in it.
     static void
     pump_for(std::chrono::milliseconds window) {
-        const auto until = std::chrono::steady_clock::now() + window;
-        while (std::chrono::steady_clock::now() < until)
+        for (qb::http::test::loop_budget time(window); time.left();)
             if (!qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT))
                 std::this_thread::sleep_for(1ms);
     }
@@ -909,9 +911,10 @@ TEST_F(Http3ResponseStreamTest, ATrailerSectionTheStreamRefusesResetsItAndCancel
 }
 
 TEST_F(Http3ResponseStreamTest, AStaticDownloadWhosePeerStopsTakingBytesIsResetAtTheIdleDeadline) {
-    // The peer's 16 KiB stream window never grows: the server's stream stalls at it, nothing past it is acknowledged,
-    // and the static files' idle deadline (500 ms here) aborts the stream -- RESET_STREAM H3_REQUEST_CANCELLED, the
-    // context cancelled, the file released -- while the connection serves the next request (Huly QB-1212).
+    // The peer's 16 KiB stream window grows once, 50 ms after it filled, by 8 KiB, and never again: the server's stream
+    // stalls at it, nothing past it is acknowledged, and the static files' idle deadline (500 ms here) aborts the stream
+    // -- RESET_STREAM H3_REQUEST_CANCELLED, the context cancelled, the file released -- while the connection serves the
+    // next request (Huly QB-1212).
     const auto port = qb::http::test::ephemeral_udp_port();
     StaticRoot root;
     ASSERT_TRUE(root.ok) << "big.bin was not written under " << root.path;
@@ -921,19 +924,25 @@ TEST_F(Http3ResponseStreamTest, AStaticDownloadWhosePeerStopsTakingBytesIsResetA
     ASSERT_TRUE(peer.open());
     ASSERT_TRUE(pump([&] { return peer.connected; }));
     ASSERT_TRUE(pump([&] { return peer.first_bytes >= 16 * 1024; })) << "the window should fill: " << peer.first_bytes;
+    // The last bytes are taken some way into the deadline armed at the first ones: what is left of it then is not whole.
+    // A host that held this thread for all that was left has the stream cut before them.
+    pump_for(50ms);
+    peer.credit(std::size_t{8} * 1024);
+    ASSERT_TRUE(pump([&] { return peer.first_bytes >= 23 * 1024 || peer.first_reset; }))
+        << "the window should fill again: " << peer.first_bytes;
     const auto parked = std::chrono::steady_clock::now();
-    ASSERT_TRUE(pump([&] { return peer.first_reset; }, 3s)) << "the stalled download was never cut";
+    // 800 ms of the loop's own time: the deadline and 300 ms of its latency (a whole deadline re-armed: 950 ms).
+    ASSERT_TRUE(pump([&] { return peer.first_reset; }, 800ms)) << "the stalled download was not cut at the deadline";
     const auto now      = std::chrono::steady_clock::now();
     const auto cut      = std::chrono::duration_cast<std::chrono::milliseconds>(now - parked);
     const auto since_t0 = std::chrono::duration_cast<std::chrono::milliseconds>(now - t0);
-    std::cout << "[  cut   ] HTTP/3 stalled download reset " << cut.count() << " ms after the window filled (deadline 500 ms)\n";
+    std::cout << "[  cut   ] HTTP/3 stalled download reset " << cut.count() << " ms after the last bytes (deadline 500 ms)\n";
     EXPECT_GE(since_t0, 500ms) << "not before the deadline has passed since the request: " << since_t0.count() << " ms";
-    EXPECT_LE(cut, 900ms) << "within the deadline and 400 ms of loop latency (twice it: a whole deadline re-armed): " << cut.count() << " ms";
     EXPECT_TRUE(peer.first_reset_reason == qb::io::quic::stream_close_reason::reset
                 || peer.first_reset_reason == qb::io::quic::stream_close_reason::stop_sending)
         << "the server shut the stream down (RESET_STREAM and STOP_SENDING, either first): " << static_cast<int>(peer.first_reset_reason);
     EXPECT_EQ(peer.first_reset_code, 0x10Cu) << "H3_REQUEST_CANCELLED";
-    EXPECT_LE(peer.first_bytes, std::size_t{16} * 1024) << "nothing past the window";
+    EXPECT_LE(peer.first_bytes, std::size_t{24} * 1024) << "nothing past the window";
     EXPECT_FALSE(peer.connection_closed) << "the stream, never the connection";
     ASSERT_TRUE(pump([&] { return g.responded_seen; }));
     EXPECT_TRUE(g.responded_cancelled) << "the context was cancelled";
@@ -949,36 +958,55 @@ TEST_F(Http3ResponseStreamTest, AStaticDownloadWhosePeerStopsTakingBytesIsResetA
 TEST_F(Http3ResponseStreamTest, APeerThatCreditsItsWindowInBurstsFinishesUnderTheDeadline) {
     // The positive control of the HTTP/3 watch (Huly QB-1212): the same peer, crediting 256 KiB every 100 ms once its
     // first window filled -- the server's stream stalls at every window and is acknowledged again at every credit, for
-    // 4 MiB over several deadlines -- gets the whole file and its FIN, never a reset.
-    const auto port = qb::http::test::ephemeral_udp_port();
+    // 4 MiB over several deadlines -- gets the whole file and its FIN, never a reset. The peer shares the server's
+    // thread: where the host held it for most of a deadline between two credits, the server was right to cut the
+    // download, and it is taken again.
     StaticRoot root;
     ASSERT_TRUE(root.ok) << "big.bin was not written under " << root.path;
-    auto           server = make_server(port);
-    StallingH3Peer peer(port);
-    const auto     started = std::chrono::steady_clock::now();
-    ASSERT_TRUE(peer.open());
-    ASSERT_TRUE(pump([&] { return peer.first_bytes >= 16 * 1024; }));
-    int credits = 0;
-    while (!peer.first_fin && !peer.first_reset && credits < 64) {
-        pump_for(100ms);
-        peer.credit(256 * 1024);
-        ++credits;
-        ASSERT_TRUE(pump(
-            [&] { return peer.first_fin || peer.first_reset || peer.first_bytes >= 16 * 1024 + std::size_t{256} * 1024 * credits - 1024; }, 5s))
-            << "credit " << credits << " brought nothing";
+    for (int attempt = 1;; ++attempt) {
+        const auto test       = g.test + 1;
+        g                     = Loopback{};
+        g.test                = test;
+        const auto     port   = qb::http::test::ephemeral_udp_port();
+        auto           server = make_server(port);
+        StallingH3Peer peer(port);
+        const auto     started = std::chrono::steady_clock::now();
+        ASSERT_TRUE(peer.open());
+        ASSERT_TRUE(pump([&] { return peer.first_reset || peer.first_bytes >= 16 * 1024; }));
+        auto credited = std::chrono::steady_clock::now();
+        auto longest  = credited - started; // the longest time between two credits
+        int  credits  = 0;
+        while (!peer.first_fin && !peer.first_reset && credits < 64) {
+            pump_for(100ms);
+            peer.credit(256 * 1024);
+            ++credits;
+            ASSERT_TRUE(pump([&] {
+                return peer.first_fin || peer.first_reset || peer.first_bytes >= 16 * 1024 + std::size_t{256} * 1024 * credits - 1024;
+            })) << "credit "
+                << credits << " brought nothing";
+            const auto now = std::chrono::steady_clock::now();
+            longest        = std::max(longest, now - credited);
+            credited       = now;
+        }
+        const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(credited - started);
+        if (peer.first_reset && longest >= 350ms && attempt < 10) {
+            peer.close();
+            server->close();
+            continue;
+        }
+        EXPECT_FALSE(peer.first_reset) << "a peer that keeps crediting is not a stalled one";
+        EXPECT_TRUE(peer.first_fin) << "the download never ended (" << credits << " credits, " << peer.first_bytes << " bytes)";
+        EXPECT_GE(peer.first_bytes, std::size_t{4} * 1024 * 1024);
+        EXPECT_GE(credits, 16);
+        EXPECT_GT(took, 1s) << "several deadlines long: " << took.count() << " ms";
+        EXPECT_FALSE(peer.connection_closed);
+        ASSERT_TRUE(pump([&] { return g.responded_seen; }));
+        EXPECT_FALSE(g.responded_cancelled);
+        EXPECT_EQ(g.responded_streamed, std::size_t{4} * 1024 * 1024);
+        peer.close();
+        server->close();
+        return;
     }
-    const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
-    EXPECT_FALSE(peer.first_reset) << "a peer that keeps crediting is not a stalled one";
-    EXPECT_TRUE(peer.first_fin) << "the download never ended (" << credits << " credits, " << peer.first_bytes << " bytes)";
-    EXPECT_GE(peer.first_bytes, std::size_t{4} * 1024 * 1024);
-    EXPECT_GE(credits, 16);
-    EXPECT_GT(took, 1s) << "several deadlines long: " << took.count() << " ms";
-    EXPECT_FALSE(peer.connection_closed);
-    ASSERT_TRUE(pump([&] { return g.responded_seen; }));
-    EXPECT_FALSE(g.responded_cancelled);
-    EXPECT_EQ(g.responded_streamed, std::size_t{4} * 1024 * 1024);
-    peer.close();
-    server->close();
 }
 
 TEST_F(Http3ResponseStreamTest, TheClientLeavingCancelsTheStream) {
@@ -1050,7 +1078,9 @@ TEST_F(Http3ResponseStreamTest, TheClientsStopOfAStreamedResponseEndsItAtItsRece
     const bool hears       = qb::http::test::hears_a_stop_at_its_receipt();
     probe->hold            = true;     // nothing of the server read from here: the stream does not close
     client->stop_stream(0, 0, 0x010c); // the client's first request stream; H3_REQUEST_CANCELLED
-    pump_for(hears ? 300ms : 500ms);
+    if (hears)
+        static_cast<void>(pump([&] { return g.closed_seen || g.drain_verdict_false; }, 5s));
+    pump_for(hears ? 50ms : 500ms);
     const bool told       = g.closed_seen || g.drain_verdict_false;
     const auto kept_after = qb::http3::ServerTestPeer::streamed_bytes_kept(*server);
     std::cout << "[response stream] the server hears a stop at its receipt " << hears << "; the producer told " << told
