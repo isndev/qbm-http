@@ -983,7 +983,7 @@ protected:
     /// (end_generation()). `noexcept`, as the endpoint's `set_backend()`: an allocation that fails there leaves the
     /// generation whole and its end owed to the next entry (Huly QB-1284).
     void
-    backend_replaced() noexcept override {
+    dispatch(qb::io::async::quic::backend_replaced const &) noexcept override {
         end_generation();
     }
 
@@ -1152,7 +1152,7 @@ protected:
      *          connection 0, ends every connection of it: told after each peer's close when the endpoint could queue them,
      *          ALONE when it could not -- an allocation that fails while a failed transport queues them --, and the
      *          endpoint's contract then says every session is cleared by it. A replaced backend ends them too, with no
-     *          close told (`backend_replaced()`: `set_backend()` on a live endpoint, or a start after a close). Either way
+     *          close told (`dispatch(backend_replaced)`: `set_backend()` on a live endpoint, or a start after a close). Either way
      *          a `listen()` again counts connection ids from 1, and the server kept the old ones' state: a new connection
      *          met the former peer's engine -- its first request failed, H3_STREAM_CREATION_ERROR --, and its close
      *          cancelled the former peer's request. Now every session is cancelled as its own close cancels it, every

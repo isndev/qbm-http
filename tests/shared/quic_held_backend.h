@@ -191,11 +191,12 @@ public:
         return _native->set_accepting_connections(accepting);
     }
     [[nodiscard]] std::optional<std::uint64_t>
-    local_streams_left(std::uint64_t connection_id, qb::io::quic::stream_direction direction) const noexcept override {
+    do_local_streams_left(std::uint64_t connection_id, qb::io::quic::stream_direction direction,
+                          qb::io::quic::backend_hook) const noexcept override {
         return _native->local_streams_left(connection_id, direction);
     }
     [[nodiscard]] bool
-    tells_received_stop_sending() const noexcept override {
+    do_tells_received_stop_sending(qb::io::quic::backend_hook) const noexcept override {
         return _native->tells_received_stop_sending();
     }
 };

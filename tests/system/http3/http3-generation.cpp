@@ -6,7 +6,7 @@
  * 0, which ends every connection of the generation -- told after each peer's close when the endpoint could queue them,
  * ALONE when it could not (an allocation that fails while a failed transport queues them: qb-io's contract then says
  * every session is cleared by it) --; and a replaced backend, which ends them with no close told (`set_backend()` on a
- * live endpoint, or a start after a close: `backend_replaced()`). After the two last, a `listen()` again counts
+ * live endpoint, or a start after a close: `dispatch(backend_replaced)`). After the two last, a `listen()` again counts
  * connection ids from 1.
  *
  * The server: at the listener's close and at a replaced backend, every session is cancelled as its own close cancels
@@ -342,7 +342,7 @@ public:
         return _native->set_accepting_connections(accepting);
     }
     std::optional<std::uint64_t>
-    local_streams_left(std::uint64_t id, qb::io::quic::stream_direction direction) const noexcept override {
+    do_local_streams_left(std::uint64_t id, qb::io::quic::stream_direction direction, qb::io::quic::backend_hook) const noexcept override {
         return _native->local_streams_left(id, direction);
     }
 };

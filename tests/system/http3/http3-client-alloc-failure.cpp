@@ -4,7 +4,7 @@
  *        scheduled -- an allocation fails --: the end is owed, and the first entry into the client pays it (Huly
  *        QB-1284).
  *
- * `backend_replaced()` schedules the end of the connection a replaced backend ended, for the client's next turn. When
+ * `dispatch(backend_replaced)` schedules the end of the connection a replaced backend ended, for the client's next turn. When
  * an allocation fails there, the end is OWED -- recording that allocates nothing -- and paid by the first of: a call
  * of the program's on the client (a push, connect(), disconnect()), a request's timeout, an event the loop delivers to
  * it, its destruction; each schedules it again. With none of them a request in flight waits. Marked with no end to come
@@ -189,7 +189,7 @@ struct HeldByACallback {
     }
 };
 
-/// A client whose backend_replaced() runs with the thread's first allocation armed to fail, when `armed`.
+/// A client whose dispatch(backend_replaced) runs with the thread's first allocation armed to fail, when `armed`.
 class ArmedClient final : public qb::http3::Client {
 public:
     using qb::http3::Client::Client;
@@ -198,10 +198,10 @@ public:
 
 protected:
     void
-    backend_replaced() noexcept override {
+    dispatch(qb::io::async::quic::backend_replaced const &event) noexcept override {
         if (armed)
             arm(1);
-        qb::http3::Client::backend_replaced();
+        qb::http3::Client::dispatch(event);
         if (armed)
             reached = disarm();
         armed = false;

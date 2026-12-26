@@ -250,7 +250,7 @@ private:
     bool _closed_for_protocol_error = false;
     // Empty value means explicit disconnect; a nonempty value is a transport failure.
     std::optional<std::string> _deferred_close;
-    /// The QUIC backend was replaced under the connection this client held, or under its attempt (backend_replaced()):
+    /// The QUIC backend was replaced under the connection this client held, or under its attempt (dispatch(backend_replaced)):
     /// that connection has ended, and its end is told on the client's turn (end_replaced_connection()). Until then a
     /// connect() is held as during a teardown, and the engine of the ended connection is kept aside, reached by no path
     /// (Huly QB-1284). A turn that cannot be scheduled leaves the end owed, paid by the first of: a call of the
@@ -664,7 +664,7 @@ public:
 protected:
     /// QUIC: the backend was replaced, or is started again after its close: the connection the old one carried has ended
     /// unless the start is this client's own. `noexcept`, as the endpoint's `set_backend()`: nothing is told here.
-    void backend_replaced() noexcept override;
+    void dispatch(qb::io::async::quic::backend_replaced const &) noexcept override;
     /// Schedules the end of the replaced connection for the client's next turn; false when it could not be.
     bool schedule_replaced_end() noexcept;
     /// An owed end scheduled again, and an owed last release deferred, by an entry into the client: a push, connect(),
@@ -803,7 +803,7 @@ private:
     void next_attempt(std::string_view why);
     /// Starts the connect() asked while a close was deferred, its teardown now complete: each callback joins the one attempt.
     void start_deferred_connect();
-    /// The end of the connection a replaced backend ended (backend_replaced()), on the client's turn: as the close's own.
+    /// The end of the connection a replaced backend ended (dispatch(backend_replaced)), on the client's turn: as the close's own.
     void end_replaced_connection(std::uint64_t epoch);
     /// Gives up that connect(): a disconnect() came after it, or the destructor. Its callbacks hear `false` with the close.
     void give_up_deferred_connects();

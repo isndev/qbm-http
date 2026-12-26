@@ -1592,7 +1592,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   `set_backend()` on a live endpoint ends the connection the old backend carried with no close told, and the client
   went on as if connected: `is_connected()` true, a request in flight or queued waited for its timeout -- 408 after 2
   s measured, "while pending" for one queued --, or for ever with none. 3.3.0 has the same `set_backend()` and the
-  same client (read, not run). The client now reads the replacement (`backend_replaced()`, `noexcept`) and tells
+  same client (read, not run). The client now reads the replacement (`dispatch(backend_replaced)`, `noexcept`) and tells
   nothing from inside `set_backend()`: from there it is not connected, holds no engine -- the former one is kept
   aside, reached by no path --, a request pushed is queued, and a `connect()` is held as during any teardown; on its
   next turn the connection's end runs the close's own path -- the requests in flight fail `connection_closed`, those
@@ -1631,7 +1631,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   every connection of the generation -- told after each peer's close when the endpoint could queue them, alone when it
   could not, an allocation failing as a failed transport queued them, and the endpoint's contract then says every
   session is cleared by it --; and a replaced backend, which ends them with no close told (`set_backend()` on a live
-  endpoint, or a start after a close: `backend_replaced()`). The server cleared a connection's state at its own close
+  endpoint, or a start after a close: `dispatch(backend_replaced)`). The server cleared a connection's state at its own close
   only. After the listener's close told alone, or a backend replaced on a live server, it kept the former connections'
   engines, sessions and graceful-shutdown entries, and a `listen()` again counts connection ids from 1: a new
   connection that reused an id was served by the former peer's engine -- its first request failed, 503, the former

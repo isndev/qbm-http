@@ -733,7 +733,7 @@ Client::give_up_deferred_connects() {
 }
 
 void
-Client::backend_replaced() noexcept {
+Client::dispatch(qb::io::async::quic::backend_replaced const &) noexcept {
     // The client's own start -- connect() on a closed endpoint starts a backend again -- and the close of an attempt it
     // gave up replace nothing it holds; nor does a replacement with nothing held, or one already ending.
     if (_starting_attempt || _closing_failed_attempt || _ended_by_replacement || (!_h3 && !_is_connected && !_is_connecting)) {

@@ -1541,7 +1541,7 @@ public:
         return _native->set_accepting_connections(accepting);
     }
     std::optional<std::uint64_t>
-    local_streams_left(std::uint64_t id, qb::io::quic::stream_direction direction) const noexcept override {
+    do_local_streams_left(std::uint64_t id, qb::io::quic::stream_direction direction, qb::io::quic::backend_hook) const noexcept override {
         return _native->local_streams_left(id, direction);
     }
 
@@ -1549,7 +1549,7 @@ private:
     Altered _how;
 };
 /// A client's QUIC backend of the application's own (`set_backend()`): every operation forwarded to the native one,
-/// `local_streams_left()` NOT overridden -- its default: no value, the credit not told, as a backend written against
+/// `do_local_streams_left()` NOT overridden -- its default: no value, the credit not told, as a backend written against
 /// 3.3.0's interface is --, and the open of a bidirectional stream refused on demand.
 class ForwardingBackend : public qb::io::quic::backend {
 protected:
@@ -1649,7 +1649,7 @@ public:
 class TellingCredit final : public ForwardingBackend {
 public:
     std::optional<std::uint64_t>
-    local_streams_left(std::uint64_t id, qb::io::quic::stream_direction direction) const noexcept override {
+    do_local_streams_left(std::uint64_t id, qb::io::quic::stream_direction direction, qb::io::quic::backend_hook) const noexcept override {
         return _native->local_streams_left(id, direction);
     }
 };
@@ -1782,7 +1782,7 @@ TEST_F(Http3ClientFailure, AnOpenTheTransportRefusesWithACreditLeftFailsThatRequ
     server->close();
 }
 
-// A QUIC backend that does not tell its credit (no value: `local_streams_left()` not overridden, as one written against
+// A QUIC backend that does not tell its credit (no value: `do_local_streams_left()` not overridden, as one written against
 // 3.3.0's interface) tells no raise either: the pass is not gated by the credit -- the request is sent and answered;
 // an open such a backend refuses fails that request alone, `unavailable`, and the next is sent. Read as a credit of 0,
 // every request waited for a raise never told, to its deadline: 408 "while pending" (Huly QB-1284).

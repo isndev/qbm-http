@@ -13,7 +13,7 @@
  *
  * This binary replaces the global allocation functions -- every form, qb's qb_test_global_allocation.h -- with ones
  * that fail the n-th allocation of the thread that arms it,
- * once; a server derived for the cases arms it around the generation's end alone -- its backend_replaced() hook, and
+ * once; a server derived for the cases arms it around the generation's end alone -- its dispatch(backend_replaced), and
  * its dispatch of connection 0's close told alone (the peers' closes dropped, the loop's kill planted on the endpoint's
  * watcher as qb-io's own tests plant it). For the first allocation and for the second, under each caller: the
  * generation stays whole -- its engine, its session, the request it holds not cancelled --, then listen() again, whose
@@ -299,7 +299,7 @@ public:
         return _native->set_accepting_connections(accepting);
     }
     std::optional<std::uint64_t>
-    local_streams_left(std::uint64_t id, qb::io::quic::stream_direction direction) const noexcept override {
+    do_local_streams_left(std::uint64_t id, qb::io::quic::stream_direction direction, qb::io::quic::backend_hook) const noexcept override {
         return _native->local_streams_left(id, direction);
     }
 };
@@ -339,7 +339,7 @@ public:
     std::vector<std::shared_ptr<GenCtx>> held;
     bool                                 drops_peer_closes = false;
     int                                  dropped           = 0;
-    /// When non-zero: the n-th allocation of the next generation's end fails -- under backend_replaced() or under the
+    /// When non-zero: the n-th allocation of the next generation's end fails -- under dispatch(backend_replaced) or under the
     /// listener's own close --, once; `reached` says it did.
     std::size_t fail_at = 0;
     bool        reached = false;
@@ -376,11 +376,11 @@ protected:
             reached = disarm();
     }
     void
-    backend_replaced() noexcept override {
+    dispatch(qb::io::async::quic::backend_replaced const &event) noexcept override {
         const bool armed = std::exchange(fail_at, 0) != 0;
         if (armed)
             arm(armed_nth);
-        Base::backend_replaced();
+        Base::dispatch(event);
         if (armed)
             reached = disarm();
     }
