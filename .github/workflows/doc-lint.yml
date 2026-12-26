@@ -80,7 +80,7 @@ on:
       # source-only commit -- a rename, a deletion, an insert that shifts line numbers --
       # can invalidate hundreds of citations. Without this the guard never fires on it.
       - 'src/**'
-
+  workflow_dispatch: # on any branch: no workflow has its first run on a tree as that tree lands (Huly QB-1284)
 
 # Least privilege. Nothing in this workflow writes to the repository, so nothing
 # in it needs a token that can.

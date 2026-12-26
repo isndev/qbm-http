@@ -87,9 +87,17 @@ concurrency:
 
 jobs:
   tests:
-    name: qbm-http suite (superbuild against isndev/qb)
+    name: qbm-http suite (superbuild against isndev/qb)${{ matrix.logging == 'OFF' && ', without the logger' || '' }}
     runs-on: ubuntu-24.04 # a named image (Huly QB-1283), the organisation's runners' release: an input of the verdict, moved only by a change run green first; it stops the release float alone -- GitHub still rebuilds it weekly
     timeout-minutes: 90
+
+    # The second row builds qb and this module without the logger (QB_WITH_LOGGING, ON by default): every QB_LOG_* line is
+    # then no code at all, and what only such a line reads is unused. Warnings are errors in the libraries too on that
+    # row, not in the tests alone: an unused name is all this configuration has to say of them (Huly QB-1284).
+    strategy:
+      fail-fast: false
+      matrix:
+        logging: ['ON', 'OFF'] # quoted: a bare ON is a boolean to YAML
 
     env:
       # Pinned, and the reason is measured rather than inherited: the ubuntu-24.04 default
@@ -160,6 +168,8 @@ jobs:
           cmake -S module/.github/ci/superbuild -B build -G Ninja \
                 -DCMAKE_BUILD_TYPE=Release \
                 -DQB_CXX_STANDARD=20 \
+                -DQB_WITH_LOGGING=${{ matrix.logging }} \
+                -DCMAKE_COMPILE_WARNING_AS_ERROR=${{ matrix.logging == 'OFF' && 'ON' || 'OFF' }} \
                 -DCMAKE_C_COMPILER="clang-${LLVM_VERSION}" \
                 -DCMAKE_CXX_COMPILER="clang++-${LLVM_VERSION}" \
                 -DQBM_CI_QB_DIR="${GITHUB_WORKSPACE}/qb" \
@@ -173,22 +183,25 @@ jobs:
             *clang++-${LLVM_VERSION}) ;;
             *) echo "::error::configured with '${got}', not clang++-${LLVM_VERSION}"; exit 1 ;;
           esac
+          grep -qx 'QB_WITH_LOGGING:[A-Z]*=${{ matrix.logging }}' build/CMakeCache.txt ||
+            { echo "::error::the cache does not say QB_WITH_LOGGING=${{ matrix.logging }}, which this row is for"; exit 1; }
 
       # Registration floors need only the configure step, so a suite that vanished from
       # registration fails here rather than being silently absent from the totals 20 minutes
       # later.
       #
       # A FLOOR IS PER PLATFORM, AND HTTP/3 IS A CAPABILITY RATHER THAN A CONSTANT.
-      # tests/CMakeLists.txt wraps exactly ten tests -- http3-validation,
+      # tests/CMakeLists.txt wraps exactly eleven tests -- http3-validation,
       # http3-connection-direct, http3-loopback, http3-response-stream (Huly QB-86),
       # http3-client-failure, http3-generation, http3-client-alloc-failure,
-      # http3-generation-alloc-failure (Huly QB-1284), http3-interop, http3-own-streams (Huly
-      # QB-1287, QB-1288), all carrying the `http3` label -- in if(QBM_HTTP_HAS_HTTP3), and
+      # http3-generation-alloc-failure, refused-exchange-http3 (Huly QB-1284), http3-interop,
+      # http3-own-streams (Huly QB-1287, QB-1288), all carrying the `http3` label -- in
+      # if(QBM_HTTP_HAS_HTTP3), and
       # CMakeLists.txt sets that only when QB_HAS_SSL AND QB_HAS_QUIC AND Nghttp3_FOUND.
       # ubuntu-24.04 ships OpenSSL 3.0.13; qb's QUIC transport needs the ngtcp2 OpenSSL crypto
       # helper, which needs OpenSSL >= 3.5: ci-install-linux-dependencies.sh reports
-      # `libngtcp2-crypto-ossl-dev not available`, QUIC is auto-disabled. A macOS box registers the ten.
-      # The two http3 *-alloc-failure binaries also sit behind the allocation-failure gate, which keeps
+      # `libngtcp2-crypto-ossl-dev not available`, QUIC is auto-disabled. A macOS box registers the eleven.
+      # The two http3 *-alloc-failure binaries and refused-exchange-http3 also sit behind the allocation-failure gate, which keeps
       # the binaries that replace the global operator new out of clang's static sanitizer runtimes off
       # Apple; the configure step then prints `qbm-http tests not built under`, and eight are expected.
       #
@@ -206,9 +219,9 @@ jobs:
           # Read the decision from the single line of CMake that makes it, not from a guess
           # about the host.
           if grep -q 'HTTP/3 support enabled' "${RUNNER_TEMP}/configure.log"; then
-            http3=10
+            http3=11
             if grep -q 'qbm-http tests not built under' "${RUNNER_TEMP}/configure.log"; then
-              http3=8 # the two http3 *-alloc-failure binaries are behind the allocation-failure gate, said by name there
+              http3=8 # the two http3 *-alloc-failure binaries and refused-exchange-http3 are behind the allocation-failure gate, said by name there
             fi
             echo "HTTP/3: available on this runner -> the ${http3} http3 tests must be registered"
           elif grep -q 'HTTP/3 support disabled' "${RUNNER_TEMP}/configure.log"; then
