@@ -43,6 +43,7 @@
  * @ingroup Http
  */
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <gtest/gtest.h>
 #include <optional>
@@ -2575,4 +2576,33 @@ TEST(Http1ProtocolFraming, AConnectionsNextRequestPaysForItsOwnFieldsAlone) {
     cost(h);
     auto const two = cost(h + "Cookie: a=b; c=d\r\n");
     EXPECT_EQ(cost(h + "Cookie: a=b; c=d; e=f\r\n").first, two.first + 1) << "a cookie costs its place in the jar";
+}
+
+// ===========================================================================
+// A declared length of 2^64-1, and any length no buffer can follow (Huly QB-1280). llhttp stores
+// `Content-Length: 18446744073709551615` exactly, and it is a length like another: every declared length meets the body
+// limit, and the framing checks that the header section and the declared length fit in a size_t together before it adds
+// them. With the limit disabled, a length past `SIZE_MAX - body_offset` is refused, 413 -- as one the io's read cap
+// cannot hold is (below).
+// ===========================================================================
+
+namespace http1_qb1280_framing_test {
+constexpr std::string_view max_length = "18446744073709551615"; // 2^64-1
+
+[[nodiscard]] std::string
+response_head(std::string_view length) {
+    return "HTTP/1.1 200 OK\r\nContent-Length: " + std::string(length) + "\r\n\r\n";
+}
+
+} // namespace http1_qb1280_framing_test
+
+TEST(Http1ProtocolFraming, AResponseDeclaring2To64Minus1IsRefused) {
+    using namespace http1_qb1280_framing_test;
+    ClientFakeIO                             io;
+    qb::protocol::http::client<ClientFakeIO> proto(io);
+    feed(io, response_head(max_length) + "abc");
+
+    EXPECT_EQ(step(proto, io), 0u);
+    EXPECT_EQ(io.response_count, 0);
+    EXPECT_FALSE(proto.ok()) << "a response past the body limit was taken";
 }

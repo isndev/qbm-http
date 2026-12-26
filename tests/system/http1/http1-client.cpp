@@ -5897,3 +5897,92 @@ TEST(Http1ClientTest, OneShotContainsACallbackThatStartsAnotherOneShotAndThrows)
     http1_one_shot_throw_test::another_started_from_the_callback(server.url("/never"), server.url("/ping"), std::chrono::milliseconds(200), 504,
                                                                  true);
 }
+
+// ===========================================================================
+// A response that declares a length of 2^64-1 (Huly QB-1280): no buffer can follow its header section. Its request fails.
+// ===========================================================================
+
+namespace http1_qb1280_test {
+constexpr std::string_view max_length = "18446744073709551615"; // 2^64-1
+
+/// A peer that answers each request it reads with @p answer, on any connection; no call blocks, a deadline ends it.
+class ScriptedPeer {
+public:
+    explicit ScriptedPeer(std::string answer)
+        : _answer(std::move(answer)) {
+        if (_listener.listen_v4(0, "127.0.0.1") != 0 || _listener.set_nonblocking(true) != 0) {
+            throw std::runtime_error("scripted peer: listen failed");
+        }
+        port    = _listener.local_endpoint().port();
+        _thread = std::thread([this] { run(); });
+    }
+
+    ~ScriptedPeer() {
+        _stop = true;
+        _thread.join();
+    }
+
+    ScriptedPeer(ScriptedPeer const &)            = delete;
+    ScriptedPeer &operator=(ScriptedPeer const &) = delete;
+
+    std::uint16_t    port = 0;
+    std::atomic<int> answers{0}; ///< answers begun: counted before each write, so a reader after the reply sees it
+
+private:
+    void
+    run() {
+        const auto                       deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        std::vector<qb::io::tcp::socket> peers;
+        std::vector<std::string>         input;
+        while (!_stop && std::chrono::steady_clock::now() < deadline) {
+            bool idle = true;
+            if (qb::io::tcp::socket accepted = _listener.accept(); accepted.is_open()) {
+                static_cast<void>(accepted.set_nonblocking(true));
+                peers.push_back(std::move(accepted));
+                input.emplace_back();
+                idle = false;
+            }
+            for (std::size_t i = 0; i < peers.size(); ++i) {
+                if (!peers[i].is_open()) {
+                    continue;
+                }
+                char      buffer[1024];
+                const int n = peers[i].read(buffer, sizeof(buffer));
+                if (n == 0) {
+                    peers[i].close();
+                    continue;
+                }
+                if (n < 0) {
+                    continue;
+                }
+                idle = false;
+                input[i].append(buffer, static_cast<std::size_t>(n));
+                for (auto end = input[i].find("\r\n\r\n"); end != std::string::npos; end = input[i].find("\r\n\r\n")) {
+                    input[i].erase(0, end + 4);
+                    ++answers;
+                    static_cast<void>(peers[i].write(_answer.data(), _answer.size()));
+                }
+            }
+            if (idle) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+    }
+
+    qb::io::tcp::listener _listener;
+    std::string           _answer;
+    std::atomic<bool>     _stop{false};
+    std::thread           _thread;
+};
+} // namespace http1_qb1280_test
+
+TEST(Http1ClientTest, AResponseDeclaring2To64Minus1FailsItsRequest) {
+    using namespace http1_qb1280_test;
+    ScriptedPeer peer("HTTP/1.1 200 OK\r\nContent-Length: " + std::string(max_length) + "\r\n\r\nabc");
+    auto         client = qb::http1::make_client("http://127.0.0.1:" + std::to_string(peer.port) + "/");
+    client->set_request_timeout(std::chrono::seconds(3));
+    auto reply = qb::http::run_sync(client->push_request(request(qb::http::method::GET, "/")));
+    EXPECT_EQ(reply.status(), qb::http::status::BAD_GATEWAY);
+    EXPECT_GE(peer.answers.load(), 1) << "the peer never answered: a 502 for a lost connection proves nothing";
+    drain_client_callbacks();
+}
