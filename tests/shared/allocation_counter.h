@@ -310,7 +310,7 @@ namespace {
 /// sanitizer runtime intercepts first), and under TSan it is not even compiled (see
 /// QB_TEST_TSAN_ACTIVE); a counter stuck at zero would make every budget assertion below pass for
 /// the wrong reason.
-[[maybe_unused]] [[maybe_unused]] bool
+[[maybe_unused]] bool
 allocation_counter_is_live() {
     // The size must be opaque and the buffer must be touched, or the compiler elides the whole
     // new/delete pair (C++14 allows it) and the probe reports a dead instrument on every build.
