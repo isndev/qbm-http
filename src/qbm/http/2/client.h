@@ -122,6 +122,7 @@ struct RequestContext {
     qb::http::Request                     request;
     ResponseCallback                      callback;
     std::chrono::steady_clock::time_point created_at;
+    qb::duration                          timeout{}; ///< Limit at admission, measured from created_at. A nonpositive value means no limit.
     uint32_t                              stream_id = 0;
     bool                                  completed = false;
     /// The batch this request is a member of, and its place there; 0 for a request with a callback of its own. A member
@@ -135,8 +136,7 @@ struct RequestContext {
     /// Its number among the requests pushed on this client, a member of a batch included: the queue of those that wait
     /// is in the order of these numbers. What a push names when an exception leaves it and it takes its request back.
     std::uint64_t id = 0;
-    /// In flight: the number it was sent under -- its key in the client's registry --, and its neighbours in the order
-    /// the requests in flight come due, the one due before it and the one due after (Client::in_flight_requests).
+    /// The key in the registry and neighbours in push order. With a common timeout this is also deadline order.
     std::uint32_t   sent_as    = 0;
     RequestContext *due_before = nullptr;
     RequestContext *due_after  = nullptr;
@@ -248,15 +248,12 @@ private:
 
     // Request management
     /**
-     * @brief The requests in flight -- sent, not answered --, by the number each was sent under, with two indexes changed
-     *        together by each member and by nothing else (Huly QB-1284): the order they come due in, and the stream of
-     *        each. A request enters through hold() and leaves through release() or release_all(): the map's own insert
-     *        and erase are not reachable from the client.
-     * @details A walk of the map reads every slot it ever grew to, whatever it holds now: no step that concerns one
-     *          request walks it. The earliest deadline is read from the order: a request's deadline is its push's instant
-     *          plus the client's one timeout, so the requests come due in the order of those instants, and the first of
-     *          the order holds the earliest -- libev's way with many timeouts of one value, a list in deadline order and
-     *          one timer for its head. The queue is sent from its front, so a request sent is the latest pushed of those
+     * @brief Requests in flight indexed by key, stream and push time. Only hold(), release() and release_all()
+     *        change the indexes.
+     * @details A walk of the map reads every slot it ever grew to. The linked list visits only live requests.
+     *          With a common timeout its head has the earliest deadline. With mixed timeouts the timer walks
+     *          the list. GOAWAY and withdrawal always need push order, regardless of deadlines.
+     *          The queue is sent from its front, so a request sent is the latest pushed of those
      *          in flight and hold() reads none to place it; one sent after a later-pushed one -- a callback under a send
      *          that sends another first -- is placed by its instant, the requests pushed after it read. A request that
      *          fails on its stream is found by that stream. The map's keys, insertions and erasures are what they were: its
@@ -315,12 +312,12 @@ private:
         [[nodiscard]] std::unique_ptr<RequestContext> release(iterator it) noexcept;
         /// Every request, out: the map as it was, for what answers them in its order; the indexes are empty.
         [[nodiscard]] map_type release_all() noexcept;
-        /// The oldest request in flight -- the first pushed of those not answered, the first due --, null with none.
+        /// The oldest request in flight, null with none.
         [[nodiscard]] RequestContext const *
         oldest() const noexcept {
             return _oldest;
         }
-        /// The request in flight that was pushed last, the last due; null with none.
+        /// The request in flight that was pushed last; null with none.
         [[nodiscard]] RequestContext *
         last_pushed() noexcept {
             return _newest;
@@ -351,6 +348,7 @@ private:
         RequestContext                               *_newest = nullptr;
     };
 
+    /// Pending requests stay in push order. A timeout can remove a request anywhere in the queue.
     using waiting_requests = qb::http::detail::waiting_line<RequestContext>;
 
     waiting_requests                                                  _pending_requests;
@@ -358,6 +356,12 @@ private:
     qb::unordered_map<uint64_t, std::unique_ptr<BatchRequestContext>> _active_batches;
     uint64_t                                                          _next_batch_id   = 1;
     uint64_t                                                          _next_request_id = 1; ///< RequestContext::id
+
+    // A nonnegative value is common to all queued and active requests. A negative value means scan both lists.
+    // Removing requests preserves a common value. Recheck every insertion, including a return from send_request()
+    // where callbacks could have emptied both lists and pushed new work. Detached requests never rejoin either list.
+    qb::duration _common_timeout{};
+    void         include_timeout(qb::duration timeout) noexcept;
 
     // Configuration
     qb::duration _connect_timeout = std::chrono::seconds(30);
@@ -425,7 +429,7 @@ private:
     qb::http::detail::destruction_answers _destroy_answers;
 
     /// What four steps read, counted for the suite's door (ClientTestPeer, Huly QB-1284): arming the timeout and a
-    /// firing of it, the requests whose instant they read -- a firing, those that are due and the first that is not --;
+    /// firing of it, the requests whose instant they read -- with a common limit, those due and the first that is not in each list --;
     /// a request failing on its stream, the entries looked up for it; a push taken back, the requests that wait, those
     /// in flight and the answers owed it reads.
     struct step_reads {
@@ -640,15 +644,12 @@ public:
         return _verify_peer;
     }
 
-    /**
-     * @brief A nonpositive timeout also stops the deadlines of queued and active requests.
-     * @param timeout Per-request timeout (a `qb::duration`)
-     */
+    /// Set the limit for future requests. Each request keeps the value at its push, including each batch member.
+    /// The limit runs from acceptance through the response, including queue, connection and retry time.
+    /// A coroutine pushes at the first await. Zero or less gives that request no limit.
     void
-    set_request_timeout(qb::duration timeout) {
-        _request_timeout = timeout;
-        if (timeout <= qb::duration::zero())
-            arm_request_timeout(); // keep any connection or retry deadline
+    set_request_timeout(qb::duration value) noexcept {
+        _request_timeout = value;
     }
 
     /**
@@ -949,15 +950,10 @@ private:
     /// what it would wait for is, after most of them, heard only once those callbacks return (Huly QB-1246).
     int _closing_callbacks = 0;
 
-    /**
-     * @brief Check and handle request timeouts: the requests due are read, oldest first, and the first that is not.
-     */
+    /// Expire due requests in push order within each list. Only a common timeout allows stopping at the first survivor.
     void check_request_timeouts();
 
-    /**
-     * @brief Arm a one-shot timeout for the earliest connect, pending, or active request deadline: of the requests, the
-     *        oldest in flight's and the queue's first are read, never the registry.
-     */
+    /// Arm for the earliest connection, retry or request deadline. A common timeout needs just the two heads.
     void arm_request_timeout();
 
     /**

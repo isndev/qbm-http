@@ -414,6 +414,13 @@ All notable changes to the qbm-http module are documented here. The format is ba
   queued now counts, as on the two other clients: 408 when it expires in the queue, 504 once sent. A program that queues
   many requests behind slow ones may need a longer timeout.
 
+- **A request keeps the `set_request_timeout()` in force when it is pushed, on the three clients (Huly QB-1284).** A
+  later change is for later requests: it neither shortens, lengthens nor lifts the limit of one already pushed, and a
+  request pushed with zero or less has none. In 3.3.0 the HTTP/2 client gave the latest value to every request not
+  answered yet, the HTTP/1.1 client gave a queued request the value of the moment it was sent, and the HTTP/3 client
+  compared a request's age with the value of the moment its timer fired. Set the limit before the push. A coroutine
+  pushes at its first `co_await`, and each member of a batch takes the limit of its batch.
+
 - **A function that asks for memory is no longer declared `noexcept` (Huly QB-1284).** Refused it, each ended the program;
   the `std::bad_alloc` now goes to its caller. `qb::http::Body`'s assignments; `Headers::content_type()`, which parses the
   header at its first read; `std::to_string` of a `qb::http::method` and of a `qb::http::status`; `qb::http::date`'s
@@ -463,21 +470,13 @@ All notable changes to the qbm-http module are documented here. The format is ba
   `DualStackHandlerGivenByNameIsCopiedAndStdRefSharesTheCallersOwn`, `RouterCallableTest` and the two WebSocket suites.
 
 - **Requests of the HTTP/2 client that time out together are answered oldest first; the client arms its request
-  timeout from two requests, and a firing reads the requests that are due (Huly QB-1284).** The client keeps the
-  requests in flight in the order they come due -- one timeout a client, a request's deadline counted from its push
-  --, beside the registry that holds them. Arming the timer, which follows each answer, each failure and each push,
-  reads the oldest request in flight and the queue's first. A firing reads the requests in flight that are due and
-  the first that is not, then the queue's requests up to the first that is not due: the registry is not walked.
-  What a program sees: several requests in flight that time out at one firing hear their 408 in the order they were
-  pushed in, oldest first -- the requests of one batch, which share an instant, in the order they were sent in --,
-  then the queue's, in the queue's order. In 3.3.0 the requests in flight heard it in the order a walk of the
-  registry read them, a hash table's, which no program could state. Each request's deadline, its 408 and
-  `client_errc::timeout` are what they were. Proven by `qbm-http-test-unit-http2-client-validation`
-  (`Http2ClientStepReads`, through the test seam `qb::http2::ClientTestPeer`): on a registry that grew to 10000
-  requests and holds one, an arming reads one request, two with 500 queued, and a firing three; the timer is armed
-  for the oldest request's deadline whichever request is answered, a request held after a later-pushed one
-  included; with 39 requests in flight due at one firing, held in another order than they were pushed in, the
-  firing reads those, the first that is not due, and three of the queue, and answers them oldest first.
+  timeout from two requests, and a firing reads the requests that are due (Huly QB-1284).** In 3.3.0 requests in
+  flight received their 408 in hash table order. The client now answers them oldest first, breaking ties by send
+  order, then answers expired queued requests in queue order. With a common positive timeout, the timer reads
+  just the oldest request in flight and the first queued request when arming. On firing it reads the expired
+  requests and the first survivor in each list. When different limits overlap, the client checks both lists
+  until both are empty. A shorter timeout can make a later request due first. `Http2ClientStepReads` checks
+  the common case with a registry that once held 10,000 requests.
 
 - **A request of the HTTP/2 client that fails on its stream is found by that stream (Huly QB-1284).** The registry
   of requests in flight is keyed by the number a request is sent under; a stream's reset, a timeout and a request
@@ -1311,10 +1310,6 @@ All notable changes to the qbm-http module are documented here. The format is ba
   reconnection had the `set_connect_timeout()` of the client. Positive, it now bounds one attempt whole: the end of the
   previous connection, TCP, TLS and the HTTP/2 preface. At zero, and for a `connect()` the program asks, the client's
   own setting applies.
-
-- **`set_request_timeout()` of zero or less frees the requests already pushed too, on the three clients (Huly
-  QB-1284).** In 3.3.0 only later requests had no limit: on the HTTP/1.1 and HTTP/3 clients, the timer of an earlier one
-  still fired and ended it.
 
 - **A batch awaited after its client is gone is answered request by request (Huly QB-1284).** `co_await` of a
   `push_requests()` whose client had ended gave an empty vector. It gives a 503, `client_errc::unavailable`, at each

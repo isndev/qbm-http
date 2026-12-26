@@ -92,11 +92,12 @@ public:
  * @brief Internal bookkeeping for a single in-flight or pending request.
  */
 struct RequestContext {
-    std::uint64_t                         request_id = 0;         /**< Monotonic id used to match pending timeouts: never used twice. */
-    qb::http::Request                     request;                /**< The prepared request to send. */
-    ResponseCallback                      callback;               /**< User callback to invoke with the response. */
-    std::chrono::steady_clock::time_point created_at;             /**< Enqueue time stamp. */
-    std::optional<pending_timer>          timer;                  /**< Armed while the request waits in the queue. */
+    std::uint64_t                         request_id = 0; /**< Monotonic id used to match pending timeouts: never used twice. */
+    qb::http::Request                     request;        /**< The prepared request to send. */
+    ResponseCallback                      callback;       /**< User callback to invoke with the response. */
+    std::chrono::steady_clock::time_point created_at;     /**< Enqueue time stamp. */
+    qb::duration                          timeout{};      ///< Limit at admission, measured from created_at. A nonpositive value means no limit.
+    std::optional<pending_timer>          timer;          /**< Armed while the request waits in the queue. */
     RequestContext                       *waits_ahead  = nullptr; /**< In the queue: the request ahead of it (detail::waiting_line). */
     RequestContext                       *waits_behind = nullptr; /**< In the queue: the request behind it. */
 };
@@ -134,7 +135,6 @@ class Client : public std::enable_shared_from_this<Client> {
         virtual ~connection_base()                                                                         = default;
         virtual void               connect(qb::io::uri const &uri, qb::duration timeout, bool verify_peer) = 0;
         virtual void               disconnect()                                                            = 0;
-        virtual void               stop_request_timer() noexcept                                           = 0;
         virtual void               send(qb::http::Request request, qb::duration timeout)                   = 0;
         [[nodiscard]] virtual bool is_open() const noexcept                                                = 0;
     };
@@ -334,17 +334,12 @@ public:
     set_connect_timeout(qb::duration value) noexcept {
         _connect_timeout = value;
     }
-    /// Count once from admission through the final response, including time spent waiting for a connection or a turn.
-    /// A nonpositive timeout also stops the timers of queued and active requests.
+    /// Set the limit for future requests. Each request keeps the value at its push, including each batch member.
+    /// The limit runs from acceptance through the response, including queue, connection and retry time.
+    /// A coroutine pushes at the first await. Zero or less gives that request no limit.
     void
     set_request_timeout(qb::duration value) noexcept {
         _request_timeout = value;
-        if (value <= qb::duration::zero()) {
-            for (auto *request = _pending_requests.first(); request; request = request->waits_behind)
-                request->timer.reset();
-            if (_active_request && _connection)
-                _connection->stop_request_timer();
-        }
     }
     /** @brief Enable/disable automatic reconnection while requests are pending (default: enabled). */
     void
@@ -509,8 +504,6 @@ private:
     /// the response, under the callback's containment.
     template <typename Make>
     void give(RequestContext &ctx, Make &&make, from who = from::the_loop) noexcept;
-    bool fail_pending_request(std::uint64_t request_id, std::string_view error, qb::http::status status,
-                              std::error_code const &failure) noexcept;
     void handle_connection_success() noexcept;
     /// A connection that never opened: every request it was for fails, never written -- @p failure, `unavailable` at every
     /// call, a TLS handshake refused included --, @p error its text naming the cause (Huly QB-1284).

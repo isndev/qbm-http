@@ -268,11 +268,17 @@ qb::http::GET(std::move(req), on_reply,
 
 The coroutine overloads carry the same `verify_peer` parameter and `co_await` the same way. See [Asynchronous HTTP client](./14-async-http-client.md) for the full client surface, including `run_sync`.
 
+On all three persistent clients, a request that waits for the TLS handshake spends part of its request timeout.
+Each request keeps the limit in force at its push, including each member of a batch. For coroutines the push
+occurs at the first await. A later `set_request_timeout()` affects only future requests. Zero or less gives
+them no request limit. The connect timeout still applies.
+<!-- src: qbm/http/src/qbm/http/1.1/client.h:337-343; qbm/http/src/qbm/http/2/client.h:647-653; qbm/http/src/qbm/http/3/client.h:599-605 -->
+
 ### Persistent HTTP/1.1 client
 
 `qb::http1::Client` reuses one connection across requests. It defaults `verify_peer` to `true`; toggle it with `set_verify_peer(bool)` **before** connecting, since it is applied when the secure connection opens. The connect timeout is a `qb::duration` (default 30 seconds).
 
-<!-- src: qbm/http/src/qbm/http/1.1/client.h:193, 197, 334, 366 -->
+<!-- src: qbm/http/src/qbm/http/1.1/client.h:193, 197, 334, 361 -->
 ```cpp
 #include <qbm/http/http.h>
 
@@ -289,7 +295,7 @@ client->connect([client](bool ok, const std::string &err) {
 
 `qb::http2::Client` is HTTPS-only — `make_client` requires an `https://` base URI and the client offers **only** `{"h2"}` in ALPN, failing the connection if the server does not negotiate `h2`. It defaults `verify_peer` to `true`; call `set_verify_peer(false)` before `connect()` for trusted self-signed servers.
 
-<!-- src: qbm/http/src/qbm/http/2/client.h:366, 634-637 -->
+<!-- src: qbm/http/src/qbm/http/2/client.h:370, 638-641 -->
 ```cpp
 #include <qbm/http/http.h>
 

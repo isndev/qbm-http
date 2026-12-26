@@ -12,6 +12,86 @@
 
 using namespace std::chrono_literals;
 
+namespace client_deadlines_test {
+// Drive the real timer while the connection stays pending. The other cases
+// advance the recorded pushes to exercise specific orders without waiting.
+template <class Client>
+void
+real_timer(Client &client) {
+    using clock         = std::chrono::steady_clock;
+    int               a = 0, b = 0;
+    clock::time_point answered{};
+    client.set_request_timeout(250ms);
+    const auto before = clock::now();
+    EXPECT_TRUE(client.push_request(qb::http::Request{qb::io::uri("/a")}, [&](auto r) {
+        answered = clock::now();
+        a        = r.status().code();
+    }));
+    client.set_request_timeout(0ms);
+    EXPECT_TRUE(client.push_request(qb::http::Request{qb::io::uri("/b")}, [&](auto r) { b = r.status().code(); }));
+    while (!a && clock::now() - before < 3s)
+        qb::io::async::listener::current.run_once_for(20ms);
+    EXPECT_EQ(a, 408);
+    EXPECT_EQ(b, 0);
+    if (a) {
+        EXPECT_GE(answered - before, 250ms);
+        EXPECT_LT(answered - before, 3s);
+    }
+    client.disconnect();
+}
+
+// Move the recorded pushes back by eleven seconds. Only the ten-second request is due.
+template <class Client, class Step>
+void
+pair(Client &client, qb::duration first, qb::duration second, Step step) {
+    SCOPED_TRACE(::testing::Message() << "first " << first.count() << ", second " << second.count());
+    int a = 0, b = 0;
+    client.set_request_timeout(first);
+    EXPECT_TRUE(client.push_request(qb::http::Request{qb::io::uri("/a")}, [&](auto r) { a = r.status().code(); }));
+    client.set_request_timeout(second);
+    EXPECT_TRUE(client.push_request(qb::http::Request{qb::io::uri("/b")}, [&](auto r) { b = r.status().code(); }));
+    step();
+    EXPECT_EQ(a, first == 10s ? 408 : 0);
+    EXPECT_EQ(b, second == 10s ? 408 : 0);
+    client.disconnect();
+}
+
+template <class Client, class Connect, class Expire>
+void
+awaited(Client &client, Connect connect, Expire expire) {
+    client.set_request_timeout(0s);
+    // The operation runs at the first await. Change the limit on both sides
+    // of that instant. Disconnect also completes the await if the timer fails.
+    auto finish = [&] {
+        client.set_request_timeout(0s);
+        expire();
+        client.disconnect();
+    };
+    auto response = qb::io::async::run_sync([&]() -> qb::io::async::task<qb::http::Response> {
+        auto one = client.push_request(qb::http::Request{qb::io::uri("/one")});
+        client.set_request_timeout(10s);
+        connect();
+        qb::io::async::defer(finish);
+        co_return co_await one;
+    }());
+    EXPECT_EQ(response.status().code(), 408);
+
+    auto responses = qb::io::async::run_sync([&]() -> qb::io::async::task<std::vector<qb::http::Response>> {
+        std::vector<qb::http::Request> requests;
+        requests.emplace_back(qb::io::uri("/two"));
+        requests.emplace_back(qb::io::uri("/three"));
+        auto batch = client.push_requests(std::move(requests));
+        client.set_request_timeout(10s);
+        connect();
+        qb::io::async::defer(finish);
+        co_return co_await batch;
+    }());
+    ASSERT_EQ(responses.size(), 2u);
+    for (auto const &r : responses)
+        EXPECT_EQ(r.status().code(), 408);
+}
+} // namespace client_deadlines_test
+
 namespace qb::http1 {
 struct ClientTestPeer {
     struct Connection final : Client::connection_base {
@@ -21,10 +101,6 @@ struct ClientTestPeer {
         connect(qb::io::uri const &, qb::duration, bool) override {}
         void
         disconnect() override {}
-        void
-        stop_request_timer() noexcept override {
-            armed = 0s;
-        }
         void
         send(qb::http::Request, qb::duration limit) override {
             ++sent;
@@ -68,6 +144,7 @@ struct ClientTestPeer {
         int status            = 0;
         ASSERT_TRUE(client.push_request(qb::http::Request{qb::io::uri("/one")}, [&](auto response) { status = response.status().code(); }));
         client._pending_requests.first()->created_at -= waited;
+        client.set_request_timeout(60s);
         auto  connection   = std::make_unique<Connection>();
         auto *wire         = connection.get();
         client._connection = std::move(connection);
@@ -113,22 +190,67 @@ struct ClientTestPeer {
     }
 
     static void
-    disable(Client &client, qb::duration limit) {
+    real_timer(Client &client) {
         client._is_connecting = true;
-        ASSERT_TRUE(client.push_request(qb::http::Request{qb::io::uri("/one")}, [](auto) {}));
-        const auto id = client._pending_requests.first()->request_id;
-        ASSERT_TRUE(client._pending_requests.first()->timer);
-        client.set_request_timeout(limit);
-        EXPECT_FALSE(client._pending_requests.first()->timer);
-        client.pending_timed_out(id);
-        EXPECT_FALSE(client._pending_requests.empty());
+        client_deadlines_test::real_timer(client);
+    }
 
-        client._is_connecting            = false;
-        client._active_request           = std::make_unique<RequestContext>();
-        client._active_request->callback = [](auto) {
-        };
+    static void
+    pair(Client &client, qb::duration first, qb::duration second) {
+        client._is_connecting = true;
+        client_deadlines_test::pair(client, first, second, [&] {
+            ASSERT_EQ(client._pending_requests.size(), 2u);
+            auto *a = client._pending_requests.first();
+            auto *b = client._pending_requests.last();
+            EXPECT_EQ(a->timer.has_value(), first > 0s);
+            EXPECT_EQ(b->timer.has_value(), second > 0s);
+            a->created_at -= 11s;
+            b->created_at -= 11s;
+            client._connection = std::make_unique<Connection>();
+            client.handle_connection_success();
+            if (second == 10s && !client._pending_requests.empty())
+                client.pending_timed_out(client._pending_requests.first()->request_id);
+            ASSERT_TRUE(client._active_request);
+            EXPECT_EQ(static_cast<Connection *>(client._connection.get())->armed > 0s, first == 60s);
+        });
+    }
+
+    static void
+    retry(Client &client) {
+        int a = 0, b = 0;
+        client._is_connected = true;
+        client._connection   = std::make_unique<Connection>();
+        client.set_request_timeout(10s);
+        EXPECT_TRUE(client.push_request(qb::http::Request{qb::io::uri("/a")}, [&](auto r) { a = r.status().code(); }));
+        client.set_request_timeout(30s);
+        EXPECT_TRUE(client.push_request(qb::http::Request{qb::io::uri("/b")}, [&](auto r) { b = r.status().code(); }));
+        client.set_request_timeout(0s);
+        client._active_request->created_at -= 11s;
         client.handle_timeout();
-        EXPECT_TRUE(client._active_request);
+        EXPECT_EQ(a, 504);
+        EXPECT_TRUE(client._is_connecting);
+        EXPECT_EQ(b, 0);
+        if (auto *waiting = client._pending_requests.first()) {
+            waiting->created_at -= 31s;
+            client.pending_timed_out(waiting->request_id);
+        }
+        EXPECT_EQ(b, 408);
+        client.disconnect();
+    }
+
+    static void
+    awaited(Client &client) {
+        client_deadlines_test::awaited(
+            client, [&] { client._is_connecting = true; },
+            [&] {
+                while (auto *ctx = client._pending_requests.first()) {
+                    ctx->created_at -= 11s;
+                    const auto count = client._pending_requests.size();
+                    client.pending_timed_out(ctx->request_id);
+                    if (count == client._pending_requests.size())
+                        break;
+                }
+            });
     }
 };
 TEST(Http1Stats, ALocalFailureCountsAsFailedAndAPeerErrorStatusCountsAsSuccessful) {
@@ -144,10 +266,31 @@ TEST(Http1Deadlines, AConnectAcceptedDuringCloseCanExpireBeforeTheCallbackReturn
     qb::io::async::init();
     ClientTestPeer::during_close(*make_client("http://127.0.0.1:9"));
 }
-TEST(Http1Deadlines, DisablingTheTimeoutProtectsQueuedAndActiveRequestsAtAnOldWake) {
+TEST(Http1Deadlines, TheLoopStillExpiresTheFirstPushAfterZeroWhileConnecting) {
     qb::io::async::init();
-    for (const auto limit : {0s, -1s})
-        ClientTestPeer::disable(*make_client("http://127.0.0.1:9"), limit);
+    ClientTestPeer::real_timer(*make_client("http://127.0.0.1:9"));
+}
+TEST(Http1Deadlines, ALaterUnlimitedPushKeepsTheFirstDeadline) {
+    qb::io::async::init();
+    for (auto unlimited : {0s, -1s})
+        ClientTestPeer::pair(*make_client("http://127.0.0.1:9"), 10s, unlimited);
+}
+TEST(Http1Deadlines, APositiveLimitLeavesAnUnlimitedRequestAlone) {
+    qb::io::async::init();
+    for (auto unlimited : {0s, -1s})
+        ClientTestPeer::pair(*make_client("http://127.0.0.1:9"), unlimited, 10s);
+}
+TEST(Http1Deadlines, AShorterLimitExpiresTheSecondRequestFirst) {
+    qb::io::async::init();
+    ClientTestPeer::pair(*make_client("http://127.0.0.1:9"), 60s, 10s);
+}
+TEST(Http1Deadlines, TheActiveRequestAndTheQueueKeptForReconnectionKeepTheirLimits) {
+    qb::io::async::init();
+    ClientTestPeer::retry(*make_client("http://127.0.0.1:9"));
+}
+TEST(Http1Deadlines, TheSingleAndBatchAwaitersTakeTheirLimitAtTheFirstAwait) {
+    qb::io::async::init();
+    ClientTestPeer::awaited(*make_client("http://127.0.0.1:9"));
 }
 } // namespace qb::http1
 
@@ -201,18 +344,154 @@ struct ClientTestPeer {
     }
 
     static void
-    disable(Client &client, qb::duration limit) {
-        auto request        = std::make_unique<RequestContext>();
-        request->created_at = std::chrono::steady_clock::now();
-        request->callback   = [](auto) {
+    real_timer(Client &client) {
+        client._is_connecting = true;
+        client_deadlines_test::real_timer(client);
+    }
+
+    static void
+    pair(Client &client, qb::duration first, qb::duration second, bool sent) {
+        SCOPED_TRACE(sent ? "in flight" : "waiting for retry");
+        client._reconnect_scheduled  = true;
+        client._reconnect_started_at = std::chrono::steady_clock::now();
+        client._reconnect_delay      = 120s;
+        const auto before            = std::chrono::steady_clock::now();
+        client_deadlines_test::pair(client, first, second, [&] {
+            ASSERT_EQ(client._pending_requests.size(), 2u);
+            // Give the earlier push a head start so an arm for its instant
+            // under the later limit is observably wrong.
+            client._pending_requests.first()->created_at -= 5s;
+            if (sent) {
+                for (auto key : {1u, 3u}) {
+                    auto ctx       = client._pending_requests.take_first();
+                    ctx->stream_id = key;
+                    client._active_requests.hold(key, std::move(ctx));
+                }
+            }
+            client.arm_request_timeout();
+            const auto elapsed = std::chrono::steady_clock::now() - before;
+            EXPECT_GE(client.getTimeout(), (first == 10s ? 5s : 10s) - elapsed - 1us);
+            EXPECT_LE(client.getTimeout(), first == 10s ? 5s : 10s);
+            for (auto *p = client._pending_requests.first(); p; p = p->waits_behind)
+                p->created_at -= 11s;
+            for (auto &entry : client._active_requests)
+                entry.second->created_at -= 11s;
+            client.check_request_timeouts();
+            const auto minimum = (first == 60s ? 44s : 120s);
+            EXPECT_GE(client.getTimeout(), minimum - (std::chrono::steady_clock::now() - client._reconnect_started_at) - 1us);
+        });
+    }
+
+    static void
+    mixed(Client &client) {
+        client._is_connecting = true;
+        int  answers          = 0;
+        auto push             = [&](qb::duration timeout) {
+            client.set_request_timeout(timeout);
+            EXPECT_TRUE(client.push_request(qb::http::Request{qb::io::uri("/")}, [&](auto r) {
+                if (r.status().code() == 408)
+                    ++answers;
+            }));
         };
-        client._pending_requests.push_back(std::move(request));
-        client.arm_request_timeout();
-        ASSERT_GT(client.getTimeout(), 0s);
-        client.set_request_timeout(limit);
-        EXPECT_EQ(client.getTimeout(), 0s);
+        auto send = [&](unsigned key) {
+            auto ctx       = client._pending_requests.take_first();
+            ctx->stream_id = key;
+            client._active_requests.hold(key, std::move(ctx));
+        };
+        auto reads = [&](unsigned expected) {
+            auto before = client._step_reads;
+            client.arm_request_timeout();
+            EXPECT_EQ(client._step_reads.arming - before.arming, expected);
+            before = client._step_reads;
+            client.check_request_timeouts();
+            EXPECT_EQ(client._step_reads.firing - before.firing, expected);
+        };
+        for (auto timeout : {60s, 10s, 60s, 10s})
+            push(timeout);
+        send(1);
+        send(3);
+        reads(4);
+        for (auto *p = client._pending_requests.first(); p; p = p->waits_behind)
+            p->created_at -= 61s;
+        for (auto &entry : client._active_requests)
+            entry.second->created_at -= 61s;
         client.check_request_timeouts();
-        EXPECT_FALSE(client._pending_requests.empty());
+        EXPECT_EQ(answers, 4);
+        EXPECT_FALSE(client.has_pending_or_active_work());
+        for (int i = 0; i < 32; ++i)
+            push(60s);
+        send(5);
+        send(7);
+        reads(2);
+        client.disconnect();
+    }
+
+    static void
+    callback(Client &client) {
+        client._is_connecting = true;
+        int expired = 0, fresh = 0;
+        client.set_request_timeout(10s);
+        for (auto key : {1u, 3u, 5u}) {
+            EXPECT_TRUE(client.push_request(qb::http::Request{qb::io::uri("/")}, [&, key](auto r) {
+                EXPECT_EQ(r.status().code(), 408);
+                ++expired;
+                if (key == 1) {
+                    client.set_request_timeout(0s);
+                    EXPECT_TRUE(client.push_request(qb::http::Request{qb::io::uri("/new")}, [&](auto) { ++fresh; }));
+                }
+            }));
+            client._pending_requests.first()->created_at -= 11s;
+            if (key != 5) {
+                auto ctx       = client._pending_requests.take_first();
+                ctx->stream_id = key;
+                client._active_requests.hold(key, std::move(ctx));
+            }
+        }
+        client.check_request_timeouts();
+        EXPECT_EQ(expired, 3);
+        EXPECT_EQ(fresh, 0);
+        EXPECT_EQ(client.getTimeout(), 0s);
+        client.disconnect();
+    }
+
+    static void
+    close_during_timeout() {
+        int  sent = 0, queued = 0, closed = 0;
+        auto client            = make_client("https://127.0.0.1:9");
+        client->_is_connecting = true;
+        client->set_request_timeout(10s);
+        EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri("/sent")}, [&](auto r) {
+            sent = r.status().code();
+            if (sent == 408) {
+                client->disconnect();
+                client.reset();
+            }
+        }));
+        auto ctx = client->_pending_requests.take_first();
+        ctx->created_at -= 11s;
+        ctx->stream_id = 1;
+        client->_active_requests.hold(1, std::move(ctx));
+        EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri("/due")}, [&](auto r) { queued = r.status().code(); }));
+        client->_pending_requests.first()->created_at -= 11s;
+        client->set_request_timeout(0s);
+        EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri("/later")}, [&](auto r) { closed = r.status().code(); }));
+        // The loop holds the client while it finishes the requests already set aside.
+        client->on(qb::io::async::event::timeout{qb::io::async::listener::current.loop()});
+        EXPECT_FALSE(client);
+        EXPECT_EQ(sent, 408);
+        EXPECT_EQ(queued, 408);
+        EXPECT_EQ(closed, 503);
+    }
+
+    static void
+    awaited(Client &client) {
+        client_deadlines_test::awaited(
+            client, [&] { client._is_connecting = true; },
+            [&] {
+                for (auto *p = client._pending_requests.first(); p; p = p->waits_behind)
+                    p->created_at -= 11s;
+                client.check_request_timeouts();
+            });
     }
 };
 TEST(Http2ClientConnect, AClientWithoutASharedOwnerRefusesAndAnswersOnce) {
@@ -287,10 +566,42 @@ TEST(Http2ClientClose, DisconnectContainsBothConnectAndRequestExceptions) {
     qb::io::async::init();
     ClientTestPeer::closing(*make_client("https://127.0.0.1:9"));
 }
-TEST(Http2Deadlines, DisablingTheTimeoutRemovesTheRequestDeadline) {
+TEST(Http2Deadlines, TheLoopStillExpiresTheFirstPushAfterZeroWhileConnecting) {
     qb::io::async::init();
-    for (const auto limit : {0s, -1s})
-        ClientTestPeer::disable(*make_client("https://127.0.0.1:9"), limit);
+    ClientTestPeer::real_timer(*make_client("https://127.0.0.1:9"));
+}
+TEST(Http2Deadlines, ALaterUnlimitedPushKeepsTheFirstDeadline) {
+    qb::io::async::init();
+    for (bool sent : {false, true})
+        for (auto unlimited : {0s, -1s})
+            ClientTestPeer::pair(*make_client("https://127.0.0.1:9"), 10s, unlimited, sent);
+}
+TEST(Http2Deadlines, APositiveLimitLeavesAnUnlimitedRequestAlone) {
+    qb::io::async::init();
+    for (bool sent : {false, true})
+        for (auto unlimited : {0s, -1s})
+            ClientTestPeer::pair(*make_client("https://127.0.0.1:9"), unlimited, 10s, sent);
+}
+TEST(Http2Deadlines, AShorterLimitExpiresTheSecondRequestFirst) {
+    qb::io::async::init();
+    for (bool sent : {false, true})
+        ClientTestPeer::pair(*make_client("https://127.0.0.1:9"), 60s, 10s, sent);
+}
+TEST(Http2Deadlines, MixedLimitsThenAnEmptyClientRestoreTheTwoReads) {
+    qb::io::async::init();
+    ClientTestPeer::mixed(*make_client("https://127.0.0.1:9"));
+}
+TEST(Http2Deadlines, AChangeFromTheFirstTimeoutCallbackDoesNotStopTheSweep) {
+    qb::io::async::init();
+    ClientTestPeer::callback(*make_client("https://127.0.0.1:9"));
+}
+TEST(Http2Deadlines, ATimeoutCanCloseTheClientAndReleaseItsLastOwnerWhileAnotherRequestIsSetAside) {
+    qb::io::async::init();
+    ClientTestPeer::close_during_timeout();
+}
+TEST(Http2Deadlines, TheSingleAndBatchAwaitersTakeTheirLimitAtTheFirstAwait) {
+    qb::io::async::init();
+    ClientTestPeer::awaited(*make_client("https://127.0.0.1:9"));
 }
 } // namespace qb::http2
 
@@ -316,19 +627,111 @@ struct ClientTestPeer {
     }
 
     static void
-    disable(Client &client, qb::duration limit) {
-        auto request        = std::make_unique<RequestContext>();
-        request->request_id = 1;
-        request->created_at = std::chrono::steady_clock::now();
-        request->callback   = [](auto) {
-        };
-        client.time(*request);
-        client._pending_requests.push_back(std::move(request));
-        ASSERT_TRUE(client._pending_requests.first()->timer);
-        client.set_request_timeout(limit);
-        EXPECT_FALSE(client._pending_requests.first()->timer);
-        client.request_timed_out(1);
-        EXPECT_FALSE(client._pending_requests.empty());
+    real_timer(Client &client) {
+        client._is_connecting = true;
+        client_deadlines_test::real_timer(client);
+    }
+
+    static void
+    pair(Client &client, qb::duration first, qb::duration second, bool sent) {
+        SCOPED_TRACE(sent ? "in flight" : "waiting for connection");
+        client._is_connecting = true;
+        client_deadlines_test::pair(client, first, second, [&] {
+            ASSERT_EQ(client._pending_requests.size(), 2u);
+            auto *a = client._pending_requests.first();
+            auto *b = client._pending_requests.last();
+            EXPECT_EQ(a->timer.has_value(), first > 0s);
+            EXPECT_EQ(b->timer.has_value(), second > 0s);
+            const auto aid = a->request_id, bid = b->request_id;
+            a->created_at -= 11s;
+            b->created_at -= 11s;
+            if (sent) {
+                for (auto stream : {0u, 4u}) {
+                    auto ctx       = client._pending_requests.take(*client._pending_requests.first());
+                    ctx->stream_id = stream;
+                    client._active_requests.hold(stream, ctx);
+                }
+            }
+            client.request_timed_out(aid);
+            client.request_timed_out(bid);
+        });
+    }
+
+    static void
+    retry(Client &client) {
+        client._is_connecting = true;
+        int answer            = 0;
+        client.set_request_timeout(10s);
+        EXPECT_TRUE(client.push_request(qb::http::Request{qb::io::uri("/")}, [&](auto r) { answer = r.status().code(); }));
+        // next_attempt() retires the first address before it dials the next.
+        client.close_failed_transport("HTTP/3 address did not answer");
+        client.set_request_timeout(60s);
+        auto &ctx = *client._pending_requests.first();
+        ctx.created_at -= 11s;
+        client.request_timed_out(ctx.request_id);
+        EXPECT_EQ(answer, 408);
+        client.disconnect();
+    }
+
+    static void
+    cancel_during_timeout() {
+        int        expired = 0, cancelled = 0;
+        request_id other       = 0;
+        auto       client      = make_client("https://127.0.0.1:9");
+        client->_is_connecting = true;
+        client->set_request_timeout(10s);
+        const auto first = client->push_request_with_id(qb::http::Request{qb::io::uri("/a")}, [&](auto r) {
+            expired = r.status().code();
+            if (expired == 408) {
+                EXPECT_TRUE(client->cancel_request(other));
+                client.reset();
+            }
+        });
+        client->set_request_timeout(0s);
+        other = client->push_request_with_id(qb::http::Request{qb::io::uri("/b")}, [&](auto r) { cancelled = r.status().code(); });
+        client->_pending_requests.first()->created_at -= 11s;
+        client->request_timed_out(first);
+        EXPECT_FALSE(client);
+        EXPECT_EQ(expired, 408);
+        EXPECT_EQ(cancelled, 499);
+    }
+
+    static void
+    late_arm(Client &client) {
+        client._is_connecting = true;
+        int answer            = 0;
+        client.set_request_timeout(10s);
+        EXPECT_TRUE(client.push_request(qb::http::Request{qb::io::uri("/")}, [&](auto r) { answer = r.status().code(); }));
+        auto &ctx = *client._pending_requests.first();
+        ctx.timer.reset();
+        ctx.timed = false;
+        ctx.created_at -= 7s;
+        client.set_request_timeout(60s);
+        client.time(ctx);
+        EXPECT_TRUE(ctx.timer.has_value());
+        if (ctx.timer) {
+            EXPECT_GT(ctx.timer->getTimeout(), 0s);
+            EXPECT_LE(ctx.timer->getTimeout(), 3s);
+        }
+        ctx.created_at -= 4s;
+        client.request_timed_out(ctx.request_id);
+        EXPECT_EQ(answer, 408);
+        client.disconnect();
+    }
+
+    static void
+    awaited(Client &client) {
+        client_deadlines_test::awaited(
+            client, [&] { client._is_connecting = true; },
+            [&] {
+                while (auto *ctx = client._pending_requests.first()) {
+                    ctx->created_at -= 11s;
+                    const auto count = client._pending_requests.size();
+                    client.request_timed_out(ctx->request_id);
+                    if (count == client._pending_requests.size())
+                        break;
+                }
+            });
     }
 };
 TEST(Http3BodyLimit, BothReadersReturnTheSameLimitIncludingZero) {
@@ -346,10 +749,47 @@ TEST(Http3ClientClose, DisconnectContainsBothConnectAndRequestExceptions) {
     qb::io::async::init();
     ClientTestPeer::closing(*make_client("https://127.0.0.1:9"));
 }
-TEST(Http3Deadlines, DisablingTheTimeoutProtectsARequestAtAnOldWake) {
+TEST(Http3Deadlines, TheLoopStillExpiresTheFirstPushAfterZeroWhileConnecting) {
     qb::io::async::init();
-    for (const auto limit : {0s, -1s})
-        ClientTestPeer::disable(*make_client("https://127.0.0.1:9"), limit);
+    ClientTestPeer::real_timer(*make_client("https://127.0.0.1:9"));
+}
+TEST(Http3Deadlines, ALaterUnlimitedPushKeepsTheFirstDeadline) {
+    qb::io::async::init();
+    for (bool sent : {false, true})
+        for (auto unlimited : {0s, -1s})
+            ClientTestPeer::pair(*make_client("https://127.0.0.1:9"), 10s, unlimited, sent);
+}
+TEST(Http3Deadlines, APositiveLimitLeavesAnUnlimitedRequestAlone) {
+    qb::io::async::init();
+    for (bool sent : {false, true})
+        for (auto unlimited : {0s, -1s})
+            ClientTestPeer::pair(*make_client("https://127.0.0.1:9"), unlimited, 10s, sent);
+}
+TEST(Http3Deadlines, AShorterLimitExpiresTheSecondRequestFirst) {
+    qb::io::async::init();
+    for (bool sent : {false, true})
+        ClientTestPeer::pair(*make_client("https://127.0.0.1:9"), 60s, 10s, sent);
+}
+TEST(Http3Deadlines, ARequestWaitingForAnotherAddressKeepsItsDeadline) {
+    qb::io::async::init();
+    ClientTestPeer::retry(*make_client("https://127.0.0.1:9"));
+}
+TEST(Http3Deadlines, ATimeoutCanCancelAnUnlimitedRequestAndReleaseTheClient) {
+    qb::io::async::init();
+    ClientTestPeer::cancel_during_timeout();
+}
+TEST(Http3Deadlines, ALongerLimitCannotProlongAnEarlierRequest) {
+    qb::io::async::init();
+    for (bool sent : {false, true})
+        ClientTestPeer::pair(*make_client("https://127.0.0.1:9"), 10s, 60s, sent);
+}
+TEST(Http3Deadlines, ALateTimerCountsFromAdmissionEvenAfterALongerSetting) {
+    qb::io::async::init();
+    ClientTestPeer::late_arm(*make_client("https://127.0.0.1:9"));
+}
+TEST(Http3Deadlines, TheSingleAndBatchAwaitersTakeTheirLimitAtTheFirstAwait) {
+    qb::io::async::init();
+    ClientTestPeer::awaited(*make_client("https://127.0.0.1:9"));
 }
 } // namespace qb::http3
 #endif

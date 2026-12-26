@@ -97,6 +97,7 @@ struct RequestContext {
     qb::http::Request                     request;
     ResponseCallback                      callback;
     std::chrono::steady_clock::time_point created_at;
+    qb::duration                          timeout{}; ///< Limit at admission, measured from created_at. A nonpositive value means no limit.
     qb::http3::request_id                 request_id  = 0; ///< Never used twice: what the request's timer looks it up by
     std::uint64_t                         stream_id   = 0;
     std::uint64_t                         batch_id    = 0;     ///< Its batch; TAKEN_BACK: its push took it back in flight
@@ -595,16 +596,12 @@ public:
     set_connect_timeout(qb::duration value) noexcept {
         _connect_timeout = value;
     }
-    /// A nonpositive timeout also stops the timers of queued and active requests.
+    /// Set the limit for future requests. Each request keeps the value at its push, including each batch member.
+    /// The limit runs from acceptance through the response, including queue, connection and retry time.
+    /// A coroutine pushes at the first await. Zero or less gives that request no limit.
     void
     set_request_timeout(qb::duration value) noexcept {
         _request_timeout = value;
-        if (value <= qb::duration::zero()) {
-            for (auto *request = _pending_requests.first(); request; request = request->waits_behind)
-                request->timer.reset();
-            for (auto &entry : _active_requests)
-                entry.second->timer.reset();
-        }
     }
     /// Enable/disable automatic reconnection while work is outstanding.
     void

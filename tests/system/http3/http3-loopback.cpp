@@ -2215,7 +2215,7 @@ namespace qb::http3 {
 
 /// What no call of the client's public surface reaches, reached by hand, as the one friend the client declares for it:
 /// the addresses of a lookup and the time it took, an attempt started with nothing left of the connect timeout, the
-/// count of attempts.
+/// count of attempts, the timer of a request.
 struct ClientTestPeer {
     /// connect() past its lookup: the addresses a name resolved to are the test's own (no resolver gives two loopback
     /// addresses of which the first is silent, and none is asked for a name that does not exist), and so is the moment
@@ -2242,6 +2242,16 @@ struct ClientTestPeer {
     static std::uint64_t
     attempts(Client const &client) {
         return client._connect_attempt;
+    }
+    /// The timer of the one request the client holds, waiting or in flight, set to fire in @p delay; false without one.
+    static bool
+    time_in(Client &client, qb::duration delay) {
+        auto *const request =
+            client._active_requests.empty() ? client._pending_requests.first() : client._active_requests.begin()->second.get();
+        if (!request || !request->timer)
+            return false;
+        request->timer->setTimeout(delay);
+        return true;
     }
     /// What the client's log gives as the reason its last connect() could start no attempt.
     static const char *
@@ -7867,8 +7877,7 @@ TEST_F(Http3LoopbackTest, ARequestWhoseTargetCannotBeSentIsRefusedWhereItIsPushe
 // A request's timer that fires before the request timeout has passed is armed again, in place, for the time left, and
 // the request times out at its timeout (Huly QB-1246). Dropped, the one-shot fire is lost: the request stays queued, or
 // in flight, for ever. The loop can wake a timer a little early by itself -- its timers run on a clock of their own --;
-// here the timer fires early for sure: the request timeout is raised once the request is pushed, so the timer armed
-// for 150 ms fires with 450 ms left.
+// here the timer fires early for sure: the request has 600 ms, and its timer is set by hand to fire after 150.
 TEST_F(Http3LoopbackTest, ARequestTimerThatFiresBeforeTheRequestTimeoutIsArmedAgainForTheTimeLeft) {
     for (const std::string_view where : {"in the queue", "in flight"}) {
         SCOPED_TRACE(where);
@@ -7887,7 +7896,7 @@ TEST_F(Http3LoopbackTest, ARequestTimerThatFiresBeforeTheRequestTimeoutIsArmedAg
             ASSERT_TRUE(client->connect(nullptr));
             ASSERT_TRUE(pump([&] { return client->is_connected(); }));
         } // else nobody answers at that port: the request waits behind a connection
-        client->set_request_timeout(150ms);
+        client->set_request_timeout(600ms);
         const auto pushed = std::chrono::steady_clock::now();
         client->push_request(qb::http::Request{qb::io::uri("/stall")},
                              [&, pushed](qb::http::Response response) { // `pushed` by value: taken after the client
@@ -7896,7 +7905,7 @@ TEST_F(Http3LoopbackTest, ARequestTimerThatFiresBeforeTheRequestTimeoutIsArmedAg
                                  took   = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - pushed);
                              });
         ASSERT_EQ(client->get_active_request_count(), where == "in flight" ? 1u : 0u);
-        client->set_request_timeout(600ms);
+        ASSERT_TRUE(qb::http3::ClientTestPeer::time_in(*client, 150ms));
         EXPECT_TRUE(pump([&] { return answered != 0; }, 3s)) << "the timer that fired early was not armed again";
         EXPECT_EQ(answered, 1);
         EXPECT_EQ(status, qb::http::status::REQUEST_TIMEOUT);

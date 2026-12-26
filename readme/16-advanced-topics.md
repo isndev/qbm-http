@@ -202,7 +202,10 @@ These are the levers that matter, grounded in how the types are built rather tha
 - **One thread per connection, no locks on the hot path.** A session and its context are confined to the `VirtualCore` (thread) that owns the connection. Handlers for one connection are serialized; the framework takes no locks to dispatch them. This is what makes the body and context safe to touch without synchronization — and what makes blocking inside a handler a correctness problem, not just a latency one (see below).
 
 - **One declared encoding, one transformation.** With `QB_HAS_COMPRESSION`, HTTP/1.1 one-shot and persistent clients compress an *uncompressed* request body when `Content-Encoding` is set, and decompress encoded responses. Do not precompress an HTTP/1.1 request before passing it to those clients. The response serializer emits the body's bytes unchanged: if you compress manually, set `Content-Encoding` after `body().compress(...)`; if you leave the body plain, use the compression middleware, which negotiates `Accept-Encoding`, compresses when worthwhile, and sets the header itself. An existing `Content-Encoding` makes that middleware skip response compression. See [Asynchronous HTTP client](./14-async-http-client.md) and [Standard middleware](./08-standard-middleware.md).
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:1658-1710; qbm/http/src/qbm/http/1.1/client.cpp:144-157,183-214; qbm/http/src/qbm/http/response.cpp:383-406; qbm/http/src/qbm/http/middleware/compression.h:423-463 -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:1658-1710; qbm/http/src/qbm/http/1.1/client.cpp:139-152,178-209; qbm/http/src/qbm/http/response.cpp:383-406; qbm/http/src/qbm/http/middleware/compression.h:423-463 -->
+
+- **Set the timeout before the push.** On all three persistent clients, each request keeps the limit in force when accepted, including each batch member. A coroutine pushes at the first await. Time spent queued, connecting and retrying counts. A later `set_request_timeout()` changes only future requests. Zero or less gives them no limit.
+  <!-- src: qbm/http/src/qbm/http/1.1/client.h:337-343; qbm/http/src/qbm/http/2/client.h:647-653; qbm/http/src/qbm/http/3/client.h:599-605 -->
 
 ### Never block the event loop
 

@@ -967,6 +967,7 @@ Client::admit_request(qb::http::Request request, ResponseCallback &callback, boo
         .request    = std::move(request),
         .callback   = std::move(callback),
         .created_at = std::chrono::steady_clock::now(),
+        .timeout    = _request_timeout,
         .request_id = request_id,
         .timer      = {}
     }));
@@ -1129,6 +1130,7 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
             auto ctx           = std::make_unique<RequestContext>();
             ctx->request       = std::move(requests[i]);
             ctx->created_at    = std::chrono::steady_clock::now();
+            ctx->timeout       = _request_timeout;
             ctx->request_id    = _next_request_id++;
             batch->members_end = _next_request_id; // its members' ids follow one another: nothing else is pushed meanwhile
             ctx->batch_id      = batch_id;
@@ -1888,13 +1890,14 @@ Client::time(RequestContext &ctx) {
         return;
     }
     ctx.timed = true;
-    if (_destroying || _request_timeout <= qb::duration::zero()) {
+    if (_destroying || ctx.timeout <= qb::duration::zero()) {
         return; // nothing is armed for a client being destroyed (Huly QB-1246)
     }
     // Owned by the request: it is stopped with the request's answer, whatever gives it (give(), refuse_request(),
     // fail_all_requests()). Armed through the loop, it stayed armed for the whole request timeout after the answer -- one
     // live watcher for every request of the last sixty seconds, at the default.
-    ctx.timer.emplace(*this, ctx.request_id, _request_timeout);
+    const auto elapsed = std::chrono::duration_cast<qb::duration>(std::chrono::steady_clock::now() - ctx.created_at);
+    ctx.timer.emplace(*this, ctx.request_id, elapsed < ctx.timeout ? ctx.timeout - elapsed : std::chrono::microseconds(1));
 }
 
 void
@@ -1911,41 +1914,40 @@ Client::request_timed_out(std::uint64_t request_id) noexcept {
         return;
     }
     pay_owed_end();
-    if (_request_timeout <= qb::duration::zero())
-        return;
     qb::http::detail::contained(
         "HTTP/3",
         [&] {
             const auto now = std::chrono::steady_clock::now();
-            // The request is found by its id where it waits, and no other that waits is read (Huly QB-1284).
+            // The loop can wake before the steady clock reaches the deadline. Restart the one-shot timer
+            // for the time left, whether the request is still queued or has acquired a stream.
+            const auto due = [now](RequestContext &ctx) {
+                if (ctx.timeout <= qb::duration::zero())
+                    return false;
+                const auto elapsed = std::chrono::duration_cast<qb::duration>(now - ctx.created_at);
+                if (elapsed >= ctx.timeout)
+                    return true;
+                if (ctx.timer)
+                    ctx.timer->setTimeout(ctx.timeout - elapsed);
+                return false;
+            };
             if (auto *const waits = _pending_requests.of(request_id, _step_reads.waiting)) {
-                const auto elapsed = std::chrono::duration_cast<qb::duration>(now - waits->created_at);
-                if (elapsed >= _request_timeout) {
+                if (due(*waits)) {
                     fail_pending_request(*waits, "HTTP/3 request timeout while pending", qb::http::status::REQUEST_TIMEOUT,
                                          qb::http::client_errc::timeout);
                     process_pending_requests();
-                } else if (waits->timer) {
-                    // The event-loop timer source can wake this callback slightly before the steady_clock deadline (the
-                    // two clocks are not the same). Armed again, in place, for the time left: dropped, the one-shot fire
-                    // is lost and the request stays queued for ever.
-                    waits->timer->setTimeout(_request_timeout - elapsed);
                 }
                 return;
             }
             ++_step_reads.timing_out;
-            const auto it = _active_requests.of_request(request_id); // looked up, one entry read (Huly QB-1284)
-            if (it == _active_requests.end()) {
+            const auto it = _active_requests.of_request(request_id);
+            if (it == _active_requests.end() || !due(*it->second))
                 return;
-            }
-            const auto elapsed = std::chrono::duration_cast<qb::duration>(now - it->second->created_at);
-            if (elapsed < _request_timeout) {
-                if (it->second->timer) {
-                    it->second->timer->setTimeout(_request_timeout - elapsed); // woke early (the note above)
-                }
-                return;
-            }
+            const auto epoch     = _connect_epoch;
             const auto stream_id = it->first;
             fail_request(stream_id, "HTTP/3 request timeout", qb::http::status::REQUEST_TIMEOUT, qb::http::client_errc::timeout);
+            // The timeout callback may have connected again. A stream id belongs to just one connection.
+            if (_connect_epoch != epoch)
+                return;
             // Timeout aborts the in-flight request stream (RFC 9114 §4.1).
             try {
                 reset_stream(0, stream_id, NGHTTP3_H3_REQUEST_CANCELLED);

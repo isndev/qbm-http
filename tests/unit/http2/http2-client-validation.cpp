@@ -85,7 +85,9 @@ struct ClientTestPeer {
         auto context        = std::make_unique<RequestContext>();
         context->callback   = std::move(callback);
         context->created_at = pushed_at;
-        context->stream_id  = stream_id;
+        context->timeout    = 60s;
+        client.include_timeout(context->timeout);
+        context->stream_id = stream_id;
         client._active_requests.hold(key, std::move(context));
     }
     /// A request in the queue, as push_request() leaves one: pushed at @p pushed_at.
@@ -94,8 +96,15 @@ struct ClientTestPeer {
         auto context        = std::make_unique<RequestContext>();
         context->callback   = std::move(callback);
         context->created_at = pushed_at;
-        context->id         = client._next_request_id++;
+        context->timeout    = 60s;
+        client.include_timeout(context->timeout);
+        context->id = client._next_request_id++;
         client._pending_requests.push_back(std::move(context));
+    }
+    static void
+    age_queue(Client &client, std::chrono::seconds elapsed) {
+        for (auto *ctx = client._pending_requests.first(); ctx; ctx = ctx->waits_behind)
+            ctx->created_at -= elapsed;
     }
     /// The steps: a response heard for the request sent under @p key; the timeout armed; the timer's firing; the stream
     /// @p stream_id reset by the server.
@@ -166,9 +175,11 @@ struct ClientTestPeer {
         auto context        = std::make_unique<RequestContext>();
         context->callback   = std::move(callback);
         context->created_at = pushed_at;
-        context->stream_id  = stream_id;
-        context->id         = client._next_request_id++;
-        const auto number   = context->id;
+        context->timeout    = 60s;
+        client.include_timeout(context->timeout);
+        context->stream_id = stream_id;
+        context->id        = client._next_request_id++;
+        const auto number  = context->id;
         client._active_requests.hold(key, std::move(context));
         return number;
     }
@@ -182,8 +193,10 @@ struct ClientTestPeer {
         batch->first_member = batch->members_end = client._next_request_id;
         const auto batch_id                      = client._next_batch_id++;
         for (std::size_t i = 0; i < members; ++i) {
-            auto context         = std::make_unique<RequestContext>();
-            context->created_at  = pushed_at;
+            auto context        = std::make_unique<RequestContext>();
+            context->created_at = pushed_at;
+            context->timeout    = 60s;
+            client.include_timeout(context->timeout);
             context->batch_id    = batch_id;
             context->batch_index = i;
             context->id          = client._next_request_id++;
@@ -836,12 +849,12 @@ TEST(Http2ClientStepReads, TheTimeoutIsArmedForTheOldestRequestInFlightThenForTh
     EXPECT_EQ(peer::indexed(*client), 0u);
 
     // The queue's requests time out in their turn; with none left the timer is not armed.
-    client->set_request_timeout(2s); // both are due: pushed 5 s and 1 s ago... the second is not
+    peer::age_queue(*client, 58s); // now 63 and 59 seconds old under the original 60-second limit
     peer::fire(*client);
-    ASSERT_EQ(heard.answers.size(), 8u) << "the queue's first, pushed 5 s ago under a timeout of 2 s, was not answered";
+    ASSERT_EQ(heard.answers.size(), 8u) << "the first queued request was due after 60 seconds";
     EXPECT_EQ(heard.answers.back(), (std::pair<std::uint32_t, int>{0u, 408}));
     EXPECT_EQ(peer::queued(*client), 1u);
-    client->set_request_timeout(500ms);
+    peer::age_queue(*client, 2s);
     peer::fire(*client);
     ASSERT_EQ(heard.answers.size(), 9u);
     EXPECT_EQ(peer::queued(*client), 0u);

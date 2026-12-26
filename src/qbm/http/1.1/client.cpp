@@ -136,11 +136,6 @@ public:
     }
 
     void
-    stop_request_timer() noexcept override {
-        this->setTimeout(qb::duration::zero());
-    }
-
-    void
     send(qb::http::Request request, qb::duration timeout) override {
         _active_method = request.method();
 #ifdef QB_HAS_COMPRESSION
@@ -217,6 +212,13 @@ public:
     void
     on(qb::io::async::event::timeout const &) {
         auto owner_guard = _owner.weak_from_this().lock();
+        if (_owner._active_request) {
+            const auto left = _owner.request_remaining(*_owner._active_request);
+            if (left > qb::duration::zero()) {
+                this->setTimeout(left);
+                return;
+            }
+        }
         _owner.handle_timeout();
     }
 
@@ -633,6 +635,7 @@ Client::push_request(qb::http::Request request, ResponseCallback callback) {
         .request    = std::move(request),
         .callback   = std::move(callback),
         .created_at = std::chrono::steady_clock::now(),
+        .timeout    = _request_timeout,
         .timer      = {}
     }));
     bool rests = false;
@@ -733,6 +736,7 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
                 .callback   = [this, batch_id,
                                index = i](qb::http::Response response) { batch_member_answered(batch_id, index, std::move(response)); },
                 .created_at = std::chrono::steady_clock::now(),
+                .timeout    = _request_timeout,
                 .timer      = {}
             }));
             ++_next_request_id;
@@ -848,10 +852,10 @@ Client::push_requests(std::vector<qb::http::Request> requests) {
 
 qb::duration
 Client::request_remaining(RequestContext const &request) const noexcept {
-    if (_request_timeout <= qb::duration::zero())
+    if (request.timeout <= qb::duration::zero())
         return qb::duration::zero();
     const auto elapsed = std::chrono::duration_cast<qb::duration>(std::chrono::steady_clock::now() - request.created_at);
-    return elapsed < _request_timeout ? _request_timeout - elapsed : qb::duration::zero();
+    return elapsed < request.timeout ? request.timeout - elapsed : qb::duration::zero();
 }
 
 void
@@ -879,7 +883,7 @@ Client::process_pending_requests() {
     }
     // A response or a connect can release the queue before the loop delivers its timers.
     qb::duration remaining{};
-    while (_request_timeout > qb::duration::zero()) {
+    while (_pending_requests.first()->timeout > qb::duration::zero()) {
         remaining = request_remaining(*_pending_requests.first());
         if (remaining > qb::duration::zero())
             break;
@@ -1249,7 +1253,7 @@ Client::time_waiting(std::uint64_t first, std::uint64_t end) {
 
 void
 Client::time_waiting(RequestContext &queued) {
-    if (_destroying || _request_timeout <= qb::duration::zero()) {
+    if (_destroying || queued.timeout <= qb::duration::zero()) {
         return; // nothing is armed for a client being destroyed: after its thread's loop a timer stops the process (Huly QB-1246)
     }
     if (queued.timer || weak_from_this().expired()) {
@@ -1271,31 +1275,28 @@ pending_timer::on(qb::io::async::event::timer const &) noexcept {
 
 void
 Client::pending_timed_out(std::uint64_t request_id) noexcept {
-    if (_request_timeout <= qb::duration::zero())
-        return;
     auto owner = weak_from_this().lock(); // a callback below may drop the last reference
-    if (!owner) {
+    if (!owner)
+        return;
+    for (auto *queued = _pending_requests.first(); queued; queued = queued->waits_behind) {
+        if (queued->request_id != request_id)
+            continue;
+        if (!queued->timer)
+            return;
+        // The loop can wake before the steady clock reaches the deadline.
+        if (const auto left = request_remaining(*queued); left > qb::duration::zero()) {
+            queued->timer->setTimeout(left);
+            return;
+        }
+        const auto ctx = _pending_requests.take(*queued);
+        ++_failed_requests;
+        give(*ctx, [&] {
+            return create_error_response(qb::http::status::REQUEST_TIMEOUT, "HTTP/1.1 request timeout while pending",
+                                         qb::http::client_errc::timeout);
+        });
+        serve_queue();
         return;
     }
-    if (fail_pending_request(request_id, "HTTP/1.1 request timeout while pending", qb::http::status::REQUEST_TIMEOUT,
-                             qb::http::client_errc::timeout)) {
-        serve_queue();
-    }
-}
-
-bool
-Client::fail_pending_request(std::uint64_t request_id, std::string_view error, qb::http::status status,
-                             std::error_code const &failure) noexcept {
-    auto self_guard = weak_from_this().lock();
-    for (auto *queued = _pending_requests.first(); queued != nullptr; queued = queued->waits_behind) {
-        if (queued->request_id == request_id) {
-            const auto ctx = _pending_requests.take(*queued);
-            ++_failed_requests;
-            give(*ctx, [&] { return create_error_response(status, error, failure); });
-            return true;
-        }
-    }
-    return false;
 }
 
 void
@@ -1342,7 +1343,7 @@ Client::handle_response(qb::http::Response response) noexcept {
     if (!_active_request) {
         return;
     }
-    if (_request_timeout > qb::duration::zero() && request_remaining(*_active_request) == qb::duration::zero()) {
+    if (_active_request->timeout > qb::duration::zero() && request_remaining(*_active_request) == qb::duration::zero()) {
         handle_timeout();
         return;
     }
@@ -1372,7 +1373,7 @@ Client::handle_response(qb::http::Response response) noexcept {
 
 void
 Client::handle_timeout() noexcept {
-    if (_active_request && _request_timeout <= qb::duration::zero())
+    if (_active_request && _active_request->timeout <= qb::duration::zero())
         return;
     if (_deferred_connection_reset) {
         return;

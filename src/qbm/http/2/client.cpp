@@ -802,11 +802,14 @@ Client::push_request(qb::http::Request request, ResponseCallback callback) {
     }
     const auto pushed    = _next_request_id++;
     const auto pushed_at = std::chrono::steady_clock::now(); // what takes this push back reads the requests in flight back to it
-    auto       context   = std::unique_ptr<RequestContext>(
-        new RequestContext{.request = std::move(request), .callback = std::move(callback), .created_at = pushed_at, .id = pushed});
+    const auto timeout   = _request_timeout;
+    auto       context   = std::unique_ptr<RequestContext>(new RequestContext{
+        .request = std::move(request), .callback = std::move(callback), .created_at = pushed_at, .timeout = timeout, .id = pushed
+    });
     LOG_HTTP_DEBUG_PA(_client_id, "Queuing request: " << context->request.method() << " " << context->request.uri().path());
 
     // Queue the request
+    include_timeout(context->timeout);
     _pending_requests.push_back(std::move(context));
     arm_request_timeout();
 
@@ -890,6 +893,7 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
     batch_context->requests   = std::move(requests);
     batch_context->callback   = std::move(callback);
     batch_context->created_at = std::chrono::steady_clock::now();
+    const auto timeout        = _request_timeout;
     batch_context->responses.resize(batch_context->requests.size());
     // A slot not answered yet holds status 0, which no response carries (a received :status is
     // 100..999 and every synthesized one is a real code): a failure pass answers exactly those
@@ -937,6 +941,7 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
             auto context         = std::make_unique<RequestContext>();
             context->request     = std::move(req);
             context->created_at  = batch_context->created_at;
+            context->timeout     = timeout;
             context->batch_id    = batch_id; // a member: its answer is recorded in the batch (give())
             context->batch_index = i;
 
@@ -944,6 +949,7 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
             context->id                = _next_request_id++;
             batch_context->members_end = _next_request_id;
 
+            include_timeout(context->timeout);
             _pending_requests.push_back(std::move(context));
             arm_request_timeout();
         }
@@ -1245,6 +1251,7 @@ Client::send_one(std::unique_ptr<RequestContext> &context, std::string &field_re
     context->stream_id = protocol->last_initiated_stream_id();
     try {
         // Held under app_request_id, placed by its push's instant, found by its stream too (in_flight_requests)
+        include_timeout(context->timeout);
         _active_requests.hold(app_request_id, std::move(context));
     } catch (...) {
         give_up_stream(context->stream_id); // sent, and no memory to know whose the answer is
@@ -1306,6 +1313,7 @@ Client::send_pending(from who, std::uint64_t own_request, std::uint64_t own_batc
             sent = send_one(context, field_refusal);
         } catch (...) {
             if ((own_request != 0 && context->id == own_request) || (own_batch != 0 && context->batch_id == own_batch)) {
+                include_timeout(context->timeout);
                 _pending_requests.push_front(std::move(context)); // where process_pending_requests() takes it back
                 throw;
             }
@@ -1647,48 +1655,49 @@ Client::fail_detached(DetachedRequests detached, std::string_view error_message,
 }
 
 void
+Client::include_timeout(qb::duration timeout) noexcept {
+    const auto limit = std::max(timeout, qb::duration::zero());
+    if (_common_timeout != limit)
+        _common_timeout = has_pending_or_active_work() ? qb::duration{-1} : limit;
+}
+
+void
 Client::check_request_timeouts() {
-    if (_request_timeout <= qb::duration::zero()) {
+    if (_common_timeout == qb::duration::zero()) {
         arm_request_timeout();
         return;
     }
-    auto       now              = std::chrono::steady_clock::now();
-    const auto timeout_duration = _request_timeout;
-    const auto due              = [&](RequestContext const &context) {
-        return now - context.created_at >= timeout_duration;
+    const auto now = std::chrono::steady_clock::now();
+    const auto due = [now](RequestContext const &context) {
+        return context.timeout > qb::duration::zero() && now - context.created_at >= context.timeout;
     };
 
-    // The queue's requests that timed out, set aside before any 408 below runs a callback: one that pushes while
-    // connected runs a pass, which sent them too -- a request that had timed out already, on a stream of its own, reset
-    // and answered 408 at the next tick (Huly QB-1246). They are the queue's first: its instants never decrease from its
-    // front, so the due ones are read, and the first that is not (Huly QB-1284).
+    // Set aside every expired request before any callback can send it. Only a common timeout makes them a prefix.
     waiting_requests timed_out_pending;
-    while (!_pending_requests.empty()) {
+    for (auto *queued = _pending_requests.first(); queued;) {
         ++_step_reads.firing;
-        if (!due(*_pending_requests.first())) {
+        auto *const next = queued->waits_behind;
+        if (due(*queued))
+            timed_out_pending.push_back(_pending_requests.take(*queued));
+        else if (_common_timeout > qb::duration::zero())
             break;
-        }
-        timed_out_pending.push_back(_pending_requests.take_first());
+        queued = next;
     }
 
-    // The requests in flight are kept in the order they come due (in_flight_requests): the due ones are its first, read
-    // with the first that is not -- never the registry, whose walk reads every slot it ever grew to. Requests that time
-    // out together are answered in that order, oldest first: the order of their pushes, and for the requests of one
-    // batch, which share an instant, the order they were sent in (Huly QB-1284).
-    // The oldest is read again after each answer, on the connection this pass started on. A 408 callback is the program's:
-    // it may disconnect, or connect again and run the loop until connected. What was due then is answered already, by that
-    // close; what the callback pushed was pushed after the instant this pass counts from, and is not due (Huly QB-1246).
+    // Visit requests in push order. Never keep a link across a reset or a callback. Either can change the lists,
+    // start a new transport or run another sweep. A new push cannot be due at this sweep's fixed instant.
     bool       timed_out_in_flight = false;
     const auto sent_on             = _transports_started;
-    while (_transports_started == sent_on && _request_timeout > qb::duration::zero()) {
-        const auto *const in_flight = _active_requests.oldest();
-        if (!in_flight) {
-            break;
+    while (_transports_started == sent_on) {
+        auto const *in_flight = _active_requests.oldest();
+        while (in_flight) {
+            ++_step_reads.firing;
+            if (due(*in_flight))
+                break;
+            in_flight = _common_timeout < qb::duration::zero() ? in_flight->due_after : nullptr;
         }
-        ++_step_reads.firing;
-        if (!due(*in_flight)) {
+        if (!in_flight)
             break;
-        }
         timed_out_in_flight = true;
         // Given up on the wire, as the HTTP/3 client does at a request's timeout, before it is answered: RST_STREAM(CANCEL),
         // which tells the server that nobody waits and frees the stream against its limit; the request is answered
@@ -1755,18 +1764,15 @@ Client::arm_request_timeout() {
         update_delay(_reconnect_started_at, std::max(_reconnect_delay, qb::duration(std::chrono::microseconds(1))));
     }
 
-    if (_request_timeout > qb::duration::zero()) {
-        // The requests' deadlines are in the order they were pushed -- one timeout a client, read here; a request's
-        // instant taken at its push --, the order the queue holds them in and the one in flight are kept in: the
-        // earliest is the oldest request in flight's or the queue's first. Two instants read, never the registry, whose
-        // walk reads every slot it ever grew to, after each answer (Huly QB-1284).
-        if (const auto *const oldest = _active_requests.oldest()) {
+    if (_common_timeout != qb::duration::zero()) {
+        const bool mixed = _common_timeout < qb::duration::zero();
+        for (auto const *ctx = _active_requests.oldest(); ctx; ctx = mixed ? ctx->due_after : nullptr) {
             ++_step_reads.arming;
-            update_delay(oldest->created_at, _request_timeout);
+            update_delay(ctx->created_at, ctx->timeout);
         }
-        if (const auto *const first = _pending_requests.first()) {
+        for (auto const *ctx = _pending_requests.first(); ctx; ctx = mixed ? ctx->waits_behind : nullptr) {
             ++_step_reads.arming;
-            update_delay(first->created_at, _request_timeout);
+            update_delay(ctx->created_at, ctx->timeout);
         }
     }
 
