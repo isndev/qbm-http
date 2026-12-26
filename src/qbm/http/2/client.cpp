@@ -269,6 +269,18 @@ Client::call_now(Fn &&fn) {
     std::forward<Fn>(fn)();
 }
 
+// The requests this client holds, waiting and in flight, against set_max_pending_requests().
+bool
+Client::at_the_bound() const noexcept {
+    return _pending_requests.size() + _active_requests.size() >= _max_pending_requests;
+}
+
+qb::http::Response
+Client::refused_at_the_bound() {
+    return create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/2 client pending request limit reached",
+                                 qb::http::client_errc::unavailable);
+}
+
 template <typename Callback>
 void
 Client::keep(Callback &place, Callback &callback) noexcept {
@@ -793,10 +805,9 @@ Client::push_request(qb::http::Request request, ResponseCallback callback) {
 
     // Bound the outstanding (pending + active) request set so a disconnected or saturated
     // client cannot grow the pending queue without limit (DoS guard; matches http1/http3).
-    if (_pending_requests.size() + _active_requests.size() >= _max_pending_requests) {
+    if (at_the_bound()) {
         ++_failed_requests;
-        answer_by_itself(callback, create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/2 client pending request limit reached",
-                                                         qb::http::client_errc::unavailable));
+        answer_by_itself(callback, refused_at_the_bound());
         return false;
     }
 
@@ -816,6 +827,11 @@ Client::push_request(qb::http::Request request, ResponseCallback callback) {
     auto context = std::unique_ptr<RequestContext>(
         new RequestContext{.request = std::move(request), .callback = {}, .created_at = {}, .timeout = _request_timeout, .id = 0});
     keep(context->callback, callback);
+    if (at_the_bound()) { // a request it pushed took the last place
+        ++_failed_requests;
+        answer_by_itself(context->callback, refused_at_the_bound());
+        return false;
+    }
     // Read after the move: a request it pushed is before this one in the queue, which is in the order of these two.
     const auto pushed    = _next_request_id++;
     const auto pushed_at = std::chrono::steady_clock::now(); // what takes this push back reads the requests in flight back to it
@@ -944,10 +960,9 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
             // (pending + active) bound: a member past it is answered 503 at its index before its
             // context exists. The whole batch used to be refused, its admissible members included;
             // HTTP/1 and HTTP/3 (Huly QB-499) admit member by member (Huly QB-1063).
-            if (_pending_requests.size() + _active_requests.size() >= _max_pending_requests) {
+            if (at_the_bound()) {
                 ++_failed_requests;
-                batch_context->responses[i] = create_error_response(
-                    qb::http::status::SERVICE_UNAVAILABLE, "HTTP/2 client pending request limit reached", qb::http::client_errc::unavailable);
+                batch_context->responses[i] = refused_at_the_bound();
                 ++batch_context->completed_count;
                 admitted_all = false;
                 continue;

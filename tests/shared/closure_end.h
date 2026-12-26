@@ -743,6 +743,47 @@ refused_behind_a_kept_answer(Does const does, Kept const kept) {
     settled(does, plan, seen, client, kit);
 }
 
+/// A callback whose closure pushes a request as the client moves it to its place, where the client holds all the requests
+/// but one that it may. That request takes the last place: the one whose callback it was is refused, its bound read again.
+/// It was read before the move alone, and the client held one request more than its bound. A library that moves a closure
+/// without copying it runs nothing there: the one request is served.
+template <typename Kit>
+void
+pushed_past_the_bound_as_it_is_taken() {
+    ASSERT_TRUE(Kit::ready());
+    qb::io::async::init();
+    Seen              seen;
+    Plan              plan(seen);
+    int               served = 0;
+    qb::http::Request request;
+    request.method() = qb::http::Method::GET;
+    request.uri()    = qb::io::uri("/ok");
+    Kit kit;
+    kit.server->router().get("/ok", [&served](auto ctx) {
+        ++served;
+        ctx->text("ok");
+    });
+    kit.server->router().compile();
+    ASSERT_TRUE(kit.listen());
+    auto client = kit.client();
+    client->set_request_timeout(30s);
+    client->set_max_pending_requests(1);
+    bool nested = false;
+    plan.then   = [&] {
+        nested = client->push_request(request, [&seen](qb::http::Response) { ++seen.second; });
+    };
+    const auto callback = heard<qb::http::Response>(plan, Acting::as_it_is_moved);
+    plan.armed          = true;
+    const bool pushed   = client->push_request(request, callback);
+    EXPECT_EQ(nested, plan.acted != 0);
+    EXPECT_EQ(pushed, plan.acted == 0) << "the client holds a request past its bound";
+    ASSERT_TRUE(pump([&] { return seen.answered == 1 && seen.second == plan.acted; }))
+        << "told " << seen.answered << ", the request pushed as it was taken " << seen.second;
+    EXPECT_EQ(served, 1);
+    client->disconnect();
+    turns();
+}
+
 template <typename Kit>
 class ClosureEnd : public ::testing::Test {};
 TYPED_TEST_SUITE_P(ClosureEnd);

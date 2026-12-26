@@ -441,6 +441,9 @@ private:
     /// it, which are heard on the turn, in their order (Huly QB-1284).
     template <typename Answer>
     void owe(Answer answer) noexcept;
+    /// Whether the requests waiting and in flight reach set_max_pending_requests(), and the answer of one past it.
+    [[nodiscard]] bool               at_the_bound() const noexcept;
+    [[nodiscard]] qb::http::Response refused_at_the_bound();
     /// An answer the client gives by itself, now or kept: @p answer, the completion of a coroutine's call.
     void answer_by_itself(std::function<void()> answer);
     /// The same to @p callback, the program's, of a push refused inside itself: ended inside a call of this client either

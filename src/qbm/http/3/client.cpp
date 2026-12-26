@@ -174,6 +174,18 @@ Client::call_now(Fn &&fn) {
     std::forward<Fn>(fn)();
 }
 
+// The requests this client holds, waiting and in flight, against set_max_pending_requests().
+bool
+Client::at_the_bound() const noexcept {
+    return _pending_requests.size() + _active_requests.size() >= _max_pending_requests;
+}
+
+qb::http::Response
+Client::refused_at_the_bound() {
+    return create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/3 client pending request limit reached",
+                                 qb::http::client_errc::unavailable);
+}
+
 template <typename Callback>
 void
 Client::keep(Callback &place, Callback &callback) noexcept {
@@ -982,11 +994,10 @@ Client::admit_request(qb::http::Request request, ResponseCallback &callback, boo
         answer_by_itself(callback, create_error_response(qb::http::status::SERVICE_UNAVAILABLE, reason, qb::http::client_errc::unavailable));
         return 0;
     }
-    if (_pending_requests.size() + _active_requests.size() >= _max_pending_requests) {
+    if (at_the_bound()) {
         ++_failed_requests;
         refused_by_bound = true;
-        answer_by_itself(callback, create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/3 client pending request limit reached",
-                                                         qb::http::client_errc::unavailable));
+        answer_by_itself(callback, refused_at_the_bound());
         return 0;
     }
     // Moved, a callable of the program may run the program's code (keep()). It may let go of the last owner of this client,
@@ -997,6 +1008,12 @@ Client::admit_request(qb::http::Request request, ResponseCallback &callback, boo
         .request = std::move(request), .callback = {}, .created_at = {}, .timeout = _request_timeout, .request_id = 0, .timer = {}
     });
     keep(context->callback, callback);
+    if (at_the_bound()) { // a request it pushed took the last place
+        ++_failed_requests;
+        refused_by_bound = true;
+        answer_by_itself(context->callback, refused_at_the_bound());
+        return 0;
+    }
     const auto request_id = _next_request_id++;
     context->request_id   = request_id;
     context->created_at   = std::chrono::steady_clock::now();
@@ -1143,7 +1160,7 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
             // The bound counts queued + active requests whatever queued them: each member is
             // admitted as push_request would admit it, BEFORE its context and timer exist, and a
             // member past the bound is answered 503 at its index (Huly QB-499).
-            if (_pending_requests.size() + _active_requests.size() >= _max_pending_requests) {
+            if (at_the_bound()) {
                 ++_failed_requests;
                 batch->responses[i] = create_error_response(qb::http::status::SERVICE_UNAVAILABLE,
                                                             "HTTP/3 client pending request limit reached", qb::http::client_errc::unavailable);

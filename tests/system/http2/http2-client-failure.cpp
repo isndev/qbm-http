@@ -1949,6 +1949,9 @@ TEST(Http2ClosureEndAtAPush, AnAcceptedPushWhoseEndsOfAClosureHeldByValueDropThe
 TEST(Http2ClosureEndWhereItIsTaken, ByAPush) {
     closure_end_test::taken<closure_end_test::Http2>(closure_end_test::Taken::by_a_push);
 }
+TEST(Http2ClosureEndWhereItIsTaken, APushMadeThereCountsAgainstTheBound) {
+    closure_end_test::pushed_past_the_bound_as_it_is_taken<closure_end_test::Http2>();
+}
 TEST(Http2ClosureEndWhereItIsTaken, ByABatch) {
     closure_end_test::taken<closure_end_test::Http2>(closure_end_test::Taken::by_a_batch);
 }

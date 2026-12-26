@@ -595,15 +595,26 @@ Client::prepare_request(qb::http::Request &request) {
     return std::nullopt;
 }
 
+// The requests this client holds, waiting and in flight, against set_max_pending_requests().
+bool
+Client::at_the_bound() const noexcept {
+    return _pending_requests.size() + (_active_request ? 1u : 0u) >= _max_pending_requests;
+}
+
+qb::http::Response
+Client::refused_at_the_bound() {
+    return create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/1.1 client pending request limit reached",
+                                 qb::http::client_errc::unavailable);
+}
+
 std::optional<qb::http::Response>
 Client::refusal_of(qb::http::Request &request, bool &past_the_bound) {
     if (auto error = prepare_request(request)) {
         return error;
     }
-    if (_pending_requests.size() + (_active_request ? 1u : 0u) >= _max_pending_requests) {
+    if (at_the_bound()) {
         past_the_bound = true;
-        return create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/1.1 client pending request limit reached",
-                                     qb::http::client_errc::unavailable);
+        return refused_at_the_bound();
     }
     if (!_auto_reconnect && !_is_connecting && !can_send()) {
         // Nothing will connect for it: refused here, before it is queued and before anything is armed for it. Queued first,
@@ -655,6 +666,11 @@ Client::push_request(qb::http::Request request, ResponseCallback callback) {
         .request_id = 0, .request = std::move(request), .callback = {}, .created_at = {}, .timeout = _request_timeout, .timer = {}
     });
     keep(context->callback, callback);
+    if (at_the_bound()) { // a request it pushed took the last place
+        ++_failed_requests;
+        answer_by_itself(context->callback, refused_at_the_bound());
+        return false;
+    }
     const auto request_id = _next_request_id++;
     context->request_id   = request_id;
     context->created_at   = std::chrono::steady_clock::now();

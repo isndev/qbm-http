@@ -2663,6 +2663,9 @@ TEST(Http3ClosureEndAtAPush, AnAcceptedPushWhoseEndsOfAClosureHeldByValueDropThe
 TEST(Http3ClosureEndWhereItIsTaken, ByAPush) {
     closure_end_test::taken<closure_end_test::Http3>(closure_end_test::Taken::by_a_push);
 }
+TEST(Http3ClosureEndWhereItIsTaken, APushMadeThereCountsAgainstTheBound) {
+    closure_end_test::pushed_past_the_bound_as_it_is_taken<closure_end_test::Http3>();
+}
 TEST(Http3ClosureEndWhereItIsTaken, ByABatch) {
     closure_end_test::taken<closure_end_test::Http3>(closure_end_test::Taken::by_a_batch);
 }
