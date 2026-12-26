@@ -19,9 +19,11 @@
  */
 #pragma once
 
+#include <cstddef>
 #include <exception>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "../logger.h"
 
@@ -99,6 +101,22 @@ call_at_once(std::remove_reference_t<Callable> &callable, Args &&...args) {
     } else {
         static_cast<Callable &&>(callable)(std::forward<Args>(args)...);
     }
+}
+
+/**
+ * @brief The answers of a batch no server heard: @p count times what @p make returns, one for each request, in order.
+ * @param count The requests of the batch.
+ * @param make Makes the answer of one request.
+ */
+template <typename Make>
+[[nodiscard]] std::vector<std::invoke_result_t<Make &>>
+answer_each(std::size_t const count, Make &&make) {
+    std::vector<std::invoke_result_t<Make &>> answers;
+    answers.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        answers.push_back(make());
+    }
+    return answers;
 }
 
 } // namespace qb::http::detail

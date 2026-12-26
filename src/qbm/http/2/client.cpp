@@ -789,7 +789,17 @@ Client::push_request(qb::http::Request request, ResponseCallback callback) {
     // Moved, a callable of the program may run the program's code: a standard library copies a small closure, or ends the
     // one it moved from, inside the move. It may let go of the last owner of this client, which lives to the end of the
     // call: its request is then answered by the client's end (Huly QB-1284).
-    const auto owner     = weak_from_this().lock();
+    const auto owner = weak_from_this().lock();
+    if (!owner) {
+        // connect() refuses a client nobody shares: queued, the request waited for a connection nothing starts, to its timeout
+        // or the client's end. Answered as connect() answers there: its callback may delete the client.
+        ++_failed_requests;
+        qb::http::detail::contained("HTTP/2", [&] {
+            call_and_end(callback, create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/2 client no longer available",
+                                                         qb::http::client_errc::unavailable));
+        });
+        return true;
+    }
     const auto pushed    = _next_request_id++;
     const auto pushed_at = std::chrono::steady_clock::now(); // what takes this push back reads the requests in flight back to it
     auto       context   = std::unique_ptr<RequestContext>(
@@ -856,13 +866,20 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
         }
         const qb::http::detail::destruction_answers::answer answering{_destroy_answers};
         notify(_destroying, "HTTP/2", [&] {
-            std::vector<qb::http::Response> refused;
-            refused.reserve(requests.size());
-            for (std::size_t i = 0; i < requests.size(); ++i) {
-                refused.push_back(
-                    create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "Client destroyed", qb::http::client_errc::unavailable));
-            }
+            auto refused = qb::http::detail::answer_each(requests.size(), [] {
+                return create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "Client destroyed", qb::http::client_errc::unavailable);
+            });
             call_now([&] { call_and_end(callback, std::move(refused)); });
+        });
+        return true;
+    }
+    if (!owner) { // as push_request() there: every member answered here
+        _failed_requests += requests.size();
+        qb::http::detail::contained("HTTP/2", [&] {
+            call_and_end(callback, qb::http::detail::answer_each(requests.size(), [] {
+                             return create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/2 client no longer available",
+                                                          qb::http::client_errc::unavailable);
+                         }));
         });
         return true;
     }
@@ -2237,23 +2254,19 @@ Client::push_requests(std::vector<qb::http::Request> requests) {
         [weak_self, reqs = std::move(requests)](std::function<void(std::vector<qb::http::Response> &&)> complete) mutable {
             auto self = weak_self.lock();
             if (!self) {
-                std::vector<qb::http::Response> answers;
-                answers.reserve(reqs.size());
-                for (std::size_t i = 0; i < reqs.size(); ++i)
-                    answers.push_back(create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/2 client no longer available",
-                                                            qb::http::client_errc::unavailable));
-                complete(std::move(answers));
+                complete(qb::http::detail::answer_each(reqs.size(), [] {
+                    return create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/2 client no longer available",
+                                                 qb::http::client_errc::unavailable);
+                }));
                 return;
             }
             if (self->_closing_callbacks > 0 && !reqs.empty()) { // as the single request, above
                 self->_total_requests += reqs.size();
                 self->_failed_requests += reqs.size();
-                std::vector<qb::http::Response> closing;
-                closing.reserve(reqs.size());
-                for (std::size_t i = 0; i < reqs.size(); ++i) {
-                    closing.push_back(self->create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/2 connection is closing",
-                                                                  qb::http::client_errc::unavailable));
-                }
+                auto closing = qb::http::detail::answer_each(reqs.size(), [] {
+                    return create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/2 connection is closing",
+                                                 qb::http::client_errc::unavailable);
+                });
                 self->answer_by_itself([complete, closing = std::move(closing)]() mutable { complete(std::move(closing)); });
                 return;
             }

@@ -38,7 +38,7 @@
 // qb::io::async::tcp::client<Client, qb::io::transport::stcp>, and `stcp` -- the SSL/TLS
 // transport -- only exists when qb was built with OpenSSL. Without this guard an SSL-off build
 // that includes this header DIRECTLY got a raw template diagnostic in the middle of a base-clause,
-//     2/client.h:151:68: error: no member named 'stcp' in namespace 'qb::io::transport'
+//     2/client.h:144:68: error: no member named 'stcp' in namespace 'qb::io::transport'
 // naming neither SSL nor HTTP/2. It never fired through the umbrella (qbm/http/http.h wraps
 // ./2/http2.h in #ifdef QB_HAS_SSL) which is why the whole SSL-off consumer suite stayed green;
 // the installed-header sweep is what reaches it. Eleven sibling headers already self-diagnose
@@ -549,11 +549,11 @@ public:
      * @brief Send a single HTTP request (callback-style).
      * @param request HTTP request to send
      * @param callback Response handler; must be non-null. A request the client refuses at once -- another origin, the
-     *                 pending bound, a request the connection cannot take -- is answered inside this call when no
-     *                 callback of this client is on the stack and no answer is owed; otherwise on the client's turn of
-     *                 the loop, in the order the client came to owe its answers. A callback that pushes back at every
-     *                 refusal is never called from inside its own push. Bound such a retry all the same, with a delay:
-     *                 it spins otherwise.
+     *                 pending bound, a request the connection cannot take, a client with no shared owner -- is answered
+     *                 inside this call when no callback of this client is on the stack and no answer is owed; otherwise
+     *                 on the client's turn of the loop, in the order the client came to owe its answers. A callback that
+     *                 pushes back at every refusal is never called from inside its own push. Bound such a retry all the
+     *                 same, with a delay: it spins otherwise.
      *                 With callbacks that run no loop turn of their own, no callback of a client is called inside
      *                 another one of the same client: nesting is exactly one outside the destructor -- and what a
      *                 disconnect() called from a callback ends is heard on the client's turn too.
@@ -597,8 +597,8 @@ public:
      *
      * One exception applies during destruction. A push made inside the answer to a push the destructor refused
      * returns `false` without calling its callback, even for an empty batch. Without a callback, a nonempty batch
-     * returns `false` and queues nothing. With both arguments empty, HTTP/1.1 returns `false` and HTTP/2 and HTTP/3
-     * return `true`.
+     * returns `false` and queues nothing, and an empty one returns `true`: there is nothing to send and nobody to
+     * tell.
      */
     bool push_requests(std::vector<qb::http::Request> requests, BatchResponseCallback callback);
 

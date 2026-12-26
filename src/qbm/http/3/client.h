@@ -560,8 +560,8 @@ public:
      *
      * One exception applies during destruction. A push made inside the answer to a push the destructor refused
      * returns `false` without calling its callback, even for an empty batch. Without a callback, a nonempty batch
-     * returns `false` and queues nothing. With both arguments empty, HTTP/1.1 returns `false` and HTTP/2 and HTTP/3
-     * return `true`.
+     * returns `false` and queues nothing, and an empty one returns `true`: there is nothing to send and nobody to
+     * tell.
      */
     bool push_requests(std::vector<qb::http::Request> requests, BatchResponseCallback callback);
     /**

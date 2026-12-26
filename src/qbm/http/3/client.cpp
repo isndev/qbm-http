@@ -1078,12 +1078,9 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
             return false;
         }
         const auto refusals = [&] {
-            std::vector<qb::http::Response> responses;
-            responses.reserve(requests.size());
-            for (std::size_t i = 0; i < requests.size(); ++i) {
-                responses.push_back(create_error_response(qb::http::status::SERVICE_UNAVAILABLE, reason, qb::http::client_errc::unavailable));
-            }
-            return responses;
+            return qb::http::detail::answer_each(requests.size(), [&] {
+                return create_error_response(qb::http::status::SERVICE_UNAVAILABLE, reason, qb::http::client_errc::unavailable);
+            });
         };
         if (_destroying) {
             const qb::http::detail::destruction_answers::answer answering{_destroy_answers};
@@ -2346,23 +2343,19 @@ Client::push_requests(std::vector<qb::http::Request> requests) {
         [weak_self, reqs = std::move(requests)](std::function<void(std::vector<qb::http::Response> &&)> complete) mutable {
             auto self = weak_self.lock();
             if (!self) {
-                std::vector<qb::http::Response> answers;
-                answers.reserve(reqs.size());
-                for (std::size_t i = 0; i < reqs.size(); ++i)
-                    answers.push_back(create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/3 client no longer available",
-                                                            qb::http::client_errc::unavailable));
-                complete(std::move(answers));
+                complete(qb::http::detail::answer_each(reqs.size(), [] {
+                    return create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/3 client no longer available",
+                                                 qb::http::client_errc::unavailable);
+                }));
                 return;
             }
             if (self->_failure_callbacks > 0 || (self->_deferred_close && (self->_read_depth > 0 || self->_deferred_close->empty()))) {
                 self->_total_requests += reqs.size(); // as the single request, above
                 self->_failed_requests += reqs.size();
-                std::vector<qb::http::Response> closing;
-                closing.reserve(reqs.size());
-                for (std::size_t i = 0; i < reqs.size(); ++i) {
-                    closing.push_back(self->create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/3 connection is closing",
-                                                                  qb::http::client_errc::unavailable));
-                }
+                auto closing = qb::http::detail::answer_each(reqs.size(), [] {
+                    return create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/3 connection is closing",
+                                                 qb::http::client_errc::unavailable);
+                });
                 self->answer_by_itself([complete, closing = std::move(closing)]() mutable { complete(std::move(closing)); });
                 return;
             }

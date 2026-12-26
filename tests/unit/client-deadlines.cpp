@@ -2,6 +2,7 @@
 #include <chrono>
 #include <memory>
 #include <utility>
+#include <vector>
 #include <gtest/gtest.h>
 #include <qbm/http/1.1/client.h>
 #include <qbm/http/2/client.h>
@@ -236,6 +237,45 @@ TEST(Http2ClientConnect, TheRefusalCallbackCanDeleteTheClient) {
     EXPECT_FALSE(client->connect([&](bool, auto const &) { client.reset(); }));
     EXPECT_FALSE(client);
 }
+TEST(Http2ClientPush, AClientWithoutASharedOwnerAnswersARequestAndABatchInsideThePush) {
+    qb::io::async::init();
+    int  answers = 0;
+    auto refused = [&](qb::http::Response const &response) {
+        EXPECT_EQ(response.status().code(), 503);
+        EXPECT_EQ(response.failure, qb::http::client_errc::unavailable);
+        ++answers;
+    };
+    Client client(std::string("https://127.0.0.1:9"));
+    EXPECT_TRUE(client.push_request(qb::http::Request{qb::io::uri("/one")}, refused));
+    EXPECT_EQ(answers, 1) << "the request waits for a connection this client never starts";
+    std::vector<qb::http::Request> requests;
+    requests.emplace_back(qb::io::uri("/two"));
+    requests.emplace_back(qb::io::uri("/three"));
+    int batches = 0;
+    EXPECT_TRUE(client.push_requests(std::move(requests), [&](std::vector<qb::http::Response> responses) {
+        ++batches;
+        ASSERT_EQ(responses.size(), 2u);
+        for (auto const &response : responses)
+            refused(response);
+    }));
+    EXPECT_EQ(batches, 1);
+    EXPECT_EQ(answers, 3);
+    const auto [total, success, failed] = client.get_stats();
+    EXPECT_EQ(total, 3u);
+    EXPECT_EQ(success, 0u);
+    EXPECT_EQ(failed, 3u);
+}
+TEST(Http2ClientPush, TheAnswerOfARefusedPushCanDeleteTheClient) {
+    qb::io::async::init();
+    auto client = std::make_unique<Client>(std::string("https://127.0.0.1:9"));
+    EXPECT_TRUE(client->push_request(qb::http::Request{qb::io::uri("/")}, [&](auto) { client.reset(); }));
+    EXPECT_FALSE(client);
+    client = std::make_unique<Client>(std::string("https://127.0.0.1:9"));
+    std::vector<qb::http::Request> requests;
+    requests.emplace_back(qb::io::uri("/"));
+    EXPECT_TRUE(client->push_requests(std::move(requests), [&](auto) { client.reset(); }));
+    EXPECT_FALSE(client);
+}
 TEST(Http2Deadlines, APositivePolicyLimitBoundsOnlyTheRetryThroughReadiness) {
     qb::io::async::init();
     for (auto limit : {2s, 0s, -1s}) {
@@ -313,3 +353,29 @@ TEST(Http3Deadlines, DisablingTheTimeoutProtectsARequestAtAnOldWake) {
 }
 } // namespace qb::http3
 #endif
+
+namespace client_deadlines_test {
+template <typename Client>
+void
+an_empty_batch_is_done(std::shared_ptr<Client> const client) {
+    int heard = 0;
+    EXPECT_TRUE(client->push_requests({}, [&](std::vector<qb::http::Response> responses) {
+        EXPECT_TRUE(responses.empty());
+        ++heard;
+    }));
+    EXPECT_EQ(heard, 1);
+    EXPECT_TRUE(client->push_requests({}, nullptr)) << "nothing to send and nobody to tell is no refusal";
+    std::vector<qb::http::Request> requests;
+    requests.emplace_back(qb::io::uri("/"));
+    EXPECT_FALSE(client->push_requests(std::move(requests), nullptr));
+}
+} // namespace client_deadlines_test
+
+TEST(ClientBatches, AnEmptyBatchIsDoneOnTheThreeClients) {
+    qb::io::async::init();
+    client_deadlines_test::an_empty_batch_is_done(qb::http1::make_client("http://127.0.0.1:9"));
+    client_deadlines_test::an_empty_batch_is_done(qb::http2::make_client("https://127.0.0.1:9"));
+#if defined(QBM_HTTP_HAS_HTTP3)
+    client_deadlines_test::an_empty_batch_is_done(qb::http3::make_client("https://127.0.0.1:9"));
+#endif
+}

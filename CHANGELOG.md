@@ -9,7 +9,9 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Added
 
-- All three clients read their response body limit with `max_body_size()`. HTTP/3 keeps `max_http3_body_size()` as an alias. Its default is 64 MiB. Zero disables the limit.
+- **The HTTP/3 client answers `max_body_size()`, as the two others do (Huly QB-1284).** It is the limit
+  `set_max_body_size()` sets: 64 MiB by default, zero for none. `max_http3_body_size()`, its only name in 3.3.0, still
+  answers.
 
 - **The end of a connection carries its error, a response an HTTP client made itself carries the failure it was made
   for, and the HTTP/1.1 clients can give up the TLS truncation check (Huly QB-1284).** `qb::http::event::disconnected`
@@ -174,7 +176,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
   HTTP/2 the pieces the stream's windows hold back too, on HTTP/3 the bytes the peer has not acknowledged), for the
   socket -- the peer, on HTTP/2 and HTTP/3 -- to accept one more: an IDLE deadline between two acceptances, never a
   total one, so a slow but steady client finishes however large the file, and a slow producer with nothing waiting is
-  never cut. `set_min_rate(bytes_per_second, window = 10 s)` adds a floor under the rate at which the socket accepts
+  never cut. A watch there is no memory to arm ends the stream, with a line in the log: none is left unwatched.
+  `set_min_rate(bytes_per_second, window = 10 s)` adds a floor under the rate at which the socket accepts
   the stream's bytes, over a sliding window -- sampled every eighth of it while bytes wait, judged once the samples
   span a whole window -- for the deployments that refuse a client reading an octet a minute; off by default (a
   download's floor: a producer that writes less than it itself, with bytes waiting at every sample, is cut as a slow
@@ -292,7 +295,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
   (Huly QB-1284; `response-stream-taken`, 8 cases over sessions that throw before, within and after). `needs_drain()` says when the
   session holds `high_watermark()` bytes the socket has not taken (1 MiB by default; `set_watermarks()` per stream,
   `set_stream_high_watermark()` per session, the high mark at most half the session's hard output cap, the low one under
-  it); `co_await drain()` or `on_drain(fn)` waits until the output falls to `low_watermark()`. The stream owns the
+  it); `co_await drain()` or `on_drain(fn)` waits until the output falls to `low_watermark()`: one waiter at a time, of either
+  form, and the first keeps its place -- `on_drain()` returns `false` to a second one, `drain()` yields it. The stream owns the
   completion: `complete()` is ignored until `end()`, `abort()` or the stream's destruction completes the context, so a
   handler -- a coroutine included -- may hand its stream to a producer and return, on every protocol, and a handler
   that throws after handing it on leaves the answer to it. `begin_stream()` returns `nullptr` once the context is
@@ -367,7 +371,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
   next tick -- not to replace the schedule. `now` is the steady clock's time, or a test's stepped from it, never
   earlier than a previous call's: the streams' clocks are stamped with it. It holds the io's `protocol_pass()` and
   returns the number of streams it reset: 0 on a session that does not run HTTP/2, and on one whose connection ended
-  or left it (a disconnection, an extraction). The protocol's sweep takes the time and the three bounds; its
+  or left it (a disconnection, an extraction). The protocol's sweep takes the time and the three bounds, a
+  `max_unanswered` of zero or less being none; its
   two-argument form remains. An io that offers `protocol()` answers there the protocol it runs: a server protocol that
   reads another one there holds itself retired, and writes nothing. An io that offers `http2_refused_block_open()` is
   told when a `HEADERS` the server refuses leaves its block open: the session arms its sweep there.
@@ -393,15 +398,21 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Changed
 
-- Clarified `push_requests(requests, callback)` on all three clients. The return value and the callback answer different questions. Never resubmit the batch because the call returned `false`. Read each response at its request's index. A member refused by the pending request limit gets a 503 and makes the call return `false`. Other members can still run. A validation error alone does not make the call return `false`.
+- **`push_requests({}, nullptr)` returns `true` on the HTTP/1.1 client, as on the two others (Huly QB-1284).** 3.3.0
+  returned `false`. The three clients now document one contract. The return value says whether every request was
+  admitted, the callback brings the answers: `false` may come with a batch under way, so never send it again for that. A
+  request past the pending bound is answered 503 at its index, and the call returns `false`. A batch without a callback
+  is refused, unless it is empty.
 
-- The new session setter is now `set_stream_high_watermark(bytes)` on all three protocols. The getter `stream_high_watermark()` still returns the configured value, including zero.
+- **`disconnect()` no longer throws what a callback throws, on the three clients (Huly QB-1284).** It logs the exception
+  and gives every other answer. In 3.3.0 the exception left `disconnect()` on the HTTP/2 and HTTP/3 clients, and on
+  HTTP/2 the callbacks after it were not called. A `try` around `disconnect()` for that purpose can go: catch inside the
+  callback.
 
-- On all three clients, `disconnect()` logs callback exceptions and continues delivering the remaining answers.
-
-- An HTTP/1.1 request now has one timeout from admission through the final response. A request that waited in the queue has that much less time for its answer. Expiry returns 408 while queued and 504 once sent.
-
-- A stream accepts one drain waiter across both forms. `on_drain(fn)` returns `false` for an empty callback or a second waiter. A second coroutine receives `false` too. The first waiter stays registered.
+- **A request of the HTTP/1.1 client has one timeout, from its push to its final response (Huly QB-1284).** In 3.3.0 the
+  wait in the queue and the wait for the answer each had the whole `set_request_timeout()`. The time a request spent
+  queued now counts, as on the two other clients: 408 when it expires in the queue, 504 once sent. A program that queues
+  many requests behind slow ones may need a longer timeout.
 
 - **A function that asks for memory is no longer declared `noexcept` (Huly QB-1284).** Refused it, each ended the program;
   the `std::bad_alloc` now goes to its caller. `qb::http::Body`'s assignments; `Headers::content_type()`, which parses the
@@ -1283,23 +1294,35 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Fixed
 
-- The four-argument HTTP/2 sweep treats `max_unanswered` of zero or less as unlimited. The two-argument overload still applies `max_idle` as supplied, even to a handler that has yet to answer.
+- **The HTTP/1.1 client counts a response it made itself as failed (Huly QB-1284).** `get_stats()` counted it as a
+  success when the client gave up on the server's answer. A response whose `failure` is set is a failure; a 502 the
+  server sent is a success, as before.
 
-- HTTP/1.1 `get_stats()` counts a response with a nonempty `failure` as failed. A 502 from the server with no client failure counts as successful.
+- **An HTTP/2 client that no `std::shared_ptr` owns refuses at once (Huly QB-1284).** It cannot connect. In 3.3.0
+  `connect()` returned `true`, dialled, then dropped the connection, and a request waited for its timeout. `connect()`
+  now returns `false` and its callback hears `false`, once; a request or a batch pushed is answered 503,
+  `client_errc::unavailable`, inside the call. Build the client with `qb::http2::make_client()`.
 
-- Without a shared owner, an HTTP/2 client refuses `connect()` before dialing and calls the callback once with `false`. During destruction it returns `false` without calling the callback.
+- **The connect timeout of the HTTP/1.1 client counts from the call (Huly QB-1284).** A `connect()` made while the
+  previous connection closes used to have the whole timeout again once that close was done. The wait counts now, as on
+  the two other clients. A `connect()` that joins an attempt under way shares its deadline.
 
-- An HTTP/1.1 connect timeout starts when the client accepts the attempt. It includes the wait for a previous close. Callbacks joining that attempt share its deadline.
+- **The HTTP/2 client applies `RetryPolicy::connect_timeout` to each reconnection (Huly QB-1284).** 3.3.0 ignored it: a
+  reconnection had the `set_connect_timeout()` of the client. Positive, it now bounds one attempt whole: the end of the
+  previous connection, TCP, TLS and the HTTP/2 preface. At zero, and for a `connect()` the program asks, the client's
+  own setting applies.
 
-- Each HTTP/2 retry uses `RetryPolicy::connect_timeout` when positive and the client's `set_connect_timeout()` otherwise. One deadline covers the wait for the previous connection to close, TCP, TLS and HTTP/2 readiness. Explicit connects use the client setting.
+- **`set_request_timeout()` of zero or less frees the requests already pushed too, on the three clients (Huly
+  QB-1284).** In 3.3.0 only later requests had no limit: on the HTTP/1.1 and HTTP/3 clients, the timer of an earlier one
+  still fired and ended it.
 
-- On all three clients, setting `set_request_timeout` to zero or a negative duration disables the limit for queued and active requests as well as future requests.
+- **A batch awaited after its client is gone is answered request by request (Huly QB-1284).** `co_await` of a
+  `push_requests()` whose client had ended gave an empty vector. It gives a 503, `client_errc::unavailable`, at each
+  request's index, as a single request does.
 
-- If a live stream cannot arm its idle deadline or minimum rate, the setter logs the failure and aborts the stream. Subsequent writes return `closed` and `end()` does nothing.
-
-- If the client is gone when you first await `push_requests`, each request gets a 503 with `client_errc::unavailable` at its original index.
-
-- An HTTP/2 sweep that runs out of memory while preparing a reset keeps the connection open. It returns the number of resets sent and retries unfinished work on the next tick.
+- **An HTTP/2 server survives a sweep there is no memory for (Huly QB-1284).** `cleanup_idle_streams()` is `noexcept` in
+  3.3.0, and a refused allocation while it reset a stream ended the process. The connection now stays up: the call
+  returns the streams it reset, and the next tick takes up the rest.
 
 - **A coroutine type of the program may be destroyed at any moment of a request or of a `drain()`, its wake queued too (Huly
   QB-1292).** The module wakes the coroutine that waits by queuing it, and the loop resumes it later. Destroyed in between,

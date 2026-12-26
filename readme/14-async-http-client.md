@@ -123,7 +123,7 @@ The HTTP/1.1 one-shot and persistent clients fill in these standard headers for 
 <!-- src: qbm/http/src/qbm/http/1.1/http.h:1588-1594,1698-1710; qbm/http/src/qbm/http/1.1/client.cpp:183-214,542-571; qbm/http/src/qbm/http/headers.cpp:321-326 -->
 
 The HTTP/2 and HTTP/3 clients do not add `Accept-Encoding` or decode `Content-Encoding` responses for you. Set the negotiation header yourself, and decode a response explicitly when your application needs its plaintext body (`Body::uncompress` requires `QB_HAS_COMPRESSION`).
-<!-- src: qbm/http/src/qbm/http/2/client.cpp:720-745,1423-1437; qbm/http/src/qbm/http/3/client.cpp:873-894,2085-2096; qbm/http/src/qbm/http/body.h:338-359 -->
+<!-- src: qbm/http/src/qbm/http/2/client.cpp:720-745,1440-1454; qbm/http/src/qbm/http/3/client.cpp:873-894,2082-2093; qbm/http/src/qbm/http/body.h:338-359 -->
 
 For an HTTP/1.1 one-shot or persistent client built with `QB_HAS_COMPRESSION`, assign the **uncompressed** body and set `Content-Encoding: gzip`; the client compresses it once before sending. Do not call `request.body().compress("gzip")` first: that would add a second gzip layer while declaring only one. Without `QB_HAS_COMPRESSION`, these HTTP/1.1 clients remove `Content-Encoding` and send the body unchanged; do not rely on this path to send a precompressed request. For an HTTP/2 or HTTP/3 request, which does not have that HTTP/1.1 client compression step, compress the body yourself (when `QB_HAS_COMPRESSION` is available) before setting its `Content-Encoding`. See [Request and Response bodies](./02-body-deep-dive.md).
 <!-- src: qbm/http/src/qbm/http/1.1/http.h:1658-1665; qbm/http/src/qbm/http/1.1/client.cpp:144-157 -->
@@ -305,7 +305,7 @@ HTTP/1.1 `get_stats()` counts a response with a nonempty `failure` as failed. A 
 
 A member refused by the pending request limit gets a 503 and makes the call return `false`. Other members can still run. A validation error alone does not make the call return `false`. With a callback, the call otherwise returns `true` and an empty batch produces an empty vector. The callback runs once in request order, even after a limit refusal. For an empty or fully refused batch it can run inside the call or on the client's turn of the loop.
 
-One exception applies during destruction. A push made inside the answer to a push the destructor refused returns `false` without calling its callback, even for an empty batch. Without a callback, a nonempty batch returns `false` and queues nothing. With both arguments empty, HTTP/1.1 returns `false` and HTTP/2 and HTTP/3 return `true`.
+One exception applies during destruction. A push made inside the answer to a push the destructor refused returns `false` without calling its callback, even for an empty batch. Without a callback, a nonempty batch returns `false` and queues nothing, and an empty one returns `true`.
 
 If the client is gone when you first await `push_requests`, each request gets a 503 with `client_errc::unavailable` at its original index.
 
@@ -403,7 +403,7 @@ An HTTP/1.1 request now has one timeout from admission through the final respons
 An HTTP/1.1 connect timeout starts when the client accepts the attempt. It includes the wait for a previous close. Callbacks joining that attempt share its deadline.
 
 If a callback requests `connect()`, the new attempt is accepted but starts only after the old callbacks and protocol/I/O dispatch have unwound. `is_connecting()` can therefore be true while `is_connected()` remains false. Work queued behind this explicit intent is admitted even with `set_auto_reconnect(false)`; without such an intent, a disconnected client with automatic reconnect disabled still rejects work with 503. A direct `disconnect()` outside callback dispatch releases the retired connection before returning. Callback exceptions remain contained, so one throwing old callback does not prevent the remaining old notifications.
-<!-- src: qbm/http/src/qbm/http/1.1/client.cpp:354-373,431-476,505-522,870-889,1153-1198,1202-1236,1336-1432 -->
+<!-- src: qbm/http/src/qbm/http/1.1/client.cpp:354-373,431-476,505-522,859-878,1142-1187,1191-1225,1325-1421 -->
 
 ## Persistent HTTP/2 client (`qb::http2::Client`)
 
