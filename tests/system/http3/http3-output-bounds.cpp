@@ -753,7 +753,7 @@ TEST_F(Http3OutputBoundsLoopback, AProducerOfSmallPiecesIsToldToWaitWhileQuicHas
         while (sent.size() < 5 * 4000) {
             if (stream->needs_drain()) {
                 ++waits;
-                stream->on_drain([&] { go_on(); });
+                EXPECT_TRUE(stream->on_drain([&] { go_on(); }));
                 return;
             }
             const auto piece = std::to_string(10000 + sent.size() / 5);
@@ -783,11 +783,11 @@ TEST_F(Http3OutputBoundsLoopback, AProducerOfSmallPiecesIsToldToWaitWhileQuicHas
         EXPECT_EQ(stream->write(large), Stream::write_result::taken);
         EXPECT_LE(stream->pending(), stream->low_watermark());
         EXPECT_TRUE(stream->needs_drain()) << "the case proves nothing: the piece found room";
-        stream->on_drain([&] {
+        EXPECT_TRUE(stream->on_drain([&] {
             EXPECT_FALSE(stream->needs_drain()) << "told to go on while a part of the piece waits";
             stream->end();
             stream.reset();
-        });
+        }));
     });
     // A connection whose chunks are all taken when a stream begins: its producer waits before its first piece, and the
     // head, whose acknowledgement tells a producer nothing, is all that leaves meanwhile.
@@ -813,7 +813,7 @@ TEST_F(Http3OutputBoundsLoopback, AProducerOfSmallPiecesIsToldToWaitWhileQuicHas
     waited_for_the_head = late->needs_drain();
     EXPECT_TRUE(waited_for_the_head) << "the case proves nothing: the head found room";
     bool told = false;
-    late->on_drain([&] { told = true; });
+    EXPECT_TRUE(late->on_drain([&] { told = true; }));
     EXPECT_FALSE(told);
     ASSERT_TRUE(pump([&] { return told; })) << "a producer whose head waited was never told of room";
     EXPECT_FALSE(late->needs_drain());

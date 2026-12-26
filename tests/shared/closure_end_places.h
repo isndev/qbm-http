@@ -587,9 +587,9 @@ drained(Told const told, ToTheStreams const does, Kept const kept) {
     for (auto const &stream : streams) {
         ASSERT_GT(stream->pending(), stream->low_watermark()) << "nothing to wait for";
         if (kept == Kept::in_place)
-            stream->on_drain([acts = Acts{plan}] { ++acts.seen().answered; });
+            EXPECT_TRUE(stream->on_drain([acts = Acts{plan}] { ++acts.seen().answered; }));
         else
-            stream->on_drain([acts = Acts{plan}, apart = std::array<char, 96>{}] { acts.seen().answered += 1 + apart[0]; });
+            EXPECT_TRUE(stream->on_drain([acts = Acts{plan}, apart = std::array<char, 96>{}] { acts.seen().answered += 1 + apart[0]; }));
     }
     ASSERT_EQ(seen.answered, 0);
     plan.armed = true;
@@ -610,14 +610,14 @@ drained(Told const told, ToTheStreams const does, Kept const kept) {
     EXPECT_EQ(seen.answered, static_cast<int>(count));
 }
 
-/// A second on_drain() replaces the first, whose closure's end registers a third: the third is the one that waits.
+/// The refused callback releases its capture. A third registration from that destructor is refused too.
 template <typename Kit>
 void
-drain_callback_replaced() {
+drain_callback_refused() {
     ASSERT_TRUE(Kit::ready());
     qb::io::async::init();
-    using session_type                                               = typename Kit::session_type;
-    int                                                     replaced = 0, second = 0, third = 0, answers = 0;
+    using session_type                                            = typename Kit::session_type;
+    int                                                     first = 0, second = 0, third = 0, answers = 0;
     std::shared_ptr<qb::http::ResponseStream<session_type>> stream;
     std::shared_ptr<qb::http::Context<session_type>>        context;
     Kit                                                     kit;
@@ -637,13 +637,13 @@ drain_callback_replaced() {
         Seen seen;
         auto held  = std::make_shared<Held>(seen);
         held->then = [&stream, &third] {
-            stream->on_drain([&third] { ++third; });
+            EXPECT_FALSE(stream->on_drain([&third] { ++third; }));
         };
-        stream->on_drain([held = std::move(held), &replaced] { ++replaced; });
-        stream->on_drain([&second] { ++second; });
+        EXPECT_TRUE(stream->on_drain([&first] { ++first; }));
+        EXPECT_FALSE(stream->on_drain([held = std::move(held), &second] { ++second; }));
         EXPECT_EQ(seen.ends, 1);
     }
-    EXPECT_TRUE(pump([&] { return third == 1; })) << "the callback registered by the closure's end was lost";
+    EXPECT_TRUE(pump([&] { return first == 1; })) << "the first callback was lost";
     turns();
     static_cast<void>(stream->end());
     EXPECT_TRUE(pump([&answers] { return answers == 1; }));
@@ -653,9 +653,9 @@ drain_callback_replaced() {
     context.reset();
     kit.server.reset();
     turns();
-    EXPECT_EQ(replaced, 0);
+    EXPECT_EQ(first, 1);
     EXPECT_EQ(second, 0);
-    EXPECT_EQ(third, 1);
+    EXPECT_EQ(third, 0);
 }
 
 template <typename Kit>
@@ -683,14 +683,14 @@ TYPED_TEST_P(DrainClosureEnd, AtALostConnectionItsEndsAbortEveryStream) {
 TYPED_TEST_P(DrainClosureEnd, AtALostConnectionItsEndsAbortTheNextStream) {
     drained<TypeParam>(Told::by_a_lost_connection, ToTheStreams::aborts_the_next_one, Kept::in_place);
 }
-TYPED_TEST_P(DrainClosureEnd, TheEndOfAReplacedOneRegistersAnother) {
-    drain_callback_replaced<TypeParam>();
+TYPED_TEST_P(DrainClosureEnd, TheEndOfARefusedWaitCannotDisplaceTheFirst) {
+    drain_callback_refused<TypeParam>();
 }
 
 REGISTER_TYPED_TEST_SUITE_P(DrainClosureEnd, ControlItsEndDoesNothing, AsThePeerReadsItsEndsAbortEveryStream,
                             AsThePeerReadsItsEndsAbortTheNextStream, AsThePeerReadsItsEndsEndEveryStream,
                             AsThePeerReadsTheEndOfAClosureKeptApartAbortsEveryStream, AtALostConnectionItsEndsAbortEveryStream,
-                            AtALostConnectionItsEndsAbortTheNextStream, TheEndOfAReplacedOneRegistersAnother);
+                            AtALostConnectionItsEndsAbortTheNextStream, TheEndOfARefusedWaitCannotDisplaceTheFirst);
 
 // ---- a callable given by name
 /// A callable of any of the module's signatures: how many times this very object was called, and it and its copies together.
@@ -757,7 +757,7 @@ given_by_name() {
     ASSERT_TRUE(pump([&stream] { return stream != nullptr; }));
     each_way("on_drain", [&stream](auto &&given) {
         const auto wrote = stream->write(std::string(3 * 1024 * 1024, 'x')); // past what a connection holds unread
-        stream->on_drain(std::forward<decltype(given)>(given));
+        EXPECT_TRUE(stream->on_drain(std::forward<decltype(given)>(given)));
         return wrote == qb::http::ResponseStream<session_type>::write_result::taken;
     });
     static_cast<void>(stream->end());

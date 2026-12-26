@@ -198,9 +198,9 @@ public:
         return _stream->drain();
     }
     /// The same wait as a callback (`ResponseStream::on_drain()`).
-    void
+    [[nodiscard]] bool
     on_drain(std::function<void()> fn) {
-        _stream->on_drain(std::move(fn));
+        return _stream->on_drain(std::move(fn));
     }
     [[nodiscard]] bool
     cancelled() const noexcept {

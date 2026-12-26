@@ -288,7 +288,7 @@ llm/qbm-http.llm.api.md	response_stream.h:261-261	6f299207b5bb	enum class write_
 llm/qbm-http.llm.api.md	response_stream.h:353-353	179ef4641dff	~ResponseStream() {
 llm/qbm-http.llm.api.md	response_stream.h:366-366	114de7b13f00	write(std::string_view bytes) {
 llm/qbm-http.llm.api.md	response_stream.h:428-428	a0c89504c6c5	write(char const *data, std::size_t size) {
-llm/qbm-http.llm.api.md	response_stream.h:632-632	20952e46a3fc	filter() const noexcept {
+llm/qbm-http.llm.api.md	response_stream.h:633-633	20952e46a3fc	filter() const noexcept {
 llm/qbm-http.llm.api.md	response_stream.h:70-70	8262d7ec5989	enum class stream_framing : std::uint8_t {
 llm/qbm-http.llm.api.md	response_stream.h:78-78	29b55fe59bf8	inline constexpr std::size_t default_stream_high_watermark = std::siz...
 llm/qbm-http.llm.api.md	route.h:151-151	b610b99d7dbc	class CustomRouteAdapterTask final : public IAsyncTask<SessionType> {
@@ -479,7 +479,7 @@ llm/qbm-http.llm.api.md	sse.h:159-159	2a4a10fc3a3a	send_async(Event event) {
 llm/qbm-http.llm.api.md	sse.h:173-173	f9243eca6683	heartbeat(qb::duration interval, std::string text = {}) {
 llm/qbm-http.llm.api.md	sse.h:182-182	b35d041961a2	end() {
 llm/qbm-http.llm.api.md	sse.h:187-187	c13c9dc66c25	abort() {
-llm/qbm-http.llm.api.md	sse.h:192-220	a77d001c3a6c	needs_drain() const noexcept {
+llm/qbm-http.llm.api.md	sse.h:192-220	e6ed314dd84f	needs_drain() const noexcept {
 llm/qbm-http.llm.api.md	sse.h:302-302	0aba32e37933	begin(std::shared_ptr<Context<SessionType>> const &ctx, Options const...
 llm/qbm-http.llm.api.md	sse.h:64-64	419e307207fa	struct Event {
 llm/qbm-http.llm.api.md	sse.h:72-72	e0ec83efe2e3	[[nodiscard]] std::string format(Event const &event);
@@ -488,11 +488,11 @@ llm/qbm-http.llm.api.md	sse.h:79-79	97f54945b32a	[[nodiscard]] std::string retry
 llm/qbm-http.llm.api.md	sse.h:82-82	046a97fc867a	[[nodiscard]] std::string const &last_event_id(Request const &request);
 llm/qbm-http.llm.api.md	sse.h:85-85	89bea45b74bc	inline constexpr std::string_view content_type = "text/event-stream; ...
 llm/qbm-http.llm.api.md	sse.h:90-90	429212bc558d	struct Options {
-llm/qbm-http.llm.api.md	static_files.h:1107-1109	911f8516d971	stream->set_idle_deadline(_options.stream_idle_deadline);
-llm/qbm-http.llm.api.md	static_files.h:1218-1218	fd04c6d311a6	static_files_middleware(StaticFilesOptions options, const std::string...
+llm/qbm-http.llm.api.md	static_files.h:1108-1110	911f8516d971	stream->set_idle_deadline(_options.stream_idle_deadline);
+llm/qbm-http.llm.api.md	static_files.h:1219-1219	fd04c6d311a6	static_files_middleware(StaticFilesOptions options, const std::string...
 llm/qbm-http.llm.api.md	static_files.h:206-217	5bb59c4b0981	with_stream_idle_deadline(qb::duration deadline) noexcept {
 llm/qbm-http.llm.api.md	static_files.h:46-46	af53df5a0262	class StaticFilesOptions {
-llm/qbm-http.llm.api.md	static_files.h:548-548	54042745d08f	class StaticFilesMiddleware final : public IMiddleware<SessionType> {
+llm/qbm-http.llm.api.md	static_files.h:549-549	54042745d08f	class StaticFilesMiddleware final : public IMiddleware<SessionType> {
 llm/qbm-http.llm.api.md	static_files.h:89-97	9a4465d14298	qb::duration stream_idle_deadline = std::chrono::seconds(60);
 llm/qbm-http.llm.api.md	timing.h:158-158	304629e28bfb	timing_middleware(typename TimingMiddleware<SessionType>::TimingCallb...
 llm/qbm-http.llm.api.md	timing.h:41-41	a6ced6a34da4	class TimingMiddleware final : public IMiddleware<SessionType> {
@@ -681,7 +681,7 @@ llm/qbm-http.llm.md	src/qbm/http/routing/observer.h:72-72	57a7f2938e15	class IRe
 llm/qbm-http.llm.md	src/qbm/http/routing/path_parameters.h:32-57	ea8c81b1bdbf	class PathParameters {
 llm/qbm-http.llm.md	src/qbm/http/routing/response_stream.h:164-164	2f39ed42e048	class stream_filter {
 llm/qbm-http.llm.md	src/qbm/http/routing/response_stream.h:254-254	9ab91a7a91d8	class ResponseStream : public std::enable_shared_from_this<ResponseSt...
-llm/qbm-http.llm.md	src/qbm/http/routing/response_stream.h:658-708	e053b929d52d	set_idle_deadline(qb::duration deadline) noexcept {
+llm/qbm-http.llm.md	src/qbm/http/routing/response_stream.h:659-709	e053b929d52d	set_idle_deadline(qb::duration deadline) noexcept {
 llm/qbm-http.llm.md	src/qbm/http/routing/router.h:301-301	13269e8ed1eb	Router<SessionType> &add_observer(std::shared_ptr<IRequestObserver<Se...
 llm/qbm-http.llm.md	src/qbm/http/routing/router_core.h:484-494	13eb14e65fc7	}
 llm/qbm-http.llm.md	src/qbm/http/routing/router_core.h:92-98	49e409b4133c	get_retained_error_tasks(std::shared_ptr<const std::vector<std::share...

@@ -526,7 +526,8 @@ public:
 private:
     void
     wait_for_drain() {
-        _stream->on_drain([self = this->shared_from_this()] { self->run(); });
+        if (!_stream->on_drain([self = this->shared_from_this()] { self->run(); }))
+            _stream->abort();
     }
 
     std::shared_ptr<stream_type> _stream;

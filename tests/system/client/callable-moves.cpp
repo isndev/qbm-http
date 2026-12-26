@@ -514,7 +514,8 @@ TEST_F(RouterDoors, UnderTheWaitForADrainNothingOfTheStreamIsRead) {
     for (const std::size_t waiting : {0, 1024}) {
         SCOPED_TRACE(std::to_string(waiting) + " bytes wait");
         at_every_event([&] { return Streaming(waiting); }, as<std::function<void()>>(),
-                       [](auto &stream, auto const &given) { stream.on_drain(given()); }, [](int const heard) { EXPECT_LE(heard, 1); });
+                       [](auto &stream, auto const &given) { EXPECT_TRUE(stream.on_drain(given())); },
+                       [](int const heard) { EXPECT_LE(heard, 1); });
     }
 }
 

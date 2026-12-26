@@ -275,6 +275,44 @@ TEST(ResponseStream, AnAsyncEventIsTakenBeforeTheNextOneWaits) {
     EXPECT_EQ(answer.session->wire, "data: first\n\n");
 }
 
+TEST(ResponseStream, ASecondDrainLeavesTheFirstCallbackWaiting) {
+    qb::io::async::init();
+    Answer<QueueSession> answer;
+    answer.begin(qb::http::stream_framing::end_of_stream, 0, false);
+    answer.stream->set_watermarks(1, 0);
+    ASSERT_EQ(answer.stream->write("x"), Answer<QueueSession>::Stream::write_result::taken);
+    int                                 first = 0, second = 0;
+    qb::http::sse::Stream<QueueSession> events(answer.stream);
+    EXPECT_FALSE(events.on_drain({}));
+    EXPECT_TRUE(events.on_drain([&] { ++first; }));
+    EXPECT_FALSE(answer.stream->on_drain([&] { ++second; }));
+    bool resumed = false, room = true;
+    auto writer = [&]() -> qb::io::async::task<void> {
+        room    = co_await answer.stream->drain();
+        resumed = true;
+    };
+    auto task = writer();
+    task.handle().resume();
+    for (int i = 0; i < 10; ++i)
+        qb::io::async::run(EVRUN_NOWAIT);
+    EXPECT_TRUE(resumed);
+    EXPECT_FALSE(room);
+    answer.stream->notify_drain(0);
+    for (int i = 0; i < 10; ++i)
+        qb::io::async::run(EVRUN_NOWAIT);
+    EXPECT_EQ(first, 1);
+    EXPECT_EQ(second, 0);
+    auto next = writer();
+    next.handle().resume();
+    EXPECT_FALSE(events.on_drain([&] { ++second; }));
+    answer.stream->notify_drain(0);
+    for (int i = 0; i < 10; ++i)
+        qb::io::async::run(EVRUN_NOWAIT);
+    EXPECT_TRUE(room);
+    EXPECT_EQ(second, 0);
+    answer.stream->end();
+}
+
 constexpr qb::http::stream_framing kFramings[] = {
     qb::http::stream_framing::chunked, qb::http::stream_framing::content_length, qb::http::stream_framing::end_of_stream
 };

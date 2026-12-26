@@ -219,8 +219,8 @@ public:
  *    cancelled or ended -- the coroutine form says which through its `bool`, the callback reads `cancelled()` /
  *    `ended()`. The callback always runs at the end of an event-loop turn (`qb::io::async::defer`), never inside the
  *    session's own I/O handlers and never recursively; a callback still registered when the stream dies is released
- *    without running (capture the stream weakly, or own it). ONE producer at a time: a second `drain()` while one
- *    is parked resumes the newcomer at once with `false`. The marks stay under the session's hard output cap: the
+ *    without running (capture the stream weakly, or own it). ONE producer at a time: both waits share a slot. A second
+ *    waiter receives `false` and the first stays registered. The marks stay under the session's hard output cap: the
  *    high one at most half of it, the low one under the high one.
  * 3. `end()` closes the message -- the last-chunk when chunked, END_STREAM (with the response's `trailers()` as a
  *    trailing HEADERS when it has any) on HTTP/2, FIN on HTTP/3; a declared length not reached ABORTS the exchange
@@ -294,7 +294,7 @@ public:
 
         [[nodiscard]] bool
         await_ready() const noexcept {
-            return stream->_cancelled || stream->_ended || stream->has_room();
+            return !stream->waiting() && (stream->_cancelled || stream->_ended || stream->has_room());
         }
 
         /// `true`: suspended. Not `void`: MSVC unwinds that form wrongly for an exception that leaves here (Huly QB-1284).
@@ -303,7 +303,7 @@ public:
         await_suspend(std::coroutine_handle<Promise> h) {
             qb::io::async::track_suspension(h, "http response stream drain");
             wake.prepare(h);
-            if (stream->_waiter) {
+            if (stream->waiting()) {
                 // Two producers at once is a logic error: the newcomer is told at once, rather than parked over the
                 // first one, which would then never resume.
                 refused = true;
@@ -554,23 +554,24 @@ public:
      * @brief The same wait as a callback, for a producer without a coroutine: `fn` runs once, at the end of an
      *        event-loop turn -- the one in which the output falls to `low_watermark()`, the stream is cancelled or
      *        ended, or the current one when that already holds -- never inside the session's I/O handlers and never
-     *        recursively. `fn` reads `cancelled()` / `ended()` first. A second `on_drain` replaces the first; a
-     *        callback still registered when the stream is destroyed is released without running.
+     *        recursively. `fn` reads `cancelled()` / `ended()` first. A callback still registered when the
+     *        stream is destroyed is released without running.
+     * @return False for an empty callback or if either kind of waiter is parked. The first waiter stays.
      */
-    void
+    [[nodiscard]] bool
     on_drain(std::function<void()> fn) {
-        if (!fn)
-            return;
+        if (!fn || waiting())
+            return false;
         if (_cancelled || _ended || has_room()) {
-            const auto replaced = std::exchange(_on_drain, nullptr); // it ends last: its end may register another
             // Last: the move of the callable is the program's code, which may let go of this stream.
             qb::io::async::defer(std::move(fn));
-            return;
+            return true;
         }
-        const auto held     = std::make_shared<std::function<void()>>(); // held twice as it is told: drop_waiters()
-        const auto replaced = std::exchange(_on_drain, held);
+        const auto held = std::make_shared<std::function<void()>>(); // held twice as it is told: drop_waiters()
+        _on_drain       = held;
         // Last, as above: nothing of the stream is read once the callable has moved.
         *held = std::move(fn);
+        return true;
     }
 
     /// The bytes the session holds for the peer, not yet taken (0 when buffered, and for a HEAD response).
@@ -907,6 +908,11 @@ private:
         std::memcpy(body.raw().allocate_back(bytes.size()), bytes.data(), bytes.size());
         _written += bytes.size();
         return write_result::taken;
+    }
+
+    [[nodiscard]] bool
+    waiting() const noexcept {
+        return _waiter || _on_drain;
     }
 
     /// Resume the parked producer and defer the one-shot callback, whichever is registered: nothing of the

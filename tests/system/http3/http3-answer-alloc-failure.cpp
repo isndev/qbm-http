@@ -475,7 +475,7 @@ TEST_F(Http3AnswerAllocFailure, AProducerIsToldToGoOnThoughItsCallIsRefusedOnce)
         ASSERT_NE(stream, nullptr);
         stream->set_watermarks(16, 8);
         static_cast<void>(stream->write(kPieces[0]));
-        stream->on_drain([&] { told = true; });
+        EXPECT_TRUE(stream->on_drain([&] { told = true; }));
         std::size_t first = 1;
         for (bool full = false; !full;) { // the queue, until its next call takes memory
             first = 1;
@@ -493,10 +493,10 @@ TEST_F(Http3AnswerAllocFailure, AProducerIsToldToGoOnThoughItsCallIsRefusedOnce)
             stream->notify_drain(0);
         }
         refused = t_fired;
-        stream->on_drain([&] { // in the place of the first, had it not been told: that one is let go of, and never runs
+        EXPECT_TRUE(stream->on_drain([&] { // the first has been deferred and no longer occupies the slot
             stream->end();
             stream.reset();
-        });
+        }));
     });
     listen();
     const auto answer = ask(qb::http::method::GET, "/told");
@@ -521,7 +521,7 @@ TEST_F(Http3AnswerAllocFailure, ACallbackGivenWhileThereIsRoomTakesNoMemoryOfIts
         }
         for (std::size_t i = 0; i < kCalls; ++i) {
             const Window window(given);
-            stream->on_drain([&told] { ++told; });
+            EXPECT_TRUE(stream->on_drain([&told] { ++told; }));
         }
         stream->end();
     });
@@ -547,7 +547,7 @@ TEST_F(Http3AnswerAllocFailure, AnAnswerThatWaitsForItsPeerGoesOn) {
                 break;
             given += piece.size();
             if (stream->needs_drain()) {
-                stream->on_drain([&] { produce(); });
+                EXPECT_TRUE(stream->on_drain([&] { produce(); }));
                 return;
             }
         }

@@ -391,6 +391,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Changed
 
+- A stream accepts one drain waiter across both forms. `on_drain(fn)` returns `false` for an empty callback or a second waiter. A second coroutine receives `false` too. The first waiter stays registered.
+
 - **A function that asks for memory is no longer declared `noexcept` (Huly QB-1284).** Refused it, each ended the program;
   the `std::bad_alloc` now goes to its caller. `qb::http::Body`'s assignments; `Headers::content_type()`, which parses the
   header at its first read; `std::to_string` of a `qb::http::method` and of a `qb::http::status`; `qb::http::date`'s
@@ -1535,8 +1537,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
     client's turn: a `disconnect()` from there freed the request, a refused push made that list grow, and the client
     read on in what was freed (AddressSanitizer: heap-use-after-free). A closure that holds a `shared_ptr` was enough;
   - an `on_drain()` callback could end while the HTTP/2 session walked its table of streams, and the stream its end
-    aborted left that table under the walk (AddressSanitizer: heap-use-after-free, with libc++). One set from the end of
-    the callback it replaces is now the one kept;
+    aborted left that table under the walk (AddressSanitizer: heap-use-after-free, with libc++). A second waiter is refused even when registered
+    from the destructor of another refused callback;
   - of several `connect()` callbacks that wait for one connection, some were never called when the end of one's closure
     asked for another connection: with libc++ a vector that grows, or is cleared, ends copies of the closures it moved.
     3.3.0 loses them too. A callback accepted is heard once;

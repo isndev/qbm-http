@@ -334,14 +334,14 @@ struct BulkProducer : std::enable_shared_from_this<BulkProducer> {
                 return;
             if (stream->needs_drain()) {
                 ++g_seen.waits;
-                stream->on_drain([self = shared_from_this()] { self->run(); });
+                EXPECT_TRUE(stream->on_drain([self = shared_from_this()] { self->run(); }));
                 return;
             }
             const auto n = std::min(left, piece);
             const auto r = stream->write(std::string_view{chunk.data(), n});
             if (r == Stream::write_result::wait) {
                 ++g_seen.waits;
-                stream->on_drain([self = shared_from_this()] { self->run(); });
+                EXPECT_TRUE(stream->on_drain([self = shared_from_this()] { self->run(); }));
                 return;
             }
             if (r != Stream::write_result::taken)
@@ -367,11 +367,11 @@ struct ClampProducer : std::enable_shared_from_this<ClampProducer> {
             const auto r = stream->write(piece);
             record_verdict(next++, r);
             if (r == Stream::write_result::wait) {
-                stream->on_drain([self = shared_from_this()] {
+                EXPECT_TRUE(stream->on_drain([self = shared_from_this()] {
                     record_verdict(self->next++, self->stream->write(self->piece)); // the same piece, after the drain
                     self->stream->end();
                     g_seen.producer_done = true;
-                });
+                }));
                 return;
             }
             if (r != Stream::write_result::taken)
@@ -1152,10 +1152,10 @@ public:
             stream->set_watermarks(1024, 512);
             (void) stream->write(std::string(std::size_t{64} * 1024, 'w'));
             std::weak_ptr<Stream> weak = stream;
-            stream->on_drain([weak] {
+            EXPECT_TRUE(stream->on_drain([weak] {
                 g_seen.dropped_callback_ran = true;
                 (void) weak.lock();
-            });
+            }));
             g_seen.dropped_callback_set = stream->pending() > stream->low_watermark();
             // `stream` goes out of scope here, with its callback registered.
         });
