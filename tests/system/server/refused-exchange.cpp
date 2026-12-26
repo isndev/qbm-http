@@ -133,8 +133,9 @@ protected:
         std::string      cookie;
         bool             threw = false;
     };
+    /// @p dry_limit: the deadline of a request whose allocations are refused for a while, which is what ends most of them.
     std::shared_ptr<Heard>
-    ask(char const *const path, std::size_t const nth) {
+    ask(char const *const path, std::size_t const nth, std::chrono::milliseconds const dry_limit = 100ms) {
         auto request = asked(path);
         auto kept    = std::make_shared<Heard>(); // its callback's too: one never called ends with the client
         auto told    = [kept](qb::http::Response const &answer) {
@@ -148,7 +149,9 @@ protected:
         Heard &heard = *kept;
         if constexpr (one_exchange)
             client->disconnect(); // the server may be closing the connection before
-        client->set_request_timeout(t_dry ? 100ms : 30s);
+        client->set_request_timeout(t_dry ? dry_limit : 30s);
+        const std::chrono::milliseconds patience = t_dry ? dry_limit + 2s : 2s;
+
         t_fired   = false;
         t_fail_in = nth;
         try {
@@ -164,7 +167,7 @@ protected:
                         t_dry = false, t_fail_in = 0;
                     return !heard.answers.empty();
                 },
-                2s))
+                patience))
                 << "nobody told the one who asked";
         t_dry     = false;
         t_fail_in = 0;
@@ -180,8 +183,14 @@ protected:
         if (warm) {
             EXPECT_EQ(ask(path, 0)->answers, std::vector<int>{200});
         }
-        const bool  dry   = t_dry;
-        const auto  told  = ask(path, nth);
+        const bool dry  = t_dry;
+        auto       told = ask(path, nth);
+        // On a busy machine the short deadline can pass before that allocation is asked for: nothing was refused, ask again.
+        for (auto limit = 1000ms; dry && !t_fired && told->answers != std::vector<int>{200} && limit < 60s; limit *= 4) {
+            anew();
+            t_dry = true;
+            told  = ask(path, nth, limit);
+        }
         const auto &heard = *told;
         const bool  fired = t_fired;
         for (int turn = 0; turn < 3; ++turn)
