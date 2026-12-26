@@ -272,6 +272,15 @@ All notable changes to the qbm-http module are documented here. The format is ba
   `inactivity_timer_t` names the session's alias, not one at namespace scope (in a class template, whose base is
   dependent, the unqualified name is still the namespace's).
 
+- **The HTTP/3 server gives up a response its client takes nothing of for 30 s (Huly QB-1304).** Its stream is reset,
+  `H3_REQUEST_CANCELLED`, and the connection serves on. The bound is HTTP/2's: `qb::http3::constants::STREAM_IDLE_TIMEOUT`.
+  3.3.0 kept such a response until its connection ended. A client that takes some of it every 30 s is served, however
+  slowly, and a response behind others on the connection moves with them. A handler that has not answered and a streamed
+  response with nothing to send have no bound here: a silent event stream still ends at QUIC's idle timeout. New:
+  `http3_sweep_streams(now)` on the server runs at once the sweep that each connection's timer runs every 5 s while it
+  has requests. In a program with an owner of its own for the HTTP/3 engine, a connection of the server role now arms
+  that timer; its sweep is `cleanup_idle_streams(now, max_idle)`.
+
 - **The HTTP/2 server bounds a stream by whose turn it is, on every connection (Huly QB-1248).** A request whose
   handler writes nothing for the session's inactivity timeout (60 s by default) is reset `RST_STREAM(CANCEL)`, its
   context cancelled, promised streams too; 3.3.0 allowed 30 s, checked only when a write left bytes queued. For a long

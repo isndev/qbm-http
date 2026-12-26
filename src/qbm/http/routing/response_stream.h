@@ -645,10 +645,10 @@ public:
      *        armed or not, and restarts the clock (the same value again changes nothing). Acceptance is what the
      *        session reports to the stream at its write passes (`notify_drain()`; on HTTP/2 what it keeps for THIS
      *        stream, the connection's output being shared): a watched stream pays a clock read per report and one
-     *        timer, an unwatched one a flag test at each write and report. The watch runs while the stream is open:
-     *        once `end()` was called, what still waits in the output -- a body of at most the high watermark leaves in
-     *        one go -- is the session's inactivity timeout's, the producer released already.
-     *        If the watch cannot start, the setter logs the failure and aborts the stream before returning.
+     *        timer, an unwatched one a flag test at each write and report. The watch runs while the stream is open: once
+     *        `end()` was called, the producer released, what still waits is bounded by the session's inactivity timeout on
+     *        HTTP/1.1, by the connection's stream sweep on HTTP/2 and HTTP/3 (`STREAM_IDLE_TIMEOUT`: 30 s with none of it
+     *        taken). If the watch cannot start, the setter logs the failure and aborts the stream before returning.
      */
     void
     set_idle_deadline(qb::duration deadline) noexcept {

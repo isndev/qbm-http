@@ -1522,6 +1522,39 @@ public:
     }
 
     /**
+     * @brief Sweep the request streams of every connection once: a response its peer has not taken is given up, its stream
+     *        reset with `H3_REQUEST_CANCELLED`, once nothing of it was handed to QUIC and nothing of it acknowledged for
+     *        `qb::http3::constants::STREAM_IDLE_TIMEOUT` (Huly QB-1304).
+     *
+     * Each connection's own timer sweeps its streams every `CLEANUP_INTERVAL` while it has some, whoever else calls this.
+     * Public as the HTTP/2 session's `http2_sweep_streams()` is: for a test, which steps @p now, and for an application that
+     * wants a sweep before the next tick. Neither a request its handler has not answered, nor a streamed response whose
+     * producer has nothing to say, is bounded here. A reset cancels nothing the handler still does: the request's context has
+     * ended with its answer, a streamed one's producer is told as for any stream that ends.
+     *
+     * @param now The time of the sweep: the steady clock's (`std::chrono::steady_clock::now()`), or a test's stepped from it,
+     *            and never earlier than a previous sweep's, the timers' included: the streams' progress is stamped with it.
+     * @return The number of streams reset.
+     */
+    std::uint32_t
+    http3_sweep_streams(std::chrono::steady_clock::time_point now) noexcept {
+        std::vector<std::uint64_t> connection_ids; // first, each found again: a reset runs the program's code
+        try {
+            connection_ids.reserve(_connections.size());
+        } catch (...) {
+            return 0; // no memory: each connection's timer sweeps it
+        }
+        for (auto const &[connection_id, engine] : _connections)
+            connection_ids.push_back(connection_id);
+        std::uint32_t reset = 0;
+        for (auto const connection_id : connection_ids) {
+            if (auto *conn = connection(connection_id))
+                reset += conn->cleanup_idle_streams(now, qb::http3::constants::STREAM_IDLE_TIMEOUT);
+        }
+        return reset;
+    }
+
+    /**
      * @brief Start listening for HTTP/3 (QUIC) connections.
      * @param uri       Bind URI (scheme/host/port).
      * @param cert_file Path to the TLS certificate (PEM).
