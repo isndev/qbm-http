@@ -35,8 +35,10 @@
 #include <string_view>
 
 #include <gtest/gtest.h>
+#include <openssl/evp.h> // EVP_set_default_properties
 
 #include <qb/io/async.h>
+#include <qb/io/crypto.h>
 
 #include "../../shared/loopback_server.h"
 #include "../../shared/ws_loopback.h"
@@ -267,6 +269,34 @@ TEST(WsHandshakeSecurity, WellFormedButWrongDecodedSizeKeyIsRejected) {
     const auto response = read_http_response(sock);
     EXPECT_NE(response.find("400"), std::string::npos) << response;
     sock.close();
+}
+
+// The accept key is a SHA-1 of the client's: refused by OpenSSL -- a provider without it, no memory --, no 101 leaves
+// without its key, which every client refuses. The request is well formed: 500, not 400 (Huly QB-1284). The digest is
+// served again, and the same request upgrades.
+TEST(WsHandshakeSecurity, AnUpgradeWhoseKeyCannotBeComputedIsAServerError) {
+    struct restore {
+        ~restore() {
+            EVP_set_default_properties(nullptr, "");
+        }
+    };
+    WsServerThread<SecurityServer> server{kBindEphemeral};
+    ASSERT_NE(server.port, 0) << "listen_v4(0) did not yield a kernel-assigned port";
+    const auto key = qb::http::ws::generateKey();
+    for (const bool served : {false, true}) {
+        SCOPED_TRACE(served ? "SHA-1 served" : "SHA-1 refused");
+        restore const back;
+        if (!served) {
+            ASSERT_EQ(EVP_set_default_properties(nullptr, "fips=yes"), 1);
+            ASSERT_TRUE(qb::crypto::sha1(std::string("a text")).empty()) << "the case proves nothing";
+        }
+        auto sock = connect_raw(server.port);
+        write_all(sock, raw_handshake_request(server.port, key));
+        const auto response = read_http_response(sock);
+        EXPECT_EQ(response.find(served ? "HTTP/1.1 101" : "HTTP/1.1 500"), 0u) << response;
+        EXPECT_EQ(response.find("sec-websocket-accept: ") != std::string::npos, served) << response; // as qb writes a name
+        sock.close();
+    }
 }
 
 // ===========================================================================

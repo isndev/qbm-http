@@ -859,7 +859,7 @@ public:
         }
 
         if (!this->template switch_protocol<WS_Protocol>(self(), request, response)) {
-            // `switch_protocol` sets BAD_REQUEST on handshake failures; deliver
+            // `switch_protocol` sets the status of the refusal (400, or 500 when the accept key could not be computed); deliver
             // it before closing so clients get a concrete HTTP rejection.
             refuse_upgrade(response);
             return false;

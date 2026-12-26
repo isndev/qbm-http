@@ -1698,6 +1698,9 @@ All notable changes to the qbm-http module are documented here. The format is ba
   and the state is read after. Twelve cases of `http1-`, `http2-` and `http3-client-failure` do each of these from a copy
   of the closure and from its end, through a push, a batch, a `connect()` and one that waits.
 
+- **A WebSocket upgrade whose accept key cannot be computed is answered `500` (Huly QB-1284).** Where OpenSSL refused the
+  SHA-1 of the key -- a provider without it, no memory --, the server answered `101` with a key no client accepts, and
+  opened its session; 3.3.0 does the same. A request that is no valid upgrade is still answered `400`.
 - **An HTTP/2 response of status 204 or 304 ends at its head (Huly QB-1284).** A body or trailers the handler had left in
   it were sent after the header section, and a 204 kept the `content-length` it declared: a client may take either for a
   malformed message and reset the stream (RFC 9110 §8.6, §15). 3.3.0 does the same. The body is left out now, with a line

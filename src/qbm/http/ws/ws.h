@@ -869,7 +869,7 @@ ascii_to_lower(unsigned char c) noexcept {
 // string_view so we can concatenate without allocating a separate literal.
 inline constexpr std::string_view ws_magic_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
-/// Compute the `Sec-WebSocket-Accept` header value for a given client key.
+/// Compute the `Sec-WebSocket-Accept` header value for a given client key; empty when OpenSSL refused the digest.
 [[nodiscard]] inline std::string
 compute_accept_key(std::string_view client_key) {
     std::string buf;
@@ -964,7 +964,8 @@ class ws_server : public ws_internal::base<IO_> {
     /**
      * @brief Populate @p response with a valid `101 Switching Protocols`
      *        reply for a well-formed RFC 6455 upgrade request.
-     * @return true when the handshake is valid.
+     * @return true when the handshake is valid; false with the status of the refusal in @p response: 400 for a request
+     *         that is no such upgrade, 500 when the accept key could not be computed -- nothing is wrong with the request.
      *
      * Enforces:
      *   - HTTP method is `GET` (RFC §4.2.1/1);
@@ -974,6 +975,7 @@ class ws_server : public ws_internal::base<IO_> {
     template <typename HttpRequest, typename HttpResponse>
     static bool
     populate_handshake_response(HttpRequest const &request, HttpResponse &response) {
+        response.status() = qb::http::status::BAD_REQUEST;
         if (request.method() != HTTP_GET)
             return false;
         if (!request.upgrade)
@@ -1000,10 +1002,16 @@ class ws_server : public ws_internal::base<IO_> {
         if (!detail::iequal_ascii(version, "13"))
             return false;
 
+        std::string accept_key = detail::compute_accept_key(ws_key);
+        if (accept_key.empty()) { // OpenSSL refused the digest: a 101 without a key is one every client refuses (Huly QB-1284)
+            response.status() = qb::http::status::INTERNAL_SERVER_ERROR;
+            return false;
+        }
+
         response.status() = qb::http::status::SWITCHING_PROTOCOLS;
         response.headers()["Upgrade"].emplace_back("websocket");
         response.headers()["Connection"].emplace_back("Upgrade");
-        response.headers()["Sec-WebSocket-Accept"].emplace_back(detail::compute_accept_key(ws_key));
+        response.headers()["Sec-WebSocket-Accept"].emplace_back(std::move(accept_key));
         return true;
     }
 
@@ -1032,7 +1040,6 @@ public:
             endpoint = http.uri().path();
             return;
         }
-        res.status() = qb::http::status::BAD_REQUEST;
         this->_io << res;
         this->not_ok();
     }
@@ -1044,7 +1051,6 @@ public:
             endpoint = request.uri().path();
             return;
         }
-        response.status() = qb::http::status::BAD_REQUEST;
         this->not_ok();
     }
 };
