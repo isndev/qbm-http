@@ -67,6 +67,19 @@ Every ctest entry is also a build target here **except one** —
 existing binary under `QBM_HTTP_RUN_HUGE_BODY=1`. The workflow intersects the ctest names with the
 real target list for that reason; feeding the names straight to `ninja` fails on that one entry.
 
+### Reproduce the HTTP/3 row
+
+The third row of the workflow builds with g++ 14 and with HTTP/3. The image's OpenSSL has no QUIC, so the row takes
+OpenSSL, ngtcp2 and nghttp3 from vcpkg, as static archives: `.github/ci/http3/vcpkg.json` names them, at the baseline
+qb's own `quic-static-vcpkg.yml` uses. With a vcpkg checkout at that baseline, add to the configure above:
+
+```sh
+      -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
+      -DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake \
+      -DVCPKG_MANIFEST_DIR="$PWD/.github/ci/http3" -DVCPKG_TARGET_TRIPLET=x64-linux \
+      -DQB_WITH_SSL=ON -DQB_WITH_QUIC=ON -DQB_REQUIRE_FEATURES=ON
+```
+
 ### Daemons
 
 qbm-http needs none. Its `REQUIRES live` tests bind a **loopback port they open themselves** — no
@@ -88,6 +101,9 @@ yet. Decide that before turning the check on, not after.
 
 ## What this lane covers, and what it does not
 
+It builds and runs the suite three times: with clang 22, with clang 22 and no logger, and with g++ 14 and HTTP/3. On
+each, a warning is an error in qb, in the module and in the tests.
+
 It answers **"does qbm-http still work with qb?"**. It does not answer *"do all three modules still
 work together?"* — a qb-side change lands with no push here, so nothing in this repository fires for
 it. The superproject's `qbm-tests.yml` remains the only lane that sees qb and all three modules at
@@ -96,6 +112,7 @@ once, and the only one that runs them against a live PostgreSQL **and** Redis in
 `ctest` counts `Skipped` as passed and still prints `100% tests passed`, so a green here is only
 worth something because the workflow asserts, separately: a registration floor taken before the build
 (with the `http3` tests tied all-or-none to the capability the configure step reported, since
-`ubuntu-24.04` has no ngtcp2 OpenSSL crypto helper and a maintainer's macOS box does), a non-zero
+`ubuntu-24.04` has no ngtcp2 OpenSSL crypto helper, and required on the row that takes one from vcpkg), a non-zero
 translation-unit count, an executable on disk for every registered test, an **executed** floor, and
-`skipped == 0`. A floor may only ever go **up**.
+`skipped == 0`. One entry is held by its name instead, where HTTP/3 is built: `http3-interop` talks to other HTTP/3
+programs, this lane has none, and it has to skip. A floor may only ever go **up**.
