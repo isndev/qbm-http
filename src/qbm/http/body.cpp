@@ -660,6 +660,11 @@ Body::get_decompressor_from_header(const std::string &encoding) {
  */
 std::size_t
 Body::uncompress(const std::string &encoding) {
+    return uncompress(encoding, qb::http::protocol_limits::MAX_BODY_SIZE);
+}
+
+std::size_t
+Body::uncompress(const std::string &encoding, std::size_t const max_size) {
     if (!size() || encoding.empty())
         return size();
     auto                      decompressor = get_decompressor_from_header(encoding);
@@ -679,10 +684,9 @@ Body::uncompress(const std::string &encoding) {
                                                               out.size() - o_processed, qb::compression::is_last, i_tmp, done);
         o_processed += produced;
         i_processed += i_tmp;
-        if (o_processed > qb::http::protocol_limits::MAX_BODY_SIZE) {
-            throw std::length_error("Body::uncompress: decompressed size exceeds qb::http::protocol_limits::MAX_BODY_SIZE "
-                                    "("
-                                    + std::to_string(qb::http::protocol_limits::MAX_BODY_SIZE) + " bytes); possible zip-bomb.");
+        if (max_size != 0 && o_processed > max_size) {
+            throw std::length_error("Body::uncompress: the decompressed body exceeds the limit of " + std::to_string(max_size)
+                                    + " bytes; possible zip-bomb.");
         }
         if (!done && !produced && !i_tmp)
             throw std::runtime_error("Body::uncompress: the " + encoding + " stream ends before its end marker (truncated or corrupt body)");

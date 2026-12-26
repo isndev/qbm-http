@@ -354,8 +354,15 @@ public:
      * middleware calls it for requests. Other paths must call it explicitly.
      *
      * @throws std::runtime_error if decompression fails or the encoding is unsupported
+     * @throws std::length_error past `qb::http::protocol_limits::MAX_BODY_SIZE` (100 MiB)
      */
     std::size_t uncompress(const std::string &encoding);
+    /**
+     * @brief Decompress the body, to at most @p max_size bytes; 0 = none (Huly QB-1284).
+     * @details An HTTP/1.1 client passes its own limit, `set_max_body_size()`.
+     * @throws std::length_error past @p max_size; the rest as uncompress(encoding)
+     */
+    std::size_t uncompress(const std::string &encoding, std::size_t max_size);
 #endif
 
     /**

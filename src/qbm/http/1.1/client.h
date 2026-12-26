@@ -372,7 +372,8 @@ public:
      *          `Content-Length` past it fails before a byte of its body is read, a chunked or close-delimited one once the bytes
      *          it delivered pass it, with a 502 whose error names the limit. The connection's read cap (`QB_MAX_READ_BUFFER_SIZE`,
      *          200 MiB) bounds a response whatever this is -- held in the input buffer until it completes or, chunked, decoded
-     *          as it is read under the same cap (Huly QB-1280): a response it cut fails naming that cap instead.
+     *          as it is read under the same cap (Huly QB-1280): a response it cut fails naming that cap instead. A body the
+     *          client decodes (`Content-Encoding`) is held to the same limit once decoded (Huly QB-1284).
      */
     void
     set_max_body_size(std::size_t value) noexcept {

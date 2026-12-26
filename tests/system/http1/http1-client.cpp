@@ -4830,6 +4830,34 @@ TEST(Http1ClientTest, ABodyOfExactlyTheDefaultLimitIsDelivered) {
     drain_client_callbacks();
 }
 
+#ifdef QB_HAS_COMPRESSION
+// The limit is the body's the program is handed: a coded one is held to it once decoded, in both directions. It was held to
+// the default 100 MiB, whatever the client was told.
+TEST(Http1ClientTest, TheClientsLimitIsHeldByTheBodyItDecodes) {
+    using namespace http1_body_limit_test;
+    const std::string plain(64 * 1024, 'x');
+    qb::http::Body    coded;
+    coded = plain;
+    ASSERT_LT(coded.compress("gzip"), 1024u);
+    const auto from = [&](std::size_t limit) {
+        const BodyPeer source("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: " + std::to_string(coded.size()) + "\r\n\r\n"
+                                  + coded.as<std::string>(),
+                              0, false, false);
+        return fetch(source, limit);
+    };
+    const auto refused = from(1024);
+    EXPECT_EQ(refused.status(), qb::http::status::BAD_GATEWAY);
+    EXPECT_NE(refused.body().as<std::string>().find("limit of 1024 bytes"), std::string::npos)
+        << refused.body().as<std::string>().substr(0, 200);
+    for (const std::size_t limit : {plain.size(), std::size_t{0}}) {
+        const auto taken = from(limit);
+        EXPECT_EQ(taken.status(), qb::http::status::OK) << taken.body().as<std::string>().substr(0, 200);
+        EXPECT_EQ(taken.body().as<std::string>(), plain);
+    }
+    drain_client_callbacks();
+}
+#endif
+
 TEST(Http1ClientTest, ABodyPastTheClientsLimitFailsWithAnErrorThatNamesIt) {
     using namespace http1_body_limit_test;
     // A response the limit cut comes from a server that is still sending it. The client closes that connection AT ONCE: it

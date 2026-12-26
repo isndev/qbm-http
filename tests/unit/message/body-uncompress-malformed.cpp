@@ -185,4 +185,30 @@ TEST(BodyUncompressMalformed, ValidGzipStillRoundTrips) {
     EXPECT_EQ(body.as<std::string>(), plain);
 }
 
+/**
+ * @test The cap is the caller's: exactly at it passes, one byte past it throws and leaves the body as it was, and none
+ *       decodes past the default cap.
+ */
+TEST(BodyUncompressMalformed, TheCallersCapBoundsWhatIsDecoded) {
+    const std::string plain(64u * 1024u, 'A');
+    const auto        compressed = gzip(plain);
+    const auto        coded      = [&compressed] {
+        qb::http::Body body;
+        body.raw().put(compressed.data(), compressed.size());
+        return body;
+    };
+    auto at_it = coded();
+    EXPECT_EQ(at_it.uncompress("gzip", plain.size()), plain.size());
+    auto past_it = coded();
+    EXPECT_THROW(past_it.uncompress("gzip", plain.size() - 1), std::length_error);
+    EXPECT_EQ(past_it.as<std::string>(), compressed);
+
+    const std::string large(qb::http::protocol_limits::MAX_BODY_SIZE + 1, 'A');
+    qb::http::Body    body;
+    const auto        coded_large = gzip(large);
+    body.raw().put(coded_large.data(), coded_large.size());
+    EXPECT_THROW(body.uncompress("gzip"), std::length_error);
+    EXPECT_EQ(body.uncompress("gzip", 0), large.size());
+}
+
 #endif // QB_HAS_COMPRESSION

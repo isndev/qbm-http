@@ -83,9 +83,9 @@ Backed by `qb::allocator::pipe<char>`, created at the body's first write (a defa
 Usage: `req.body() = "payload"; if (auto j = resp.body().try_as<qb::json>()) { /* use *j */ }`
 
 ### `qb::http::Body` compression — `Body::compress` at `body.h:319` · **needs `QB_HAS_COMPRESSION`**
-`std::size_t compress(const std::string& encoding); std::size_t uncompress(const std::string& encoding); static std::unique_ptr<qb::compression::compress_provider> get_compressor_from_header(const std::string& encoding); static std::unique_ptr<qb::compression::decompress_provider> get_decompressor_from_header(const std::string& encoding);`
+`std::size_t compress(const std::string& encoding); std::size_t uncompress(const std::string& encoding); std::size_t uncompress(const std::string& encoding, std::size_t max_size); static std::unique_ptr<qb::compression::compress_provider> get_compressor_from_header(const std::string& encoding); static std::unique_ptr<qb::compression::decompress_provider> get_decompressor_from_header(const std::string& encoding);`
 Lines: `compress` `body.h:319`, `uncompress` `body.h:358`, `get_compressor_from_header` `body.h:300`, `get_decompressor_from_header` `body.h:336`.
-`uncompress`/`get_decompressor` throw `std::runtime_error` on unsupported/multiple encodings.
+`uncompress`/`get_decompressor` throw `std::runtime_error` on unsupported/multiple encodings. `uncompress` throws `std::length_error` past `max_size` decoded bytes (default `protocol_limits::MAX_BODY_SIZE`, `0` = none); an HTTP/1.1 client passes its `max_body_size()`.
 
 ### `qb::http::Chunk` (alias `chunk`) — `chunk.h:32`
 `class Chunk { Chunk() noexcept; Chunk(const char* data, std::size_t size) noexcept; const char* data() const; std::size_t size() const; }`

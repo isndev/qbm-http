@@ -193,7 +193,7 @@ public:
 #ifdef QB_HAS_COMPRESSION
         try {
             if (response.has_header("Content-Encoding")) {
-                response.body().uncompress(response.header("Content-Encoding"));
+                response.body().uncompress(response.header("Content-Encoding"), _owner.max_body_size());
             }
         } catch (std::exception const &e) {
             const bool no_room = qb::http::detail::refused_memory(e); // e is read before anything here asks for more
