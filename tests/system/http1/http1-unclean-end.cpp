@@ -46,15 +46,11 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
-#include <filesystem>
-#include <fstream>
 #include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <random>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -76,6 +72,7 @@
 #include <qbm/http/http.h>
 #include <qbm/http/redirect.h>
 
+#include "../../shared/log_of.h"
 #include "../../shared/loopback_server.h"
 
 #if !defined(_WIN32)
@@ -2580,40 +2577,7 @@ inline QuietSession::~QuietSession() {
     ++_owner.destroyed;
 }
 
-/// The current threshold of the process's log: the lowest level it writes.
-[[nodiscard]] inline qb::io::log::Level
-log_level() {
-    for (const auto level : {qb::io::log::Level::DEBUG, qb::io::log::Level::VERBOSE, qb::io::log::Level::INFO, qb::io::log::Level::WARN})
-        if (nanolog::is_logged(level))
-            return level;
-    return qb::io::log::Level::CRIT;
-}
-
-/// What the process logged while @p body ran, INFO lines included: a log of its own (the capture of
-/// http2-server-goaway.cpp), then the process's own file and threshold again.
-[[nodiscard]] inline std::string
-log_of(const std::function<void()> &body) {
-    const auto      dir = std::filesystem::temp_directory_path() / ("qbm-http-h1-unclean-" + std::to_string(std::random_device{}()));
-    std::error_code ec;
-    EXPECT_TRUE(std::filesystem::create_directory(dir, ec)) << ec.message();
-    const auto base  = dir / "capture";
-    const auto level = log_level();
-    qb::io::log::init(base.string(), 64);
-    qb::io::log::setLevel(qb::io::log::Level::INFO);
-    EXPECT_TRUE(nanolog::is_logged(qb::io::log::Level::INFO));
-    body();
-    qb::io::log::init("./qb", 512);
-    qb::io::log::setLevel(level);
-    std::string content;
-    {
-        std::ifstream      in(base.string() + ".1.log", std::ios::binary);
-        std::ostringstream bytes;
-        bytes << in.rdbuf();
-        content = bytes.str();
-    }
-    std::filesystem::remove_all(dir, ec);
-    return content;
-}
+using log_of_test::log_of;
 
 /// The default log line of a session whose peer ended its connection, after a request it served.
 [[nodiscard]] inline std::string

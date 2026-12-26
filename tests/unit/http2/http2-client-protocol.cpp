@@ -25,13 +25,9 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
-#include <filesystem>
-#include <fstream>
 #include <functional>
 #include <numeric>
 #include <optional>
-#include <random>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -44,6 +40,7 @@
 #include <qb/io.h>
 
 #include "../../shared/http2_fake_io.h"
+#include "../../shared/log_of.h"
 
 using qb::http::test::default_request_headers;
 using qb::http::test::encode_hpack_headers;
@@ -6194,39 +6191,8 @@ TEST(HTTP2ClientProtocol, AFrameTheFrameLayerRefusesEndsTheConnectionWithItsGoaw
 #ifdef QB_WITH_LOGGING
 namespace qb1270_crossing_test {
 
-/// What the process logged while @p body ran: a log of its own, closed and drained by the next qb::io::log::init()
-/// before that returns (the capture of qbm-redis's consumer-unknown-push.cpp), then the process's own file again
-/// (LogInitializer's "./qb", 512 MB).
-[[nodiscard]] std::string
-log_of(const std::function<void()> &body) {
-    const auto      dir = std::filesystem::temp_directory_path() / ("qbm-http-h2-client-log-" + std::to_string(std::random_device{}()));
-    std::error_code ec;
-    EXPECT_TRUE(std::filesystem::create_directory(dir, ec)) << ec.message();
-    const auto base = dir / "capture";
-    qb::io::log::init(base.string(), 64); // 64 MB: one file, whatever a Debug build adds per frame
-    EXPECT_TRUE(nanolog::log_file_opened());
-    EXPECT_TRUE(nanolog::is_logged(qb::io::log::Level::WARN));
-    body();
-    qb::io::log::init("./qb", 512);
-    std::string content;
-    {
-        std::ifstream      in(base.string() + ".1.log", std::ios::binary);
-        std::ostringstream bytes;
-        bytes << in.rdbuf();
-        content = bytes.str();
-    }
-    std::filesystem::remove_all(dir, ec);
-    return content;
-}
-
-[[nodiscard]] std::size_t
-occurrences(const std::string &text, std::string_view needle) {
-    std::size_t n = 0;
-    for (std::size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + needle.size())) {
-        ++n;
-    }
-    return n;
-}
+using log_of_test::log_of;
+using log_of_test::occurrences;
 
 } // namespace qb1270_crossing_test
 

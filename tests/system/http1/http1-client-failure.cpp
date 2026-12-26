@@ -21,13 +21,9 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
-#include <filesystem>
-#include <fstream>
 #include <functional>
 #include <memory>
 #include <optional>
-#include <random>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -49,6 +45,7 @@
 
 #include "../../shared/closure_end.h"
 #include "../../shared/closure_end_places.h"
+#include "../../shared/log_of.h"
 #include "../../shared/loopback_server.h"
 
 #if QB_HAS_SSL
@@ -877,39 +874,7 @@ TEST(Http1ClientFailure, TheOptOutFollowsARedirectToAnotherOrigin) {
 // ------------------------------------------------------------------------------------------------------ the log lines
 namespace http1_client_failure_test {
 
-/// The current threshold of the process's log: the lowest level it writes.
-[[nodiscard]] inline qb::io::log::Level
-log_level() {
-    for (const auto level : {qb::io::log::Level::DEBUG, qb::io::log::Level::VERBOSE, qb::io::log::Level::INFO, qb::io::log::Level::WARN})
-        if (nanolog::is_logged(level))
-            return level;
-    return qb::io::log::Level::CRIT;
-}
-
-/// What the process logged while @p body ran, INFO lines included: a log of its own, then the process's own file and
-/// threshold again (the capture of http1-unclean-end.cpp).
-[[nodiscard]] inline std::string
-log_of(std::function<void()> const &body) {
-    const auto      dir = std::filesystem::temp_directory_path() / ("qbm-http-h1-failure-" + std::to_string(std::random_device{}()));
-    std::error_code ec;
-    EXPECT_TRUE(std::filesystem::create_directory(dir, ec)) << ec.message();
-    const auto base  = dir / "capture";
-    const auto level = log_level();
-    qb::io::log::init(base.string(), 64);
-    qb::io::log::setLevel(qb::io::log::Level::INFO);
-    body();
-    qb::io::log::init("./qb", 512);
-    qb::io::log::setLevel(level);
-    std::string content;
-    {
-        std::ifstream      in(base.string() + ".1.log", std::ios::binary);
-        std::ostringstream bytes;
-        bytes << in.rdbuf();
-        content = bytes.str();
-    }
-    std::filesystem::remove_all(dir, ec);
-    return content;
-}
+using log_of_test::log_of;
 
 [[nodiscard]] inline std::string
 line_of(std::string const &log, std::string const &head) {

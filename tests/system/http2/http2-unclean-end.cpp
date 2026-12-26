@@ -24,12 +24,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
-#include <filesystem>
-#include <fstream>
 #include <functional>
 #include <memory>
-#include <random>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -42,6 +38,7 @@
 #include <unistd.h> // close()
 #endif
 
+#include "../../shared/log_of.h"
 #include "../../shared/loopback_server.h"
 #include "../../shared/ssl_test_resource.h"
 
@@ -285,41 +282,7 @@ inline Session::~Session() {
     ++_owner.destroyed;
 }
 
-/// What the process logged while @p body ran, INFO lines included: a log of its own (the capture of
-/// http2-server-goaway.cpp), then the process's own file and threshold again.
-/// The current threshold of the process's log: the lowest level it writes.
-[[nodiscard]] inline qb::io::log::Level
-log_level() {
-    for (const auto level : {qb::io::log::Level::DEBUG, qb::io::log::Level::VERBOSE, qb::io::log::Level::INFO, qb::io::log::Level::WARN})
-        if (nanolog::is_logged(level))
-            return level;
-    return qb::io::log::Level::CRIT;
-}
-
-[[nodiscard]] std::string
-log_of(const std::function<void()> &body) {
-    const auto      dir = std::filesystem::temp_directory_path() / ("qbm-http-h2-unclean-" + std::to_string(std::random_device{}()));
-    std::error_code ec;
-    EXPECT_TRUE(std::filesystem::create_directory(dir, ec)) << ec.message();
-    const auto base  = dir / "capture";
-    const auto level = log_level();
-    qb::io::log::init(base.string(), 64);
-    qb::io::log::setLevel(qb::io::log::Level::INFO); // the session's own close is an INFO line
-    EXPECT_TRUE(nanolog::log_file_opened());
-    EXPECT_TRUE(nanolog::is_logged(qb::io::log::Level::INFO));
-    body();
-    qb::io::log::init("./qb", 512);
-    qb::io::log::setLevel(level);
-    std::string content;
-    {
-        std::ifstream      in(base.string() + ".1.log", std::ios::binary);
-        std::ostringstream bytes;
-        bytes << in.rdbuf();
-        content = bytes.str();
-    }
-    std::filesystem::remove_all(dir, ec);
-    return content;
-}
+using log_of_test::log_of;
 
 /// A raw TLS client, ALPN h2: the connection preface and an empty SETTINGS, then -- once the server's SETTINGS and its
 /// acknowledgement of ours are read, so that the server has nothing left to write -- a reset, or a close (its FIN). A
