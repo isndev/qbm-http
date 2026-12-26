@@ -4844,6 +4844,100 @@ TEST(Http2FallbackTimeout, ABodySentSlowlyButSteadilyOverTheHttp11FallbackIsServ
     }
     EXPECT_EQ(answer.rfind("HTTP/1.1 200 ", 0), 0u) << answer;
 }
+
+// The fallback serves one exchange a connection, and says so in its answer: a client that keeps a connection asks its next
+// request on another one, where it wrote it on the connection being closed and heard it failed.
+namespace http2_fallback_test {
+class Server;
+class Session : public qb::http2::use<Session>::session<Server> {
+public:
+    explicit Session(Server &server)
+        : session(server) {}
+};
+class Server : public qb::http2::use<Server>::server<Session> {
+public:
+    Server() {
+        const auto answer = [](auto ctx) {
+            ctx->response().body() = "the content";
+            ctx->complete();
+        };
+        router().get("/content", answer);
+        router().head("/content", answer);
+        router().compile();
+    }
+};
+
+struct Thread : qb::http::test::ServerThread<Server> {
+    Thread()
+        : ServerThread([](Server &srv) -> bool {
+            srv.transport().init(qb::io::ssl::Context::server(qb::http::test::ssl_cert_path().string(), qb::http::test::ssl_key_path().string())
+                                     .alpn({"h2", "http/1.1"}));
+            if (srv.transport().listen_v4(0, "127.0.0.1") != 0)
+                return false;
+            srv.start();
+            return true;
+        }) {}
+
+    /// What the server sends for @p request on a connection of its own, to that connection's end.
+    std::string
+    raw(std::string const &request) {
+        qb::io::tcp::ssl::socket sock{qb::io::ssl::Context::client().alpn({"http/1.1"})};
+        sock.set_insecure();
+        EXPECT_EQ(sock.connect_v4("127.0.0.1", port()), 0);
+        EXPECT_EQ(sock.get_alpn_selected_protocol(), "http/1.1");
+        EXPECT_EQ(sock.write(request.data(), request.size()), static_cast<int>(request.size()));
+        EXPECT_EQ(sock.set_nonblocking(true), 0);
+        std::string answer;
+        const auto  deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        char        buffer[4096];
+        while (std::chrono::steady_clock::now() < deadline) {
+            const int n = sock.read(buffer, sizeof buffer);
+            if (n < 0)
+                return answer;
+            if (n > 0)
+                answer.append(buffer, static_cast<std::size_t>(n));
+            else
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ADD_FAILURE() << "the connection did not end";
+        return answer;
+    }
+};
+} // namespace http2_fallback_test
+
+TEST(Http2Fallback, AnAnswerSaysThatItsConnectionCloses) {
+    http2_fallback_test::Thread thread;
+    ASSERT_TRUE(thread.ready());
+    const auto answer = thread.raw("GET /content HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    EXPECT_EQ(answer.rfind("HTTP/1.1 200 ", 0), 0u) << answer;
+    EXPECT_NE(answer.find("\r\nconnection: close\r\n"), std::string::npos) << answer;
+    EXPECT_TRUE(answer.ends_with("\r\n\r\nthe content")) << answer;
+}
+
+TEST(Http2Fallback, AHeadIsAnsweredWithoutTheContentItDescribes) {
+    http2_fallback_test::Thread thread;
+    ASSERT_TRUE(thread.ready());
+    const auto answer = thread.raw("HEAD /content HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    EXPECT_EQ(answer.rfind("HTTP/1.1 200 ", 0), 0u) << answer;
+    EXPECT_NE(answer.find("\r\ncontent-length: 11\r\n"), std::string::npos) << answer;
+    EXPECT_TRUE(answer.ends_with("\r\n\r\n")) << answer;
+}
+
+TEST(Http2Fallback, EachRequestAClientQueuedIsServedOnAConnectionOfItsOwn) {
+    http2_fallback_test::Thread thread;
+    ASSERT_TRUE(thread.ready());
+    qb::io::async::init();
+    const auto origin = "https://127.0.0.1:" + std::to_string(thread.port());
+    const auto client = std::make_shared<qb::http1::Client>(origin);
+    client->set_verify_peer(false);
+    std::vector<int> answers;
+    for (int i = 0; i < 4; ++i) {
+        ASSERT_TRUE(client->push_request(qb::http::Request{qb::http::method::GET, qb::io::uri(origin + "/content")},
+                                         [&](qb::http::Response const &answer) { answers.push_back(answer.status().code()); }));
+    }
+    ASSERT_TRUE(thread.pump_until([&] { return answers.size() == 4; }));
+    EXPECT_EQ(answers, (std::vector<int>{200, 200, 200, 200}));
+}
 #elif QB_HTTP2_CLIENT_CASES == 4 // http2-client-throws: the crossing section (its log helpers serve the part's last case)
 // ===========================================================================
 // What a server sends on a stream the client reset, over real TLS sockets, and what the client says when it closes a

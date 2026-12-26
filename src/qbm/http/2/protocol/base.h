@@ -34,6 +34,7 @@
 #include <cstring>  // For memcpy
 #include <limits>
 #include <memory> // For std::shared_ptr
+#include <new>    // std::bad_alloc: end_for_exception() (Huly QB-1284)
 #include <optional>
 #include <string>
 #include <string_view>
@@ -854,6 +855,7 @@ protected:
     std::size_t              _expected_payload_bytes = 0;
     uint32_t                 _our_max_frame_size     = qb::protocol::http2::DEFAULT_MAX_FRAME_SIZE;
     std::optional<ErrorCode> _last_error_code;
+    bool                     _memory_refused                                    = false; ///< refused_memory()
     uint32_t                 _last_peer_initiated_stream_id_processed_in_goaway = 0;
     uint32_t                 _peer_max_frame_size                               = qb::protocol::http2::DEFAULT_MAX_FRAME_SIZE;
     bool                     _continuation_required                             = false;
@@ -914,6 +916,13 @@ public:
     [[nodiscard]] std::optional<ErrorCode>
     get_last_error_code() const {
         return _last_error_code;
+    }
+
+    /// Whether the connection ended because it was refused memory: for a frame it was reading, or for a header block it
+    /// was writing. What a client tells the requests that end with it (Huly QB-1284).
+    [[nodiscard]] bool
+    refused_memory() const noexcept {
+        return _memory_refused;
     }
 
     /**
@@ -1113,10 +1122,10 @@ public:
             }
         } catch (const std::exception &e) {
             LOG_HTTP_ERROR("HTTP/2 frame processing threw: " << e.what());
-            this->not_ok(ErrorCode::INTERNAL_ERROR);
+            end_for_exception();
         } catch (...) {
             LOG_HTTP_ERROR("HTTP/2 frame processing threw an unknown exception");
-            this->not_ok(ErrorCode::INTERNAL_ERROR);
+            end_for_exception();
         }
     }
 
@@ -1129,6 +1138,7 @@ public:
         _preface_buffer.clear();
         _expected_payload_bytes = 0;
         _last_error_code.reset();
+        _memory_refused         = false;
         _continuation_required  = false;
         _continuation_stream_id = 0;
         _queued_control_replies.clear(); // a new connection's output holds none of the last one's replies (Huly QB-1270)
@@ -1166,7 +1176,7 @@ protected:
      */
     template <typename Reply>
     [[nodiscard]] bool
-    queue_control_reply(const Reply &reply) noexcept {
+    queue_control_reply(const Reply &reply) {
         if (control_replies_at_bound()) [[unlikely]] {
             return false;
         }
@@ -1184,15 +1194,45 @@ protected:
      *        GOAWAY sent while it was dispatched (Huly QB-1270): the side ends the connection before it dispatches that
      *        GOAWAY, and nothing here writes once it has.
      * @return whether the frame was written
+     * @throws std::bad_alloc The output is refused the memory of the frame: nothing of it is in the output (append_frame()).
      */
     template <typename Frame>
     bool
-    write_frame(const Frame &frame) noexcept {
+    write_frame(const Frame &frame) {
         if (!this->ok()) [[unlikely]] {
             return false;
         }
-        this->_io << frame;
+        append_frame(frame);
         return true;
+    }
+
+    /// Puts @p frame in the output whole, or not at all: refused memory between its header and its last octet, what was
+    /// put of it is taken back, and the exception goes on. The peer reads frames one after the other, by the length each
+    /// announces: a part of one left there, and the frame after it was read as its end (Huly QB-1284).
+    template <typename Frame>
+    void
+    append_frame(const Frame &frame) {
+        auto             &out    = this->_io.out();
+        const std::size_t before = out.size();
+        try {
+            this->_io << frame;
+        } catch (...) {
+            if (out.size() > before) {
+                out.free_back(out.size() - before);
+            }
+            throw;
+        }
+    }
+
+    /// Encodes @p fields with @p encoder into @p block. An exception ends the connection: the encoder adds a field to its
+    /// table as it encodes it, the peer to its own as it reads it, and a block that does not leave whole parts the two for
+    /// every block after it (RFC 9113 §4.3, RFC 7541 §2.2). send_headers_with_continuation() and
+    /// send_push_promise_with_continuation() hold the same rule for the frames of the block, and what else may ask for
+    /// memory comes before the block is encoded (Huly QB-1284).
+    template <typename Encoder, typename Fields>
+    [[nodiscard]] bool
+    encode_header_block(Encoder &encoder, const Fields &fields, std::vector<uint8_t> &block) {
+        return whole_or_ended([&] { return encoder.encode(fields, block); });
     }
 
     /// Whether the GOAWAY the peer just sent is logged at WARN: one that carries an error, or one whose number on the
@@ -1215,7 +1255,7 @@ protected:
 
     /// The reply just written is queued: it ends where the output ends now.
     void
-    control_reply_written() noexcept {
+    control_reply_written() {
         _queued_control_replies.push_back(control_reply_end());
     }
 
@@ -1263,7 +1303,38 @@ protected:
      *          sides' trailers -- goes through here (Huly QB-522).
      */
     [[nodiscard]] bool
-    send_headers_with_continuation(uint32_t stream_id, uint8_t first_frame_flags, std::vector<uint8_t> &&encoded_header_block) noexcept {
+    send_headers_with_continuation(uint32_t stream_id, uint8_t first_frame_flags, std::vector<uint8_t> &&encoded_header_block) {
+        return whole_or_ended([&] { return write_headers(stream_id, first_frame_flags, std::move(encoded_header_block)); });
+    }
+
+    /**
+     * @brief Send a PUSH_PROMISE header block: the PUSH_PROMISE frame (promised stream id + the
+     *        first fragment) followed by CONTINUATION frames, each within the peer's
+     *        SETTINGS_MAX_FRAME_SIZE (RFC 9113 §6.6, §6.10).
+     * @details The 4-octet promised stream id counts against the first frame's size.
+     */
+    [[nodiscard]] bool
+    send_push_promise_with_continuation(uint32_t associated_stream_id, uint32_t promised_stream_id,
+                                        std::vector<uint8_t> &&encoded_header_block) {
+        return whole_or_ended([&] { return write_push_promise(associated_stream_id, promised_stream_id, std::move(encoded_header_block)); });
+    }
+
+private:
+    /// Runs @p step, one of a header block; an exception it leaves with ends the connection first, then goes on
+    /// (encode_header_block()).
+    template <typename Step>
+    [[nodiscard]] bool
+    whole_or_ended(Step &&step) {
+        try {
+            return std::forward<Step>(step)();
+        } catch (...) {
+            end_for_exception();
+            throw;
+        }
+    }
+
+    [[nodiscard]] bool
+    write_headers(uint32_t stream_id, uint8_t first_frame_flags, std::vector<uint8_t> &&encoded_header_block) {
         const auto        max_fragment_size = static_cast<std::size_t>(std::max<uint32_t>(1, this->get_peer_max_frame_size()));
         const std::size_t first_size        = std::min(max_fragment_size, encoded_header_block.size());
         const bool        last_fragment     = first_size == encoded_header_block.size();
@@ -1290,15 +1361,8 @@ protected:
         return last_fragment || send_continuation_frames(stream_id, encoded_header_block, first_size);
     }
 
-    /**
-     * @brief Send a PUSH_PROMISE header block: the PUSH_PROMISE frame (promised stream id + the
-     *        first fragment) followed by CONTINUATION frames, each within the peer's
-     *        SETTINGS_MAX_FRAME_SIZE (RFC 9113 §6.6, §6.10).
-     * @details The 4-octet promised stream id counts against the first frame's size.
-     */
     [[nodiscard]] bool
-    send_push_promise_with_continuation(uint32_t associated_stream_id, uint32_t promised_stream_id,
-                                        std::vector<uint8_t> &&encoded_header_block) noexcept {
+    write_push_promise(uint32_t associated_stream_id, uint32_t promised_stream_id, std::vector<uint8_t> &&encoded_header_block) {
         const auto max_frame_size =
             static_cast<std::size_t>(std::max<uint32_t>(PUSH_PROMISE_MIN_PAYLOAD_SIZE + 1, this->get_peer_max_frame_size()));
         const std::size_t first_size = std::min(max_frame_size - PUSH_PROMISE_MIN_PAYLOAD_SIZE, encoded_header_block.size());
@@ -1322,7 +1386,7 @@ protected:
      *        when the first frame already carried the whole block.
      */
     [[nodiscard]] bool
-    send_continuation_frames(uint32_t stream_id, const std::vector<uint8_t> &encoded_header_block, std::size_t offset) noexcept {
+    send_continuation_frames(uint32_t stream_id, const std::vector<uint8_t> &encoded_header_block, std::size_t offset) {
         const auto max_fragment_size = static_cast<std::size_t>(std::max<uint32_t>(1, this->get_peer_max_frame_size()));
         while (offset < encoded_header_block.size()) {
             const std::size_t fragment_size  = std::min(max_fragment_size, encoded_header_block.size() - offset);
@@ -1344,6 +1408,7 @@ protected:
         return true;
     }
 
+protected:
     /**
      * @brief Set protocol to error state without specific reason
      */
@@ -1351,6 +1416,19 @@ protected:
     not_ok() noexcept override {
         _last_error_code.reset();
         Base::not_ok();
+    }
+
+    /// In a handler: ends the connection for the exception being handled, INTERNAL_ERROR, and notes whether it was for
+    /// want of memory (refused_memory()).
+    void
+    end_for_exception() noexcept {
+        try {
+            throw;
+        } catch (std::bad_alloc const &) {
+            _memory_refused = true;
+        } catch (...) {
+        }
+        this->not_ok(ErrorCode::INTERNAL_ERROR);
     }
 
     /**
@@ -1378,7 +1456,7 @@ protected:
      * @return true when the frame is refused (the connection is ended), false when it may be dispatched
      */
     [[nodiscard]] bool
-    refuse_no_progress_frame() noexcept {
+    refuse_no_progress_frame() {
         std::int64_t second = 0;
         if constexpr (keeps_no_progress_clock<IO_Handler>) {
             second = this->_io.no_progress_clock_seconds();
@@ -1424,7 +1502,7 @@ protected:
      * @return Always returns false for convenience in error paths
      */
     [[nodiscard]] bool
-    report_frame_error(ErrorCode error_code, const std::string &message, uint32_t stream_id = 0) noexcept {
+    report_frame_error(ErrorCode error_code, const std::string &message, uint32_t stream_id = 0) {
         this->not_ok(error_code);
         static_cast<SideProtocol *>(this)->handle_framer_detected_error(error_code, message, stream_id);
         return false;
@@ -1439,7 +1517,7 @@ protected:
      * @return false if validation fails, true otherwise
      */
     [[nodiscard]] bool
-    validate_payload_size(std::size_t expected_size, std::size_t actual_size, const std::string &frame_type_name, uint32_t stream_id) noexcept {
+    validate_payload_size(std::size_t expected_size, std::size_t actual_size, const std::string &frame_type_name, uint32_t stream_id) {
         if (expected_size != actual_size) {
             return report_frame_error(ErrorCode::FRAME_SIZE_ERROR, frame_type_name + " frame payload incorrect size.", stream_id);
         }
@@ -1455,7 +1533,7 @@ protected:
      * @return false if validation fails, true otherwise
      */
     [[nodiscard]] bool
-    validate_min_payload_size(std::size_t min_size, std::size_t actual_size, const std::string &frame_type_name, uint32_t stream_id) noexcept {
+    validate_min_payload_size(std::size_t min_size, std::size_t actual_size, const std::string &frame_type_name, uint32_t stream_id) {
         if (actual_size < min_size) {
             return report_frame_error(ErrorCode::FRAME_SIZE_ERROR, frame_type_name + " frame payload too short.", stream_id);
         }
@@ -1471,7 +1549,7 @@ protected:
      * @return Pair<pad_length, success>
      */
     [[nodiscard]] std::pair<uint8_t, bool>
-    validate_padded_frame(const uint8_t *&p_data, std::size_t &p_len, const std::string &frame_type_name, uint32_t stream_id) noexcept {
+    validate_padded_frame(const uint8_t *&p_data, std::size_t &p_len, const std::string &frame_type_name, uint32_t stream_id) {
         if (p_len == 0) {
             (void) report_frame_error(ErrorCode::FRAME_SIZE_ERROR, "Padded " + frame_type_name + " frame too short for Pad Length.", stream_id);
             return {0, false};
@@ -1500,7 +1578,7 @@ protected:
      */
     template <typename FramePayloadType>
     [[nodiscard]] bool
-    send_frame_internal(const FrameHeader &header, const FramePayloadType &payload, std::size_t payload_size_for_header) noexcept {
+    send_frame_internal(const FrameHeader &header, const FramePayloadType &payload, std::size_t payload_size_for_header) {
         Http2FrameData<FramePayloadType> frame_to_send;
         frame_to_send.header = header;
         frame_to_send.header.set_payload_length(static_cast<uint32_t>(payload_size_for_header));
@@ -1554,7 +1632,7 @@ protected:
      * @param stream_id_context The frame's stream, 0 for stream 0: context only, never a stream to reset
      */
     void
-    handle_framer_detected_error(ErrorCode reason, const std::string &message, uint32_t stream_id_context) noexcept {
+    handle_framer_detected_error(ErrorCode reason, const std::string &message, uint32_t stream_id_context) {
         if constexpr (qb::has_on<SideProtocol, ErrorCode, const std::string &, uint32_t>) {
             static_cast<SideProtocol *>(this)->handle_framer_detected_error(reason, message, stream_id_context);
         }
@@ -1651,7 +1729,7 @@ private:
      * @brief Handle frames with zero payload
      */
     void
-    handle_zero_payload_frame_dispatch() noexcept {
+    handle_zero_payload_frame_dispatch() {
         if (!this->ok())
             return;
 
@@ -1780,7 +1858,7 @@ private:
      * @return true if parsing succeeded, false on error
      */
     [[nodiscard]] bool
-    handle_payload_frame_dispatch(std::string_view payload_view) noexcept {
+    handle_payload_frame_dispatch(std::string_view payload_view) {
         if (!this->ok())
             return false;
 
@@ -1819,7 +1897,7 @@ private:
      * @brief Handle DATA frame payload parsing
      */
     [[nodiscard]] bool
-    handle_data_frame_payload(const uint8_t *payload_data, std::size_t payload_size) noexcept {
+    handle_data_frame_payload(const uint8_t *payload_data, std::size_t payload_size) {
         Http2FrameData<DataFrame> data_f;
         data_f.header         = _current_frame_header;
         const uint8_t *p_data = payload_data;
@@ -1851,7 +1929,7 @@ private:
      * @brief Handle HEADERS frame payload parsing
      */
     [[nodiscard]] bool
-    handle_headers_frame_payload(const uint8_t *payload_data, std::size_t payload_size) noexcept {
+    handle_headers_frame_payload(const uint8_t *payload_data, std::size_t payload_size) {
         Http2FrameData<HeadersFrame> headers_f;
         headers_f.header          = _current_frame_header;
         const uint8_t *p_data     = payload_data;
@@ -1901,7 +1979,7 @@ private:
      * @brief Handle PRIORITY frame payload parsing
      */
     [[nodiscard]] bool
-    handle_priority_frame_payload(const uint8_t *payload_data, std::size_t payload_size) noexcept {
+    handle_priority_frame_payload(const uint8_t *payload_data, std::size_t payload_size) {
         // A PRIORITY that is not 5 octets is a STREAM error (RFC 9113 §6.3): a side that handles stream frame errors gets it
         // and the frame layer reads on; it ended the connection, without a GOAWAY (Huly QB-1270).
         if constexpr (requires(SideProtocol &side) { side.on_stream_frame_error(ErrorCode::FRAME_SIZE_ERROR, std::string{}, 1u); }) {
@@ -1935,7 +2013,7 @@ private:
      * @brief Handle RST_STREAM frame payload parsing
      */
     [[nodiscard]] bool
-    handle_rst_stream_frame_payload(const uint8_t *payload_data, std::size_t payload_size) noexcept {
+    handle_rst_stream_frame_payload(const uint8_t *payload_data, std::size_t payload_size) {
         if (!validate_payload_size(4, payload_size, "RST_STREAM", _current_frame_header.get_stream_id())) {
             return false;
         }
@@ -1952,7 +2030,7 @@ private:
      * @brief Handle SETTINGS frame payload parsing
      */
     [[nodiscard]] bool
-    handle_settings_frame_payload(const uint8_t *payload_data, std::size_t payload_size) noexcept {
+    handle_settings_frame_payload(const uint8_t *payload_data, std::size_t payload_size) {
         if (_current_frame_header.flags & FLAG_ACK) {
             return report_frame_error(ErrorCode::FRAME_SIZE_ERROR, "SETTINGS ACK frame with payload.", _current_frame_header.get_stream_id());
         }
@@ -1981,7 +2059,7 @@ private:
      * @brief Handle PUSH_PROMISE frame payload parsing
      */
     [[nodiscard]] bool
-    handle_push_promise_frame_payload(const uint8_t *payload_data, std::size_t payload_size) noexcept {
+    handle_push_promise_frame_payload(const uint8_t *payload_data, std::size_t payload_size) {
         Http2FrameData<PushPromiseFrame> pp_f;
         pp_f.header               = _current_frame_header;
         const uint8_t *p_data     = payload_data;
@@ -2016,7 +2094,7 @@ private:
      * @brief Handle PING frame payload parsing
      */
     [[nodiscard]] bool
-    handle_ping_frame_payload(const uint8_t *payload_data, std::size_t payload_size) noexcept {
+    handle_ping_frame_payload(const uint8_t *payload_data, std::size_t payload_size) {
         if (!validate_payload_size(8, payload_size, "PING", _current_frame_header.get_stream_id())) {
             return false;
         }
@@ -2041,7 +2119,7 @@ private:
      * @brief Handle GOAWAY frame payload parsing
      */
     [[nodiscard]] bool
-    handle_goaway_frame_payload(const uint8_t *payload_data, std::size_t payload_size) noexcept {
+    handle_goaway_frame_payload(const uint8_t *payload_data, std::size_t payload_size) {
         if (!validate_min_payload_size(8, payload_size, "GOAWAY", _current_frame_header.get_stream_id())) {
             return false;
         }
@@ -2079,7 +2157,7 @@ private:
      * @return true to dispatch it; false when it is ignored or refused (refused: the connection is ended)
      */
     [[nodiscard]] bool
-    admit_goaway(uint32_t last_stream_id, ErrorCode error_code) noexcept {
+    admit_goaway(uint32_t last_stream_id, ErrorCode error_code) {
         if (_goaways_received++ != 0) {
             if (last_stream_id > _goaway_received_last_stream_id) [[unlikely]] {
                 return report_frame_error(ErrorCode::PROTOCOL_ERROR, "GOAWAY last-stream-id increased", 0);
@@ -2102,7 +2180,7 @@ private:
      * @brief Handle WINDOW_UPDATE frame payload parsing
      */
     [[nodiscard]] bool
-    handle_window_update_frame_payload(const uint8_t *payload_data, std::size_t payload_size) noexcept {
+    handle_window_update_frame_payload(const uint8_t *payload_data, std::size_t payload_size) {
         if (!validate_payload_size(4, payload_size, "WINDOW_UPDATE", _current_frame_header.get_stream_id())) {
             return false;
         }
@@ -2142,7 +2220,7 @@ private:
      * @brief Handle CONTINUATION frame payload parsing
      */
     [[nodiscard]] bool
-    handle_continuation_frame_payload(const uint8_t *payload_data, std::size_t payload_size) noexcept {
+    handle_continuation_frame_payload(const uint8_t *payload_data, std::size_t payload_size) {
         Http2FrameData<ContinuationFrame> cont_f;
         cont_f.header = _current_frame_header;
         cont_f.payload.header_block_fragment.assign(payload_data, payload_data + payload_size);

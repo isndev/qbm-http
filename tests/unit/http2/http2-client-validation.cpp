@@ -156,8 +156,8 @@ struct ClientTestPeer {
     static std::vector<std::uint64_t>
     waiting_numbers(Client const &client) {
         std::vector<std::uint64_t> numbers;
-        for (auto const &context : client._pending_requests)
-            numbers.push_back(context->id);
+        for (auto const *waits = client._pending_requests.first(); waits; waits = waits->waits_behind)
+            numbers.push_back(waits->id);
         return numbers;
     }
     /// A request in flight as hold() holds one, with the number its push gave it. @return that number.

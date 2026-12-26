@@ -50,10 +50,13 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include <qb/io/async.h>
@@ -64,6 +67,7 @@
 
 #include "../coro.h"
 #include "../detail/callable.h"
+#include "../detail/waiting_line.h"
 #include "../logger.h"
 #include "../request.h"
 #include "../response.h"
@@ -136,6 +140,9 @@ struct RequestContext {
     std::uint32_t   sent_as    = 0;
     RequestContext *due_before = nullptr;
     RequestContext *due_after  = nullptr;
+    /// While it waits: the request that waits ahead of it and the one that waits behind it (qb::http::detail::waiting_line).
+    RequestContext *waits_ahead  = nullptr;
+    RequestContext *waits_behind = nullptr;
 };
 
 /**
@@ -253,7 +260,7 @@ private:
      *          in flight and hold() reads none to place it; one sent after a later-pushed one -- a callback under a send
      *          that sends another first -- is placed by its instant, the requests pushed after it read. A request that
      *          fails on its stream is found by that stream. The map's keys, insertions and erasures are what they were: its
-     *          walk order -- the order a close and a GOAWAY answer in -- is unchanged. A timeout answers from the order.
+     *          walk order -- the order a close answers in -- is unchanged. A timeout and a GOAWAY answer from the order.
      */
     class in_flight_requests {
     public:
@@ -302,10 +309,10 @@ private:
             return _by_key.bucket_count();
         }
         /// @p context, sent on its stream under @p key, placed in the order by its push's instant: after every request
-        /// pushed no later. Nothing is held when an allocation fails.
-        void hold(uint32_t key, std::unique_ptr<RequestContext> context);
-        /// The request at @p it, out of the registry and of both indexes; @return it, and in @p next the entry after it.
-        [[nodiscard]] std::unique_ptr<RequestContext> release(iterator it, iterator *next = nullptr) noexcept;
+        /// pushed no later. Nothing is held when an allocation fails, and @p context is still the caller's.
+        void hold(uint32_t key, std::unique_ptr<RequestContext> &&context);
+        /// The request at @p it, out of the registry and of both indexes; @return it.
+        [[nodiscard]] std::unique_ptr<RequestContext> release(iterator it) noexcept;
         /// Every request, out: the map as it was, for what answers them in its order; the indexes are empty.
         [[nodiscard]] map_type release_all() noexcept;
         /// The oldest request in flight -- the first pushed of those not answered, the first due --, null with none.
@@ -344,7 +351,9 @@ private:
         RequestContext                               *_newest = nullptr;
     };
 
-    std::deque<std::unique_ptr<RequestContext>>                       _pending_requests;
+    using waiting_requests = qb::http::detail::waiting_line<RequestContext>;
+
+    waiting_requests                                                  _pending_requests;
     in_flight_requests                                                _active_requests;
     qb::unordered_map<uint64_t, std::unique_ptr<BatchRequestContext>> _active_batches;
     uint64_t                                                          _next_batch_id   = 1;
@@ -795,8 +804,17 @@ private:
     void process_pending_requests(from who = from::the_loop, std::uint64_t own_request = 0, std::uint64_t own_batch = 0,
                                   std::chrono::steady_clock::time_point own_instant = {}, ResponseCallback *moved_from = nullptr);
     /// The pass itself (process_pending_requests() holds the client around it). With @p a_throw_is_kept, the pass that
-    /// runs again: what the callback of a request refused here throws is dropped, and the pass goes on.
-    void send_pending(from who, bool a_throw_is_kept = false);
+    /// runs again: what the callback of a request refused here throws is dropped, and the pass goes on. @p own_request /
+    /// @p own_batch, as there: a request of theirs there is no memory to send is put back in the queue and the exception
+    /// leaves -- the push's one outcome --; any other such request is answered here, and the pass goes on (Huly QB-1284).
+    void send_pending(from who, std::uint64_t own_request, std::uint64_t own_batch, bool a_throw_is_kept = false);
+    /// Sends @p context and holds it in flight. @return false when the protocol refused it, @p field_refusal naming the
+    /// field when it is for one. An exception leaves @p context, its request spent, to the caller, and no stream open for it.
+    [[nodiscard]] bool send_one(std::unique_ptr<RequestContext> &context, std::string &field_refusal);
+    /// Gives up the stream of a request that is answered without its server: RST_STREAM(CANCEL), of which the protocol
+    /// tells nothing here. @return whether it was written: with no connection there is none to write, and with no memory for it the
+    /// stream stays until the server ends it, what the server answers there dropped (Huly QB-1284).
+    bool give_up_stream(std::uint32_t stream_id) noexcept;
 
     /// Handle successful connection
     void handle_connection_success();
@@ -807,7 +825,7 @@ private:
      */
     /// A connection that never came up: every request it was for fails, never written -- @p failure, `unavailable` at
     /// every call, a TLS handshake refused included --, @p error_message naming the cause (Huly QB-1284).
-    void handle_connection_failure(const std::string &error_message, std::error_code const &failure);
+    void handle_connection_failure(std::string_view error_message, std::error_code const &failure);
 
     /**
      * @brief Complete a request with response
@@ -821,12 +839,14 @@ private:
      * @param stream_id Stream ID of the request
      * @param error_message Error description
      */
-    bool fail_request(uint32_t stream_id, const std::string &error_message, qb::http::status status, std::error_code const &failure);
+    bool fail_request(uint32_t stream_id, std::string_view error_message, qb::http::status status, std::error_code const &failure);
+    /// The request in flight at @p held, out of the registry, answered with that failure.
+    void fail_held(in_flight_requests::iterator held, std::string_view error_message, qb::http::status status, std::error_code const &failure);
 
     /**
      * @brief Fail active streams that the peer explicitly did not process in GOAWAY.
      */
-    void fail_active_requests_after_goaway(uint32_t last_stream_id, const std::string &error_message,
+    void fail_active_requests_after_goaway(uint32_t last_stream_id, std::string_view error_message,
                                            std::vector<uint32_t> const &responses_begun);
 
     /**
@@ -838,23 +858,23 @@ private:
      * @brief Fail all active requests
      * @param error_message Error description
      */
-    void fail_all_requests(const std::string &error_message, std::error_code const &in_flight);
+    void fail_all_requests(std::string_view error_message, std::error_code const &in_flight);
     /// The outstanding work, out of the client: what a failure answers once the registries no longer hold it.
     struct DetachedRequests {
         in_flight_requests::map_type                                      active;
-        std::deque<std::unique_ptr<RequestContext>>                       pending;
+        waiting_requests                                                  pending;
         qb::unordered_map<uint64_t, std::unique_ptr<BatchRequestContext>> batches;
     };
     /// Takes every request and every batch the client holds: from here on a push is new work, which the failure of what
     /// was taken does not answer.
-    [[nodiscard]] DetachedRequests detach_requests();
+    [[nodiscard]] DetachedRequests detach_requests() noexcept;
     /// For the destructor: ends, unheard, what no pass could answer. Allocates nothing.
     void let_go_of_unanswered_requests() noexcept;
     /// Answers what detach_requests() took, each with @p error_message. fail_all_requests() is the two, one after the other.
     /// Every one is answered whatever a callback throws; under a call of the program the first exception goes on last.
     /// A request in flight -- written on its stream -- fails with @p in_flight, a queued one, never written, with
     /// @p never_written -- `client_errc::unavailable` at every call --; a batch's members each with theirs (Huly QB-1284).
-    void fail_detached(DetachedRequests detached, const std::string &error_message, from who, std::error_code const &in_flight,
+    void fail_detached(DetachedRequests detached, std::string_view error_message, from who, std::error_code const &in_flight,
                        std::error_code const &never_written);
     /// Takes back, unanswered, what a call of the program pushed and an exception is leaving that call with: the request
     /// @p request_id, or every member of the batch @p batch_id and the batch with its callback -- queued, in flight (its
@@ -900,7 +920,7 @@ private:
     void tell_connect(ConnectionCallback &callback, bool ok, std::string const &error, from who);
     /// The outcome of the connect()s that @p waited, taken out of the client: every one hears, whatever another throws or
     /// ends. @return the first exception, for the program's call to throw on; none under the loop, which contains them.
-    std::exception_ptr tell_connects(qb::http::detail::callable_list<ConnectionCallback> waited, bool ok, std::string const &error, from who);
+    std::exception_ptr tell_connects(qb::http::detail::callable_list<ConnectionCallback> waited, bool ok, std::string_view error, from who);
     /// The answer of @p batch, out of the registry, told to its callback, which ends with that call: now, or kept.
     void tell_batch(BatchRequestContext &batch, from who, std::uint64_t batch_id);
     /// The answer of one request -- its response, a failure, a refusal --: a member of a batch is recorded in its batch at
@@ -909,8 +929,8 @@ private:
     void give(RequestContext &ctx, qb::http::Response &&response, from who = from::the_loop);
     /// One member of a batch has its answer: recorded; the batch's callback is told when it was the last.
     void batch_member_answered(std::uint64_t batch_id, std::size_t index, qb::http::Response &&response, from who);
-    /// Asks the client's turn of the loop, if it is not asked.
-    void ask_turn() noexcept;
+    /// Asks the client's turn of the loop, if it is not asked; false when it cannot be (an allocation).
+    bool ask_turn() noexcept;
     /// The client's turn: what was owed as it starts is heard, in order.
     void run_turn() noexcept;
     /// A close or a failure runs the callbacks of what it ends: the coroutine connect() answers there at once -- one rule, as
@@ -953,12 +973,12 @@ private:
      *        reconnection decision the transport's `disconnected` event makes. The body of
      *        `disconnect()`, without the run reset an explicit disconnect implies.
      */
-    void close_connection(const std::string &error_message, from who, std::error_code const &in_flight);
+    void close_connection(std::string_view error_message, from who, std::error_code const &in_flight);
     /**
      * @brief Fail the outstanding work as a failure pass: a request pushed from one of its
      *        callbacks queues (auto-reconnect on) instead of connecting on its own.
      */
-    void run_failure_pass(const std::string &error_message, std::error_code const &in_flight);
+    void run_failure_pass(std::string_view error_message, std::error_code const &in_flight);
 
     /**
      * @brief Create error response
@@ -967,8 +987,8 @@ private:
      * @return Error response object
      */
     /// A response the client makes itself, `Response::failure` @p failure: a required argument of every function that
-    /// makes one, so that no site can leave it out (Huly QB-1284).
-    qb::http::Response create_error_response(qb::http::status status, const std::string &message, std::error_code const &failure);
+    /// makes one, so that no site can leave it out (Huly QB-1284). Never throws (qb::http::detail::made_by_the_client()).
+    static qb::http::Response create_error_response(qb::http::status status, std::string_view message, std::error_code const &failure) noexcept;
 };
 using client = Client;
 

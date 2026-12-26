@@ -205,6 +205,7 @@ private:
     qb::io::async::IProtocol const *_handshake_protocol{nullptr};
     bool                            _draining{false}; ///< The server drains (http2_begin_drain(), Huly QB-91)
     bool _client_goaway_logged{false};                ///< A NO_ERROR GOAWAY of the client was logged (on(Http2GoAwayEvent), Huly QB-1270)
+    bool _http1_head{false};                          ///< The HTTP/1.1 fallback's request is a HEAD
     bool _closed_after_delivering{false};             ///< close_after_delivering() was asked: an end of reason 0 is the session's own
 
     /// qb-io's close_after_deliver(), remembered: the end it makes -- reason 0, no error -- is this session's, not the
@@ -404,7 +405,7 @@ private:
         // The pieces the socket's write cap held back leave first -- before the map is consulted: stream_end() forgets
         // its stream before the flush that may stop for room, so the map can be empty while a tail still waits.
         if (auto *const waiting = live_http2_protocol(); waiting && waiting->streams_wait_for_socket())
-            waiting->resume_streamed_responses();
+            or_end_session([waiting] { waiting->resume_streamed_responses(); });
         if (_streams.empty())
             return;
         // Read again: the resume can refuse a trailer section and reset its stream, whose observer cancels a context,
@@ -474,6 +475,38 @@ private:
     end_session(qb::http::DisconnectedReason reason) noexcept {
         if (this->is_connected())
             this->disconnect(reason);
+    }
+
+    /// What this session was doing for stream @p stream_id threw -- its memory refused --: called in the handler, before the
+    /// exception goes on. The stream is reset, which cancels its context, and the connection serves the others; it ends
+    /// when its protocol ended for that exception, or has no memory for the reset either (Huly QB-1284).
+    void
+    give_up_stream(uint32_t stream_id, qb::protocol::http2::ErrorCode error_code = qb::protocol::http2::ErrorCode::INTERNAL_ERROR) noexcept {
+        auto *const protocol = live_http2_protocol();
+        if (!protocol)
+            return;
+        bool serving = false;
+        {
+            const auto pass = this->protocol_pass(); // the reset's observer cancels a context (as reset_stream())
+            protocol->give_up_stream(stream_id, error_code);
+            serving = protocol->ok();
+        }
+        if (serving)
+            this->ready_to_write();
+        else
+            end_session(qb::http::DisconnectedReason::ServerError);
+    }
+
+    /// Runs @p step, which nobody hears an exception of: one -- memory refused -- ends the connection (Huly QB-1284).
+    template <typename Step>
+    void
+    or_end_session(Step &&step) noexcept {
+        try {
+            step();
+        } catch (...) {
+            LOG_HTTP_ERROR_PA(this->id(), "HTTP/2 session ended: what it was doing for its connection threw");
+            end_session(qb::http::DisconnectedReason::ServerError);
+        }
     }
 
     /// The drain's last delivery reached its bound (http2_abort_drain()). Delivered, the session is in qb-io's
@@ -626,8 +659,12 @@ public:
         const auto pass       = this->protocol_pass();
         const auto unanswered = this->getTimeout(); // 0: the session has no timeout, a handler no bound
         // The RST_STREAM frames leave as every frame of the protocol does: the session's operator<< arms the write.
-        return protocol->cleanup_idle_streams(now, constants::STREAM_IDLE_TIMEOUT, constants::STREAM_INCOMPLETE_TIMEOUT,
-                                              unanswered > qb::duration::zero() ? unanswered : qb::duration::max());
+        std::uint32_t reset = 0;
+        or_end_session([&] {
+            reset = protocol->cleanup_idle_streams(now, constants::STREAM_IDLE_TIMEOUT, constants::STREAM_INCOMPLETE_TIMEOUT,
+                                                   unanswered > qb::duration::zero() ? unanswered : qb::duration::max());
+        });
+        return reset;
     }
 
     /**
@@ -660,15 +697,18 @@ public:
                                                   << stream_id << " (invalid status code: " << res.status() << ")");
                 return this->out();
             }
-            if (!res.has_header("content-length") && !res.body().empty()) {
-                res.set_header("content-length", std::to_string(res.body().size()));
-            }
             bool sent = false;
-            {
+            try {
+                if (!res.has_header("content-length") && !res.body().empty()) {
+                    res.set_header("content-length", std::to_string(res.body().size()));
+                }
                 // A response the protocol refuses resets its stream, and a closed stream lets a waiting pushed response
                 // out: the observer of either reset may clear the protocols (protocol_pass(), as reset_stream()).
                 const auto pass = this->protocol_pass();
                 sent            = protocol->send_response(stream_id, res);
+            } catch (...) {
+                give_up_stream(stream_id); // before the caller hears it: the client would wait for the answer
+                throw;
             }
             if (!sent) {
                 LOG_HTTP_ERROR_PA(this->id(), "HTTP/2 response send failed for stream " << stream_id);
@@ -681,10 +721,24 @@ public:
             this->ready_to_write();
             this->updateTimeout();
         } else {
-            // HTTP/1.1 fallback: one exchange per connection. The io closes once the response is delivered,
-            // after the peer (qb-io close_after_deliver(), Huly QB-1089): on(eos) used to disconnect at once,
-            // which a peer still sending turns into a reset that can destroy the response (Huly QB-168).
-            qb::io::async::io<session<Derived, Handler>>::operator<<(res);
+            // HTTP/1.1 fallback: one exchange per connection, and the response says so (RFC 9112 §9.6): a client that keeps
+            // its connections asks its next request on another one, where it lost it with this one (Huly QB-1284). The io
+            // closes once the response is delivered, after the peer (qb-io close_after_deliver(), Huly QB-1089): on(eos)
+            // used to disconnect at once, which a peer still sending turns into a reset that can destroy the response
+            // (Huly QB-168).
+            try {
+                if (!res.has_header("Connection"))
+                    res.set_header("Connection", "close");
+                if (_http1_head) {
+                    qb::http::detail::keep_the_head_of(res);
+                    qb::io::async::io<session<Derived, Handler>>::operator<<(qb::http::MessageHead{res});
+                } else {
+                    qb::io::async::io<session<Derived, Handler>>::operator<<(res);
+                }
+            } catch (...) {
+                end_session(qb::http::DisconnectedReason::ServerError); // as above: the exchange is the connection's
+                throw;
+            }
             close_after_delivering();
         }
         return this->out();
@@ -788,25 +842,27 @@ public:
         } catch (...) {
             // This session's own work threw -- an allocation --: whether the head was queued is not known. The stream
             // is reset (RST_STREAM CANCEL) and the request cancelled here, before the exception goes on: nobody else
-            // would, and the peer waited (Huly QB-1283). The reset is contained: what threw first goes on.
+            // would, and the peer waited (Huly QB-1283). What threw first goes on.
             _streams.erase(stream_id);
-            try {
-                (void) reset_stream(stream_id, qb::protocol::http2::ErrorCode::CANCEL);
-            } catch (...) {
-                // the first exception goes on
-            }
+            give_up_stream(stream_id, qb::protocol::http2::ErrorCode::CANCEL);
             ctx.cancel(qb::http::detail::reason_text("the response head could not be sent"));
             throw;
         }
     }
 
     /// Append a piece of a streamed body: DATA frames as far as the windows go, the rest waits in the stream. Each
-    /// piece refreshes the inactivity timeout: a stream that writes is not an idle connection.
+    /// piece refreshes the inactivity timeout: a stream that writes is not an idle connection. A piece it throws for was
+    /// taken, or not (stream_pending() tells): one taken leaves at the next write pass.
     void
     stream_write(qb::http::ResponseStream<Derived> const &stream, std::string_view bytes) {
         auto *const protocol = live_http2_protocol(); // no reset is reachable from a piece: no pass
-        if (!protocol || !protocol->write_streamed_body(static_cast<uint32_t>(stream.stream_id()), bytes))
-            return;
+        try {
+            if (!protocol || !protocol->write_streamed_body(static_cast<uint32_t>(stream.stream_id()), bytes))
+                return;
+        } catch (...) {
+            this->ready_to_write();
+            throw;
+        }
         this->ready_to_write();
         this->updateTimeout();
     }
@@ -865,9 +921,12 @@ public:
         if (!protocol)
             return;
         const auto ctx = stream.context();
-        {
+        try {
             const auto pass = this->protocol_pass(); // a refused trailer section resets the stream (as reset_stream())
             protocol->end_streamed_response(stream_id, ctx ? &ctx->response() : nullptr);
+        } catch (...) {
+            give_up_stream(stream_id); // its end did not leave, and nobody ends it twice
+            throw;
         }
         this->ready_to_write();
         this->updateTimeout();
@@ -884,10 +943,10 @@ public:
         if (!protocol || !this->is_connected())
             return;
         bool reset = false;
-        {
+        or_end_session([&] {
             const auto pass = this->protocol_pass(); // the stall watch's timer comes here (as reset_stream())
             reset           = protocol->abandon_streamed_response(stream_id);
-        }
+        });
         if (reset) {
             this->ready_to_write();
             this->updateTimeout();
@@ -924,8 +983,10 @@ public:
         if (!http2_speaks_http() || this->lingering())
             return;
         if (auto *const protocol = live_http2_protocol()) {
-            if (protocol->begin_graceful_shutdown())
-                this->ready_to_write();
+            or_end_session([this, protocol] {
+                if (protocol->begin_graceful_shutdown())
+                    this->ready_to_write();
+            });
             return;
         }
         if (live_http1_protocol()) {
@@ -956,11 +1017,11 @@ public:
             try {
                 _drain_delivery =
                     std::make_unique<qb::http::detail::loop_timer>(this->linger(), [this]() noexcept { on_drain_delivery_bound(); });
+                protocol->complete_graceful_shutdown();
             } catch (...) {
-                end_session(qb::http::DisconnectedReason::ServerDraining); // no bound, no delivery
+                end_session(qb::http::DisconnectedReason::ServerDraining); // no bound, or no GOAWAY: no delivery
                 return;
             }
-            protocol->complete_graceful_shutdown();
             close_after_delivering();
             this->setTimeout(qb::duration::zero());
             this->ready_to_write();
@@ -1000,7 +1061,14 @@ public:
      * @param event Handshake event
      */
     void
-    on([[maybe_unused]] qb::io::async::event::handshake &&event) {
+    on([[maybe_unused]] qb::io::async::event::handshake &&) {
+        or_end_session([this] { speak_what_was_negotiated(); }); // the handshake's protocol reads: it hears no exception
+    }
+
+private:
+    /// Switches the session to the protocol its TLS handshake negotiated.
+    void
+    speak_what_was_negotiated() {
         auto alpn_proto = this->transport().get_alpn_selected_protocol();
         LOG_HTTP_INFO_PA(this->id(), "Handshake complete. ALPN selected: " << (alpn_proto.empty() ? "none/http1.1" : alpn_proto));
         if (alpn_proto == "h2") {
@@ -1030,6 +1098,7 @@ public:
         }
     }
 
+public:
     /**
      * @brief Handle HTTP/1.1 request
      * @param msg HTTP/1.1 request message
@@ -1062,6 +1131,7 @@ private:
         }
         if (_connection_left) // the hook extracted the session, or its connection ended: the request is no longer its own
             return;
+        _http1_head  = request.method() == qb::http::method::HEAD;
         auto context = _contexts[constants::HTTP11_STREAM_ID] = router().route(this->shared_from_this(), std::move(request));
         if (!context) {
             LOG_HTTP_WARN_PA(this->id(), "HTTP/1.1 request not routed, disconnecting.");

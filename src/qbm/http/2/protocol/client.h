@@ -77,8 +77,16 @@ public:
         const auto it = find(stream_id);
         return it != _sorted.end() && it->stream_id == stream_id ? &_sorted[static_cast<std::size_t>(it - _sorted.cbegin())].window : nullptr;
     }
+    /// Makes the place of one more reset, the only step here that asks for memory: before the reset leaves, so that one that
+    /// left is remembered (Huly QB-1284).
     void
-    remember(std::uint32_t stream_id, std::uint32_t window) {
+    make_room() {
+        for_one_more(_by_age);
+        for_one_more(_sorted);
+    }
+    /// Keeps @p stream_id, in the place make_room() made.
+    void
+    remember(std::uint32_t stream_id, std::uint32_t window) noexcept {
         if (_by_age.size() < capacity) {
             _by_age.push_back(stream_id);
         } else { // the oldest reset is forgotten: its slot takes this one
@@ -112,9 +120,17 @@ private:
         return std::lower_bound(_sorted.cbegin(), _sorted.cend(), stream_id, [](const entry &e, std::uint32_t id) { return e.stream_id < id; });
     }
     static constexpr std::size_t capacity = ::qb::http2::protocol_limits::MAX_RESET_STREAMS_REMEMBERED;
-    std::vector<std::uint32_t>   _by_age; ///< In the order they were reset; once full, a ring whose oldest is at _oldest
-    std::vector<entry>           _sorted; ///< The same ids, ascending, each with its window left
-    std::size_t                  _oldest = 0;
+    /// Room for one more, doubled as a vector's own growth is and never past the bound.
+    template <typename T>
+    static void
+    for_one_more(std::vector<T> &kept) {
+        if (kept.size() == kept.capacity() && kept.size() < capacity) {
+            kept.reserve(std::min(capacity, std::max<std::size_t>(2 * kept.size(), 8)));
+        }
+    }
+    std::vector<std::uint32_t> _by_age; ///< In the order they were reset; once full, a ring whose oldest is at _oldest
+    std::vector<entry>         _sorted; ///< The same ids, ascending, each with its window left
+    std::size_t                _oldest = 0;
 };
 } // namespace detail
 
@@ -338,7 +354,7 @@ private:
                 this->get_io_handler().on(Http2StreamLeftEvent{});
             } catch (...) {
                 LOG_HTTP_ERROR_PA(0, "Client: the handler of a stream that left threw");
-                this->not_ok(ErrorCode::INTERNAL_ERROR);
+                this->end_for_exception();
             }
         }
     }
@@ -489,8 +505,7 @@ public:
         _reset_streams.clear();
         _headers_on_closed_streams = 0;
 
-        // Reset our settings and derived values
-        this->initialize_our_settings_map();
+        // Our settings are the constructor's, and stay: made again here, they asked for memory (Huly QB-1284).
         _our_max_frame_size =
             this->get_setting_value_or_default(Http2SettingIdentifier::SETTINGS_MAX_FRAME_SIZE, DEFAULT_SETTINGS_MAX_FRAME_SIZE);
 
@@ -525,7 +540,7 @@ public:
 
     // Called by FramerBase (Http2Protocol)
     void
-    on(qb::protocol::http2::PrefaceCompleteEvent /*event*/) noexcept {
+    on(qb::protocol::http2::PrefaceCompleteEvent /*event*/) {
         LOG_HTTP_INFO_PA(0, "Client: HTTP/2 preface complete event received");
 
         if (!this->ok() || !_connection_active) {
@@ -591,7 +606,7 @@ public:
 
     // Called by FramerBase (Http2Protocol)
     void
-    on(Http2FrameData<DataFrame> data_event) noexcept {
+    on(Http2FrameData<DataFrame> data_event) {
         if (!this->FramerBase::ok())
             return;
         const auto stream_id = data_event.header.get_stream_id(); // Corrected
@@ -734,7 +749,7 @@ public:
      * @param headers_event HEADERS frame event
      */
     void
-    on(Http2FrameData<HeadersFrame> headers_event) noexcept {
+    on(Http2FrameData<HeadersFrame> headers_event) {
         LOG_HTTP_DEBUG_PA(headers_event.header.get_stream_id(), "Client: Received HEADERS frame");
 
         auto *stream_ptr = get_stream_by_id(headers_event.header.get_stream_id());
@@ -800,7 +815,7 @@ public:
      * @param continuation_event CONTINUATION frame event
      */
     void
-    on(Http2FrameData<ContinuationFrame> continuation_event) noexcept {
+    on(Http2FrameData<ContinuationFrame> continuation_event) {
         if (_active_header_block_stream_id == 0 || _active_header_block_stream_id != continuation_event.header.get_stream_id()) {
             this->send_goaway_and_close(ErrorCode::PROTOCOL_ERROR, "CONTINUATION for unexpected stream.");
             return;
@@ -910,7 +925,7 @@ public:
 
     // Called by FramerBase (Http2Protocol)
     void
-    on(Http2FrameData<SettingsFrame> settings_event) noexcept {
+    on(Http2FrameData<SettingsFrame> settings_event) {
         LOG_HTTP_DEBUG_PA(0, "Client: Received SETTINGS frame");
 
         if (!this->ok() || !_connection_active) {
@@ -1025,7 +1040,7 @@ public:
 
     // Called by FramerBase (Http2Protocol)
     void
-    on(Http2FrameData<RstStreamFrame> rst_event) noexcept {
+    on(Http2FrameData<RstStreamFrame> rst_event) {
         if (!this->ok() || !_connection_active)
             return;
 
@@ -1061,7 +1076,7 @@ public:
 
     // Called by FramerBase (Http2Protocol)
     void
-    on(Http2FrameData<PushPromiseFrame> pp_event) noexcept {
+    on(Http2FrameData<PushPromiseFrame> pp_event) {
         if (!this->ok() || !_connection_active)
             return;
 
@@ -1255,7 +1270,7 @@ public:
 
     // Called by FramerBase (Http2Protocol)
     void
-    on(Http2FrameData<GoAwayFrame> goaway_event) noexcept {
+    on(Http2FrameData<GoAwayFrame> goaway_event) {
         const std::string debug_data_str(goaway_event.payload.additional_debug_data.begin(), goaway_event.payload.additional_debug_data.end());
         // At WARN for an error, or at each power of two of their count on the connection: one a server lowers for ever is
         // dispatched each time, and logged each time it was (Huly QB-1270).
@@ -1341,7 +1356,7 @@ public:
 
     // Called by FramerBase (Http2Protocol)
     void
-    on(Http2FrameData<WindowUpdateFrame> wu_event) noexcept {
+    on(Http2FrameData<WindowUpdateFrame> wu_event) {
         LOG_HTTP_TRACE_PA(wu_event.header.get_stream_id(),
                           "Client: Received WINDOW_UPDATE frame with increment " << wu_event.payload.window_size_increment);
         // LOG_DEBUG_PA("ClientHttp2Protocol", "[HTTP/2 Client] Received WINDOW_UPDATE frame on stream " << wu_event.header.get_stream_id()
@@ -1434,7 +1449,7 @@ public:
 
     // Called by FramerBase (Http2Protocol)
     void
-    on(Http2FrameData<PriorityFrame> priority_event) noexcept {
+    on(Http2FrameData<PriorityFrame> priority_event) {
         if (!this->ok())
             return;
 
@@ -1459,9 +1474,12 @@ public:
      *        header section or its trailers(): the field named, and why (append_sendable_request_fields(), Huly
      *        QB-1191). Nothing is encoded or sent for it, and the connection is untouched. Left as it was otherwise.
      * @return true if request was successfully initiated, false on error
+     * @throws std::bad_alloc The request is refused its memory: it is given up whole -- forgotten when nothing of it left,
+     *         its stream reset otherwise --, and the connection serves its other requests, unless part of a header block
+     *         was lost, which ends it (encode_header_block(), Huly QB-1284).
      */
     [[nodiscard]] bool
-    send_request(qb::http::Request http_request, uint64_t app_request_id = 0, std::string *field_refusal = nullptr) noexcept {
+    send_request(qb::http::Request http_request, uint64_t app_request_id = 0, std::string *field_refusal = nullptr) {
         LOG_HTTP_DEBUG_PA(0, "Client: send_request called for app_id " << app_request_id);
 
         if (!this->ok() || !_connection_active || _received_goaway) {
@@ -1482,22 +1500,55 @@ public:
             return false;
         }
 
-        uint32_t stream_id = _next_client_stream_id, initiated_before = _last_initiated_stream_id;
-        _next_client_stream_id += 2;
-        _last_initiated_stream_id = stream_id;
-
+        const uint32_t stream_id = _next_client_stream_id, initiated_before = _last_initiated_stream_id;
         LOG_HTTP_DEBUG_PA(stream_id,
                           "Client: Initiating new request. Method: " << http_request.method() << ", URI: " << http_request.uri().source());
 
         // Create and emplace stream directly in-place
         auto [iter, emplaced] = _client_streams.emplace(
             stream_id, Http2ClientStream(stream_id, _initial_peer_window_size, get_initial_window_size_from_settings()));
+        _next_client_stream_id += 2;
+        _last_initiated_stream_id = stream_id;
 
         if (!emplaced) {
             LOG_HTTP_CRIT_PA(stream_id, "Client: Failed to emplace stream context for new stream");
             return false;
         }
+        try {
+            return send_request_on(iter, initiated_before, std::move(http_request), app_request_id, field_refusal);
+        } catch (...) {
+            give_up_request(stream_id, initiated_before);
+            throw;
+        }
+    }
 
+private:
+    /// Gives up the request send_request() was sending on @p stream_id, in the handler of the exception that stopped it.
+    void
+    give_up_request(uint32_t stream_id, uint32_t initiated_before) noexcept {
+        const auto it = _client_streams.find(stream_id);
+        if (it == _client_streams.end()) {
+            return; // reset already
+        }
+        if (!it->second.request_sent) { // its header block has not left; part of it lost, the connection has ended
+            _client_streams.forget(it);
+            if (this->ok()) {
+                release_unsent_stream_id(stream_id, initiated_before);
+            }
+            return;
+        }
+        try {
+            send_rst_stream(stream_id, ErrorCode::CANCEL, "request given up: no memory to send it", false);
+        } catch (...) {
+            this->end_for_exception(); // no memory to say so either: the end of the connection says it
+        }
+    }
+
+    /// The second half of send_request(): the request on its stream, @p iter.
+    [[nodiscard]] bool
+    send_request_on(typename stream_map::iterator iter, uint32_t initiated_before, qb::http::Request &&http_request, uint64_t app_request_id,
+                    std::string *field_refusal) {
+        const uint32_t     stream_id      = iter->first;
         Http2ClientStream &stream_obj     = iter->second;
         stream_obj.application_request_id = app_request_id;
         stream_obj.method                 = std::string(http_request.method());
@@ -1516,7 +1567,7 @@ public:
         LOG_HTTP_DEBUG_PA(stream_id, "Client: Prepared " << hf_vector.size() << " headers for encoding");
 
         std::vector<uint8_t> encoded_header_block;
-        if (!_hpack_encoder.encode(hf_vector, encoded_header_block)) {
+        if (!this->encode_header_block(_hpack_encoder, hf_vector, encoded_header_block)) {
             LOG_HTTP_ERROR_PA(stream_id, "Client: HPACK encoding failed for new request headers");
             _client_streams.forget(iter); // Remove the stream we just created
             send_goaway_and_close(ErrorCode::INTERNAL_ERROR, "HPACK encoding failed for new request headers");
@@ -1605,6 +1656,7 @@ public:
         return true;
     }
 
+public:
     [[nodiscard]] uint32_t
     last_initiated_stream_id() const noexcept {
         return _last_initiated_stream_id;
@@ -1673,10 +1725,11 @@ public:
      *        delivers that output, the GOAWAY last, and then closes (close-after-deliver). The
      *        last-stream-id is the last promised stream, 0 while push stays disabled. No GOAWAY
      *        event is dispatched: the caller is the one closing (Huly QB-1059).
-     * @return true if the GOAWAY was queued; false if the connection was no longer live.
+     * @return true if the GOAWAY was queued; false if the connection was no longer live, or if there was no memory for
+     *         the GOAWAY: the protocol is stopped all the same, and nothing follows what it had to send (Huly QB-1284).
      */
     bool
-    send_shutdown_goaway() noexcept {
+    send_shutdown_goaway() {
         if (!this->ok() || !_connection_active) {
             return false;
         }
@@ -1686,12 +1739,17 @@ public:
         goaway_frame.header.set_stream_id(0);
         goaway_frame.payload.last_stream_id = _last_promised_stream_id;
         goaway_frame.payload.error_code     = ErrorCode::NO_ERROR;
-        (void) this->write_frame(goaway_frame);
+        bool queued                         = false;
+        try {
+            queued = this->write_frame(goaway_frame);
+        } catch (std::exception const &) {
+            LOG_HTTP_WARN("Client: GOAWAY not sent, its memory refused");
+        }
 
         _connection_active           = false;
         _graceful_shutdown_initiated = true;
         this->FramerBase::not_ok(ErrorCode::NO_ERROR);
-        return true;
+        return queued;
     }
 
     /**
@@ -1708,7 +1766,7 @@ public:
      *         request on that stream.
      */
     bool
-    cancel_request(uint32_t stream_id, bool tell_the_handler = true) noexcept {
+    cancel_request(uint32_t stream_id, bool tell_the_handler = true) {
         if (!this->ok() || (stream_id & 1u) == 0u || _client_streams.find(stream_id) == _client_streams.end()) {
             return false;
         }
@@ -1812,7 +1870,7 @@ public:
      * The preface is: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
      */
     void
-    send_connection_preface() noexcept {
+    send_connection_preface() {
         LOG_HTTP_DEBUG_PA(0, "Client: Sending HTTP/2 connection preface");
 
         // Send the raw preface bytes directly to the transport
@@ -1844,7 +1902,7 @@ public:
      *        reach it.
      */
     void
-    on_stream_frame_error(ErrorCode error_code, const std::string &message, uint32_t stream_id) noexcept {
+    on_stream_frame_error(ErrorCode error_code, const std::string &message, uint32_t stream_id) {
         if (stream_id == 0 || is_idle_stream(stream_id)) {
             send_goaway_and_close(error_code, message);
             return;
@@ -1942,7 +2000,7 @@ private:
      *          COMPRESSION_ERROR.
      */
     void
-    begin_discarded_header_block(uint32_t stream_id, const std::vector<uint8_t> &fragment, bool end_headers) noexcept {
+    begin_discarded_header_block(uint32_t stream_id, const std::vector<uint8_t> &fragment, bool end_headers) {
         if (!this->ok() || !_connection_active) {
             return; // the connection is going away: its compression state no longer matters
         }
@@ -1958,7 +2016,7 @@ private:
      *        the connection's decoder and drop the fields.
      */
     void
-    append_discarded_header_fragment(const std::vector<uint8_t> &fragment, bool end_headers) noexcept {
+    append_discarded_header_fragment(const std::vector<uint8_t> &fragment, bool end_headers) {
         _current_header_block_fragment.insert(_current_header_block_fragment.end(), fragment.begin(), fragment.end());
         if (_current_header_block_fragment.size() > qb::http2::protocol_limits::MAX_HEADER_BLOCK_SIZE) {
             this->send_goaway_and_close(ErrorCode::ENHANCE_YOUR_CALM, "HTTP/2 header block exceeds configured limit");
@@ -2100,7 +2158,7 @@ private:
      *        (Huly QB-1270). @p stream is erased past this call.
      */
     void
-    refuse_data(Http2ClientStream &stream, uint8_t flags, ErrorCode error_code, const char *reason, bool body_limit = false) noexcept {
+    refuse_data(Http2ClientStream &stream, uint8_t flags, ErrorCode error_code, const char *reason, bool body_limit = false) {
         conditionally_send_connection_window_update();
         if ((flags & FLAG_END_STREAM) != 0) {
             stream.end_stream_received = true;
@@ -2115,7 +2173,7 @@ private:
      *        was taken from the window without that check (Huly QB-1270).
      */
     void
-    discard_data(uint32_t data_payload_size) noexcept {
+    discard_data(uint32_t data_payload_size) {
         if (_connection_receive_window < data_payload_size) [[unlikely]] {
             this->send_goaway_and_close(ErrorCode::FLOW_CONTROL_ERROR, "Connection flow control violation by peer.");
             return;
@@ -2234,7 +2292,7 @@ private:
     }
 
     bool
-    _send_request_body_data_internal(Http2ClientStream &active_stream) noexcept {
+    _send_request_body_data_internal(Http2ClientStream &active_stream) {
         // However this ends, the stream map is told whether the stream holds data it could not send -- listed for the
         // connection's WINDOW_UPDATE from then on, or out of that list. This function alone leaves a stream holding
         // data, or holding none any more (send_request() sets the flag and comes here at once), Huly QB-1284.
@@ -2298,20 +2356,19 @@ private:
             data_frame.payload.data_payload.assign(body_data_ptr + active_stream.send_buffer_offset,
                                                    body_data_ptr + active_stream.send_buffer_offset + chunk_size);
 
-            active_stream.send_buffer_offset += chunk_size;
-
-            if (active_stream.send_buffer_offset == body_size && !active_stream.client_will_send_trailers) {
+            if (active_stream.send_buffer_offset + chunk_size == body_size && !active_stream.client_will_send_trailers) {
                 data_frame.header.flags |= FLAG_END_STREAM;
             }
 
             (void) this->write_frame(data_frame);
             if (!this->ok()) {
-                active_stream.send_buffer_offset -= chunk_size;
                 active_stream.has_pending_data_to_send = true;
                 return false;
             }
 
-            // Decrement flow control windows by actual data chunk size
+            // Once the frame is in the output, and not before: a refused one takes nothing of the body nor of the windows
+            // (Huly QB-1284).
+            active_stream.send_buffer_offset += chunk_size;
             _connection_send_window -= chunk_size;
             active_stream.peer_window_size -= chunk_size;
 
@@ -2369,7 +2426,7 @@ private:
      */
     void
     send_rst_stream(uint32_t stream_id, ErrorCode error_code, const std::string &debug_message = "", bool tell_the_handler = true,
-                    bool body_limit = false, bool own_request = false) noexcept {
+                    bool body_limit = false, bool own_request = false) {
         if (!this->ok() || stream_id == 0)
             return;
 
@@ -2378,6 +2435,9 @@ private:
         if (solicited && this->control_replies_at_bound()) [[unlikely]] {
             this->send_goaway_and_close(ErrorCode::ENHANCE_YOUR_CALM, "Excessive stream resets solicited (server flood)");
             return;
+        }
+        if (it != _client_streams.end()) {
+            _reset_streams.make_room(); // refused, nothing has left
         }
 
         Http2FrameData<RstStreamFrame> rst_frame;
@@ -2409,7 +2469,7 @@ private:
             }
             if (notify_error) {
                 Http2StreamErrorEvent stream_error_event{
-                    stream_id, error_code, "RST_STREAM sent by client: " + debug_message, true, body_limit
+                    stream_id, error_code, qb::http::detail::reason_text("RST_STREAM sent by client: ", debug_message), true, body_limit
                 };
                 stream_error_event.own_request = own_request;
                 // Check if IO_Handler has the 'on' method for this event type
@@ -2426,7 +2486,7 @@ private:
      * @param debug_message Debug message
      */
     void
-    send_goaway_and_close(ErrorCode error_code, const std::string &debug_message) noexcept {
+    send_goaway_and_close(ErrorCode error_code, const std::string &debug_message) {
         if (!this->ok())
             return; // Don't send if protocol already not ok
         write_goaway_and_close(error_code, debug_message);
@@ -2435,7 +2495,7 @@ private:
     /// send_goaway_and_close() past its guard: also for the frame layer, which ends the connection (not_ok()) before it
     /// reports why (handle_framer_detected_error()).
     void
-    write_goaway_and_close(ErrorCode error_code, const std::string &debug_message) noexcept {
+    write_goaway_and_close(ErrorCode error_code, const std::string &debug_message) {
         LOG_HTTP_WARN_PA(0, "Client: Sending GOAWAY frame. Error: " << static_cast<int>(error_code) << ", Message: " << debug_message);
 
         // The last-stream-id of a GOAWAY names the highest stream the SENDER's peer initiated that the
@@ -2443,18 +2503,23 @@ private:
         // -- 0 while push stays disabled. It used to name the client's own last request (Huly QB-1059).
         const uint32_t last_stream_id_to_report = _last_promised_stream_id;
 
-        Http2FrameData<GoAwayFrame> goaway_frame;
-        goaway_frame.header.type  = static_cast<uint8_t>(FrameType::GOAWAY);
-        goaway_frame.header.flags = 0;
-        goaway_frame.header.set_stream_id(0);
-        goaway_frame.payload.last_stream_id = last_stream_id_to_report;
-        goaway_frame.payload.error_code     = error_code;
+        try {
+            Http2FrameData<GoAwayFrame> goaway_frame;
+            goaway_frame.header.type  = static_cast<uint8_t>(FrameType::GOAWAY);
+            goaway_frame.header.flags = 0;
+            goaway_frame.header.set_stream_id(0);
+            goaway_frame.payload.last_stream_id = last_stream_id_to_report;
+            goaway_frame.payload.error_code     = error_code;
 
-        if (!debug_message.empty()) {
-            goaway_frame.payload.additional_debug_data.assign(debug_message.begin(), debug_message.end());
+            if (!debug_message.empty()) {
+                goaway_frame.payload.additional_debug_data.assign(debug_message.begin(), debug_message.end());
+            }
+
+            this->append_frame(goaway_frame);
+        } catch (std::exception const &) {
+            // No memory for it: the connection ends all the same, without the word that says why (Huly QB-1284).
+            LOG_HTTP_WARN("Client: GOAWAY not sent, its memory refused");
         }
-
-        this->_io << goaway_frame;
 
         _connection_active           = false; // Connection is being shut down
         _graceful_shutdown_initiated = true;  // Mark that we've started shutdown
@@ -2477,7 +2542,7 @@ private:
      * @param increment Window increment
      */
     void
-    send_window_update(uint32_t stream_id, uint32_t increment) noexcept {
+    send_window_update(uint32_t stream_id, uint32_t increment) {
         if (!this->ok() || increment == 0 || increment > 0x7FFFFFFF)
             return;
 
@@ -2494,7 +2559,7 @@ private:
      * @brief Conditionally send connection-level WINDOW_UPDATE
      */
     void
-    conditionally_send_connection_window_update() noexcept {
+    conditionally_send_connection_window_update() {
         const int64_t threshold = DEFAULT_SETTINGS_INITIAL_WINDOW_SIZE / CONNECTION_WINDOW_THRESHOLD_DIVISOR;
 
         if (_connection_processed_bytes_for_window_update >= threshold) {
@@ -2510,7 +2575,7 @@ private:
      * @param new_size New window size
      */
     void
-    update_initial_peer_window_size(uint32_t new_size) noexcept {
+    update_initial_peer_window_size(uint32_t new_size) {
         const uint32_t old_size   = _initial_peer_window_size;
         _initial_peer_window_size = new_size;
 
@@ -2564,7 +2629,7 @@ private:
      * @param stream_id_context The frame's stream, 0 for stream 0
      */
     void
-    handle_framer_detected_error(ErrorCode reason, const std::string &message, uint32_t /*stream_id_context*/) noexcept {
+    handle_framer_detected_error(ErrorCode reason, const std::string &message, uint32_t /*stream_id_context*/) {
         if (!_connection_active) {
             return; // this client has sent its GOAWAY already
         }
@@ -2581,7 +2646,7 @@ private:
      * @param debug_message Error description
      */
     void
-    on_stream_error(uint32_t stream_id, ErrorCode error_code, const std::string &debug_message) noexcept {
+    on_stream_error(uint32_t stream_id, ErrorCode error_code, const std::string &debug_message) {
         // Send RST_STREAM for the specific stream
         this->send_rst_stream(stream_id, error_code, debug_message);
     }
@@ -2595,7 +2660,7 @@ private:
      * @param debug_message Error description
      */
     void
-    on_connection_error(ErrorCode error_code, const std::string &debug_message) noexcept {
+    on_connection_error(ErrorCode error_code, const std::string &debug_message) {
         // Send GOAWAY and close the connection
         this->send_goaway_and_close(error_code, debug_message);
     }
@@ -2685,9 +2750,10 @@ private:
             return;
         }
 
-        // Response is complete - dispatch it.
-        stream.response_dispatched = true;
+        // Response is complete - dispatch it. Its cookies first: no memory for them ends the connection, and a stream not marked
+        // dispatched is one this protocol still reports (Huly QB-1284).
         stream.assembled_response.parse_set_cookie_headers();
+        stream.response_dispatched = true;
 
         // CAUTION: the user handler below runs arbitrary code and can synchronously re-enter this
         // protocol — send_request(), close, RST — so `stream` must not be touched afterwards.
@@ -3062,7 +3128,7 @@ private:
      * @return false if the section passes the server's bound or encoding or sending failed (the first two reset it).
      */
     [[nodiscard]] bool
-    send_request_trailer_block(Http2ClientStream &stream, std::vector<hpack::HeaderField> &&trailer_fields) noexcept {
+    send_request_trailer_block(Http2ClientStream &stream, std::vector<hpack::HeaderField> &&trailer_fields) {
         const uint32_t       stream_id = stream.id;
         std::vector<uint8_t> encoded_trailers;
         if (!encode_trailer_section(stream_id, trailer_fields, encoded_trailers)) {
@@ -3090,7 +3156,7 @@ private:
 
     // This method is called when a WINDOW_UPDATE is received or to resume sending.
     void
-    try_send_pending_data_for_stream(uint32_t /*stream_id_param*/, Http2ClientStream &active_stream) noexcept {
+    try_send_pending_data_for_stream(uint32_t /*stream_id_param*/, Http2ClientStream &active_stream) {
         if (!this->ok() || !_connection_active) {
             return;
         }
@@ -3189,7 +3255,7 @@ private:
      * @param ping_event PING frame data
      */
     void
-    on(Http2FrameData<PingFrame> ping_event) noexcept {
+    on(Http2FrameData<PingFrame> ping_event) {
         // If this is a PING request (ACK flag not set), send PING response
         if (!(ping_event.header.flags & 0x01)) { // ACK flag is bit 0
             // A PING flood (each begets an exempt-from-flow-control PONG) must not grow the output
@@ -3241,13 +3307,13 @@ private:
      *        failed encoding resets it with COMPRESSION_ERROR. send_rst_stream() closes and erases the stream context.
      */
     [[nodiscard]] bool
-    encode_trailer_section(uint32_t stream_id, const std::vector<hpack::HeaderField> &fields, std::vector<uint8_t> &encoded) noexcept {
+    encode_trailer_section(uint32_t stream_id, const std::vector<hpack::HeaderField> &fields, std::vector<uint8_t> &encoded) {
         if (!fits_peer_header_list(stream_id, fields)) {
             send_rst_stream(stream_id, ErrorCode::INTERNAL_ERROR, "Trailer section past the server's SETTINGS_MAX_HEADER_LIST_SIZE", true,
                             false, true); // its own request (Huly QB-1284)
             return false;
         }
-        if (!fields.empty() && !_hpack_encoder.encode(fields, encoded)) {
+        if (!fields.empty() && !this->encode_header_block(_hpack_encoder, fields, encoded)) {
             send_rst_stream(stream_id, ErrorCode::COMPRESSION_ERROR, "HPACK encoding failed for trailers", true, false,
                             true); // its own request (Huly QB-1284)
             return false;
@@ -3273,7 +3339,7 @@ private:
      *        send_request_trailers() returned true and the reset came only once the body was out (Huly QB-1274).
      */
     [[nodiscard]] bool
-    queue_trailer_section(Http2ClientStream &stream, std::vector<hpack::HeaderField> &&fields) noexcept {
+    queue_trailer_section(Http2ClientStream &stream, std::vector<hpack::HeaderField> &&fields) {
         if (!fits_peer_header_list(stream.id, fields)) {
             send_rst_stream(stream.id, ErrorCode::INTERNAL_ERROR, "Trailer section past the server's SETTINGS_MAX_HEADER_LIST_SIZE", true,
                             false, true); // its own request (Huly QB-1284)
