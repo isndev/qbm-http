@@ -33,6 +33,11 @@ on:
   pull_request:
     branches: [ main, develop ]
   workflow_dispatch:
+    inputs:
+      qb_ref:
+        description: 'isndev/qb ref whose installer is read (empty = the branch of the same name)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -58,11 +63,12 @@ jobs:
         env:
           BASE_REF: ${{ github.base_ref }}
           REF_NAME: ${{ github.ref_name }}
+          INPUT_REF: ${{ inputs.qb_ref }}
         run: |
           set -euo pipefail
-          if [ -n "${BASE_REF}" ]; then ref="${BASE_REF}"; else ref="${REF_NAME}"; fi
+          if [ -n "${INPUT_REF}" ]; then ref="${INPUT_REF}"; elif [ -n "${BASE_REF}" ]; then ref="${BASE_REF}"; else ref="${REF_NAME}"; fi
           if ! git ls-remote --exit-code --heads --tags https://github.com/isndev/qb "${ref}" >/dev/null; then
-            echo "::error::isndev/qb has no branch or tag '${ref}' (qb and this repository carry the same two branch names, main and develop)"
+            echo "::error::isndev/qb has no branch or tag '${ref}' (qb and this repository carry the same two branch names, main and develop; started by hand, name another with the qb_ref input)"
             exit 1
           fi
           echo "QB_REF=${ref}" >> "${GITHUB_ENV}"
