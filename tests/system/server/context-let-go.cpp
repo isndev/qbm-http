@@ -137,6 +137,22 @@ TYPED_TEST(ContextLetGo, TheReasonNamesTheEvent) {
     }
 }
 
+// A connection its own side ends takes its request with it: at the inactivity timeout, and at a drain's deadline.
+TYPED_TEST(ContextLetGo, ATimeoutAndADrainsDeadlineCancelIt) {
+    for (const bool drained : {false, true}) {
+        SCOPED_TRACE(drained ? "a drain's deadline" : "the inactivity timeout");
+        ASSERT_NO_FATAL_FAILURE(this->request(HookPoint::PRE_ROUTING, TestFixture::deed::drops_its_own));
+        if (drained)
+            this->server->drain(50ms);
+        else if constexpr (requires { this->kept->session()->setTimeout(50ms); })
+            this->kept->session()->setTimeout(50ms);
+        else
+            continue; // QUIC keeps its own idle timer
+        ASSERT_TRUE(pump([this] { return this->kept->is_cancelled(); }));
+        EXPECT_EQ(this->kept->cancellation_reason(), "Session disconnected");
+    }
+}
+
 TYPED_TEST(ContextLetGo, ByAHookOfItsCompletionThatLetsBothOwnersGo) {
     using deed = typename TestFixture::deed;
     for (const auto when : {HookPoint::POST_HANDLER_EXECUTION, HookPoint::PRE_RESPONSE_SEND}) {
