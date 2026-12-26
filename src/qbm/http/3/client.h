@@ -725,19 +725,19 @@ private:
     /// Its second: ends what @p taken holds, inside a call of this client. The caller holds the client, and reads nothing it
     /// had read of it.
     void let_go(taken_back &taken) noexcept;
-    /// Mark the connection up, notify callbacks, and flush pending requests.
+    /// Mark the connection up, notify callbacks, and flush pending requests -- once this side's own streams are bound.
     void handle_connection_success(std::string const &alpn);
     /// Mark the connection down, notify callbacks, and fail all requests. @p who gives those answers: the loop, or the
     /// client itself when a submission the program's own call made lost the connection.
     /// A connection that ended or never came up: what was written on it fails with @p in_flight, what was not
     /// `unavailable` (Huly QB-1284). Where no connection came up -- dial(), next_attempt(), the connect's deadline, an
-    /// ALPN refused -- no request is in flight: @p in_flight has no reader there, and every request fails `unavailable`.
+    /// ALPN refused, own streams refused -- no request is in flight: @p in_flight has no reader, every request fails `unavailable`.
     void handle_connection_failure(std::string const &error, std::error_code const &in_flight, from who = from::the_loop);
     /// What a request in flight fails with when its connection ends without an error a stream told: `protocol` when
     /// this client closed it for an error of the server's (`_closed_for_protocol_error`), `connection_closed` otherwise.
     [[nodiscard]] std::error_code ended_in_flight() const noexcept;
-    /// Close an unsuccessful QUIC attempt without delivering its own close event twice.
-    void close_failed_transport(std::string_view reason) noexcept;
+    /// Close an unsuccessful QUIC attempt without delivering its own close event twice; @p app_error_code goes on the wire.
+    void close_failed_transport(std::string_view reason, std::uint64_t app_error_code = 0) noexcept;
     /// Fail every pending/active request and batch with @p error.
     [[nodiscard]] std::exception_ptr fail_all_requests(std::string const &error, std::error_code const &in_flight, from who = from::the_loop);
     /// The destructor's last step, after the close: what no pass could answer -- an allocation failed -- out of the

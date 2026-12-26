@@ -38,6 +38,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <memory>
 #include <new>
@@ -1173,12 +1174,24 @@ private:
     qb::unordered_map<std::uint64_t, std::unique_ptr<stream_state>> _streams;
     bool                                                            _local_streams_bound = false;
     bool                                                            _shutdown_started    = false;
+    /// A bind of the local streams failed: final (bind_local_streams(), Huly QB-1287).
+    bool _local_streams_refused = false;
+    /// What the bind was doing when it stopped, and nghttp3's refusal of it, read by bind_own_streams() right after: no move.
+    char const *_bind_step         = nullptr;
+    int         _bind_refused_with = 0;
     /// The control stream, which carries SETTINGS and every GOAWAY, and its bytes handed to QUIC and acknowledged
     /// by the peer: a GOAWAY is known to have arrived once they are equal (control_stream_acknowledged(), Huly
     /// QB-91). The stream is opened first, so it never holds this sentinel once bound.
     std::uint64_t _control_stream_id   = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t _control_bytes_sent  = 0;
     std::uint64_t _control_bytes_acked = 0;
+    /// This side's QPACK encoder and decoder streams, bound with the control stream (Huly QB-1287): the three critical
+    /// streams a peer's STOP_SENDING may not name (own_critical_stream_stopped()).
+    std::uint64_t _qpack_encoder_stream_id = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t _qpack_decoder_stream_id = std::numeric_limits<std::uint64_t>::max();
+    /// The connection error H3_CLOSED_CRITICAL_STREAM was told: once, whichever told it first -- the receipt of the
+    /// peer's stop, or the critical stream's close in nghttp3 (Huly QB-1287).
+    bool _critical_close_told = false;
     /// The largest field section the peer reads, its SETTINGS_MAX_FIELD_SECTION_SIZE (RFC 9114 §4.2.2): unlimited until
     /// its SETTINGS arrive (§7.2.4.1). A request or a response whose header or trailer section passes it is refused
     /// before anything is submitted -- an implementation "SHOULD NOT send an HTTP message header that exceeds the
@@ -1269,9 +1282,20 @@ private:
         // Told (stream_close_cb recorded it) or refused (a stream nghttp3 does not know, or one it keeps): one path, once
         // nghttp3 has returned -- each close told to the owner, the states erased, the asked one's too, the owner asked
         // (settle_closes()). Nothing of the owner runs inside the call: nghttp3 reads its connection after the callback.
-        (void) nghttp3_conn_close_stream(_conn, static_cast<int64_t>(stream_id), app_error_code);
+        const auto rv = nghttp3_conn_close_stream(_conn, static_cast<int64_t>(stream_id), app_error_code);
         if (!*alive)
             return; // held for defense: nothing nghttp3 calls back under a close reaches the owner's teardown
+        if (rv == NGHTTP3_ERR_H3_CLOSED_CRITICAL_STREAM && !std::exchange(_critical_close_told, true)) {
+            // A control stream or a QPACK stream closed -- the peer reset its own, or stopped this side's: a connection
+            // error, H3_CLOSED_CRITICAL_STREAM (RFC 9114 §6.2.1, RFC 9204 §4.2). Closed with the code nghttp3 infers,
+            // as ngtcp2's own HTTP/3 examples close for a failed nghttp3_conn_* call on the peer's input, and as
+            // read_stream() does: no GOAWAY can reach the peer on a stream it closed (Huly QB-1287). Nothing follows: the
+            // close may have destroyed this connection.
+            _streams.erase(stream_id);
+            _owner.close_http3_connection(_connection_id, nghttp3_err_infer_quic_app_error_code(static_cast<int>(rv)),
+                                          "HTTP/3 critical stream closed");
+            return;
+        }
         settle_closes(&stream_id);
         if (unsent && *alive) {
             try {
@@ -2200,9 +2224,13 @@ public:
         , _streams(std::move(rhs._streams))
         , _local_streams_bound(std::exchange(rhs._local_streams_bound, false))
         , _shutdown_started(std::exchange(rhs._shutdown_started, false))
+        , _local_streams_refused(std::exchange(rhs._local_streams_refused, false))
         , _control_stream_id(rhs._control_stream_id)
         , _control_bytes_sent(rhs._control_bytes_sent)
         , _control_bytes_acked(rhs._control_bytes_acked)
+        , _qpack_encoder_stream_id(rhs._qpack_encoder_stream_id)
+        , _qpack_decoder_stream_id(rhs._qpack_decoder_stream_id)
+        , _critical_close_told(rhs._critical_close_told)
         , _peer_max_field_section_size(rhs._peer_max_field_section_size)
         , _alive(std::move(rhs._alive))
         , _engine_depth(std::exchange(rhs._engine_depth, 0))
@@ -2236,27 +2264,119 @@ public:
     }
 
     /**
-     * @brief Open and bind the HTTP/3 control and QPACK encoder/decoder streams. Idempotent: a no-op once the local
-     *        streams are bound. On first success the pending control/QPACK output is drained to the transport.
-     * @return @c true on success (or if already bound); @c false if any stream fails to bind.
+     * @brief Open and bind the HTTP/3 control and QPACK encoder/decoder streams, and write them first. Idempotent: a no-op
+     *        once the local streams are bound.
+     * @details This endpoint's own streams, three unidirectional ones, which the peer's transport parameters MUST allow
+     *          (RFC 9114 §6.2). One fact: the engine is bound (bound()) only when everything here succeeded -- the three
+     *          opens, nghttp3's two binds, and the first drain of what they carry. A bind that fails anywhere -- the
+     *          transport refuses an open, nghttp3 refuses a bind, the first drain throws, an allocation -- is final: the
+     *          engine is not bound, a later call opens nothing and answers @c false, and the streams already opened are
+     *          not built on. bind_own_streams() is how a connection's start asks it (Huly QB-1287).
+     * @return @c true once bound (or if already bound); @c false when nghttp3 refused a bind, or a bind failed before.
+     * @throws What the transport's open throws -- its refusal of a stream, an allocation --, and what the first drain
+     *         throws: the engine is then not bound, and refused.
      */
     bool
     bind_local_streams() {
         if (_local_streams_bound) {
             return true;
         }
+        if (std::exchange(_local_streams_refused, true)) {
+            _bind_step = nullptr;
+            return false; // a bind failed before: the streams it opened are not built on (cleared below on success)
+        }
+        _bind_step               = "opening the control stream";
         const auto control       = _owner.open_http3_unidirectional_stream(_connection_id);
+        _bind_step               = "opening the QPACK encoder stream";
         const auto qpack_encoder = _owner.open_http3_unidirectional_stream(_connection_id);
+        _bind_step               = "opening the QPACK decoder stream";
         const auto qpack_decoder = _owner.open_http3_unidirectional_stream(_connection_id);
         _local_streams           = {local_stream{control, {}}, local_stream{qpack_encoder, {}}, local_stream{qpack_decoder, {}}};
-        if (nghttp3_conn_bind_control_stream(_conn, static_cast<int64_t>(control)) != 0)
+        _bind_step               = "nghttp3's bind of the control stream";
+        if ((_bind_refused_with = nghttp3_conn_bind_control_stream(_conn, static_cast<int64_t>(control))) != 0)
             return false;
-        if (nghttp3_conn_bind_qpack_streams(_conn, static_cast<int64_t>(qpack_encoder), static_cast<int64_t>(qpack_decoder)) != 0)
+        _bind_step = "nghttp3's bind of the QPACK streams";
+        if ((_bind_refused_with =
+                 nghttp3_conn_bind_qpack_streams(_conn, static_cast<int64_t>(qpack_encoder), static_cast<int64_t>(qpack_decoder)))
+            != 0)
             return false;
-        _control_stream_id   = control;
-        _local_streams_bound = true;
+        _control_stream_id       = control; // first: the drain counts the control stream's bytes (went())
+        _qpack_encoder_stream_id = qpack_encoder;
+        _qpack_decoder_stream_id = qpack_decoder;
+        _bind_step               = "the first write of the three streams";
         drain();
+        _bind_step             = nullptr;
+        _local_streams_refused = false;
+        _local_streams_bound   = true;
         return true;
+    }
+
+    /// What a connection's start made of this side's own streams (bind_own_streams(), Huly QB-1287).
+    struct own_streams_outcome {
+        /// 0: bound. H3_GENERAL_PROTOCOL_ERROR: the peer allows fewer than three unidirectional streams, established
+        /// before anything was opened. H3_INTERNAL_ERROR: any other failure -- nothing establishes it as the peer's.
+        std::uint64_t      close_code = 0;
+        std::string        cause;  ///< what failed, for a log line and the client's failure: empty when bound
+        std::exception_ptr thrown; ///< what the bind threw, when it threw
+
+        [[nodiscard]] bool
+        bound() const noexcept {
+            return close_code == 0;
+        }
+    };
+
+    /**
+     * @brief This side's own streams at a connection's start, by the one table both roles ask (Huly QB-1287).
+     * @details @p credit is the peer's credit of unidirectional streams as the transport tells it at the start, before
+     *          anything is opened (`unidirectional_streams_left()`; no value: the transport does not tell it).
+     *          - A credit of 1 or 2 is the peer's violation of RFC 9114 §6.2, established: H3_GENERAL_PROTOCOL_ERROR
+     *            (§8.1: the requirement names no code of its own), and nothing is opened. qb-io's native backend reads
+     *            0, never 1 or 2, for a connection that is not up (its `local_streams_left()`, and the endpoint's
+     *            `streams_left()`): a 1 or a 2 is the peer's transport parameter.
+     *          - A credit of 0, of three or more, or none told: the streams are opened and bound (bind_local_streams()).
+     *            A 0 establishes nothing: it is also what qb-io reads for a connection whose close was read before its
+     *            start was dispatched -- a connection with no child left -- and such a connection may or may not refuse
+     *            an open. So any failure of the bind there is H3_INTERNAL_ERROR -- for a backend that tells no credit,
+     *            or tells 0, a peer that allows fewer than three is closed so too -- and the cause says what failed.
+     * @param credit The peer's credit of unidirectional streams; none: the transport does not tell it.
+     * @return The outcome: bound, or the code the caller closes the connection with and what failed.
+     */
+    [[nodiscard]] own_streams_outcome
+    bind_own_streams(std::optional<std::uint64_t> const credit) {
+        if (credit && (*credit == 1 || *credit == 2)) {
+            return {
+                NGHTTP3_H3_GENERAL_PROTOCOL_ERROR,
+                "the peer allows " + std::to_string(*credit) + " unidirectional stream(s); RFC 9114 section 6.2 requires three", nullptr
+            };
+        }
+        try {
+            if (bind_local_streams()) {
+                return {};
+            }
+            return {
+                NGHTTP3_H3_INTERNAL_ERROR,
+                _bind_step ? std::string(_bind_step) + ": " + nghttp3_strerror(_bind_refused_with) : std::string("a bind that failed before"),
+                nullptr
+            };
+        } catch (std::exception const &failure) {
+            return {
+                NGHTTP3_H3_INTERNAL_ERROR, std::string(_bind_step ? _bind_step : "the bind") + ": " + failure.what(), std::current_exception()
+            };
+        } catch (...) {
+            return {
+                NGHTTP3_H3_INTERNAL_ERROR, std::string(_bind_step ? _bind_step : "the bind") + ": an unknown exception",
+                std::current_exception()
+            };
+        }
+    }
+
+    /// Whether this endpoint's own streams -- the control stream and the QPACK encoder and decoder streams -- are bound:
+    /// asked first by every submission into nghttp3 -- a request, a response, a streamed response's head, a GOAWAY --,
+    /// which an engine without them refuses (@c false): nghttp3 requires the QPACK encoder stream for a request and for a
+    /// response (Huly QB-1287). Once bound, bound for the connection's life.
+    [[nodiscard]] bool
+    bound() const noexcept {
+        return _local_streams_bound;
     }
 
     /**
@@ -2455,7 +2575,7 @@ public:
      */
     bool
     submit_shutdown_notice() {
-        if (!_local_streams_bound) {
+        if (!bound()) {
             return false; // no control stream to carry it (nghttp3 asserts one)
         }
         if (nghttp3_conn_submit_shutdown_notice(_conn) != 0) {
@@ -2476,7 +2596,7 @@ public:
      */
     bool
     shutdown() {
-        if (!_local_streams_bound) {
+        if (!bound()) {
             return false; // no control stream to carry it (nghttp3 asserts one)
         }
         _shutdown_started = true;
@@ -2505,15 +2625,18 @@ public:
      *          connection and every exchange on it (Huly QB-1284).
      * @param stream_id Stream the request arrived on.
      * @param response  Response to send.
-     * @return @c true on success; @c false if the status is informational -- no response ends with one --, the declared
-     *         @c content-length is malformed or (where it must match) disagrees with the body, header
-     *         assembly fails, nghttp3 rejects the submission, or a @c trailer
+     * @return @c true on success; @c false if this endpoint's own streams are not bound (bound()), the status is
+     *         informational -- no response ends with one --, the declared @c content-length is malformed or (where it
+     *         must match) disagrees with the body, header assembly fails, nghttp3 rejects the submission, or a @c trailer
      *         header is present but no valid trailer block can be built. On
      *         success the body is captured, trailers are submitted when present,
      *         per-stream user data is registered, and output is drained.
      */
     bool
     submit_response(std::uint64_t stream_id, qb::http::Response const &response) {
+        if (!bound()) {
+            return false; // no QPACK encoder stream (Huly QB-1287)
+        }
         auto &st = state_for(stream_id);
         // A second response on one stream is a protocol error (RFC 9114 section 4.1).
         // Refuse it *before* `tx_body` is touched: nghttp3 keeps the `nghttp3_vec`
@@ -2586,10 +2709,13 @@ public:
      *        none is made: what a PRE_RESPONSE_SEND hook left in `response`'s body is not what the stream carries (Huly
      *        QB-1284). A status without content has nothing to stream, and is refused; the answer to a HEAD is whole at
      *        its head, and ends there.
-     * @return @c true once the head is submitted and the output drained; @c false when it was refused.
+     * @return @c true once the head is submitted and the output drained; @c false when it was refused, or bound() is not.
      */
     bool
     begin_streamed_response(std::uint64_t stream_id, qb::http::Response const &response) {
+        if (!bound()) {
+            return false; // no QPACK encoder stream (Huly QB-1287): its trailers, at the end, need a head accepted here
+        }
         auto &st = state_for(stream_id);
         if (st.body_submitted || st.given_up) {
             return false; // a second response on one stream (RFC 9114 section 4.1)
@@ -2698,6 +2824,25 @@ public:
         return true;
     }
 
+    /**
+     * @brief The peer's STOP_SENDING for one of this side's critical streams -- its control stream, its QPACK encoder
+     *        or decoder stream --, at its receipt (Huly QB-1287): RFC 9114 §6.2.1 forbids the peer to request their
+     *        close and makes their close at any point a connection error, H3_CLOSED_CRITICAL_STREAM (RFC 9204 §4.2 for
+     *        the QPACK streams): the request is the violation, whatever was or was not acknowledged before it. The
+     *        connection is closed now, once -- the stream's later close in nghttp3 finds the error told. Where the
+     *        transport cannot tell the receipt, the error is told at the stream's close (do_close_stream()).
+     * @return Whether @p stream_id is one of them.
+     */
+    bool
+    own_critical_stream_stopped(std::uint64_t stream_id) {
+        if (!_local_streams_bound
+            || (stream_id != _control_stream_id && stream_id != _qpack_encoder_stream_id && stream_id != _qpack_decoder_stream_id))
+            return false;
+        if (!std::exchange(_critical_close_told, true))
+            _owner.close_http3_connection(_connection_id, NGHTTP3_H3_CLOSED_CRITICAL_STREAM, "HTTP/3 critical stream stopped by the peer");
+        return true;
+    }
+
     /// Our half of `stream_id` given up whatever it reached -- a response whose head was refused, the half of a stream
     /// the peer cancelled (Huly QB-1283): nghttp3's write of the stream is shut, nothing more of it handed
     /// out, and a streamed response is ended, as abandon_streamed_response() ends one. The caller resets the QUIC
@@ -2771,11 +2916,15 @@ public:
      * @param stream_id Stream to send the request on.
      * @param request   Request to send (copied into per-stream state).
      * @param prepared  Its sections.
-     * @return @c true on success; @c false if the sections were refused (prepare_request()) or nghttp3 rejects the
-     *         submission. On success the body is captured, trailers are submitted when present, and output is drained.
+     * @return @c true on success; @c false if this endpoint's own streams are not bound (bound()), the sections were
+     *         refused (prepare_request()) or nghttp3 rejects the submission. On success the body is captured, trailers are
+     *         submitted when present, and output is drained.
      */
     bool
     submit_prepared(std::uint64_t stream_id, qb::http::Request const &request, prepared_request prepared) {
+        if (!bound()) {
+            return false; // no QPACK encoder stream (Huly QB-1287)
+        }
         auto &st = state_for(stream_id);
         // Same invariant as `submit_response`: nghttp3 holds a raw pointer into
         // `tx_body` until the body is acknowledged, so a second submission on one

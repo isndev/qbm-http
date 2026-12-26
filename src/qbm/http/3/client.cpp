@@ -1597,13 +1597,50 @@ Client::submit_pending(from who, std::uint64_t own_request, std::uint64_t own_ba
 
 void
 Client::handle_connection_success(std::string const &alpn) {
+    // This side's own streams first: the control stream and the two QPACK streams, which the server's transport
+    // parameters MUST allow (RFC 9114 §6.2), by the engine's one table (h3_connection::bind_own_streams()). A server whose
+    // credit says it allows one or two -- or a bind that fails otherwise -- fails the connect: nothing is marked
+    // connected, the connect() callbacks hear `false` once, what was queued fails `unavailable` (nothing of it was
+    // written), and the connection is closed, H3_GENERAL_PROTOCOL_ERROR for that credit, H3_INTERNAL_ERROR for any other
+    // failure (nothing establishes it as the server's). Nothing is left to reconnect for: one attempt per connect() or
+    // push of the program. nghttp3 takes no request before the QPACK encoder stream is bound (Huly QB-1287).
+    //
+    // The bind's first write may end the transport under it: qb-io fails a transport whose datagram the system refuses
+    // and tells its close at once, under the send (`fail_transport()`), and the close's handler fails this connect -- or
+    // dials the next address. Every way the transport ends moves the endpoint's transport_epoch() first, and nothing else
+    // runs under the bind: read before it and after it, a moved epoch means the attempt ended and was told by the close
+    // (or will be, the close queued behind older ones). Its engine is dropped, nothing is marked, nothing told again --
+    // the bind's own result says nothing of a transport that is gone --, and what the bind threw goes on as a handler's.
+    const auto                         epoch = transport_epoch();
+    std::unique_ptr<h3_connection>     h3;
+    h3_connection::own_streams_outcome outcome;
+    try {
+        h3      = std::make_unique<h3_connection>(*this, 0, h3_connection::role::client);
+        outcome = h3->bind_own_streams(unidirectional_streams_left());
+    } catch (std::exception const &failure) { // the engine's own making: nghttp3's allocation, or ours
+        outcome = {NGHTTP3_H3_INTERNAL_ERROR, std::string("making its HTTP/3 engine: ") + failure.what(), nullptr};
+    }
+    if (transport_epoch() != epoch) {
+        h3.reset();
+        if (outcome.thrown) {
+            std::rethrow_exception(outcome.thrown);
+        }
+        return;
+    }
+    if (!outcome.bound()) {
+        h3.reset();
+        close_failed_transport(outcome.close_code == NGHTTP3_H3_GENERAL_PROTOCOL_ERROR ? "HTTP/3 control and QPACK streams not allowed"
+                                                                                       : "HTTP/3 control and QPACK streams could not be opened",
+                               outcome.close_code);
+        handle_connection_failure("HTTP/3 control and QPACK streams could not be opened: " + outcome.cause, qb::http::client_errc::unavailable);
+        return;
+    }
     ++_connect_epoch;
     _is_connected    = true;
     _is_connecting   = false;
     _h3_ready        = true;
     _remote_shutdown = false;
-    _h3              = std::make_unique<h3_connection>(*this, 0, h3_connection::role::client);
-    _h3->bind_local_streams();
+    _h3              = std::move(h3);
     _connect_candidates.clear(); // the addresses of the connect() that has ended: none is left to fall back to
     _connect_next = 0;
     tell_connects(_connection_callbacks.take_all(), true, {}, from::the_loop);
@@ -1636,7 +1673,7 @@ Client::handle_connection_failure(std::string const &error, std::error_code cons
 }
 
 void
-Client::close_failed_transport(std::string_view reason) noexcept {
+Client::close_failed_transport(std::string_view reason, std::uint64_t app_error_code) noexcept {
     struct CloseGuard {
         bool &flag;
         explicit CloseGuard(bool &value) noexcept
@@ -1652,7 +1689,7 @@ Client::close_failed_transport(std::string_view reason) noexcept {
     // and then lets go on what a handler under it threw, or what its backend threw (Huly QB-1283): asked once, logged
     // here. It was asked twice when a throw left it half done, its socket open and no later connect() possible (Huly
     // QB-1246).
-    qb::http::detail::contained("HTTP/3", [&] { qb::io::async::quic::endpoint::close(0, reason); }, "close of a failed transport");
+    qb::http::detail::contained("HTTP/3", [&] { qb::io::async::quic::endpoint::close(app_error_code, reason); }, "close of a failed transport");
 }
 
 std::exception_ptr
@@ -2168,6 +2205,8 @@ Client::dispatch(qb::io::async::quic::event::peer_stop_sending const &ev) {
     EventLifetime lifetime{*this};
     if ((ev.id & 0x3u) == 0 && _h3 && _active_requests.find(ev.id) != _active_requests.end()) {
         _h3->shutdown_stream_write(ev.id);
+    } else if (_h3) {
+        static_cast<void>(_h3->own_critical_stream_stopped(ev.id)); // its control or QPACK stream: 0x0104 (Huly QB-1287)
     }
 }
 

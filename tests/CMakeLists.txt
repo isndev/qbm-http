@@ -372,6 +372,7 @@ if(QBM_HTTP_HAS_HTTP3)
     qhttp_test(system http3-client-failure system/http3/http3-client-failure.cpp REQUIRES quic ssl live EXTRA_LABELS http3 quic ssl) # Huly QB-1284: the failure each client-made response carries
     qhttp_test(system http3-generation system/http3/http3-generation.cpp REQUIRES quic ssl live EXTRA_LABELS http3 quic ssl) # Huly QB-1284: the end of a QUIC endpoint's generation of connections
     qhttp_test(system http3-interop    system/http3/http3-interop.cpp  REQUIRES quic ssl live EXTRA_LABELS http3 interop)
+    qhttp_test(system http3-own-streams system/http3/http3-own-streams.cpp REQUIRES quic ssl live EXTRA_LABELS http3 quic ssl) # Huly QB-1287: a peer that does not allow an endpoint's own control and QPACK streams
 endif()
 
 # Neither under clang's Thread-, Memory- or DataFlowSanitizer off Apple, nor its LeakSanitizer alone (Huly QB-1283,

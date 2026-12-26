@@ -662,6 +662,8 @@ private:
     /// A generation's end whose allocations failed: nothing of it was done, and the next entry ends it
     /// (pay_owed_generation_end()).
     bool _generation_end_owed = false;
+    /// The connections refused for their own streams (ensure_connection()), until their close is told (Huly QB-1287).
+    qb::unordered_set<std::uint64_t> _refused_connections;
     /// Connections sent the shutdown notice that wait for their final GOAWAY (Huly QB-91), and its timer.
     notice_queue                                  _noticed_connections;
     std::unique_ptr<qb::http::detail::loop_timer> _notice_timer;
@@ -712,12 +714,25 @@ private:
             end_generation();
     }
 
-    [[nodiscard]] h3_connection &
+    /// The connection @p connection_id, made at its first event; `nullptr` for one refused. Its own streams -- the
+    /// control stream and the two QPACK streams, which the client's transport parameters MUST allow (RFC 9114 §6.2) --
+    /// are bound first, by the engine's one table (h3_connection::bind_own_streams()): a client whose credit says it
+    /// allows one or two is closed H3_GENERAL_PROTOCOL_ERROR with nothing opened; any other failure of the bind --
+    /// nghttp3's refusal, an allocation, the first write, an open refused where the credit established nothing -- is
+    /// this side's, H3_INTERNAL_ERROR. Refused either way, the connection never exists for anything above it: not
+    /// kept, no session made, what its streams deliver dropped, its `connected` and its close not told to the
+    /// application. The refusal is logged as the ALPN refusal beside it is treated -- that one logs nothing of its own
+    /// --: one line at the debug level, since a peer chooses its pace. nghttp3 takes no response before the QPACK encoder
+    /// stream is bound: a connection is kept once all three are (Huly QB-1287).
+    [[nodiscard]] h3_connection *
     ensure_connection(std::uint64_t connection_id) {
         pay_owed_generation_end(); // first: a connection reusing an id of an ended generation gets a fresh engine
         auto it = _connections.find(connection_id);
         if (it != _connections.end()) {
-            return *it->second;
+            return it->second.get();
+        }
+        if (_refused_connections.find(connection_id) != _refused_connections.end()) {
+            return nullptr;
         }
         // The engine opens this endpoint's own call_scope around the connection's drain: never the no-op of an owner that is
         // no endpoint (Huly QB-1283).
@@ -726,10 +741,26 @@ private:
             "the HTTP/3 server's connection drains under its endpoint's call_scope");
         if (!_settle_timer)
             _settle_timer = std::make_unique<qb::http::detail::loop_timer>(qb::duration::zero(), [this]() noexcept { settle_refusals(); });
-        auto  conn = std::make_unique<h3_connection>(*this, connection_id, h3_connection::role::server);
-        auto &ref  = *conn;
+        std::unique_ptr<h3_connection>              conn;
+        typename h3_connection::own_streams_outcome outcome;
+        try {
+            conn    = std::make_unique<h3_connection>(*this, connection_id, h3_connection::role::server);
+            outcome = conn->bind_own_streams(this->unidirectional_streams_left(connection_id));
+        } catch (std::exception const &failure) { // the engine's own making: nghttp3's allocation, or ours
+            outcome = {NGHTTP3_H3_INTERNAL_ERROR, std::string("making its HTTP/3 engine: ") + failure.what(), nullptr};
+        }
+        if (!outcome.bound()) {
+            LOG_HTTP_DEBUG("HTTP/3 connection " << connection_id << " refused: its control and QPACK streams: " << outcome.cause);
+            conn.reset();
+            _refused_connections.insert(connection_id);
+            close_http3_connection(connection_id, outcome.close_code,
+                                   outcome.close_code == NGHTTP3_H3_GENERAL_PROTOCOL_ERROR
+                                       ? "HTTP/3 control and QPACK streams not allowed"
+                                       : "HTTP/3 control and QPACK streams could not be opened");
+            return nullptr;
+        }
+        auto *ref = conn.get();
         _connections.emplace(connection_id, std::move(conn));
-        ref.bind_local_streams();
         return ref;
     }
 
@@ -996,14 +1027,17 @@ protected:
             close_http3_connection(ev.connection_id, NGHTTP3_H3_GENERAL_PROTOCOL_ERROR, "HTTP/3 ALPN mismatch");
             return;
         }
-        auto &conn = ensure_connection(ev.connection_id);
+        auto *conn = ensure_connection(ev.connection_id);
+        if (!conn) {
+            return; // refused for its own streams, and closed: the application never hears of it (ensure_connection())
+        }
         if (_drain.started()) {
             // The server drains: this connection serves nothing. Its GOAWAY, sent before any request stream is
             // read, names stream 0 -- no request was processed, the client may retry every one elsewhere -- and
             // nghttp3 rejects each that comes; the connection closes, H3_NO_ERROR, once the GOAWAY is acknowledged
             // (Huly QB-91).
             _shutdown_connections.insert(ev.connection_id);
-            (void) conn.shutdown();
+            (void) conn->shutdown();
             maybe_finish_graceful_shutdown(ev.connection_id);
         }
         if constexpr (requires(Derived &derived, qb::io::async::quic::event::connected const &e) { derived.on(e); }) {
@@ -1015,6 +1049,9 @@ protected:
     dispatch(qb::io::async::quic::event::connection_closed const &ev) override {
         if (ev.connection_id == 0) {
             end_generation(); // the listener's own close: its generation ends with it (end_generation())
+        }
+        if (_refused_connections.erase(ev.connection_id) != 0) {
+            return; // refused for its own streams (ensure_connection()): nothing above it existed, its close neither
         }
         // The connection's own sessions, found by its id: the close reads them and nothing of the other connections'
         // (Huly QB-1284). Out of the map before the first is cancelled: a cancellation runs the program's code.
@@ -1039,7 +1076,10 @@ protected:
 
     void
     dispatch(qb::io::async::quic::event::stream_data const &ev) override {
-        auto &conn = ensure_connection(ev.connection_id);
+        auto *conn = ensure_connection(ev.connection_id);
+        if (!conn) {
+            return; // a refused connection's streams: dropped (ensure_connection())
+        }
         // Guard the read: a request callback reached from nghttp3_conn_read_stream2 can
         // reentrantly close this (or another) connection. While the read is on the stack the
         // erase is deferred (after_dispatch_events becomes a no-op); reap once it unwinds.
@@ -1059,7 +1099,7 @@ protected:
         };
         {
             DepthGuard guard(_read_depth);
-            conn.read_stream(ev.id, ev.payload, ev.fin);
+            conn->read_stream(ev.id, ev.payload, ev.fin);
         }
         if (_read_depth == 0) {
             reap_closed_connections();
@@ -1127,6 +1167,8 @@ protected:
             }
             if (connection(ev.connection_id))
                 cancel_http3_response(ev.connection_id, ev.id);
+        } else if (auto *conn = connection(ev.connection_id)) {
+            static_cast<void>(conn->own_critical_stream_stopped(ev.id)); // its control or QPACK stream: 0x0104 (Huly QB-1287)
         }
         if constexpr (requires(Derived &derived, qb::io::async::quic::event::peer_stop_sending const &e) { derived.on(e); }) {
             static_cast<Derived &>(*this).on(ev);
@@ -1190,6 +1232,9 @@ protected:
             _settle_timer.reset();
             _settle_armed = false;
         }
+        // The connections refused for their own streams: a record kept for one of them, its close never told, refused in
+        // silence a new connection that reuses its id (Huly QB-1287).
+        _refused_connections.clear();
         for (auto &[connection_id, engine] : _connections) {
             _ended_engines.push_back(std::move(engine));
         }
@@ -1422,6 +1467,9 @@ public:
      * @brief Open a new unidirectional stream on a connection.
      * @param connection_id Target QUIC connection.
      * @return Identifier of the newly opened unidirectional stream.
+     * @throws std::runtime_error "Cannot open a QUIC stream on an unknown connection", the QUIC endpoint's rule forwarded:
+     *         for a connection never told `connected`, and for one whose close has been told or is being told -- from
+     *         the program's own `on(connection_closed)` of that connection too.
      */
     std::uint64_t
     open_http3_unidirectional_stream(std::uint64_t connection_id) {

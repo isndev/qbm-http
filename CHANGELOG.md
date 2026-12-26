@@ -1588,6 +1588,31 @@ All notable changes to the qbm-http module are documented here. The format is ba
   one connection due among 8 and among 64 waiting, a connection's close takes it out of the notice, and a new
   generation's engine under a listed id outlives the reap.
 
+- **An HTTP/3 connection begins once this side's control and QPACK streams are open (Huly QB-1287).** RFC 9114 §6.2: the
+  transport parameters of both sides MUST allow the peer at least three unidirectional streams, and nghttp3 takes no
+  request and no response before they are bound. A connection's start now opens, binds and first writes them before
+  anything above it exists. A peer whose credit is 1 or 2 is closed H3_GENERAL_PROTOCOL_ERROR (0x0101) with nothing
+  opened; any other failure -- an open the transport refuses, nghttp3's refusal, an allocation, the first write -- is
+  this side's, H3_INTERNAL_ERROR (0x0102), its cause named. A credit of 0 establishes nothing: qb-io also reads it for a
+  connection whose close was read before its start was dispatched. The server keeps nothing of a refused connection: no
+  session, no handler, neither its `connected` nor its close told to the application, one line at the debug level. The
+  client's `connect()` callbacks hear `false` once, the cause named, and a request queued at it fails 503 `unavailable`:
+  nothing of it was written, it is safe to send again. The engine refuses a request, a response, a streamed response's
+  head and a GOAWAY until its streams are bound, and a failed bind is final. Case: the system test `http3-own-streams`.
+
+- **An HTTP/3 client whose transport fails under its first write is not marked connected (Huly QB-1287).** qb-io ends a
+  transport whose datagram the system refuses, and tells its close at once, under the send. The client reads the
+  endpoint's transport epoch before it writes its own streams and after: moved, the attempt has ended, its close told
+  what it had to, and nothing is marked nor told again. An address left to dial is dialled, and its connect is told
+  once.
+
+- **A peer that closes an HTTP/3 control or QPACK stream is a connection error (Huly QB-1287).** RFC 9114 §6.2.1 and
+  RFC 9204 §4.2 ask for H3_CLOSED_CRITICAL_STREAM. nghttp3 answered with that error, and both roles dropped the answer:
+  a graceful shutdown or a drain then waited for its deadline. The connection is now closed 0x0104, the client fails
+  what was in flight `protocol`, the server ends the connection's sessions, and a drain ends with it. A peer's
+  STOP_SENDING for one of this side's three is that error at its receipt where qb-io tells the receipt (its native
+  backend on ngtcp2 1.24.0 or later), at the stream's close elsewhere; it is told once.
+
 - **An HTTP/3 client whose QUIC backend is replaced under its connection ends that connection (Huly QB-1284).**
   `set_backend()` on a live endpoint ends the connection the old backend carried with no close told, and the client
   went on as if connected: `is_connected()` true, a request in flight or queued waited for its timeout -- 408 after 2
