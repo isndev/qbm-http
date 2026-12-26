@@ -136,7 +136,7 @@ The HTTP/1.1 one-shot and persistent clients fill in these standard headers for 
 <!-- src: qbm/http/src/qbm/http/1.1/http.h:1586-1592,1696-1708; qbm/http/src/qbm/http/1.1/client.cpp:178-209,566-595; qbm/http/src/qbm/http/headers.cpp:321-326 -->
 
 The HTTP/2 and HTTP/3 clients do not add `Accept-Encoding` or decode `Content-Encoding` responses for you. Set the negotiation header yourself, and decode a response explicitly when your application needs its plaintext body (`Body::uncompress` requires `QB_HAS_COMPRESSION`).
-<!-- src: qbm/http/src/qbm/http/2/client.cpp:734-759,1463-1477; qbm/http/src/qbm/http/3/client.cpp:904-925,2134-2145; qbm/http/src/qbm/http/body.h:338-359 -->
+<!-- src: qbm/http/src/qbm/http/2/client.cpp:746-771,1478-1492; qbm/http/src/qbm/http/3/client.cpp:916-937,2137-2148; qbm/http/src/qbm/http/body.h:338-366 -->
 
 For an HTTP/1.1 one-shot or persistent client built with `QB_HAS_COMPRESSION`, assign the **uncompressed** body and set `Content-Encoding: gzip`; the client compresses it once before sending. Do not call `request.body().compress("gzip")` first: that would add a second gzip layer while declaring only one. Without `QB_HAS_COMPRESSION`, these HTTP/1.1 clients remove `Content-Encoding` and send the body unchanged; do not rely on this path to send a precompressed request. For an HTTP/2 or HTTP/3 request, which does not have that HTTP/1.1 client compression step, compress the body yourself (when `QB_HAS_COMPRESSION` is available) before setting its `Content-Encoding`. See [Request and Response bodies](./02-body-deep-dive.md).
 <!-- src: qbm/http/src/qbm/http/1.1/http.h:1656-1663; qbm/http/src/qbm/http/1.1/client.cpp:139-152 -->
@@ -416,7 +416,7 @@ An HTTP/1.1 request now has one timeout from admission through the final respons
 An HTTP/1.1 connect timeout starts when the client accepts the attempt. It includes the wait for a previous close. Callbacks joining that attempt share its deadline.
 
 If a callback requests `connect()`, the new attempt is accepted but starts only after the old callbacks and protocol/I/O dispatch have unwound. `is_connecting()` can therefore be true while `is_connected()` remains false. Work queued behind this explicit intent is admitted even with `set_auto_reconnect(false)`; without such an intent, a disconnected client with automatic reconnect disabled still rejects work with 503. A direct `disconnect()` outside callback dispatch releases the retired connection before returning. Callback exceptions remain contained, so one throwing old callback does not prevent the remaining old notifications.
-<!-- src: qbm/http/src/qbm/http/1.1/client.cpp:368-387,445-500,529-546,884-903,1167-1212,1216-1250,1347-1443 -->
+<!-- src: qbm/http/src/qbm/http/1.1/client.cpp:368-387,445-500,529-546,900-919,1183-1228,1232-1266,1363-1459 -->
 
 ## Persistent HTTP/2 client (`qb::http2::Client`)
 
@@ -428,7 +428,7 @@ notification or a reference to the retired stream.
 
 Like every persistent client, it is non-copyable, non-movable, and must be owned by a `shared_ptr` via `qb::http2::make_client`.
 
-<!-- src: qbm/http/src/qbm/http/2/client.h:109-113,493-671,721-746,1022 -->
+<!-- src: qbm/http/src/qbm/http/2/client.h:109-113,493-671,721-746,1025 -->
 ```cpp
 namespace qb::http2 {
     struct ConnectResult {
@@ -513,7 +513,7 @@ For HPACK, streams, flow control, and GOAWAY handling, see [HTTP/2 protocol spec
 
 HTTP/3 runs over QUIC. The entire `qb::http3` slice is compile-time gated behind `QBM_HTTP_HAS_HTTP3` — including its header — so guard any HTTP/3 code with that macro. Only ALPN `h3` is accepted, the base URI must be `https`, and (as with HTTP/2) requests must be same-origin.
 
-<!-- src: qbm/http/src/qbm/http/3/client.h:159-163,490-499,535-580,582-620,870 -->
+<!-- src: qbm/http/src/qbm/http/3/client.h:159-163,490-499,535-580,582-620,875 -->
 ```cpp
 #ifdef QBM_HTTP_HAS_HTTP3
 namespace qb::http3 {
