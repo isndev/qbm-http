@@ -70,6 +70,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -248,6 +249,18 @@ private:
         _pending_frames.push_back(std::move(frame));
     }
 
+    /// Delivers the frame @p make builds. With no memory for it the connection ends: receive() would read the frames behind it as
+    /// if none were missing (Huly QB-1284).
+    template <typename Make>
+    void
+    deliver_or_end(Make const &make) {
+        try {
+            deliver_frame(make());
+        } catch (std::exception const &) {
+            this->disconnect();
+        }
+    }
+
     template <typename Complete>
     void
     install_connect_complete(Complete &&cb) {
@@ -334,17 +347,17 @@ public:
 
     void
     on(message &&event) {
-        deliver_frame(make_message_frame(event));
+        deliver_or_end([&event] { return make_message_frame(event); });
     }
 
     void
     on(ping &&event) {
-        deliver_frame(make_control_frame(IncomingFrame::Kind::Ping, event.size, event.data));
+        deliver_or_end([&event] { return make_control_frame(IncomingFrame::Kind::Ping, event.size, event.data); });
     }
 
     void
     on(pong &&event) {
-        deliver_frame(make_control_frame(IncomingFrame::Kind::Pong, event.size, event.data));
+        deliver_or_end([&event] { return make_control_frame(IncomingFrame::Kind::Pong, event.size, event.data); });
     }
 
     void
@@ -358,7 +371,7 @@ public:
         // callback `Client`, which likewise relies on the base echo.
         _close_sent     = true;
         _close_received = true;
-        deliver_frame(make_close_frame(event.size, event.data));
+        deliver_or_end([&event] { return make_close_frame(event.size, event.data); });
         complete_close_at_the_peers();
     }
 
@@ -432,7 +445,7 @@ public:
      */
     [[nodiscard]] auto
     connect(::qb::io::uri const &remote, qb::duration timeout = qb::duration::zero()) {
-        return qb::http::async::make_awaiter<ConnectResult>([this, remote, timeout](auto complete) {
+        return qb::http::async::make_awaiter<ConnectResult>([this, remote = remote, timeout](auto complete) {
             if (_frame_complete) {
                 IncomingFrame frame;
                 frame.kind = IncomingFrame::Kind::Disconnected;
@@ -449,7 +462,12 @@ public:
             _close_received = false;
             _closed_cleanly = false;
             install_connect_complete(std::move(complete));
-            base::connect(remote, timeout);
+            try {
+                base::connect(remote, timeout);
+            } catch (...) {
+                _connect_complete = {}; // the exception is the co_await's outcome
+                throw;
+            }
         });
     }
 
@@ -637,7 +655,7 @@ public:
      * `response.status()` to an error (4xx/5xx) or a redirect (3xx) and the
      * base sends the response as-is before dropping the connection. A refusal
      * left with any status below 300 (the default 200 included) is answered
-     * `400 Bad Request`.
+     * `400 Bad Request`, and a `std::bad_alloc` it throws `503 Service Unavailable`.
      */
     using HandshakeHook = std::function<bool(Self &session, qb::http::Request &request, qb::http::Response &response)>;
 
@@ -727,30 +745,28 @@ private:
             return;
         }
 
-        qb::io::async::coro_scheduler().spawn([self_sp]() mutable -> qb::io::async::task<void> {
+        qb::io::async::coro_scheduler().spawn(run_to_its_end(std::move(self_sp)));
+    }
+
+    /// run(), and what an exception it lets out does to the connection. Its frame is made in the call that spawns it: refused its
+    /// memory, that call throws and the connection ends. The frame of a closure given to spawn() is asked for in the loop, before
+    /// any `try` of the closure's body: refused there, the connection stayed open with nobody at its end (Huly QB-1284).
+    [[nodiscard]] static qb::io::async::task<void>
+    run_to_its_end(std::shared_ptr<Self> self) {
+        try {
+            co_await self->run();
+        } catch (...) {
+            // Best-effort orderly shutdown on uncaught exceptions:
+            // notify the peer with a 1011 Close and drop the TCP
+            // stream. We swallow any secondary failure because the
+            // transport may already be gone.
             try {
-                co_await self_sp->run();
-            } catch (const std::exception &) {
-                // Best-effort orderly shutdown on uncaught exceptions:
-                // notify the peer with a 1011 Close and drop the TCP
-                // stream. We swallow any secondary failure because the
-                // transport may already be gone.
-                try {
-                    MessageClose msg(CloseStatus::UnexpectedReason, "internal server error");
-                    *self_sp << msg;
-                } catch (...) {
-                }
-                self_sp->disconnect();
+                MessageClose msg(CloseStatus::UnexpectedReason, "internal server error");
+                *self << msg;
             } catch (...) {
-                try {
-                    MessageClose msg(CloseStatus::UnexpectedReason, "internal server error");
-                    *self_sp << msg;
-                } catch (...) {
-                }
-                self_sp->disconnect();
             }
-            co_return;
-        });
+            self->disconnect();
+        }
     }
 
 public:
@@ -830,6 +846,9 @@ public:
         if (_handshake_hook) {
             try {
                 allowed = _handshake_hook(self(), request, response);
+            } catch (std::bad_alloc const &) { // nothing is wrong with the request
+                response.status() = qb::http::status::SERVICE_UNAVAILABLE;
+                allowed           = false;
             } catch (...) {
                 allowed = false;
             }
@@ -846,9 +865,15 @@ public:
             return false;
         }
 
-        *this << response;
-        _upgraded = true;
-        spawn_run_loop();
+        // A WebSocket from here: what is refused its memory ends it, whoever hears the exception -- a router would answer it.
+        try {
+            *this << response;
+            _upgraded = true;
+            spawn_run_loop();
+        } catch (...) {
+            this->disconnect();
+            throw;
+        }
         return true;
     }
 
@@ -938,9 +963,12 @@ public:
         _close_sent         = false;
         _closed_cleanly     = _close_received && this->out().size() == 0; // both Close frames, this side's written (QB-1284)
 
-        IncomingFrame frame;
-        frame.kind = IncomingFrame::Kind::Disconnected;
-        deliver_frame(std::move(frame));
+        if (_frame_complete) { // else next_frame() reads it from the flag, behind the frames kept
+            IncomingFrame frame;
+            frame.kind = IncomingFrame::Kind::Disconnected;
+            auto cb    = std::exchange(_frame_complete, {});
+            cb(std::move(frame));
+        }
 
         if (_close_complete) {
             auto cb = std::exchange(_close_complete, {});

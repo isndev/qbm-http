@@ -990,12 +990,7 @@ class ws_server : public ws_internal::base<IO_> {
         // RFC 6455 §4.2.1: client key is a base64 value of 16 random bytes.
         if (ws_key_raw.size() != 24u)
             return false;
-        std::string decoded_key;
-        try {
-            decoded_key = crypto::base64::decode(std::string(ws_key_raw));
-        } catch (...) {
-            return false;
-        }
+        const std::string decoded_key = crypto::base64::decode(std::string(ws_key_raw));
         if (decoded_key.size() != 16u)
             return false;
         if (crypto::base64::encode(decoded_key) != ws_key_raw)
@@ -1199,6 +1194,13 @@ class WebSocket
     bool _connected_said{false};
     // That delivery has been asked for and has not run yet: one is enough for every event that waits meanwhile.
     bool _early_flush_asked{false};
+    // The end of the connection, from its event to the notification of the program.
+    ::qb::io::async::event::disconnected _end;
+    // What this client says from the loop's deferred queue and there was no memory to queue: its timer says it, a moment
+    // later (`on(timeout)`), so that the program is told all the same (Huly QB-1284).
+    bool _error_late{false};
+    bool _end_late{false};
+    bool _launch_late{false};
 
 private:
     void
@@ -1209,33 +1211,92 @@ private:
         _launch_after_disconnect = {};
     }
 
+    /// Queues @p tell in the loop's deferred queue; with no memory for it, @p late is set and the client's timer asked.
+    template <typename Tell>
     void
-    queue_error() {
-        if (_error_queued)
-            return;
-        _error_queued    = true;
-        const auto weak  = std::weak_ptr<int>(_object_lifetime);
-        const auto epoch = _connection_epoch;
-        ::qb::io::async::defer([this, weak, epoch] {
+    tell_from_the_loop(bool &late, Tell &&tell) noexcept {
+        try {
+            ::qb::io::async::defer(std::forward<Tell>(tell));
+        } catch (std::exception const &) {
+            late = true;
+            this->setTimeout(std::chrono::milliseconds(1));
+        }
+    }
+
+    /// What the timer was asked to say, in the order the deferred queue would have: the last call of `on(timeout)`.
+    void
+    tell_what_is_late() {
+        this->setTimeout(qb::duration::zero());
+        const auto weak = std::weak_ptr<int>(_object_lifetime);
+        if (std::exchange(_launch_late, false)) {
+            if (auto launch = std::exchange(_launch_after_disconnect, {}))
+                launch();
             if (weak.expired())
                 return;
-            if (epoch != _connection_epoch || !_error_queued)
+        }
+        const auto session = _session_epoch;
+        const bool end     = std::exchange(_end_late, false);
+        if (std::exchange(_error_late, false)) {
+            ::qb::http::detail::contained("HTTP WebSocket", [&] { say_error(_connection_epoch); });
+            if (weak.expired())
                 return;
-            _error_queued = false;
-            // What was received before the error is delivered before it: the events that waited for "connected",
-            // when its callback is still running -- it pumped the loop, and this ran under it.
-            if (_connected_said) {
-                flush_early_events();
-                if (weak.expired())
-                    return;
-                if (epoch != _connection_epoch)
-                    return; // one of their handlers disconnected, or began another connection
-            }
-            if constexpr (qb::has_on<T, error>) {
-                // The callback may delete this client. No member access follows.
-                derived().on(error{});
-            }
+        }
+        if (end)
+            say_end(session);
+    }
+
+    void
+    queue_error() noexcept {
+        if (_error_queued)
+            return;
+        _error_queued = true;
+        tell_from_the_loop(_error_late, [this, weak = std::weak_ptr<int>(_object_lifetime), epoch = _connection_epoch] {
+            if (!weak.expired())
+                say_error(epoch);
         });
+    }
+
+    void
+    say_error(std::uint64_t const epoch) {
+        if (epoch != _connection_epoch || !_error_queued)
+            return;
+        _error_queued = false;
+        // What was received before the error is delivered before it: the events that waited for "connected",
+        // when its callback is still running -- it pumped the loop, and this ran under it.
+        if (_connected_said) {
+            const auto weak = std::weak_ptr<int>(_object_lifetime);
+            flush_early_events();
+            if (weak.expired())
+                return;
+            if (epoch != _connection_epoch)
+                return; // one of their handlers disconnected, or began another connection
+        }
+        if constexpr (qb::has_on<T, error>) {
+            // The callback may delete this client. No member access follows.
+            derived().on(error{});
+        }
+    }
+
+    void
+    say_end(std::uint64_t const session) {
+        if (session != _session_epoch)
+            return;
+        // What was received before the connection ended is delivered before its end is said: the events that
+        // waited for "connected", when its callback is still running -- it pumped the loop, and this ran under
+        // it. When "connected" was never said they stay where they are, never delivered.
+        if (_connected_said) {
+            const auto weak = std::weak_ptr<int>(_object_lifetime);
+            flush_early_events();
+            // One of their handlers may have destroyed the client, or begun another connection: the one that
+            // ended is then the past. A handler that only disconnected is still told the connection ended.
+            if (weak.expired())
+                return;
+            if (session != _session_epoch)
+                return;
+        }
+        // qb-io's dispose() still uses this object after on(disconnected).
+        auto event = std::move(_end); // a local: the callback may delete this client
+        derived().on(std::move(event));
     }
 
     /**
@@ -1333,13 +1394,13 @@ private:
     }
 
     void
-    schedule_transport_cleanup() {
+    schedule_transport_cleanup() noexcept {
         const auto weak   = std::weak_ptr<int>(_object_lifetime);
         const auto epoch  = _connection_epoch;
         const auto old_fd = this->transport().native_handle();
         // A queued error callback may start another attempt before this runs.
         // Only that attempt's launcher may then close the retired socket.
-        ::qb::io::async::defer([this, weak, epoch, old_fd] {
+        const auto clean = [this, weak, epoch, old_fd] {
             if (weak.expired())
                 return;
             if (epoch != _connection_epoch)
@@ -1357,7 +1418,12 @@ private:
                 _disconnect_pending  = false;
                 _disconnect_notified = false;
             }
-        });
+        };
+        try {
+            ::qb::io::async::defer(clean);
+        } catch (std::exception const &) {
+            // No memory to queue it: the launch of the next attempt retires the socket, or the client's end.
+        }
     }
 
     void
@@ -1385,6 +1451,90 @@ private:
     const T &
     derived() const noexcept {
         return *static_cast<const T *>(this);
+    }
+
+    /// Starts the connection of @p attempt, unless that one is over. Throws when there is no memory to: the attempt is
+    /// the caller's to fail (Huly QB-1284).
+    void
+    launch(std::weak_ptr<int> const &attempt, qb::duration timeout, bool verify_peer, qb::mono_time started) {
+        auto live = attempt.lock();
+        if (!live || live != _connect_lifetime || !_connect_pending)
+            return;
+        if (_disconnect_pending) {
+            this->transport().close();
+            _disconnect_pending  = false;
+            _disconnect_notified = false;
+        }
+        this->reset_for_reconnect();
+        ::qb::io::async::tcp::connect<typename Transport::transport_io_type>(
+            _remote,
+            [this, attempt = attempt](auto &&transport) {
+                const auto now = attempt.lock();
+                if (!now || now != _connect_lifetime || !_connect_pending)
+                    return;
+                if (!transport.is_open()) {
+                    fail_connect_attempt();
+                    return;
+                }
+                // The hook may destroy this client: nothing of it is read then.
+                const auto object = std::weak_ptr<int>(_object_lifetime);
+                try {
+                    ask_the_upgrade(std::move(transport), attempt);
+                } catch (...) { // no memory for the request, or what the hook threw: this attempt fails
+                    ::qb::http::detail::escaped("HTTP WebSocket");
+                    if (!object.expired() && attempt.lock() == _connect_lifetime)
+                        fail_connect_attempt();
+                }
+            },
+            timeout > qb::duration::zero() ? std::max(qb::duration::zero(), timeout - (qb::mono_now() - started)) : timeout, verify_peer);
+    }
+
+    /// launch() from the loop, where no call of the program is there to throw to.
+    void
+    launch_from_the_loop(std::weak_ptr<int> const &attempt, qb::duration timeout, bool verify_peer, qb::mono_time started) {
+        try {
+            launch(attempt, timeout, verify_peer, started);
+        } catch (...) {
+            ::qb::http::detail::escaped("HTTP WebSocket");
+            fail_connect_attempt();
+        }
+    }
+
+    /// The connection of @p attempt is up on @p transport: sends its upgrade request.
+    template <typename Socket>
+    void
+    ask_the_upgrade(Socket &&transport, std::weak_ptr<int> const &attempt) {
+        this->template switch_protocol<http_protocol>(*this); // before the transport is taken: refused, it closes with its owner
+        this->transport() = std::forward<Socket>(transport);
+        this->start();
+
+        http::WebSocketRequest request(_ws_key);
+        // The authority every protocol writes for Host (origin::authority, Huly QB-1064).
+        request.headers()["host"].emplace_back(::qb::http::origin::authority(_remote));
+        request.uri() = _remote;
+
+        if (!_offered_subprotocols.empty()) {
+            std::string joined;
+            for (std::size_t i = 0; i < _offered_subprotocols.size(); ++i) {
+                if (i)
+                    joined.append(", ");
+                joined.append(_offered_subprotocols[i]);
+            }
+            request.headers()["Sec-WebSocket-Protocol"].emplace_back(std::move(joined));
+        }
+
+        if constexpr (qb::has_on<T, sending_http_request>) {
+            const auto object = std::weak_ptr<int>(_object_lifetime);
+            derived().on(sending_http_request{request});
+            // The hook may destroy, cancel, or replace this
+            // attempt. Check before reading any member or send.
+            if (object.expired())
+                return;
+            if (attempt.lock() != _connect_lifetime || !_connect_pending)
+                return;
+        }
+
+        *this << request;
     }
 
     template <typename Event>
@@ -1470,7 +1620,8 @@ public:
         const bool pending = _connect_pending;
         cancel_connect_attempt();
         _ws_connected = false;
-        this->setTimeout(qb::duration::zero());
+        _error_late   = false; // over with the epoch, as the one the loop has queued
+        this->setTimeout(_end_late ? qb::duration{std::chrono::milliseconds(1)} : qb::duration::zero());
         start_transport_close(reason);
         // An earlier disconnect dispatch may already have queued cleanup for
         // the previous epoch. Replace it when there is no new attempt to do so.
@@ -1583,97 +1734,55 @@ public:
         ++_connection_epoch;
         ++_session_epoch;
         _error_queued = false;
+        _error_late = _end_late = _launch_late = false;
         drop_early_events();
         start_transport_close();
         this->setTimeout(qb::duration::zero());
         _remote = remote;
         _negotiated_subprotocol.clear();
-        _close_sent                = false;
-        _ws_connected              = false;
-        _connect_pending           = true;
-        _connect_lifetime          = std::make_shared<int>(0);
-        std::weak_ptr<int> attempt = _connect_lifetime;
-        if (timeout > qb::duration::zero()) {
-            // This timer spans both phases. Keep a local timer reference while
-            // it fires, because a completion callback can destroy the client.
-            std::function<void()> deadline = [this, attempt] {
-                if (auto live = attempt.lock(); live && live == _connect_lifetime && _connect_pending) {
-                    auto keep_timer = _connect_deadline;
-                    fail_connect_attempt();
-                }
-            };
-            const auto elapsed = qb::mono_now() - started;
-            if (elapsed >= timeout) {
-                fail_connect_attempt();
-                return;
-            }
-            _connect_deadline = std::make_shared<deadline_timer>(std::move(deadline), timeout - elapsed);
-        }
-        // A live old transport is retired first. The launch is held until its
-        // disconnected dispatch has returned, so no active HTTP/WS parser or
-        // watcher can observe the buffer and protocol reset below.
-        auto launch = [this, attempt, remote, timeout, verify_peer, started] {
-            auto live = attempt.lock();
-            if (!live || live != _connect_lifetime || !_connect_pending)
-                return;
-            if (_disconnect_pending) {
-                this->transport().close();
-                _disconnect_pending  = false;
-                _disconnect_notified = false;
-            }
-            this->reset_for_reconnect();
-            ::qb::io::async::tcp::connect<typename Transport::transport_io_type>(
-                remote,
-                [this, attempt](auto &&transport) {
-                    auto live = attempt.lock();
-                    if (!live || live != _connect_lifetime || !_connect_pending)
-                        return;
-                    if (!transport.is_open()) {
+        _close_sent            = false;
+        _ws_connected          = false;
+        _connect_pending       = true;
+        bool past_the_deadline = false;
+        try {
+            _connect_lifetime          = std::make_shared<int>(0);
+            std::weak_ptr<int> attempt = _connect_lifetime;
+            if (timeout > qb::duration::zero()) {
+                // This timer spans both phases. Keep a local timer reference while
+                // it fires, because a completion callback can destroy the client.
+                std::function<void()> deadline = [this, attempt] {
+                    if (auto live = attempt.lock(); live && live == _connect_lifetime && _connect_pending) {
+                        auto keep_timer = _connect_deadline;
                         fail_connect_attempt();
-                    } else {
-                        this->transport() = std::move(transport);
-                        this->template switch_protocol<http_protocol>(*this);
-                        this->start();
-
-                        http::WebSocketRequest request(_ws_key);
-                        // The authority every protocol writes for Host (origin::authority, Huly QB-1064).
-                        request.headers()["host"].emplace_back(::qb::http::origin::authority(_remote));
-                        request.uri() = _remote;
-
-                        if (!_offered_subprotocols.empty()) {
-                            std::string joined;
-                            for (std::size_t i = 0; i < _offered_subprotocols.size(); ++i) {
-                                if (i)
-                                    joined.append(", ");
-                                joined.append(_offered_subprotocols[i]);
-                            }
-                            request.headers()["Sec-WebSocket-Protocol"].emplace_back(std::move(joined));
-                        }
-
-                        if constexpr (qb::has_on<T, sending_http_request>) {
-                            const auto object = std::weak_ptr<int>(_object_lifetime);
-                            derived().on(sending_http_request{request});
-                            // The hook may destroy, cancel, or replace this
-                            // attempt. Check before reading any member or send.
-                            if (object.expired())
-                                return;
-                            if (attempt.lock() != _connect_lifetime || !_connect_pending)
-                                return;
-                        }
-
-                        *this << request;
                     }
-                },
-                timeout > qb::duration::zero() ? std::max(qb::duration::zero(), timeout - (qb::mono_now() - started)) : timeout, verify_peer);
-        };
-        if (_disconnect_pending) {
-            if (_disconnect_notified)
-                ::qb::io::async::defer(std::move(launch));
-            else
-                _launch_after_disconnect = std::move(launch);
-        } else {
-            launch();
+                };
+                const auto elapsed = qb::mono_now() - started;
+                past_the_deadline  = elapsed >= timeout;
+                if (!past_the_deadline)
+                    _connect_deadline = std::make_shared<deadline_timer>(std::move(deadline), timeout - elapsed);
+            }
+            if (!past_the_deadline) {
+                // A live old transport is retired first. The launch is held until its
+                // disconnected dispatch has returned, so no active HTTP/WS parser or
+                // watcher can observe the buffer and protocol reset it makes.
+                if (_disconnect_pending) {
+                    auto later = [this, attempt, timeout, verify_peer, started] {
+                        launch_from_the_loop(attempt, timeout, verify_peer, started);
+                    };
+                    if (_disconnect_notified)
+                        ::qb::io::async::defer(std::move(later));
+                    else
+                        _launch_after_disconnect = std::move(later);
+                } else {
+                    launch(attempt, timeout, verify_peer, started);
+                }
+                return; // the client may be gone: a connection up at once has run the hook
+            }
+        } catch (...) {
+            cancel_connect_attempt(); // the exception is this call's one outcome (Huly QB-1284)
+            throw;
         }
+        fail_connect_attempt();
     }
 
     /**
@@ -1688,6 +1797,17 @@ public:
     on(typename http_protocol::response &&event) {
         if (!_connect_pending)
             return;
+        try {
+            take_the_answer(std::move(event));
+        } catch (...) { // no memory to become a WebSocket: the attempt fails, which on(connected) had not ended
+            ::qb::http::detail::escaped("HTTP WebSocket");
+            fail_connect_attempt(true);
+        }
+    }
+
+private:
+    void
+    take_the_answer(typename http_protocol::response &&event) {
         // No extension is offered by this client. RFC 6455 forbids accepting
         // one selected unilaterally by the server.
         if (event.has_header("Sec-WebSocket-Extensions")) {
@@ -1726,15 +1846,10 @@ public:
             _negotiated_subprotocol.assign(selected_token);
         }
 
-        cancel_connect_attempt();
-        _ws_connected = true;
-        this->setTimeout(_ping_interval);
         if constexpr (qb::has_on<T, connected>) {
-            _connected_callback_pending = true;
-            _connected_said             = false;
-            _early_flush_asked          = false;
-            const auto weak             = std::weak_ptr<int>(_object_lifetime);
-            const auto epoch            = _connection_epoch;
+            // Queued first: refused, the attempt is still pending, and fails.
+            const auto weak  = std::weak_ptr<int>(_object_lifetime);
+            const auto epoch = _connection_epoch;
             ::qb::io::async::defer([this, weak, epoch] {
                 if (weak.expired())
                     return;
@@ -1756,9 +1871,16 @@ public:
                     return;
                 flush_early_events();
             });
+            _connected_callback_pending = true;
+            _connected_said             = false;
+            _early_flush_asked          = false;
         }
+        cancel_connect_attempt();
+        _ws_connected = true;
+        this->setTimeout(_ping_interval);
     }
 
+public:
     /**
      * @brief Handles ping events
      * @param event Ping event containing the ping payload
@@ -1879,41 +2001,27 @@ public:
         _close_sent = false;
         if (replacing) {
             if (_launch_after_disconnect) {
-                auto launch              = std::move(_launch_after_disconnect);
-                _launch_after_disconnect = {};
-                ::qb::io::async::defer(std::move(launch));
+                tell_from_the_loop(_launch_late, [this, attempt = std::weak_ptr<int>(_connect_lifetime)] {
+                    if (attempt.expired())
+                        return;
+                    if (auto launch = std::exchange(_launch_after_disconnect, {}))
+                        launch();
+                });
             }
             return;
         }
         const bool pending = _connect_pending;
         cancel_connect_attempt();
-        const auto weak    = std::weak_ptr<int>(_object_lifetime);
-        const auto session = _session_epoch;
         // dispose() stops the watcher only after this hook returns. Close its
         // socket at the listener tail, ahead of the user disconnect callback
         // (dispose() closed it already when the peer ended the connection).
         schedule_transport_cleanup();
         if (pending)
             queue_error();
-        ::qb::io::async::defer([this, weak, session, event = std::move(event)]() mutable {
-            if (weak.expired())
-                return;
-            if (session != _session_epoch)
-                return;
-            // What was received before the connection ended is delivered before its end is said: the events that
-            // waited for "connected", when its callback is still running -- it pumped the loop, and this ran under
-            // it. When "connected" was never said they stay where they are, never delivered.
-            if (_connected_said) {
-                flush_early_events();
-                // One of their handlers may have destroyed the client, or begun another connection: the one that
-                // ended is then the past. A handler that only disconnected is still told the connection ended.
-                if (weak.expired())
-                    return;
-                if (session != _session_epoch)
-                    return;
-            }
-            // qb-io's dispose() still uses this object after on(disconnected).
-            derived().on(std::move(event));
+        _end = std::move(event);
+        tell_from_the_loop(_end_late, [this, weak = std::weak_ptr<int>(_object_lifetime), session = _session_epoch] {
+            if (!weak.expired())
+                say_end(session);
         });
     }
 
@@ -1926,6 +2034,10 @@ public:
      */
     void
     on(timeout const &) {
+        if (_error_late || _end_late || _launch_late) [[unlikely]] {
+            tell_what_is_late();
+            return;
+        }
         if (!_ws_connected)
             return;
         MessagePing msg;

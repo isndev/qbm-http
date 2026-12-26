@@ -401,6 +401,8 @@ if (NOT (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT APPLE
     qhttp_test(system cancel-alloc-failure system/server/cancel-alloc-failure.cpp REQUIRES ssl live EXTRA_LABELS http1 http2 ssl)
     # What throws while a request is routed, on the servers of the three protocols (Huly QB-1284): the same.
     qhttp_test(system routing-throws system/server/routing-throws.cpp REQUIRES ssl live EXTRA_LABELS http1 http2 ssl routing)
+    # A WebSocket connection, each of its allocations refused in turn, the clients and the servers of the module (Huly QB-1284): the same.
+    qhttp_test(system ws-refused-exchange system/ws/ws-refused-exchange.cpp REQUIRES ssl live EXTRA_LABELS ws coro)
     # A callable of the program kept, replaced or refused with no memory to be had (Huly QB-1284): the same.
     qhttp_test(unit callable-alloc-failure unit/utility/callable-alloc-failure.cpp EXTRA_LABELS utility)
     # An answer a client keeps for its turn while an allocation fails (Huly QB-1284): the same, for the three clients.

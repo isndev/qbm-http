@@ -198,7 +198,7 @@ public:
 // must keep). Huly QB-610.
 // ---------------------------------------------------------------------------
 
-enum class Refusal { LeavesStatus, Throws, Claims101, Claims200, Redirects };
+enum class Refusal { LeavesStatus, Throws, ThrowsAnInt, HasNoMemory, Claims101, Claims200, Redirects };
 
 template <Refusal R>
 class RefusingCoroServer;
@@ -213,6 +213,10 @@ public:
         this->set_handshake_hook([](RefusingCoroSession &, qb::http::Request &, qb::http::Response &res) -> bool {
             if constexpr (R == Refusal::Throws) {
                 throw std::runtime_error("handshake hook failure");
+            } else if constexpr (R == Refusal::ThrowsAnInt) {
+                throw 1;
+            } else if constexpr (R == Refusal::HasNoMemory) {
+                throw std::bad_alloc();
             } else if constexpr (R == Refusal::Claims101) {
                 res.status() = qb::http::status::SWITCHING_PROTOCOLS;
             } else if constexpr (R == Refusal::Claims200) {
@@ -534,6 +538,8 @@ TEST_F(WsCoroServer, CoroHandshakeRefusalWithoutAnErrorStatusAnswers400) {
 
     EXPECT_EQ(status_of(refused_upgrade_response<Refusal::LeavesStatus>()), "HTTP/1.1 400");
     EXPECT_EQ(status_of(refused_upgrade_response<Refusal::Throws>()), "HTTP/1.1 400");
+    EXPECT_EQ(status_of(refused_upgrade_response<Refusal::ThrowsAnInt>()), "HTTP/1.1 400");
+    EXPECT_EQ(status_of(refused_upgrade_response<Refusal::HasNoMemory>()), "HTTP/1.1 503"); // nothing is wrong with the request
     EXPECT_EQ(status_of(refused_upgrade_response<Refusal::Claims101>()), "HTTP/1.1 400");
     EXPECT_EQ(status_of(refused_upgrade_response<Refusal::Claims200>()), "HTTP/1.1 400");
 
