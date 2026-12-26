@@ -82,7 +82,7 @@ notify(bool const destroying, char const *const client, Fn &&fn) {
  * shares the caller's object. A const name is kept const. Kept by reference, as through 3.3.0, to be kept alive or
  * moved in: a name whose type cannot be built from it (a function is one), so that what compiled compiles; and one
  * whose class is polymorphic and not final, for a copy could be a slice. Only for a function that kept a reference to
- * every name through 3.3.0: one that copied there keeps `std::decay_t`. The same text in qb and the three modules.
+ * every name through 3.3.0: one that copied there keeps `std::decay_t`. The same text in the three modules.
  */
 template <typename F>
 using kept_callable_t =
