@@ -1271,6 +1271,14 @@ protected:
 public:
     typedef String string_type; ///< String type used for storage
 
+    /// Whether a message is being read: a byte waits in the input -- a header section is kept there until it ends -- or a header
+    /// section has ended and its message has not. A chunked body leaves no byte in the input between two reads (getMessageSize()):
+    /// an empty input alone says nothing (a server's drain asks).
+    [[nodiscard]] bool
+    message_begun() const noexcept {
+        return this->_io.in().size() != 0 || _http_obj.headers_completed();
+    }
+
     /// The io's read cap as it is now (`max_read_buffer_size()`): the most its input buffer holds of a message. The largest
     /// size, no cap, for an io that tells none (Huly QB-1280).
     [[nodiscard]] std::size_t

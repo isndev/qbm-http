@@ -228,38 +228,21 @@ private:
             stream->cancel();
     }
 
-    [[nodiscard]] static bool
-    has_connection_token(qb::http::Headers const &headers, std::string_view token) {
-        auto it = headers.headers().find("Connection");
-        if (it == headers.headers().end()) {
-            return false;
-        }
-        for (const auto &value : it->second) {
-            for (auto part : qb::http::utility::split_string<std::string>(value, ",")) {
-                if (qb::http::utility::iequals(qb::http::utility::trim_http_whitespace(part), token)) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
-    /// Whether the input buffer holds a byte of a request after the one being answered: the protocol tells which bytes
-    /// are that request's own while it hands it over (Protocol::dispatching_size()), none are afterwards.
+    /// Whether a request follows the one being answered: bytes past its own in the input while the protocol hands it
+    /// over, a message begun afterwards -- a chunked body leaves no byte there (Protocol::request_follows(), Huly QB-1280).
     [[nodiscard]] bool
     another_request_buffered() noexcept {
-        return this->in().size() > static_cast<Protocol const *>(_http_protocol)->dispatching_size();
+        return static_cast<Protocol const *>(_http_protocol)->request_follows(this->in().size());
     }
 
     void
     prepare_response_for_active_request(Response &response) {
-        const bool response_closes = has_connection_token(response, "close");
-        if (response_closes) {
+        if (qb::http::detail::names_connection_option(response, "close")) {
             _active_should_keep_alive = false;
         }
-        // The server drains (Huly QB-167): the answer to the last request received -- none queued behind it, no byte
-        // of another one buffered -- closes the connection. A request still arriving keeps it open until it is
-        // answered in turn, or the drain's deadline.
+        // The server drains (Huly QB-167): the answer to the last request received -- none queued behind it, none
+        // being read -- closes the connection. A request still arriving keeps it open until it is answered in turn,
+        // or the drain's deadline.
         if (_draining && _pending_requests.empty() && !another_request_buffered()) [[unlikely]] {
             _active_should_keep_alive = false;
         }
@@ -268,11 +251,14 @@ private:
             qb::http::detail::keep_the_head_of(response);
         }
 
-        if (!_active_should_keep_alive && !response.has_header("Connection")) {
-            response.set_header("Connection", "close");
-        } else if (_active_should_keep_alive && _context && _context->request().major_version == 1 && _context->request().minor_version == 0
-                   && !response.has_header("Connection")) {
-            response.set_header("Connection", "keep-alive");
+        // What becomes of the connection is said beside the options a handler wrote in the Connection field (RFC 9112 §9.3, §9.6;
+        // Huly QB-1280); a 1xx, which ends no exchange, says nothing of it.
+        if (response.status().code() < 200) [[unlikely]]
+            return;
+        if (!_active_should_keep_alive) {
+            qb::http::detail::add_connection_option(response, "close");
+        } else if (_context && _context->request().major_version == 1 && _context->request().minor_version == 0) {
+            qb::http::detail::add_connection_option(response, "keep-alive");
         }
     }
 
@@ -683,7 +669,7 @@ public:
 
     /**
      * @brief Server hook (Huly QB-167): the server drains. An idle session -- no request being answered, none
-     *        queued, no byte of one buffered -- closes now, gracefully: its sending side shut down, what the
+     *        queued, none being read -- closes now, gracefully: its sending side shut down, what the
      *        client still sends read and dropped until it closes (qb-io's lingering close), reporting
      *        DisconnectedReason::ServerDraining. Otherwise the answer to the last request received carries
      *        `Connection: close` and the connection closes after it. A session already closing, or one that no
@@ -696,8 +682,8 @@ public:
         _draining = true;
         if (_closing || this->lingering() || !http1_speaks_http())
             return;
-        if (_context || !_pending_requests.empty() || _refusal_status != 0 || this->in().size() != 0)
-            return; // work in progress -- a request being handed over included: its last answer closes the connection
+        if (_context || !_pending_requests.empty() || _refusal_status != 0 || static_cast<Protocol const *>(_http_protocol)->message_begun())
+            return; // work in progress -- a request being read or handed over included: its last answer closes the connection
         _drain_cut                = true;
         _active_should_keep_alive = false;
         close_after_response();
@@ -1177,7 +1163,7 @@ public:
      *        requests already received, and report when every HTTP session has closed or @p deadline came.
      *
      * - The listening socket is closed: a new connection is refused, and the port is free.
-     * - An idle session -- no request being answered, none queued, no byte of one buffered -- closes now,
+     * - An idle session -- no request being answered, none queued, none being read -- closes now,
      *   gracefully: its sending side shut down, what its client still sends dropped until the client closes
      *   (qb-io's lingering close); it reports `DisconnectedReason::ServerDraining`.
      * - A session at work answers every request it has received; the answer to the last one carries

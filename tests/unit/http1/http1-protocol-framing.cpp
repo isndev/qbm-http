@@ -3780,3 +3780,26 @@ TEST(Http1ProtocolFraming, AnIoThatTellsNoReadCapHoldsABodyToItsLimitAlone) {
         EXPECT_EQ(io.refusals, std::vector<int>{413});
     }
 }
+
+// A server's drain asks the protocol whether a message has begun (Huly QB-1280): a chunked body's chunks leave no byte
+// in the input between two reads, so the input's size said a connection in the middle of an upload was idle. A header
+// section being read is kept in the input, and says so by its bytes; once it has ended the parser says so.
+TEST(Http1ProtocolFraming, AMessageBegunIsToldWhateverTheInputHolds) {
+    using namespace http1_qb1280_read_cap_test;
+    RefusingServerFakeIO                             io;
+    qb::protocol::http::server<RefusingServerFakeIO> proto(io);
+    EXPECT_FALSE(proto.message_begun());
+    feed(io, "POST /up HTTP/1.1\r\nHo");
+    EXPECT_TRUE(proto.message_begun()) << "bytes that wait in the input";
+    EXPECT_EQ(step(proto, io), 0u);
+    EXPECT_NE(io.input.size(), 0u) << "a header section being read is kept in the input";
+    EXPECT_TRUE(proto.message_begun()) << "a header section begun";
+    feed(io, "st: h\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n");
+    EXPECT_EQ(step(proto, io), 0u);
+    EXPECT_EQ(io.input.size(), 0u);
+    EXPECT_TRUE(proto.message_begun()) << "a chunked body in progress, no byte of it in the input";
+    feed(io, "0\r\n\r\n");
+    EXPECT_GT(step(proto, io), 0u);
+    ASSERT_EQ(io.request_count, 1);
+    EXPECT_FALSE(proto.message_begun()) << "between two messages";
+}

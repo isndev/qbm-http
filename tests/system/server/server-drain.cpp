@@ -43,18 +43,40 @@ using namespace std::chrono_literals;
 
 namespace server_drain_test {
 
-using PlainServer       = qb::http::Server<>;
+/// The stock session, which says whether it has read what a test sent it of a request: its protocol has begun a
+/// message, and its input holds the octets sent -- or none, a chunked body's being released as they are read. A test
+/// asks through `/reading`.
+class TrackedSession;
+using PlainServer = qb::http::Server<TrackedSession>;
+/// The server's sessions, on its loop: each enters at its construction and leaves at its destruction.
+std::vector<TrackedSession *> g_sessions;
+class TrackedSession : public qb::http::use<TrackedSession>::session<PlainServer> {
+public:
+    using Base = qb::http::use<TrackedSession>::session<PlainServer>;
+    explicit TrackedSession(PlainServer &server)
+        : Base(server) {
+        g_sessions.push_back(this);
+    }
+    ~TrackedSession() {
+        g_sessions.erase(std::remove(g_sessions.begin(), g_sessions.end(), this), g_sessions.end());
+    }
+    [[nodiscard]] bool
+    reading(std::size_t input) noexcept {
+        const auto *const http = dynamic_cast<Base::Protocol const *>(this->protocol());
+        return http && http->message_begun() && (this->in().size() == input || this->in().size() == 0);
+    }
+};
 using PlainServerThread = qb::http::test::ServerThread<PlainServer>;
-using PlainContext      = std::shared_ptr<qb::http::Context<qb::http::DefaultSession>>;
+using PlainContext      = std::shared_ptr<qb::http::Context<TrackedSession>>;
 
 /// What the drain reported: -1 before it ends, then the drain_outcome's value; how many times it ran.
 std::atomic<int> g_outcome{-1};
 std::atomic<int> g_reports{0};
 /// The requests a test holds unanswered (their session keeps them; these only point at them), completed by a later
 /// route -- all on the server's loop.
-std::vector<std::weak_ptr<qb::http::Context<qb::http::DefaultSession>>> g_held;
+std::vector<std::weak_ptr<qb::http::Context<TrackedSession>>> g_held;
 /// Sessions extracted from the server, as a WebSocket upgrade hands its connection to another actor: kept open.
-std::vector<qb::http::DefaultSession::transport_io_type> g_extracted;
+std::vector<TrackedSession::transport_io_type> g_extracted;
 
 void
 reset_globals() {
@@ -152,9 +174,30 @@ wait_for_report(std::chrono::milliseconds budget = 5000ms) {
     return g_reports.load() != 0;
 }
 
+/// Asks the server, on a connection of its own, until a session other than the one that asks has read the @p input
+/// octets a test sent it of a request (`/reading`). The state is the protocol's, read on the server's loop; nothing
+/// here waits a fixed time.
+bool
+wait_for_a_request_being_read(std::uint16_t port, std::size_t input, std::chrono::milliseconds budget = 5000ms) {
+    RawClient  probe(port);
+    const auto end = std::chrono::steady_clock::now() + budget;
+    bool       met = false;
+    while (probe.connected && !probe.closed && !met && std::chrono::steady_clock::now() < end) {
+        probe.received.clear();
+        probe.send("GET /reading?input=" + std::to_string(input) + " HTTP/1.1\r\nHost: h\r\n\r\n");
+        probe.read_until([&probe] { return probe.received.find("reading ") != std::string::npos; }, 1000ms);
+        met = probe.received.find("reading 0") == std::string::npos && probe.received.find("reading ") != std::string::npos;
+        if (!met)
+            std::this_thread::sleep_for(1ms);
+    }
+    probe.close();
+    return met;
+}
+
 /// A server whose routes start the drain and hold requests: `/ping` answers, `/hold` keeps its request
-/// unanswered, `/drain?ms=N` drains with an N ms deadline then answers, `/drain-release` drains (5 s) then
-/// completes the held requests.
+/// unanswered, `/up` answers the size of the body it was sent, `/reading?input=N` tells how many other sessions have read
+/// the N octets a test sent them of a request, `/drain?ms=N` drains with an N ms deadline then answers, `/drain-release`
+/// drains (5 s) then completes the held requests.
 class DrainServer {
 public:
     std::unique_ptr<PlainServerThread> thread;
@@ -162,42 +205,51 @@ public:
 
     DrainServer() {
         reset_globals();
-        thread = std::make_unique<PlainServerThread>([] { return qb::http::make_server(); },
-                                                     [](PlainServer &srv) -> bool {
-                                                         srv.router().get("/ping", [](PlainContext ctx) { ctx->text("pong"); });
-                                                         srv.router().get("/hold", [](PlainContext ctx) { g_held.push_back(ctx); });
-                                                         srv.router().get("/extract", [&srv](PlainContext ctx) {
-                                                             auto [io, ok] = srv.extractSession(ctx->session()->id());
-                                                             if (ok)
-                                                                 g_extracted.push_back(std::move(io));
-                                                             ctx->suppress_response();
-                                                         });
-                                                         srv.router().get("/drain", [&srv](PlainContext ctx) {
-                                                             const auto ms = std::stoi(ctx->request().query_or("ms", "5000"));
-                                                             srv.drain(std::chrono::milliseconds(ms), [](qb::http::drain_outcome outcome) {
-                                                                 g_outcome = static_cast<int>(outcome);
-                                                                 ++g_reports;
-                                                             });
-                                                             ctx->text("draining");
-                                                         });
-                                                         srv.router().get("/drain-release", [&srv](PlainContext ctx) {
-                                                             srv.drain(5s, [](qb::http::drain_outcome outcome) {
-                                                                 g_outcome = static_cast<int>(outcome);
-                                                                 ++g_reports;
-                                                             });
-                                                             for (auto &held : g_held) {
-                                                                 if (auto context = held.lock())
-                                                                     context->text("released");
-                                                             }
-                                                             g_held.clear();
-                                                             ctx->text("draining");
-                                                         });
-                                                         srv.router().compile();
-                                                         if (srv.transport().listen_v4(0, "127.0.0.1") != 0)
-                                                             return false;
-                                                         srv.start();
-                                                         return true;
-                                                     });
+        thread = std::make_unique<PlainServerThread>(
+            [] { return qb::http::make_server<TrackedSession>(); },
+            [](PlainServer &srv) -> bool {
+                srv.router().get("/ping", [](PlainContext ctx) { ctx->text("pong"); });
+                srv.router().get("/hold", [](PlainContext ctx) { g_held.push_back(ctx); });
+                srv.router().post("/up", [](PlainContext ctx) { ctx->text("got " + std::to_string(ctx->request().body().size())); });
+                srv.router().get("/reading", [](PlainContext ctx) {
+                    const auto  input = static_cast<std::size_t>(std::stoul(ctx->request().query_or("input", "0")));
+                    std::size_t count = 0;
+                    for (auto *const session : g_sessions)
+                        count += session != ctx->session().get() && session->reading(input) ? 1 : 0;
+                    ctx->text("reading " + std::to_string(count));
+                });
+                srv.router().get("/extract", [&srv](PlainContext ctx) {
+                    auto [io, ok] = srv.extractSession(ctx->session()->id());
+                    if (ok)
+                        g_extracted.push_back(std::move(io));
+                    ctx->suppress_response();
+                });
+                srv.router().get("/drain", [&srv](PlainContext ctx) {
+                    const auto ms = std::stoi(ctx->request().query_or("ms", "5000"));
+                    srv.drain(std::chrono::milliseconds(ms), [](qb::http::drain_outcome outcome) {
+                        g_outcome = static_cast<int>(outcome);
+                        ++g_reports;
+                    });
+                    ctx->text("draining");
+                });
+                srv.router().get("/drain-release", [&srv](PlainContext ctx) {
+                    srv.drain(5s, [](qb::http::drain_outcome outcome) {
+                        g_outcome = static_cast<int>(outcome);
+                        ++g_reports;
+                    });
+                    for (auto &held : g_held) {
+                        if (auto context = held.lock())
+                            context->text("released");
+                    }
+                    g_held.clear();
+                    ctx->text("draining");
+                });
+                srv.router().compile();
+                if (srv.transport().listen_v4(0, "127.0.0.1") != 0)
+                    return false;
+                srv.start();
+                return true;
+            });
         if (thread->ready())
             port = thread->port();
     }
@@ -511,7 +563,7 @@ TEST(HttpServerDrain, AnExtractedSessionIsOutsideTheDrain) {
 TEST(HttpServerDrain, WithNoSessionTheDrainReportsAtOnce) {
     reset_globals();
     std::atomic<bool> returned_after_report{false};
-    PlainServerThread thread([] { return qb::http::make_server(); },
+    PlainServerThread thread([] { return qb::http::make_server<TrackedSession>(); },
                              [&returned_after_report](PlainServer &srv) -> bool {
                                  srv.router().get("/ping", [](PlainContext ctx) { ctx->text("pong"); });
                                  srv.router().compile();
@@ -803,4 +855,83 @@ TEST(HttpServerDrain, ASessionWhoseProtocolsTheProgramClearsDuringTheDrainIsNoLo
     EXPECT_EQ(sessions_at_report, 1u) << "A, its protocols cleared, is the one left";
     EXPECT_TRUE(a_registered_at_report);
     a.close();
+}
+
+// A request whose body is still arriving is work in progress (Huly QB-1280). A chunked body's chunks leave no byte in
+// the session's input between two reads: the drain asks the protocol whether a message has begun, not the input whether
+// it is empty. The request is answered `Connection: close` once its body ends, as one of declared length, whose bytes
+// wait in the input, is.
+TEST(HttpServerDrain, ARequestWhoseBodyIsStillArrivingIsAnswered) {
+    for (const bool chunked : {true, false}) {
+        DrainServer server;
+        ASSERT_NE(server.port, 0);
+
+        RawClient upload(server.port);
+        ASSERT_TRUE(upload.connected);
+        const std::string half = chunked ? "POST /up HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n"
+                                         : "POST /up HTTP/1.1\r\nHost: h\r\nContent-Length: 6\r\n\r\nabc";
+        upload.send(half);
+        ASSERT_TRUE(wait_for_a_request_being_read(server.port, half.size())) << (chunked ? "chunked" : "declared");
+
+        RawClient caller(server.port);
+        ASSERT_TRUE(caller.connected);
+        caller.send(get("/drain?ms=5000"));
+        caller.read_to_close();
+        caller.close();
+
+        upload.send(chunked ? "3\r\ndef\r\n0\r\n\r\n" : "def");
+        upload.read_to_close();
+        EXPECT_EQ(upload.responses(), 1u) << (chunked ? "chunked" : "declared")
+                                          << ": the upload the drain met half read was never answered: " << upload.received;
+        EXPECT_NE(upload.received.find("got 6"), std::string::npos) << upload.received;
+        EXPECT_NE(upload.received.find("connection: close"), std::string::npos) << "the drain's last answer closes the connection";
+        EXPECT_TRUE(upload.closed);
+        upload.close();
+
+        ASSERT_TRUE(wait_for_report());
+        EXPECT_EQ(g_outcome.load(), static_cast<int>(qb::http::drain_outcome::drained)) << (chunked ? "chunked" : "declared");
+    }
+}
+
+// The drain's last answer is the answer to the last request the connection BEGAN (Huly QB-1280): a request being read
+// behind the one the drain answers is served in its turn. A chunked body leaves no byte in the session's input between
+// two reads: the session asks the protocol whether a message has begun before it announces the connection's close. A
+// request of declared length, whose bytes wait in the input, is the control.
+TEST(HttpServerDrain, ARequestBeingReadBehindTheOneTheDrainAnswersIsServedInItsTurn) {
+    for (const bool chunked : {true, false}) {
+        const char *const framing = chunked ? "chunked" : "declared";
+        DrainServer       server;
+        ASSERT_NE(server.port, 0);
+
+        RawClient pipelined(server.port);
+        ASSERT_TRUE(pipelined.connected);
+        const std::string half = chunked ? "POST /up HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n"
+                                         : "POST /up HTTP/1.1\r\nHost: h\r\nContent-Length: 6\r\n\r\nabc";
+        pipelined.send(get("/hold") + half);
+        // The held request was handed over, and the server has read what was sent of the upload behind it.
+        ASSERT_TRUE(wait_for_a_request_being_read(server.port, half.size())) << framing;
+
+        RawClient caller(server.port);
+        ASSERT_TRUE(caller.connected);
+        caller.send(get("/drain-release")); // the drain begins, and the held request is answered
+        caller.read_to_close();
+        caller.close();
+        pipelined.read_until([&] { return pipelined.received.find("released") != std::string::npos; });
+        ASSERT_NE(pipelined.received.find("released"), std::string::npos) << framing << ": the held request was not answered";
+        EXPECT_EQ(pipelined.received.find("connection: close"), std::string::npos)
+            << framing << ": the answer before a request being read closed the connection: " << pipelined.received;
+
+        pipelined.send(chunked ? "3\r\ndef\r\n0\r\n\r\n" : "def");
+        pipelined.read_to_close();
+        EXPECT_EQ(pipelined.responses(), 2u) << framing
+                                             << ": the upload behind the request the drain answered was never served: " << pipelined.received;
+        EXPECT_NE(pipelined.received.find("got 6"), std::string::npos) << framing << ": " << pipelined.received;
+        EXPECT_NE(pipelined.received.find("connection: close"), std::string::npos)
+            << framing << ": the drain's last answer closes the connection";
+        EXPECT_TRUE(pipelined.closed);
+        pipelined.close();
+
+        ASSERT_TRUE(wait_for_report());
+        EXPECT_EQ(g_outcome.load(), static_cast<int>(qb::http::drain_outcome::drained)) << framing;
+    }
 }

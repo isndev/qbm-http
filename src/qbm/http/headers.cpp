@@ -658,5 +658,41 @@ plan_outgoing_trailers(const Headers &message, const Headers *trailers) {
     }
     return plan;
 }
+
+bool
+names_connection_option(const Headers &headers, const std::string_view option) noexcept {
+    const auto field = headers.headers().find("connection");
+    if (field == headers.headers().cend()) {
+        return false;
+    }
+    for (std::string_view line : field->second) {
+        for (;;) {
+            const auto comma = line.find(',');
+            if (utility::iequals(utility::trim_http_whitespace(line.substr(0, comma)), option)) {
+                return true;
+            }
+            if (comma == std::string_view::npos) {
+                break;
+            }
+            line.remove_prefix(comma + 1);
+        }
+    }
+    return false;
+}
+
+void
+add_connection_option(Headers &headers, const std::string_view option) {
+    if (names_connection_option(headers, option)) {
+        return;
+    }
+    const auto field = headers.headers().find("connection");
+    if (field == headers.headers().end() || field->second.empty()) {
+        headers.set_header("Connection", std::string(option));
+    } else if (auto &line = field->second.front(); utility::trim_http_whitespace(line).empty()) {
+        line.assign(option);
+    } else {
+        line.append(", ").append(option);
+    }
+}
 } // namespace detail
 } // namespace qb::http

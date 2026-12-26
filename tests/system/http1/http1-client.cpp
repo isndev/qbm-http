@@ -5158,6 +5158,56 @@ TEST(Http1ClientTest, TheKeepAliveOverrideNeverKeepsARequestThatSaysClose) {
     }
 }
 
+// What becomes of the connection is said beside the options a handler wrote in the Connection field (RFC 9112 §9.3, §9.6; Huly
+// QB-1280): `close` on the answer the connection closes after, `keep-alive` on the one that keeps an HTTP/1.0 connection. A
+// field the handler had set was left alone -- `keep-alive`, then the close. An option it names already is not said twice, a
+// blank line is written over, a 1xx is given none, and an HTTP/1.1 connection that is kept has nothing to say.
+TEST(Http1ClientTest, WhatBecomesOfTheConnectionIsSaidBesideTheHandlersOptions) {
+    using namespace http1_framing_on_the_wire_test;
+    ServerThread<Server> thread([](Server &s) {
+        s.router().get("/says", [](auto ctx) { // the Connection field a request asks for, line by line, and its status
+            for (auto const &line : ctx->request().headers()["x-says"])
+                ctx->response().add_header("Connection", line);
+            ctx->response().status() = qb::http::Status{std::stoi(ctx->request().header("x-status"))};
+            ctx->complete();
+        });
+        s.router().compile();
+        if (s.transport().listen_v4(0, "127.0.0.1") != 0)
+            return false;
+        s.start();
+        return true;
+    });
+    ASSERT_TRUE(thread.ready());
+    struct Row {
+        std::string              request; ///< its version and its own Connection field
+        std::vector<std::string> handler; ///< the lines the handler writes
+        std::vector<std::string> answer;  ///< the lines the peer reads
+        std::string              served = "200";
+    };
+    const std::string closing = "HTTP/1.1\r\nConnection: close", kept = "HTTP/1.1", kept10 = "HTTP/1.0\r\nConnection: keep-alive";
+    for (Row const &row :
+         {Row{closing, {}, {"close"}}, Row{closing, {"keep-alive"}, {"keep-alive, close"}}, Row{closing, {"X-Hop"}, {"X-Hop, close"}},
+          Row{closing, {"closed"}, {"closed, close"}}, // no option of that name
+          Row{closing, {"Close"}, {"Close"}}, Row{closing, {"X-Hop ,\tclose"}, {"X-Hop ,\tclose"}},
+          Row{closing, {"X-Hop", "close"}, {"X-Hop", "close"}}, Row{closing, {"X-Hop", "X-Other"}, {"X-Hop, close", "X-Other"}},
+          Row{closing, {""}, {"close"}}, Row{closing, {"upgrade"}, {"upgrade"}, "101"}, Row{kept, {}, {}, "200 200"},
+          Row{kept, {"X-Hop"}, {"X-Hop"}, "200 200"}, Row{kept, {"X-Hop, close"}, {"X-Hop, close"}}, Row{kept10, {}, {"keep-alive"}, "200 200"},
+          Row{kept10, {"X-Hop"}, {"X-Hop, keep-alive"}, "200 200"}, Row{kept10, {"close"}, {"close"}}}) {
+        std::string head = "GET /says " + row.request + "\r\nHost: a\r\nX-Status: " + row.served.substr(0, 3) + "\r\n";
+        for (auto const &line : row.handler)
+            head += "X-Says: " + line + "\r\n";
+        raw_socket peer(thread.port());
+        peer.send_all(head + "\r\nGET /now HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+        const auto               all = until_close(peer);
+        std::vector<std::string> lines;
+        for (std::size_t at = 0, end = 0; (end = all.find("\r\n", at)) != std::string::npos && end != at; at = end + 2)
+            if (constexpr std::string_view name = "connection: "; lowercase(all.substr(at, name.size())) == name)
+                lines.push_back(all.substr(at + name.size(), end - at - name.size()));
+        EXPECT_EQ(lines, row.answer) << head << all;
+        EXPECT_EQ(statuses(all), row.served) << head << all;
+    }
+}
+
 // `close` has precedence over `keep-alive` on every version (RFC 9112 §9.3), and an option of Connection ends at the
 // whitespace after it, a HTAB as a SP (RFC 9110 §5.6.3): a request that says `close` either way is answered, its answer says
 // `Connection: close`, its connection closes, and nothing pipelined behind it is served (Huly QB-1248). An HTTP/1.0

@@ -725,10 +725,11 @@ public:
             // its connections asks its next request on another one, where it lost it with this one (Huly QB-1284). The io
             // closes once the response is delivered, after the peer (qb-io close_after_deliver(), Huly QB-1089): on(eos)
             // used to disconnect at once, which a peer still sending turns into a reset that can destroy the response
-            // (Huly QB-168).
+            // (Huly QB-168). `close` joins the Connection field a handler set, a keep-alive included; a 1xx, which ends no
+            // exchange, carries none (Huly QB-1280).
             try {
-                if (!res.has_header("Connection"))
-                    res.set_header("Connection", "close");
+                if (res.status().code() >= 200)
+                    qb::http::detail::add_connection_option(res, "close");
                 if (_http1_head) {
                     qb::http::detail::keep_the_head_of(res);
                     qb::io::async::io<session<Derived, Handler>>::operator<<(qb::http::MessageHead{res});
@@ -990,8 +991,8 @@ public:
             return;
         }
         if (live_http1_protocol()) {
-            if (!_contexts.empty() || this->in().size() != 0)
-                return; // an exchange under way: its answer closes the connection
+            if (!_contexts.empty() || _http1_protocol->message_begun())
+                return; // an exchange under way, a request being read included: its answer closes the connection
             close_after_delivering();
             this->ready_to_write(); // nothing to deliver: the write path closes at once, after the client
         }

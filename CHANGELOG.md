@@ -1308,7 +1308,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
 - **An HTTP/2 server's HTTP/1.1 connection says it closes, and answers a `HEAD` with its head alone (Huly QB-1284).** A
   client that negotiates `http/1.1` on an HTTP/2 server is served one exchange per connection, and nothing told it so: a
   client that keeps its connections wrote its next request on the one being closed, and that request failed, every second
-  one of a queue. The answer now carries `Connection: close`, unless the handler set the header itself. The answer to a
+  one of a queue. The answer now carries `Connection: close`, beside what the handler wrote in that field. The answer to a
   `HEAD` carried the content too (RFC 9110 9.3.2 forbids it): it leaves as the head, its `Content-Length` that of the content.
 - **A coroutine handler whose frame there is no memory for is answered 500 (Huly QB-1284).** The frame of a coroutine handler,
   middleware or WebSocket session was asked for by the event loop, after the call that starts it had returned and outside
@@ -1354,6 +1354,21 @@ All notable changes to the qbm-http module are documented here. The format is ba
   bound. A field limit of none gives the section no bound of its own: the read cap is what holds it. A trailer section
   has the inactivity timeout once, from the last chunk, as a header section has it from its first octet. Witnesses:
   `qbm-http-test-unit-http1-protocol-framing`, `qbm-http-test-system-http1-client`.
+
+- **A server's drain waits for a request it is reading, however its body is framed (Huly QB-1280).** A chunked body
+  leaves no octet in the session's input between two reads: the session asks its protocol whether a message has begun
+  (`message_begun()`), and no longer whether its input is empty. A chunked upload under way when the drain starts is
+  read to its end and answered `Connection: close`, as one of declared length is; one that follows a request the drain
+  answers is served in its turn. Witnesses: `qbm-http-test-system-server-drain`,
+  `qbm-http-test-system-server-drain-h2`.
+
+- **The answer a connection closes after says so, whatever the handler wrote in its `Connection` field (Huly
+  QB-1280).** An HTTP/1.1 session left the field alone when a handler had set it -- `keep-alive`, then the close --, and
+  the HTTP/1.1 fallback of an HTTP/2 server, which serves one exchange per connection, closed without announcing it.
+  Both now add the `close` option (RFC 9112 §9.6) beside the handler's: `Connection: keep-alive, close`. The answer that
+  keeps an HTTP/1.0 connection says `keep-alive` the same way. A field that names the option is left as it is, a blank
+  one is written over, and a 1xx, which ends no exchange, is given none. Witnesses: `qbm-http-test-system-http1-client`,
+  `qbm-http-test-system-server-drain-h2`.
 
 - **A cancellation cancels when there is no memory to keep its reason (Huly QB-1284).** `Context::cancel()` is
   `noexcept` and copies its reason, and the sessions composed theirs in functions that are `noexcept` too: an allocation

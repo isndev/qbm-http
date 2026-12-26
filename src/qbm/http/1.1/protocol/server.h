@@ -115,6 +115,14 @@ public:
         return _dispatching;
     }
 
+    /// Whether a request follows the one being handed over, or answered since (Huly QB-1280): during the hand-over, bytes
+    /// in the io's input past that request's own -- @p input is the input's size; outside it, a message begun: a chunked
+    /// body leaves no byte in the input between two reads, so the input's size says nothing there.
+    [[nodiscard]] bool
+    request_follows(std::size_t input) const noexcept {
+        return _dispatching != 0 ? input > _dispatching : this->message_begun();
+    }
+
 private:
     std::size_t _dispatching = 0;
 };

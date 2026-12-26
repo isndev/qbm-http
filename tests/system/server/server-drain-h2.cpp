@@ -28,6 +28,7 @@
 #include <chrono>
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -58,9 +59,31 @@ namespace server_drain_h2_test {
 
 namespace h2 = qb::protocol::http2;
 
-using H2Server       = qb::http2::Server<>;
+/// The stock session, which says whether it has read what a test sent it of an HTTP/1.1 request of the ALPN
+/// fallback: its protocol has begun a message, and its input holds the octets sent -- or none, a chunked body's being
+/// released as they are read. A test asks through `/reading`.
+class TrackedSession;
+using H2Server = qb::http2::Server<TrackedSession>;
+/// The server's sessions, on its loop: each enters at its construction and leaves at its destruction.
+std::vector<TrackedSession *> g_sessions;
+class TrackedSession : public qb::http2::use<TrackedSession>::session<H2Server> {
+public:
+    using Base = qb::http2::use<TrackedSession>::session<H2Server>;
+    explicit TrackedSession(H2Server &server)
+        : Base(server) {
+        g_sessions.push_back(this);
+    }
+    ~TrackedSession() {
+        g_sessions.erase(std::remove(g_sessions.begin(), g_sessions.end(), this), g_sessions.end());
+    }
+    [[nodiscard]] bool
+    reading(std::size_t input) noexcept {
+        const auto *const http1 = dynamic_cast<Base::Http1Protocol const *>(this->protocol());
+        return http1 && http1->message_begun() && (this->in().size() == input || this->in().size() == 0);
+    }
+};
 using H2ServerThread = qb::http::test::ServerThread<H2Server>;
-using H2Context      = std::shared_ptr<qb::http::Context<qb::http2::DefaultSession>>;
+using H2Context      = std::shared_ptr<qb::http::Context<TrackedSession>>;
 
 /// What the drain reported: -1 before it ends, then the drain_outcome's value; how many times it ran.
 std::atomic<int> g_outcome{-1};
@@ -130,6 +153,20 @@ class H2RawClient {
 public:
     bool connected = false;
     bool closed    = false; ///< The server ended the connection (EOF or an error)
+
+    /// Sends @p bytes as they are: what an HTTP/1.1 client of the ALPN fallback writes.
+    void
+    text(std::string_view bytes) {
+        Wire wire;
+        std::memcpy(wire.input.allocate_back(bytes.size()), bytes.data(), bytes.size());
+        send(wire);
+    }
+
+    /// Every byte the server sent, as it came.
+    [[nodiscard]] std::string const &
+    received() const {
+        return _received;
+    }
 
     /**
      * @param port      The server's port.
@@ -295,7 +332,8 @@ public:
 };
 
 /// An HTTP/2 server whose routes start the drain: `/ping` answers, `/count` counts, `/slow?ms=N` answers N ms later,
-/// `/drain?ms=N` drains with an N ms deadline, then answers.
+/// `/drain?ms=N` drains with an N ms deadline, then answers. `/keep` answers `Connection: keep-alive`,
+/// `/closing` `Connection: Close`, `/switch` a 101.
 class DrainH2Server {
 public:
     std::unique_ptr<H2ServerThread> thread;
@@ -305,35 +343,61 @@ public:
         reset_globals();
         const std::string cert = qb::http::test::ssl_cert_path().string();
         const std::string key  = qb::http::test::ssl_key_path().string();
-        thread                 = std::make_unique<H2ServerThread>([] { return qb::http2::make_server(); },
-                                                                  [cert, key](H2Server &srv) -> bool {
-                                                      auto tls = qb::io::ssl::Context::server(cert, key).alpn({"h2", "http/1.1"});
-                                                      if (!tls.ok())
-                                                          return false;
-                                                      srv.transport().init(std::move(tls));
-                                                      srv.router().get("/ping", [](H2Context ctx) { ctx->text("pong"); });
-                                                      srv.router().get("/count", [](H2Context ctx) {
-                                                          ++g_counted;
-                                                          ctx->text("counted");
-                                                      });
-                                                      srv.router().get("/slow", [](H2Context ctx) {
-                                                          const auto ms = std::stoi(ctx->request().query_or("ms", "300"));
-                                                          qb::io::async::callback([ctx] { ctx->text("slow"); }, std::chrono::milliseconds(ms));
-                                                      });
-                                                      srv.router().get("/drain", [&srv](H2Context ctx) {
-                                                          const auto ms = std::stoi(ctx->request().query_or("ms", "5000"));
-                                                          srv.drain(std::chrono::milliseconds(ms), [](qb::http::drain_outcome outcome) {
-                                                              g_outcome = static_cast<int>(outcome);
-                                                              ++g_reports;
-                                                          });
-                                                          ctx->text("draining");
-                                                      });
-                                                      srv.router().compile();
-                                                      if (srv.transport().listen_v4(0, "127.0.0.1") != 0)
-                                                          return false;
-                                                      srv.start();
-                                                      return true;
-                                                                  });
+        thread                 = std::make_unique<H2ServerThread>(
+            [] { return qb::http2::make_server<TrackedSession>(); },
+            [cert, key](H2Server &srv) -> bool {
+                auto tls = qb::io::ssl::Context::server(cert, key).alpn({"h2", "http/1.1"});
+                if (!tls.ok())
+                    return false;
+                srv.transport().init(std::move(tls));
+                srv.router().get("/ping", [](H2Context ctx) { ctx->text("pong"); });
+                srv.router().get("/keep", [](H2Context ctx) {
+                    ctx->response().set_header("connection", "keep-alive");
+                    ctx->text("kept");
+                });
+                srv.router().get("/blank", [](H2Context ctx) {
+                    ctx->response().set_header("connection", "");
+                    ctx->text("blank");
+                });
+                srv.router().get("/closing", [](H2Context ctx) {
+                    ctx->response().set_header("connection", "Close");
+                    ctx->text("closing");
+                });
+                srv.router().get("/switch", [](H2Context ctx) {
+                    ctx->response().status() = qb::http::status::SWITCHING_PROTOCOLS;
+                    ctx->response().set_header("connection", "upgrade");
+                    ctx->complete();
+                });
+                srv.router().post("/up", [](H2Context ctx) { ctx->text("got " + std::to_string(ctx->request().body().size())); });
+                srv.router().get("/reading", [](H2Context ctx) { // how many other sessions have read the `input` octets of a request
+                    const auto  input = static_cast<std::size_t>(std::stoul(ctx->request().query_or("input", "0")));
+                    std::size_t count = 0;
+                    for (auto *const session : g_sessions)
+                        count += session != ctx->session().get() && session->reading(input) ? 1 : 0;
+                    ctx->text("reading " + std::to_string(count));
+                });
+                srv.router().get("/count", [](H2Context ctx) {
+                    ++g_counted;
+                    ctx->text("counted");
+                });
+                srv.router().get("/slow", [](H2Context ctx) {
+                    const auto ms = std::stoi(ctx->request().query_or("ms", "300"));
+                    qb::io::async::callback([ctx] { ctx->text("slow"); }, std::chrono::milliseconds(ms));
+                });
+                srv.router().get("/drain", [&srv](H2Context ctx) {
+                    const auto ms = std::stoi(ctx->request().query_or("ms", "5000"));
+                    srv.drain(std::chrono::milliseconds(ms), [](qb::http::drain_outcome outcome) {
+                        g_outcome = static_cast<int>(outcome);
+                        ++g_reports;
+                    });
+                    ctx->text("draining");
+                });
+                srv.router().compile();
+                if (srv.transport().listen_v4(0, "127.0.0.1") != 0)
+                    return false;
+                srv.start();
+                return true;
+            });
         if (thread->ready())
             port = thread->port();
     }
@@ -1235,5 +1299,84 @@ TEST(Http2ServerDrain, ASessionThatBeginsToTakePartAfterTheDrainsWalkIsFound) {
         SCOPED_TRACE("the late session is " + std::string(which == 0 ? "the first" : "the last") + " a walk of the table reads");
         QuestionRun run(3, 0, bind_and_start);
         qb::http::test::a_session_that_begins_to_take_part_after_the_walk_is_found(run, which);
+    }
+}
+
+// An HTTP/1.1 request of the ALPN fallback whose body is still arriving is an exchange under way (Huly QB-1280): a
+// chunked body leaves no byte in the session's input between two reads, and the drain asks the protocol whether a message
+// has begun. The request is answered `Connection: close` once its body ends, as one of declared length, whose bytes wait in
+// the input, is.
+TEST(Http2ServerDrain, AFallbackRequestWhoseBodyIsStillArrivingIsAnswered) {
+    ASSERT_TRUE(qb::http::test::certs_available());
+    for (const bool chunked : {true, false}) {
+        DrainH2Server server;
+        ASSERT_NE(server.port, 0);
+
+        H2RawClient upload(server.port, "http/1.1");
+        ASSERT_TRUE(upload.connected);
+        ASSERT_EQ(upload.alpn(), "http/1.1");
+        const std::string half = chunked ? "POST /up HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n"
+                                         : "POST /up HTTP/1.1\r\nHost: h\r\nContent-Length: 6\r\n\r\nabc";
+        upload.text(half);
+        // The server has read what was sent -- asked on a connection of its own, on the server's loop, until it says so.
+        // Nothing waits a fixed time.
+        bool       read  = false;
+        const auto until = std::chrono::steady_clock::now() + 5s;
+        while (!read && std::chrono::steady_clock::now() < until) {
+            H2RawClient probe(server.port, "http/1.1");
+            ASSERT_TRUE(probe.connected);
+            probe.text("GET /reading?input=" + std::to_string(half.size()) + " HTTP/1.1\r\nHost: h\r\n\r\n");
+            probe.read_until([&probe] { return probe.received().find("reading ") != std::string::npos; }, 1000ms);
+            read = probe.received().find("reading 0") == std::string::npos && probe.received().find("reading ") != std::string::npos;
+            probe.close();
+        }
+        ASSERT_TRUE(read) << (chunked ? "chunked" : "declared") << ": the server never read the half of the request that was sent";
+
+        H2RawClient caller(server.port);
+        ASSERT_TRUE(caller.connected);
+        caller.preface();
+        caller.get(1, "/drain?ms=5000");
+        caller.read_until([&] { return caller.ping().has_value() && caller.stream_ended(1); });
+        ASSERT_TRUE(caller.ping().has_value());
+        caller.ping_ack(*caller.ping());
+
+        upload.text(chunked ? "3\r\ndef\r\n0\r\n\r\n" : "def");
+        upload.read_to_close();
+        const char *const framing = chunked ? "chunked" : "declared";
+        EXPECT_EQ(upload.received().rfind("HTTP/1.1 200", 0), 0u)
+            << framing << ": the upload the drain met half read was never answered: " << upload.received();
+        EXPECT_NE(upload.received().find("got 6"), std::string::npos) << framing << ": " << upload.received();
+        EXPECT_NE(upload.received().find("connection: close"), std::string::npos)
+            << framing << ": the drain's last answer closes it: " << upload.received();
+        EXPECT_TRUE(upload.closed);
+        upload.close();
+
+        caller.read_to_close();
+        caller.close();
+        ASSERT_TRUE(wait_for_report());
+        EXPECT_EQ(g_outcome.load(), static_cast<int>(qb::http::drain_outcome::drained)) << framing;
+    }
+}
+
+// The fallback's one exchange is announced whatever the handler set (RFC 9112 §9.6, Huly QB-1280): `close` joins the
+// Connection field of a handler that set its own, a `keep-alive` included, and takes the place of a blank one; a field that
+// says close already is left as it is, and so is a 1xx, which ends no exchange.
+TEST(Http2ServerDrain, AFallbackAnswerAnnouncesItsCloseBesideTheHandlersConnectionField) {
+    ASSERT_TRUE(qb::http::test::certs_available());
+    DrainH2Server server;
+    ASSERT_NE(server.port, 0);
+    for (auto const &[target, field] :
+         {std::pair<char const *, char const *>{"/keep", "connection: keep-alive, close\r\n"},
+          std::pair<char const *, char const *>{"/blank", "connection: close\r\n"},
+          std::pair<char const *, char const *>{"/closing", "connection: Close\r\n"},
+          std::pair<char const *, char const *>{"/switch", "connection: upgrade\r\n"}}) {
+        H2RawClient fallback(server.port, "http/1.1");
+        ASSERT_TRUE(fallback.connected);
+        ASSERT_EQ(fallback.alpn(), "http/1.1");
+        fallback.text(std::string("GET ") + target + " HTTP/1.1\r\nHost: h\r\n\r\n");
+        fallback.read_to_close();
+        EXPECT_NE(fallback.received().find(field), std::string::npos) << target << ": " << fallback.received();
+        EXPECT_TRUE(fallback.closed) << target;
+        fallback.close();
     }
 }

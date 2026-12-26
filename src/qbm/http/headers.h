@@ -654,5 +654,20 @@ struct outgoing_trailers {
  * @param trailers The message's `trailers()`, or nullptr when it carries none.
  */
 [[nodiscard]] outgoing_trailers plan_outgoing_trailers(const Headers &message, const Headers *trailers);
+
+/// Whether the `Connection` field of @p headers names @p option, on any of its lines, in any case.
+[[nodiscard]] bool names_connection_option(const Headers &headers, std::string_view option) noexcept;
+
+/**
+ * @brief Makes the `Connection` field of a message to send name @p option, beside the options the program wrote there.
+ *
+ * What a server's session says of its own connection, on HTTP/1.1 and on the HTTP/1.1 fallback of HTTP/2 (Huly QB-1280):
+ * `close` on the answer the connection closes after, `keep-alive` on the one that keeps an HTTP/1.0 connection (RFC 9112
+ * §9.3, §9.6). A field that names the option already is left as it is; otherwise the option joins the field's first line,
+ * or takes its place when that line is blank: no empty list element is written.
+ * @param headers The message's header section.
+ * @param option The option's name.
+ */
+void add_connection_option(Headers &headers, std::string_view option);
 } // namespace detail
 } // namespace qb::http
