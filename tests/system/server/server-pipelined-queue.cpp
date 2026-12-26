@@ -115,6 +115,24 @@ using PlainContext      = std::shared_ptr<qb::http::Context<TrackedSession>>;
 /// The requests a test holds unanswered (their session keeps them; these only point at them), on the server's loop.
 std::vector<std::weak_ptr<qb::http::Context<TrackedSession>>> g_held;
 
+/// The answers @p received holds whole, body included: a read may stop between a head and its body (Huly QB-1354).
+[[nodiscard]] std::size_t
+whole_answers(std::string_view const received) {
+    constexpr std::string_view kLength = "content-length: ";
+    std::size_t                n       = 0;
+    for (std::size_t at = 0; received.substr(at).starts_with("HTTP/1.1 "); ++n) {
+        const auto end    = received.find("\r\n\r\n", at);
+        const auto length = received.find(kLength, at);
+        if (end == std::string_view::npos || length > end)
+            break;
+        const std::size_t body = std::stoull(std::string(received.substr(length + kLength.size(), 20)));
+        if (received.size() - (end + 4) < body)
+            break;
+        at = end + 4 + body;
+    }
+    return n;
+}
+
 /// A raw client: what it sent is bytes, what it saw is bytes, and whether the server ended the connection.
 class RawClient {
     qb::io::tcp::socket _sock;
@@ -174,10 +192,7 @@ public:
 
     [[nodiscard]] std::size_t
     responses() const {
-        std::size_t n = 0;
-        for (auto at = received.find("HTTP/1.1 "); at != std::string::npos; at = received.find("HTTP/1.1 ", at + 1))
-            ++n;
-        return n;
+        return whole_answers(received);
     }
 
     void
@@ -345,7 +360,7 @@ release_one(std::uint16_t port, std::chrono::milliseconds budget = 5000ms) {
     do {
         RawClient caller(port);
         caller.send(get("/release-one"));
-        caller.read_until([&caller] { return caller.received.find("released ") != std::string::npos; }, 1000ms);
+        caller.read_until([&caller] { return caller.responses() == 1; }, 1000ms);
         caller.close();
         if (caller.received.find("released 1") != std::string::npos)
             return true;
@@ -802,10 +817,7 @@ public:
 
     [[nodiscard]] std::size_t
     responses() const {
-        std::size_t n = 0;
-        for (auto at = received.find("HTTP/1.1 "); at != std::string::npos; at = received.find("HTTP/1.1 ", at + 1))
-            ++n;
-        return n;
+        return whole_answers(received);
     }
 
     void
@@ -904,7 +916,7 @@ TEST(HttpServerPipelinedQueue, OverTlsUploadsPipelinedPastOneBodyBoundStopTheRea
     writing = secure_queue_state(server.port);
     EXPECT_FALSE(writing.reading) << "a write pass that left output queued gave the reads back to a queue past its bound";
     EXPECT_EQ(writing.framed, held.framed) << "a paused session framed what it read during the writes of an answer";
-    pipelined.pump_until([&] { return pipelined.received.size() >= kBigAnswer; }, 20000ms);
+    pipelined.pump_until([&] { return pipelined.responses() == 1; }, 20000ms);
     ASSERT_EQ(pipelined.responses(), 1u);
     const auto after = secure_queue_state(server.port);
     EXPECT_FALSE(after.reading) << "the writes of an answer gave the reads back to a queue past its bound";
