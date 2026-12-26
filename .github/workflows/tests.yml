@@ -38,8 +38,9 @@
 # ctest counts `Skipped` as passed and still prints `100% tests passed`, and 24 of these
 # tests are `REQUIRES live` (they bind a loopback port). So this lane asserts, separately:
 # a registration floor before the build, a non-zero translation-unit count, an executable on
-# disk for every registered test, an EXECUTED floor, and skipped == 0. Same discipline as
-# the superproject's qbm-tests.yml, from which the checks are taken.
+# disk for every registered test, an EXECUTED floor, and skipped == 0 (but one entry, held by
+# name both ways, on the HTTP/3 row). Same discipline as the superproject's qbm-tests.yml, from
+# which the checks are taken.
 name: tests
 
 on:
@@ -87,24 +88,47 @@ concurrency:
 
 jobs:
   tests:
-    name: qbm-http suite (superbuild against isndev/qb)${{ matrix.logging == 'OFF' && ', without the logger' || '' }}
+    name: qbm-http suite (superbuild against isndev/qb)${{ matrix.row }}
     runs-on: ubuntu-24.04 # a named image (Huly QB-1283), the organisation's runners' release: an input of the verdict, moved only by a change run green first; it stops the release float alone -- GitHub still rebuilds it weekly
     timeout-minutes: 90
 
     # The second row builds qb and this module without the logger (QB_WITH_LOGGING, ON by default): every QB_LOG_* line is
     # then no code at all, and what only such a line reads is unused (Huly QB-1284).
+    #
+    # The third row is two configurations no public lane built, in one (Huly QB-1325). g++ 14, whose coroutines, warnings
+    # and libstdc++ checks are not clang's. And HTTP/3: the image's OpenSSL is 3.0.13 and has no QUIC, so the row takes
+    # OpenSSL, ngtcp2 and nghttp3 from vcpkg, static, as qb's own quic-static-vcpkg.yml does and at the same baseline;
+    # without them every HTTP/3 source and test of the module is left out of the build. The whole suite runs there, over
+    # that OpenSSL. `jobs`: g++ asks up to 4.6 GiB for a unit of this suite, and the runner has 16.
+    #
+    # Compilers are pinned, and the reason is measured rather than inherited: the ubuntu-24.04
+    # default is GNU 13.3.0, which hits `internal compiler error: in build_special_member_call`
+    # on the coroutine ramps in the qbm test tree. clang-22 and g++-14 are what the
+    # superproject's qbm-tests.yml pins for exactly that reason.
     strategy:
       fail-fast: false
       matrix:
-        logging: ['ON', 'OFF'] # quoted: a bare ON is a boolean to YAML
+        include:
+          - row: ''
+            cc: clang-22
+            cxx: clang++-22
+            logging: 'ON' # quoted: a bare ON is a boolean to YAML
+            dependencies: '--profile build'
+          - row: ', without the logger'
+            cc: clang-22
+            cxx: clang++-22
+            logging: 'OFF'
+            dependencies: '--profile build'
+          - row: ', g++ 14 and HTTP/3'
+            cc: gcc-14
+            cxx: g++-14
+            logging: 'ON'
+            dependencies: '--gcc-14 --google-test' # not the build profile: its libngtcp2-dev is 0.12
+            http3: 'ON'
+            jobs: 3
 
     env:
-      # Pinned, and the reason is measured rather than inherited: the ubuntu-24.04 default
-      # compiler is GNU 13.3.0, which this project targets nowhere, and which hits
-      # `internal compiler error: in build_special_member_call` on the coroutine ramps in the
-      # qbm test tree. clang-22 is what the superproject's qbm-tests.yml pins for exactly that
-      # reason, and it is installed by the same --profile build below.
-      LLVM_VERSION: '22'
+      LLVM_VERSION: '22' # the clang the build profile installs: the rows' own
       QBM_MODULE: qbm-http
 
     steps:
@@ -156,7 +180,34 @@ jobs:
         run: ./qb/scripts/check-reference-capture.py module/src:125:95 module/tests:200:530
 
       - name: Install dependencies
-        run: ./qb/scripts/ci-install-linux-dependencies.sh --profile build
+        run: ./qb/scripts/ci-install-linux-dependencies.sh ${{ matrix.dependencies }}
+
+      # The HTTP/3 row's OpenSSL, ngtcp2 and nghttp3. The manifest names them, its baseline pins their versions, and the
+      # cache keeps the built archives: three minutes when the manifest changed, seconds when not.
+      - name: Read the pinned vcpkg baseline
+        if: matrix.http3 == 'ON'
+        id: baseline
+        run: |
+          echo "sha=$(python3 -c 'import json; print(json.load(open("module/.github/ci/http3/vcpkg.json"))["builtin-baseline"])')" >> "$GITHUB_OUTPUT"
+
+      - name: Check out vcpkg at that baseline
+        if: matrix.http3 == 'ON'
+        uses: actions/checkout@v6
+        with:
+          repository: microsoft/vcpkg
+          ref: ${{ steps.baseline.outputs.sha }}
+          path: _vcpkg
+
+      - name: Restore vcpkg binary archives
+        if: matrix.http3 == 'ON'
+        uses: actions/cache@a7833574556fa59680c1b7cb190c1735db73ebf0 # v5.0.0
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: http3-vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('module/.github/ci/http3/vcpkg.json') }}
+
+      - name: Bootstrap vcpkg
+        if: matrix.http3 == 'ON'
+        run: bash _vcpkg/bootstrap-vcpkg.sh -disableMetrics
 
       # The configure output is teed because the registration step reads the HTTP/3 capability
       # decision out of it. `set -o pipefail` is not the default in a `run:` block (it runs
@@ -165,45 +216,72 @@ jobs:
       - name: Configure
         run: |
           set -euo pipefail
+          http3=()
+          if [ '${{ matrix.http3 }}' = ON ]; then
+            http3=(
+              -DCMAKE_TOOLCHAIN_FILE="${GITHUB_WORKSPACE}/_vcpkg/scripts/buildsystems/vcpkg.cmake"
+              -DVCPKG_MANIFEST_DIR="${GITHUB_WORKSPACE}/module/.github/ci/http3"
+              -DVCPKG_INSTALLED_DIR="${GITHUB_WORKSPACE}/build/vcpkg_installed"
+              -DVCPKG_TARGET_TRIPLET=x64-linux
+              -DQB_WITH_SSL=ON -DQB_WITH_QUIC=ON -DQB_REQUIRE_FEATURES=ON
+            )
+          fi
           cmake -S module/.github/ci/superbuild -B build -G Ninja \
                 -DCMAKE_BUILD_TYPE=Release \
                 -DQB_CXX_STANDARD=20 \
                 -DQB_WITH_LOGGING=${{ matrix.logging }} \
                 -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
-                -DCMAKE_C_COMPILER="clang-${LLVM_VERSION}" \
-                -DCMAKE_CXX_COMPILER="clang++-${LLVM_VERSION}" \
+                -DCMAKE_C_COMPILER=${{ matrix.cc }} \
+                -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
                 -DQBM_CI_QB_DIR="${GITHUB_WORKSPACE}/qb" \
                 -DQBM_CI_MODULE_DIR="${GITHUB_WORKSPACE}/module" \
+                "${http3[@]}" \
                 2>&1 | tee "${RUNNER_TEMP}/configure.log"
           # Assert the cache, do not trust the command line: a toolchain file could override
           # it, and this lane's whole compiler argument would then be decoration.
           got="$(sed -n 's/^CMAKE_CXX_COMPILER:[A-Z]*=//p' build/CMakeCache.txt)"
           echo "CMAKE_CXX_COMPILER = ${got}"
-          case "${got}" in
-            *clang++-${LLVM_VERSION}) ;;
-            *) echo "::error::configured with '${got}', not clang++-${LLVM_VERSION}"; exit 1 ;;
-          esac
+          [ "${got##*/}" = '${{ matrix.cxx }}' ] ||
+            { echo "::error::configured with '${got}', not ${{ matrix.cxx }}"; exit 1; }
           grep -qx 'QB_WITH_LOGGING:[A-Z]*=${{ matrix.logging }}' build/CMakeCache.txt ||
             { echo "::error::the cache does not say QB_WITH_LOGGING=${{ matrix.logging }}, which this row is for"; exit 1; }
+
+      # Not the image's OpenSSL, nor a libngtcp2 of the system's: the archives of the manifest, each by its path.
+      - name: The HTTP/3 row uses vcpkg's static archives
+        if: matrix.http3 == 'ON'
+        run: |
+          set -euo pipefail
+          test "$(git -C _vcpkg rev-parse HEAD)" = "${{ steps.baseline.outputs.sha }}"
+          libs="${GITHUB_WORKSPACE}/build/vcpkg_installed/x64-linux/lib"
+          for pair in NGTCP2_LIBRARY=libngtcp2.a NGTCP2_CRYPTO_OSSL_LIBRARY=libngtcp2_crypto_ossl.a \
+                      OPENSSL_SSL_LIBRARY=libssl.a OPENSSL_CRYPTO_LIBRARY=libcrypto.a NGHTTP3_LIBRARY=libnghttp3.a; do
+            test -f "${libs}/${pair#*=}" || { echo "::error::vcpkg installed no ${pair#*=}"; exit 1; }
+            grep -Fqx "${pair%%=*}:FILEPATH=${libs}/${pair#*=}" build/CMakeCache.txt || {
+              echo "::error::${pair%%=*} is not vcpkg's: $(grep "^${pair%%=*}:" build/CMakeCache.txt || echo 'not in the cache')"
+              exit 1; }
+          done
+          grep '^QB_COMPILE_DEFINITIONS:INTERNAL=' build/CMakeCache.txt | tr ';' '\n' | grep -Fqx 'QB_HAS_QUIC=1' ||
+            { echo "::error::qb is configured without QUIC"; exit 1; }
 
       # Registration floors need only the configure step, so a suite that vanished from
       # registration fails here rather than being silently absent from the totals 20 minutes
       # later.
       #
       # A FLOOR IS PER PLATFORM, AND HTTP/3 IS A CAPABILITY RATHER THAN A CONSTANT.
-      # tests/CMakeLists.txt wraps exactly eleven tests -- http3-validation,
+      # tests/CMakeLists.txt wraps exactly twelve tests -- http3-validation,
       # http3-connection-direct, http3-loopback, http3-response-stream (Huly QB-86),
-      # http3-client-failure, http3-generation, http3-client-alloc-failure,
+      # http3-peer-bounds (Huly QB-1304), http3-client-failure, http3-generation, http3-client-alloc-failure,
       # http3-generation-alloc-failure, refused-exchange-http3 (Huly QB-1284), http3-interop,
       # http3-own-streams (Huly QB-1287, QB-1288), all carrying the `http3` label -- in
       # if(QBM_HTTP_HAS_HTTP3), and
       # CMakeLists.txt sets that only when QB_HAS_SSL AND QB_HAS_QUIC AND Nghttp3_FOUND.
       # ubuntu-24.04 ships OpenSSL 3.0.13; qb's QUIC transport needs the ngtcp2 OpenSSL crypto
       # helper, which needs OpenSSL >= 3.5: ci-install-linux-dependencies.sh reports
-      # `libngtcp2-crypto-ossl-dev not available`, QUIC is auto-disabled. A macOS box registers the eleven.
+      # `libngtcp2-crypto-ossl-dev not available`, QUIC is auto-disabled. The row that takes them from vcpkg
+      # registers the twelve, and must; so does a macOS box.
       # The two http3 *-alloc-failure binaries and refused-exchange-http3 also sit behind the allocation-failure gate, which keeps
       # the binaries that replace the global operator new out of clang's static sanitizer runtimes off
-      # Apple; the configure step then prints `qbm-http tests not built under`, and eight are expected.
+      # Apple; the configure step then prints `qbm-http tests not built under`, and nine are expected.
       #
       # So the floor is BUILT rather than written down, and is stronger than the constant it
       # replaces: 173 non-http3 tests is host-independent -- macOS registers at least that many
@@ -219,14 +297,17 @@ jobs:
           # Read the decision from the single line of CMake that makes it, not from a guess
           # about the host.
           if grep -q 'HTTP/3 support enabled' "${RUNNER_TEMP}/configure.log"; then
-            http3=11
+            http3=12
             if grep -q 'qbm-http tests not built under' "${RUNNER_TEMP}/configure.log"; then
-              http3=8 # the two http3 *-alloc-failure binaries and refused-exchange-http3 are behind the allocation-failure gate, said by name there
+              http3=9 # the two http3 *-alloc-failure binaries and refused-exchange-http3 are behind the allocation-failure gate, said by name there
             fi
             echo "HTTP/3: available on this runner -> the ${http3} http3 tests must be registered"
           elif grep -q 'HTTP/3 support disabled' "${RUNNER_TEMP}/configure.log"; then
             http3=0
             echo "HTTP/3: not available on this runner (no ngtcp2/nghttp3) -> 0 http3 tests"
+            if [ '${{ matrix.http3 }}' = ON ]; then
+              echo "::error::this row is for HTTP/3, and the module was configured without it"; fail=1
+            fi
           else
             echo "::error::the configure log states neither 'HTTP/3 support enabled' nor 'HTTP/3 support disabled'. That line is how this lane knows what to expect; refusing to guess."
             exit 1
@@ -252,6 +333,7 @@ jobs:
 
           # Every later step gates on the same number; computing it twice is how the two drift.
           echo "QBM_TEST_FLOOR=${floor}" >> "${GITHUB_ENV}"
+          echo "QBM_HTTP3_TESTS=${http3}" >> "${GITHUB_ENV}"
           exit "${fail}"
 
       # Build this module's test binaries only -- not qb's own ~174, which this lane does not
@@ -267,6 +349,8 @@ jobs:
       # built is caught twice below -- by the executables-exist step, and by ctest itself, which
       # reports a missing executable as a FAILURE and never as a skip.
       - name: Build the qbm-http test binaries
+        env:
+          JOBS: ${{ matrix.jobs }} # empty: one a processor
         run: |
           set -euo pipefail
           mapfile -t names < <(ctest --test-dir build -N -L 'module:qbm-http' |
@@ -289,7 +373,7 @@ jobs:
           # broken targets from one runner iteration instead of the first one only -- this lane
           # compiles ~105 binaries with -Werror (QB_TESTS_WERROR defaults to QB_CI, so every
           # runner is strict and a contributor's local build is not).
-          cmake --build build --parallel "$(nproc)" \
+          cmake --build build --parallel "${JOBS:-$(nproc)}" \
                 --target "${targets[@]}" -- -k 0 2>&1 | tee "${RUNNER_TEMP}/build.log"
 
       # A build that compiled nothing cannot fail, and would make every number after it vacuous.
@@ -334,7 +418,10 @@ jobs:
                 --output-junit "${RUNNER_TEMP}/results.xml"
 
       # THE anti-vacuity gate. ctest already exited 0 above -- including in a world where every
-      # loopback test skipped itself. This reads the JUnit report and fails on any skip.
+      # loopback test skipped itself. This reads the JUnit report and fails on any skip. But one,
+      # where HTTP/3 is built: http3-interop talks to other HTTP/3 programs, which variables of its
+      # own name (QB_HTTP3_*), and this lane names none. It has to skip there; the day it runs, the
+      # name comes out of the list.
       - name: Executed == registered, and skipped must be 0
         if: always()
         run: |
@@ -343,11 +430,12 @@ jobs:
             echo "::error::no JUnit report at ${RUNNER_TEMP}/results.xml - the suite never ran. Look at the step that failed above, not here."
             exit 1
           fi
-          python3 - "${RUNNER_TEMP}/results.xml" "${QBM_TEST_FLOOR:-0}" <<'PY'
+          python3 - "${RUNNER_TEMP}/results.xml" "${QBM_TEST_FLOOR:-0}" "${QBM_HTTP3_TESTS:-0}" <<'PY'
           import sys, xml.etree.ElementTree as ET
 
           root = ET.parse(sys.argv[1]).getroot()
           floor = int(sys.argv[2])
+          named = {'qbm-http-test-system-http3-interop'} if int(sys.argv[3]) else set()
           cases = list(root.iter('testcase'))
           skipped = [c.get('name') for c in cases if c.find('skipped') is not None]
           failed  = [c.get('name') for c in cases if c.find('failure') is not None]
@@ -367,10 +455,12 @@ jobs:
               print(f"::error::floor is {floor}; the registration step did not run or did not export one"); bad = True
           if total < floor:
               print(f"::error::only {total} qbm-http tests in the report, floor is {floor}"); bad = True
-          if executed < floor:
-              print(f"::error::only {executed} qbm-http tests EXECUTED, floor is {floor}"); bad = True
-          if skipped:
-              print("::error::%d qbm-http test(s) self-skipped. ctest reports a skip as a pass." % len(skipped)); bad = True
+          if executed < floor - len(named):
+              print(f"::error::only {executed} qbm-http tests EXECUTED, floor is {floor - len(named)}"); bad = True
+          if set(skipped) - named:
+              print("::error::%d qbm-http test(s) self-skipped. ctest reports a skip as a pass." % len(set(skipped) - named)); bad = True
+          for n in sorted(named - set(skipped)):
+              print(f"::error::{n} did not skip: this step says that it has no peer here, which is out of date"); bad = True
           if failed:
               print(f"::error::{len(failed)} qbm-http test(s) failed"); bad = True
           sys.exit(1 if bad else 0)
