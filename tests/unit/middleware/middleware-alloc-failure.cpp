@@ -546,6 +546,33 @@ INSTANTIATE_TEST_SUITE_P(Each, MiddlewareAllocFailure, ::testing::Range<std::siz
     return name;
 });
 
+// The origins' patterns are compiled as the middleware is made: the first request asks for no more memory than the next one.
+TEST(MiddlewareAllocFailure, ARequestCompilesNoPattern) {
+    QBM_MIDDLEWARE_ALLOC_SKIP_IN_MSVC_DEBUG();
+    constexpr std::size_t never = 1000000;
+    qb::http::CorsOptions options;
+    options.origin_patterns({R"(^https://(?=.*page)[a-z-]{1,200}\.example\.test$)"});
+    auto const middleware = qb::http::cors_middleware<Session>(options);
+    auto const asked      = [&middleware] {
+        Router router;
+        use(router, middleware);
+        router.get("/through", [](std::shared_ptr<Ctx> ctx) { ctx->complete(); });
+        router.compile();
+        auto const session = std::make_shared<Session>();
+        auto       request = middleware_alloc_failure_test::request(qb::http::method::GET, "/through",
+                                                                    {{"Origin", "https://a-page-of-this-program.example.test"}});
+        arm(never);
+        router.route(session, std::move(request));
+        std::size_t const made = never - std::exchange(g_fail_in, 0);
+        EXPECT_EQ(session->answer.header("Access-Control-Allow-Origin"), "https://a-page-of-this-program.example.test");
+        return made;
+    };
+    std::size_t const first = asked();
+    EXPECT_EQ(first, asked());
+    middleware->update_options(options);
+    EXPECT_EQ(first, asked()) << "the options that replace the first ones";
+}
+
 // An origin there is no memory to judge is not told that it is refused.
 TEST(MiddlewareAllocFailure, AnOriginThereIsNoMemoryToJudgeIsNoVerdict) {
     QBM_MIDDLEWARE_ALLOC_SKIP_IN_MSVC_DEBUG();

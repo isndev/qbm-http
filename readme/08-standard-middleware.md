@@ -35,7 +35,7 @@ qb::http::Router<MySession> router;
 router.use(qb::http::cors_dev_middleware<MySession>());
 router.compile();
 ```
-<!-- src: qbm/http/src/qbm/http/middleware/cors.h:536 -->
+<!-- src: qbm/http/src/qbm/http/middleware/cors.h:549 -->
 
 `Router::use` accepts a `std::shared_ptr<IMiddleware<SessionType>>` (what every factory returns), a coroutine `(ctx) -> qb::io::async::task<void>` handler, a sync `(ctx, next)` lambda, or in-place constructor arguments. See [the middleware overview](./07-middleware.md) for the four overloads.
 
@@ -75,7 +75,7 @@ opts.origins({"https://app.example.com"})
 
 router.use(qb::http::cors_middleware<MySession>(opts));
 ```
-<!-- src: qbm/http/src/qbm/http/middleware/cors.h:129,173,192,224,236,524 -->
+<!-- src: qbm/http/src/qbm/http/middleware/cors.h:129,173,192,224,236,537 -->
 
 **Presets and factories:**
 
@@ -94,7 +94,7 @@ site read a logged-in victim's authenticated responses. Do not restore `credenti
 permissive policy is for **public, non-credentialed** resources; if you need credentialed cross-origin
 requests, enumerate the origins explicitly with `CorsOptions::secure(...)` / `cors_secure_middleware`.
 
-> **What a pattern costs.** An `origin_patterns` expression matches the whole `Origin`, in at most the origin's length times the expression's size in steps and on under 16 KiB of stack, the same on every standard library (see [the validator's patterns](./12-validation.md)). An `Origin` longer than `MAX_ORIGIN_LENGTH` (2048) is refused, an expression longer than 1024 characters or that does not compile is skipped, and so are those past the hundredth. A back-reference (`\1`) alone is tried one way after the other, and given up on past a bound: that origin is not allowed by it.
+> **What a pattern costs.** An `origin_patterns` expression matches the whole `Origin`, in at most the origin's length times the expression's size in steps and on under 16 KiB of stack, the same on every standard library (see [the validator's patterns](./12-validation.md)). An `Origin` longer than `MAX_ORIGIN_LENGTH` (2048) is refused, an expression longer than 1024 characters or that does not compile is skipped, and so are those past the hundredth: a warning names each. The expressions are compiled as the middleware is made, never by a request. A back-reference (`\1`) alone is tried one way after the other, and given up on past a bound: that origin is not allowed by it.
 
 ## JWT
 

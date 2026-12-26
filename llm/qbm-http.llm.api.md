@@ -291,10 +291,10 @@ Fluent config; setters return `CorsOptions&`:
 `enum class AllowCredentials{No,Yes}; enum class OriginMatchStrategy{Exact,Regex,Function};` Presets: `static CorsOptions permissive(); static CorsOptions secure(const std::vector<std::string>& origins);`. **`max_age` takes `qb::duration`** (serialized as integer seconds; default 86400s). Default methods `{GET,HEAD,POST}`, default credentials `No`.
 Usage: `auto opt = qb::http::CorsOptions::secure({"https://app"}).max_age(std::chrono::hours(1));`
 
-### `qb::http::CorsMiddleware<S>` — `cors.h:321`
+### `qb::http::CorsMiddleware<S>` — `cors.h:326`
 `CorsMiddleware(); explicit CorsMiddleware(const CorsOptions&, name="CorsMiddleware"); static std::shared_ptr<...> dev(name); static std::shared_ptr<...> secure(origins, name); const CorsOptions& get_cors_options() const; CorsMiddleware& update_options(const CorsOptions&);`
 Adds `Access-Control-*` headers; handles preflight OPTIONS. Default ctor = permissive.
-Factories (`cors.h:524`): `cors_middleware<S>(options=permissive(), name)`, `cors_dev_middleware<S>(name)`, `cors_secure_middleware<S>(origins, name)`.
+Factories (`cors.h:537`): `cors_middleware<S>(options=permissive(), name)`, `cors_dev_middleware<S>(name)`, `cors_secure_middleware<S>(origins, name)`.
 Usage: `router.use(qb::http::cors_secure_middleware<S>({"https://app"}));`
 
 ## JWT — `src/qbm/http/middleware/jwt.h` · **needs `QB_HAS_SSL`**

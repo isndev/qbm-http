@@ -250,6 +250,8 @@ public:
 
     /**
      * @brief Checks if a given origin string is allowed based on the current configuration.
+     * @details Options that hold patterns compile them at the first call, once: options shared by several threads are asked
+     *          once before. A `CorsMiddleware` compiles those of its own copy as it is made.
      * @param origin The origin string from the request's Origin header.
      * @return True if the origin is allowed, false otherwise.
      */
@@ -306,6 +308,9 @@ private:
 
     /** @brief Compiles the patterns from the stored origin strings if the strategy is Regex. Internal use. */
     void ensure_patterns_compiled() const;
+
+    template <typename SessionType>
+    friend class CorsMiddleware;
 };
 
 /**
@@ -324,16 +329,16 @@ public:
 
     /** @brief Constructs CorsMiddleware with default (permissive) options. */
     CorsMiddleware()
-        : _options(std::make_shared<CorsOptions>(CorsOptions::permissive()))
+        : _options(ready(CorsOptions::permissive()))
         , _name("CorsMiddleware") {}
 
     /**
      * @brief Constructs CorsMiddleware with specific options.
-     * @param options The CORS configuration to use.
+     * @param options The CORS configuration to use. Its origin patterns are compiled here, none by a request.
      * @param name An optional name for this middleware instance.
      */
     explicit CorsMiddleware(const CorsOptions &options, std::string name = "CorsMiddleware")
-        : _options(std::make_shared<CorsOptions>(options))
+        : _options(ready(options))
         , _name(std::move(name)) {}
 
     /** @brief Creates a CorsMiddleware instance with permissive options, suitable for development. */
@@ -500,13 +505,21 @@ public:
     /** @brief Updates the CORS options for this middleware instance. */
     CorsMiddleware &
     update_options(const CorsOptions &opts) {
-        _options = std::make_shared<CorsOptions>(opts);
+        _options = ready(opts);
         return *this;
     }
 
 private:
-    std::shared_ptr<CorsOptions> _options;
-    std::string                  _name;
+    /** @brief A copy of @p options with its patterns compiled: no request writes in it, whatever core it runs on. */
+    static std::shared_ptr<const CorsOptions>
+    ready(const CorsOptions &options) {
+        auto copy = std::make_shared<const CorsOptions>(options);
+        copy->ensure_patterns_compiled();
+        return copy;
+    }
+
+    std::shared_ptr<const CorsOptions> _options;
+    std::string                        _name;
 };
 
 // Factory Functions

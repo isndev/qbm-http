@@ -107,19 +107,26 @@ CorsOptions::ensure_patterns_compiled() const {
 
         // Security: Limit number of patterns to prevent memory/compilation overhead
         std::size_t patterns_to_compile = std::min(_origins.size(), cors_security_limits::MAX_REGEX_PATTERNS);
+        if (patterns_to_compile < _origins.size()) {
+            QB_LOG_WARN("[qbm][http][cors] " << _origins.size() << " origin patterns, " << patterns_to_compile
+                                             << " kept: the others allow no origin");
+        }
 
         for (std::size_t i = 0; i < patterns_to_compile; ++i) {
             const auto &pattern_str = _origins[i];
 
             // Security: Skip patterns that exceed maximum length
             if (pattern_str.length() > cors_security_limits::MAX_REGEX_PATTERN_LENGTH) {
+                QB_LOG_WARN("[qbm][http][cors] origin pattern " << i + 1 << " allows no origin: " << pattern_str.length() << " octets, over "
+                                                                << cors_security_limits::MAX_REGEX_PATTERN_LENGTH);
                 continue;
             }
 
             try {
                 _patterns.emplace_back(pattern_str);
-            } catch (const std::regex_error & /*e*/) {
-                // Optionally log invalid regex patterns from config, but don't let it stop middleware.
+            } catch ([[maybe_unused]] const std::regex_error &e) {
+                // It allows nothing, and the others are kept.
+                QB_LOG_WARN("[qbm][http][cors] origin pattern " << i + 1 << " allows no origin: " << e.what());
             }
         }
         _patterns_compiled = true;

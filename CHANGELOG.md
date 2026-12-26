@@ -4075,6 +4075,12 @@ All notable changes to the qbm-http module are documented here. The format is ba
   turn of its loop (libstdc++); `\w` and the other classes hold ASCII alone, whatever the global locale. An expression
   that spells out more than 100,000 states, `(?:a{1000}){1000}`, is refused when the rule is made, as libstdc++ did.
   Tests: `qbm-http-test-unit-pattern`.
+- **`CorsMiddleware` compiles its origin patterns as it is made, no longer at its first request (Huly QB-1284).** The first
+  request paid for the compilation, and wrote its result in options that two servers given the same middleware read from
+  their own cores. A pattern that is skipped -- one that does not compile, one over 1024 octets, those past the hundredth --
+  is named by a warning in the log: it allowed no origin, and nothing said so. With libc++, a compilation refused memory
+  ends the program, in `std::regex` itself: it is now asked for as the server is set up, not under traffic.
+  Tests: `qbm-http-test-unit-middleware-alloc-failure`, `qbm-http-test-unit-middleware-cors`.
 
 - **The HTTP/1.1 server checks the `Host` field -- one, naming a host and an optional port, or the request is answered
   400 --, an absolute-form target's authority is the field's value, and a field value ends at its last octet that is no
