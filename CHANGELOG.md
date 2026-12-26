@@ -443,6 +443,13 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Fixed
 
+- **An answer made for an HTTP/3 request whose stream has closed keeps nothing (Huly QB-1305).** A program may answer
+  after its client cancelled: through the session it kept, or with the server's `send_response()`. 3.3.0 kept the
+  response and its body until the connection ended. The answer is dropped now: `*session << response` sends nothing, and
+  `send_response()` returns `false`, as the engine's `submit_response()` and `begin_streamed_response()` do. Where a
+  stream closes whole under its handler, the `503` of the cancelled request is dropped too, and its `POST_RESPONSE_SEND`
+  hook does not run: nothing was sent.
+
 - **The HTTP/1.1 client counts a response it made itself as failed (Huly QB-1284).** `get_stats()` counted it as a
   success when the client gave up on the server's answer. A response whose `failure` is set is a failure; a 502 the
   server sent is a success, as before.

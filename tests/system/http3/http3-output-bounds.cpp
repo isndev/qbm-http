@@ -1270,6 +1270,27 @@ TEST(Http3OutputBounds, AStreamAloneTakesLittleMoreThanAQuarterOfItsConnection) 
     pieces.expect_within();
 }
 
+// A stream that closed is gone with all this side kept of it. An answer made for it afterwards -- its program kept the
+// session, or names the stream to the server -- has nowhere to go: it is refused, and leaves nothing behind.
+TEST(Http3OutputBounds, AnAnswerMadeForAStreamThatClosedIsRefusedAndKeepsNothing) {
+    for (const bool streamed : {false, true}) {
+        SCOPED_TRACE(streamed);
+        Pair pair{qb::io::quic::settings{}};
+        pair.ask(0);
+        pair.close(0, 0x10c);
+        const auto kept = pair.server->stream_state_count();
+        ASSERT_FALSE(pair.server->has_open_request_stream());
+        if (streamed) {
+            EXPECT_FALSE(pair.server->begin_streamed_response(0, answer()));
+        } else {
+            EXPECT_FALSE(pair.server->submit_response(0, answer(pattern(64 * 1024))));
+        }
+        EXPECT_EQ(pair.server->stream_state_count(), kept) << "a state, and the body with it, that no close will ever erase";
+        EXPECT_FALSE(pair.server->has_open_request_stream()) << "a graceful shutdown waits for a stream that is gone";
+        pair.expect_within();
+    }
+}
+
 // The sweep of a server's streams (Huly QB-1304), its times chosen: a response is reset once nothing of it was handed to
 // QUIC, and nothing of it acknowledged, for STREAM_IDLE_TIMEOUT; a request not complete, once no octet of its body came for
 // STREAM_INCOMPLETE_TIMEOUT.

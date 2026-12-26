@@ -1,6 +1,7 @@
 /**
  * @file qbm/http/tests/system/http3/http3-peer-bounds.cpp
- * @brief What an HTTP/3 server keeps for a client that stops doing its part has an end (Huly QB-1304).
+ * @brief What an HTTP/3 server keeps for a client that stops doing its part has an end (Huly QB-1304), and an answer made
+ *        for a request whose stream has closed leaves nothing (Huly QB-1305).
  *
  * The server and the client over loopback QUIC. The client's transport is made to stop its part of one stream -- it gives no
  * credit back for a response, or sends no more of a body --, while small requests keep the connection from the QUIC idle timeout. What is read
@@ -41,6 +42,7 @@
 #include <qb/io/quic/types.h>
 
 #include "../../shared/loopback_server.h"
+#include "../../shared/quic_held_backend.h"
 #include "../../shared/ssl_test_resource.h"
 
 using namespace std::chrono_literals;
@@ -372,6 +374,95 @@ TEST_F(Http3PeerBounds, ARequestWhoseBodyStopsArrivingIsGivenUp) {
     beat();
     EXPECT_EQ(uploads, 0);
     EXPECT_TRUE(client->is_connected()) << "the stream alone is to end";
+}
+
+// Clients cancel their requests, and the program answers them all the same, through the sessions it kept: each answer left a
+// stream's state and its body until the connection ended, and read as a request in flight.
+TEST_F(Http3PeerBounds, ALateAnswerToACancelledRequestKeepsNothing) {
+    constexpr std::size_t                 requests = 20; // under the count of premature cancellations that closes a connection
+    std::vector<std::shared_ptr<Session>> sessions;
+    std::vector<std::shared_ptr<Context>> contexts;
+    server->router().get("/held", [&](std::shared_ptr<Context> ctx) {
+        sessions.push_back(ctx->session());
+        contexts.push_back(ctx); // its work goes on
+    });
+    listen();
+    settle();
+    std::vector<qb::http3::request_id> ids;
+    for (std::size_t i = 0; i < requests; ++i) {
+        ids.push_back(
+            client->push_request_with_id(qb::http::Request{qb::http::method::GET, qb::io::uri(origin() + "/held")}, [](qb::http::Response) {}));
+        ASSERT_NE(ids.back(), 0u);
+    }
+    ASSERT_TRUE(pump([&] { return sessions.size() == requests; }));
+    for (const auto id : ids)
+        EXPECT_TRUE(client->cancel_request(id));
+    ASSERT_TRUE(pump([&] { return server->http3_stream_state_count() <= own; })) << "the cancelled requests themselves are kept";
+
+    for (auto const &session : sessions) {
+        ASSERT_TRUE(session);
+        qb::http::Response late{qb::http::status::OK};
+        late.body() = text_of(64 * 1024);
+        *session << late;
+    }
+    beat();
+    EXPECT_LE(server->http3_stream_state_count(), own) << "each late answer left a state, and its body, on a stream that is gone";
+
+    // Nothing is in flight: the drain ends as soon as the GOAWAY is acknowledged.
+    std::optional<qb::http::drain_outcome> outcome;
+    ASSERT_TRUE(server->drain(5s, [&](qb::http::drain_outcome how) { outcome = how; }));
+    ASSERT_TRUE(pump([&] { return outcome.has_value(); }));
+    EXPECT_EQ(*outcome, qb::http::drain_outcome::drained) << "the states left read as requests in flight";
+}
+
+// The whole close of a stream whose handler still works, told with no word of the stop before it, as a native backend
+// on ngtcp2 before 1.24.0 tells a STOP_SENDING: the 503 of the cancelled context has no stream to leave on.
+TEST_F(Http3PeerBounds, ACancelledRequestWritesNothingOnAStreamThatClosed) {
+    std::shared_ptr<Context> held;
+    server->router().get("/held", [&](std::shared_ptr<Context> ctx) { held = ctx; });
+    auto  watched = std::make_unique<qb::http::test::HeldQuicBackend>();
+    auto *probe   = watched.get();
+    server->set_backend(std::move(watched));
+    listen();
+    std::uint64_t connection_id = 0;
+    int           late          = 0;
+    bool          closed        = false;
+    probe->refuse_send          = [&](std::uint64_t id, std::uint64_t stream_id) { // it refuses none: it counts
+        connection_id = id;
+        late += closed && stream_id == 4;
+        return false;
+    };
+    settle();
+    ask(1, "/held");
+    ASSERT_TRUE(pump([&] { return held != nullptr; }));
+    qb::io::quic::backend_event close;
+    close.type          = qb::io::quic::backend_event::kind::stream_closed;
+    close.connection_id = connection_id;
+    close.stream_id     = 4;
+    close.error_code    = 0x10c; // H3_REQUEST_CANCELLED
+    close.stream_reason = qb::io::quic::stream_close_reason::reset;
+    close.one_half      = false; // the whole of it
+    probe->told.push_back(std::move(close));
+    closed = true;
+    ask(2, "/small"); // its bytes bring the server a drain
+    ASSERT_TRUE(pump([&] { return held->is_cancelled() && responses.count(2) == 1; }));
+    EXPECT_EQ(late, 0) << "sent on a stream that closed: qb-io keeps an entry for it as long as the connection lives";
+    EXPECT_TRUE(pump([&] { return server->http3_stream_state_count() <= own; }, 2s)) << "and a state here";
+    held.reset();
+}
+
+// The program's own cancellation, its stream there: the client has its answer.
+TEST_F(Http3PeerBounds, ARequestItsProgramCancelsHasItsAnswer) {
+    std::shared_ptr<Context> held;
+    server->router().get("/held", [&](std::shared_ptr<Context> ctx) { held = ctx; });
+    listen();
+    settle();
+    ask(1, "/held");
+    ASSERT_TRUE(pump([&] { return held != nullptr; }));
+    held->session()->cancel_context("the program's");
+    ASSERT_TRUE(pump([&] { return responses.count(1) == 1; }, 5s)) << "cancelled, and its client never told";
+    EXPECT_EQ(responses.at(1).status(), qb::http::status::SERVICE_UNAVAILABLE);
+    EXPECT_TRUE(pump([&] { return server->http3_stream_state_count() <= own; }, 5s));
 }
 
 // The server sweeps by itself, from a timer of each connection's: the response was seen to wait 30 s ago, the next tick ends
