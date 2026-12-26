@@ -514,6 +514,12 @@ Client::connect(ConnectionCallback callback) {
         return false;
     }
     const auto owner = weak_from_this().lock(); // a callback, heard or moved, may drop the last reference: alive to the end of the call
+    if (!owner) {
+        // There is no owner to hold across this callback. It may delete the client.
+        if (callback)
+            qb::http::detail::contained("HTTP/2", [&] { call_and_end(callback, false, reason_text("HTTP/2 client no longer available")); });
+        return false;
+    }
     if (_is_connected) {
         LOG_HTTP_DEBUG_PA(_client_id, "Already connected");
         tell_connect(callback, true, "", from::the_client); // an answer the client gives by itself: now, or on its turn

@@ -185,6 +185,28 @@ struct ClientTestPeer {
         EXPECT_FALSE(client._pending_requests.empty());
     }
 };
+TEST(Http2ClientConnect, AClientWithoutASharedOwnerRefusesAndAnswersOnce) {
+    qb::io::async::init();
+    int calls = 0;
+    {
+        Client client(std::string("https://127.0.0.1:9"));
+        EXPECT_FALSE(client.connect([&](bool ok, auto const &message) {
+            EXPECT_FALSE(ok);
+            EXPECT_FALSE(message.empty());
+            ++calls;
+        }));
+        EXPECT_EQ(calls, 1);
+        EXPECT_FALSE(client.is_connecting());
+        EXPECT_FALSE(client.connect(nullptr));
+    }
+    EXPECT_EQ(calls, 1);
+}
+TEST(Http2ClientConnect, TheRefusalCallbackCanDeleteTheClient) {
+    qb::io::async::init();
+    auto client = std::make_unique<Client>(std::string("https://127.0.0.1:9"));
+    EXPECT_FALSE(client->connect([&](bool, auto const &) { client.reset(); }));
+    EXPECT_FALSE(client);
+}
 TEST(Http2Deadlines, APositivePolicyLimitBoundsOnlyTheRetryThroughReadiness) {
     qb::io::async::init();
     for (auto limit : {2s, 0s, -1s}) {

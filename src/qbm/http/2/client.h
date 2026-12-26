@@ -473,8 +473,8 @@ public:
      *                 be queued and flushed on handshake).
      * @return true when the callback will hear the outcome -- at once when already connected, no callback of this client
      *         on the stack and no answer owed, on the client's turn of the loop otherwise; with the attempt under way or
-     *         the one this call starts when not connected. false only while the client is being destroyed: nothing
-     *         starts, and the callback is never called.
+     *         the one this call starts when not connected. Without a shared owner the call returns false and the callback
+     *         hears false once inside the call. During destruction the call returns false silently.
      *
      * @note Asked from a callback of a close, of a failure or of a lost connection, the attempt starts once the
      *       transport that ended is torn down, never under that callback; its connect timeout counts from the ask,
