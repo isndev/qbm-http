@@ -239,8 +239,8 @@ trim_http_whitespace(std::string_view sv) noexcept {
 }
 
 /**
- * @brief Whether the comma-separated list `value` -- a `Vary`, a `Connection` -- names `token`, case-insensitively, or
- *        `*` (Huly QB-1208). Each item is trimmed of HTTP whitespace.
+ * @brief Whether a `Vary` line, `value`, names the field `token`, case-insensitively, or every field, `*` (Huly QB-1208).
+ *        It is a comma-separated list, each item trimmed of HTTP whitespace.
  */
 [[nodiscard]] inline bool
 list_names(std::string_view value, std::string_view token) noexcept {
