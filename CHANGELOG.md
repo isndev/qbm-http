@@ -1588,6 +1588,28 @@ All notable changes to the qbm-http module are documented here. The format is ba
   one connection due among 8 and among 64 waiting, a connection's close takes it out of the notice, and a new
   generation's engine under a listed id outlives the reap.
 
+- **The HTTP/3 server bounds a client's premature cancellations by its HTTP/2 guard's rule (Huly QB-1288).** A request
+  the client gives up -- its `RESET_STREAM`, or a `STOP_SENDING` alone -- before any work was done (no buffered response
+  handed, no streamed one ended) and at most `RAPID_RESET_WINDOW_SECONDS` (1) whole seconds after its dispatch counts
+  once. Past `MAX_RAPID_RESETS` (100) of them on a connection, with them more than half of the requests dispatched on it,
+  the connection is closed `H3_EXCESSIVE_LOAD` (0x0107, RFC 9114 §8.1, §10.5), as the HTTP/2 server closes one with
+  `GOAWAY(ENHANCE_YOUR_CALM)`. No `GOAWAY` precedes it: what the client had in flight fails with the connection. Never
+  counted: what the server reset or stopped itself, by whichever of its members, a stream reset before its request was
+  dispatched, a cancellation two seconds or more after the dispatch or once a buffered answer was handed. A client that
+  cancels most of its requests young is cut once past 100 -- a deadline under two seconds against a slow handler, a
+  type-ahead that aborts each previous query --; one that lets most of them complete is not. Where qb-io does not tell a
+  `STOP_SENDING` at its receipt (ngtcp2 before 1.24.0), a stop alone counts at the close of its stream.
+
+- **Once an HTTP/3 server asks a connection's close, nothing more of it is served (Huly QB-1288).** qb-io tells a close at
+  the end of the batch of transport events, and the requests that batch still held were dispatched. After
+  `close_http3_connection()`, the server's own `close_connection()` (0 names the sole peer) and `close()`, an ALPN
+  refusal or a connection error the server raises, what the batch still holds of the connection's streams is not read: no
+  request is dispatched, no client's `STOP_SENDING` is told to the application, and an answer handed then is
+  not told sent (no `POST_RESPONSE_SEND` for bytes that never leave). A connection refused for its ALPN makes no engine,
+  is closed once, and its end is not told to the application, which never heard it start. A close the transport itself
+  decides -- its send queue overflowing, a protocol error it raises -- is known to the server when it is told, at the end
+  of the batch: what that batch had read is dispatched. Cases of both entries: the system test `http3-own-streams`.
+
 - **An HTTP/3 connection begins once this side's control and QPACK streams are open (Huly QB-1287).** RFC 9114 §6.2: the
   transport parameters of both sides MUST allow the peer at least three unidirectional streams, and nghttp3 takes no
   request and no response before they are bound. A connection's start now opens, binds and first writes them before

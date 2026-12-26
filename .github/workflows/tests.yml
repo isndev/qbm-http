@@ -177,7 +177,7 @@ jobs:
       # http3-connection-direct, http3-loopback, http3-response-stream (Huly QB-86),
       # http3-client-failure, http3-generation, http3-client-alloc-failure,
       # http3-generation-alloc-failure (Huly QB-1284), http3-interop, http3-own-streams (Huly
-      # QB-1287), all carrying the `http3` label -- in if(QBM_HTTP_HAS_HTTP3), and
+      # QB-1287, QB-1288), all carrying the `http3` label -- in if(QBM_HTTP_HAS_HTTP3), and
       # CMakeLists.txt sets that only when QB_HAS_SSL AND QB_HAS_QUIC AND Nghttp3_FOUND.
       # ubuntu-24.04 ships OpenSSL 3.0.13; qb's QUIC transport needs the ngtcp2 OpenSSL crypto
       # helper, which needs OpenSSL >= 3.5: ci-install-linux-dependencies.sh reports

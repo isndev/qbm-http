@@ -1192,6 +1192,33 @@ private:
     /// The connection error H3_CLOSED_CRITICAL_STREAM was told: once, whichever told it first -- the receipt of the
     /// peer's stop, or the critical stream's close in nghttp3 (Huly QB-1287).
     bool _critical_close_told = false;
+
+public:
+    /// What the server counts of its client's cancellations on this connection (Huly QB-1288): the requests dispatched
+    /// and those the client cancelled prematurely (the server's count_client_cancellation()). Kept here, with the
+    /// connection: nothing allocated to count.
+    struct cancellation_count {
+        std::uint64_t dispatched = 0;
+        std::uint64_t premature  = 0;
+    };
+    [[nodiscard]] cancellation_count &
+    cancellations() noexcept {
+        return _cancellations;
+    }
+    /// The owner asked this connection's close (the server's close_connection(), Huly QB-1288): its close is told at the
+    /// end of the batch of transport events, and nothing the batch still holds of it is served.
+    void
+    mark_close_asked() noexcept {
+        _close_asked = true;
+    }
+    [[nodiscard]] bool
+    close_asked() const noexcept {
+        return _close_asked;
+    }
+
+private:
+    cancellation_count _cancellations{};
+    bool               _close_asked = false;
     /// The largest field section the peer reads, its SETTINGS_MAX_FIELD_SECTION_SIZE (RFC 9114 §4.2.2): unlimited until
     /// its SETTINGS arrive (§7.2.4.1). A request or a response whose header or trailer section passes it is refused
     /// before anything is submitted -- an implementation "SHOULD NOT send an HTTP message header that exceeds the
@@ -2211,8 +2238,9 @@ public:
      * @brief Move-construct, transferring the nghttp3 connection and all of its state: nghttp3's callbacks reach the
      *        destination (its native identity re-pointed), which keeps the stream state, the bound local streams -- the
      *        control stream, its bytes sent and acknowledged among them (Huly QB-1242: lost) --, what QUIC holds of its
-     *        output, the streams held back, a started shutdown and any close still parked. The source is left empty --
-     *        @c ok() is false -- and may be destroyed at once.
+     *        output, the streams held back, a started shutdown, any close still parked, the count of the client's
+     *        cancellations and a close asked (Huly QB-1288). The source is left empty -- @c ok() is false -- and may be
+     *        destroyed at once.
      * @pre No nghttp3 call of @p rhs is on the stack: it is moved between events, never from one of its own callbacks.
      * @param rhs Source connection.
      */
@@ -2231,6 +2259,8 @@ public:
         , _qpack_encoder_stream_id(rhs._qpack_encoder_stream_id)
         , _qpack_decoder_stream_id(rhs._qpack_decoder_stream_id)
         , _critical_close_told(rhs._critical_close_told)
+        , _cancellations(rhs._cancellations)
+        , _close_asked(rhs._close_asked)
         , _peer_max_field_section_size(rhs._peer_max_field_section_size)
         , _alive(std::move(rhs._alive))
         , _engine_depth(std::exchange(rhs._engine_depth, 0))

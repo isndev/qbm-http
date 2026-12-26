@@ -10836,12 +10836,12 @@ enum class Ends {
 enum class Holds { its_session_alone, the_program_too };
 
 /// What the hook hears of a request cancelled at @p ends when it does @p does at its cancellation: the response a
-/// cancelled request answers leaves, and is told sent, where its connection is still there.
+/// cancelled request answers leaves, and is told sent, where its connection is still there and nobody asked its close.
 [[nodiscard]] std::string
 calls_of_a_cancelled_request(Ends ends, Does does, Acts acts) {
     const bool gone_at_the_cancellation =
         ends == Ends::its_client_leaves || ends == Ends::its_connection_is_closed || ends == Ends::its_generation_ends;
-    const bool gone_by_the_hook = acts == Acts::when_told && does == Does::replaces_the_backend;
+    const bool gone_by_the_hook = acts == Acts::when_told && does != Does::reads && does != Does::cancels_and_answers_again;
     return gone_at_the_cancellation || gone_by_the_hook ? "handled;send;complete;" : "handled;send;sent;complete;";
 }
 

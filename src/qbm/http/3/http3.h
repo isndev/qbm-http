@@ -25,6 +25,7 @@
 #endif
 
 #include <algorithm>
+#include <cassert>
 #include <exception>
 #include <filesystem>
 #include <limits>
@@ -43,6 +44,7 @@
 #include <qb/system/container/unordered_set.h>
 
 #include "../1.1/http.h"
+#include "../2/protocol/base.h" // the premature-cancellation limit and window, one rule for HTTP/2 and HTTP/3 (Huly QB-1288)
 #include "../detail/drain.h"
 #include "../routing/router.h"
 #include "protocol/connection.h"
@@ -200,6 +202,18 @@ private:
     /// set_backend() or a restart it calls (the server's end_generation(), Huly QB-1284) --: the context is cancelled
     /// when it is attached.
     bool _cancelled_while_routed = false;
+    /// The request's dispatch on the steady clock -- a session is made at the dispatch alone (on_http3_request()) --,
+    /// whether a response was begun -- a buffered one handed, a streamed one ended, or one sent whole -- and whether
+    /// this side reset or stopped the stream itself (Huly QB-1288): a client's cancellation of a request with no work
+    /// done, within the window, is premature (premature_cancellation()); what this side gave up is not the client's.
+    /// The marks where a response is handed (operator<<) and where a streamed one ends serve a response that does not
+    /// reach its FIN in that call; no case reaches one on qb-io: a buffered body is handed in one vector and each
+    /// streamed piece drains at once, so the FIN leaves in the call and the drain marks the response sent
+    /// (mark_response_sent()), and a send that throws there gives the response up (cancel_http3_response()), the
+    /// give-up mark deciding. They state the rule for a transport that takes less than it is handed.
+    std::chrono::steady_clock::time_point _dispatched_at{};
+    bool                                  _work_done     = false;
+    bool                                  _given_up_here = false;
     /// `_stream_ending` raised for an ending's sends and lowered on every way out of them, an exception's included:
     /// what a handler under those sends throws is held by the endpoint's call around them, and goes on after it (Huly
     /// QB-1283).
@@ -336,6 +350,33 @@ public:
         }
     }
 
+    /// The request was dispatched now (the server's on_http3_request(), Huly QB-1288).
+    void
+    mark_dispatched() noexcept {
+        _dispatched_at = std::chrono::steady_clock::now();
+    }
+    /// This side resets or stops the request's stream itself (the server's reset_stream() and stop_stream(), which
+    /// reset_http3_stream() and stop_http3_stream() go through): its close is not the client's cancellation (Huly QB-1288).
+    void
+    mark_given_up_here() noexcept {
+        _given_up_here = true;
+    }
+    [[nodiscard]] bool
+    given_up_here() const noexcept {
+        return _given_up_here;
+    }
+    /// Whether the client's cancellation of this request now is PREMATURE, as HTTP/2's guard counts one
+    /// (ServerHttp2Protocol::premature_reset()): no work done -- no buffered response handed, no streamed one ended,
+    /// nothing sent whole; a streamed response its producer still writes is no work done, as on HTTP/2 -- and at most
+    /// RAPID_RESET_WINDOW_SECONDS whole seconds since its dispatch on the steady clock (Huly QB-1288).
+    [[nodiscard]] bool
+    premature_cancellation() const noexcept {
+        if (_work_done)
+            return false;
+        const auto age = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - _dispatched_at).count();
+        return age <= ::qb::http2::protocol_limits::RAPID_RESET_WINDOW_SECONDS;
+    }
+
     /**
      * @brief Mark the response as fully sent.
      *
@@ -348,6 +389,7 @@ public:
             return;
         }
         _response_sent = true;
+        _work_done     = true;
         if (_stream_ending) {
             return; // finish_streamed_response_sent() runs the hook once the stream completed its context
         }
@@ -406,6 +448,7 @@ public:
         if (!_server) [[unlikely]]
             return _out; // its server is gone, and the connection with it: nothing to write on
         response.stream_id = _stream_id;
+        _work_done         = true; // a buffered response handed: work done (premature_cancellation(), Huly QB-1288)
         if (qb::protocol::http3::detail::response_body_length_must_match(response, _request_method) && !response.body().empty()
             && !response.has_header("content-length")) {
             response.set_header("content-length", std::to_string(response.body().size()));
@@ -594,8 +637,10 @@ public:
         if (!ended) {
             if (ctx && !ctx->is_completed() && !ctx->is_cancelled())
                 ctx->cancel(end_unsent); // its stream was reset
-        } else
+        } else {
+            _work_done = true; // a streamed response ended: work done (premature_cancellation(), Huly QB-1288)
             finish_streamed_response_sent();
+        }
         call.finish();
     }
 
@@ -925,6 +970,54 @@ private:
         _drain.report(qb::http::drain_outcome::deadline, "HTTP/3");
     }
 
+    /// The session of @p stream_id, if any, marked given up by this side (Huly QB-1288).
+    void
+    mark_given_up_here(std::uint64_t connection_id, std::uint64_t stream_id) noexcept {
+        if (auto own = _sessions.find(connection_id); own != _sessions.end())
+            if (auto it = own->second.find(stream_id); it != own->second.end())
+                it->second->mark_given_up_here();
+    }
+
+    /// @p connection_id, or for 0 the sole peer the endpoint would act on: the one connection it holds, a refused one
+    /// counted (Huly QB-1288). 0 when there is none or more than one, as the endpoint resolves it.
+    [[nodiscard]] std::uint64_t
+    sole_peer(std::uint64_t connection_id) const noexcept {
+        if (connection_id != 0 || _connections.size() + _refused_connections.size() != 1 || _connections.empty())
+            return connection_id;
+        return _connections.begin()->first;
+    }
+
+    /**
+     * @brief The client's cancellation of a request -- its RESET_STREAM of its half, its STOP_SENDING alone, or a close
+     *        of the stream by a reset this side did not make -- counted once per request (Huly QB-1288), by the rule the
+     *        module's HTTP/2 guard keeps (Envoy's shape) and with that guard's two constants: a premature one
+     *        (@p premature: the session's premature_cancellation(), read before its context is cancelled -- no work done,
+     *        a streamed response its producer still writes being none, within RAPID_RESET_WINDOW_SECONDS) adds to the
+     *        connection's count. What this side reset or stopped itself is never the client's: its session's mark is
+     *        read at both doors. Past MAX_RAPID_RESETS, with the premature cancellations outnumbering half the requests
+     *        dispatched on the connection, the connection is closed at once, as the module closes every HTTP/3
+     *        connection error: close_http3_connection(), H3_EXCESSIVE_LOAD (RFC 9114 §8.1, §10.5), after which nothing
+     *        more of it is served. No GOAWAY precedes the close, so the client cannot tell which of its requests were
+     *        processed, where HTTP/2's GOAWAY tells it. A request that completes licenses one premature cancellation (the
+     *        ratio), and one cancelled after the window is not counted.
+     */
+    void
+    count_client_cancellation(std::uint64_t connection_id, bool const premature) {
+        if (!premature)
+            return;
+        auto *conn = connection(connection_id);
+        if (!conn)
+            return;
+        auto &count = conn->cancellations();
+        ++count.premature;
+        if (conn->close_asked() || count.premature <= ::qb::http2::protocol_limits::MAX_RAPID_RESETS
+            || count.premature * 2u <= count.dispatched)
+            return;
+        // At the debug level, as a refusal of its own streams is logged: a peer chooses its pace (Huly QB-1287).
+        LOG_HTTP_DEBUG("HTTP/3 connection " << connection_id << ": excessive premature request cancellations, closed H3_EXCESSIVE_LOAD");
+        close_http3_connection(connection_id, NGHTTP3_H3_EXCESSIVE_LOAD, "Excessive premature request cancellations (HTTP/3)");
+    }
+
     [[nodiscard]] std::shared_ptr<SessionType>
     ensure_session(std::uint64_t connection_id, std::uint64_t stream_id) {
         if (auto const *session = find_session(connection_id, stream_id))
@@ -1024,6 +1117,11 @@ protected:
     void
     dispatch(qb::io::async::quic::event::connected const &ev) override {
         if (ev.negotiated_alpn != "h3") { // a connection code: H3_REQUEST_CANCELLED cancels a stream (RFC 9114 §8.1, Huly QB-1267)
+            // Recorded refused, as a connection refused for its own streams is (ensure_connection()): what the batch still
+            // holds of it makes no engine and asks no second close, and its close is not told to the application, which
+            // never heard it connected (Huly QB-1288). No engine exists for it yet: one is made at the start, below.
+            assert(_connections.find(ev.connection_id) == _connections.end() && "an engine made before the ALPN refusal");
+            _refused_connections.insert(ev.connection_id);
             close_http3_connection(ev.connection_id, NGHTTP3_H3_GENERAL_PROTOCOL_ERROR, "HTTP/3 ALPN mismatch");
             return;
         }
@@ -1080,6 +1178,9 @@ protected:
         if (!conn) {
             return; // a refused connection's streams: dropped (ensure_connection())
         }
+        if (conn->close_asked()) {
+            return; // its close asked by this side, told at the end of the batch: nothing more of it read (Huly QB-1288)
+        }
         // Guard the read: a request callback reached from nghttp3_conn_read_stream2 can
         // reentrantly close this (or another) connection. While the read is on the stack the
         // erase is deferred (after_dispatch_events becomes a no-op); reap once it unwinds.
@@ -1129,8 +1230,17 @@ protected:
         }
         if (auto const *found = find_session(ev.connection_id, ev.id)) {
             const auto session = *found; // the cancellation runs the program's code
+            // Closed by a reset this side did not make -- the client's RESET_STREAM of its half, or the reset its
+            // STOP_SENDING drew where the transport does not tell the stop at its receipt --: the client's cancellation
+            // (Huly QB-1288), read before the cancellation of the context answers anything. A request whose stop was
+            // heard at its receipt left the map then, counted there.
+            const bool clients =
+                ev.reason == qb::io::quic::stream_close_reason::reset && !session->given_up_here(); // sessions: request streams alone
+            const bool premature = clients && session->premature_cancellation();
             session->cancel_context(qb::http::detail::reason_text("HTTP/3 stream closed"));
             erase_session(ev.connection_id, ev.id);
+            if (clients)
+                count_client_cancellation(ev.connection_id, premature);
         }
         // Left open, our half waited for a response nobody would finish -- an incomplete request nobody answers, a
         // handler still working, a streamed response under way --: the peer waited, and the stream never closed, its
@@ -1159,11 +1269,21 @@ protected:
      */
     void
     dispatch(qb::io::async::quic::event::peer_stop_sending const &ev) override {
+        // A connection refused, or whose close this side asked: nothing of it is served, its stops included -- the
+        // application hears none of them, as it hears nothing else of such a connection (Huly QB-1288).
+        if (auto *conn = connection(ev.connection_id); !conn || conn->close_asked())
+            return;
         if ((ev.id & 0x3u) == 0) { // a client-initiated bidirectional stream: a request
             if (auto const *found = find_session(ev.connection_id, ev.id)) {
                 const auto session = *found; // the cancellation runs the program's code
+                // What this side gave up itself is not the client's cancellation, at this door as at the stream's close;
+                // read before the cancellation answers anything (Huly QB-1288).
+                const bool clients   = !session->given_up_here();
+                const bool premature = clients && session->premature_cancellation();
                 session->cancel_context(qb::http::detail::reason_text("HTTP/3 request stopped by the client"));
                 erase_session(ev.connection_id, ev.id);
+                if (clients)
+                    count_client_cancellation(ev.connection_id, premature);
             }
             if (connection(ev.connection_id))
                 cancel_http3_response(ev.connection_id, ev.id);
@@ -1507,7 +1627,7 @@ public:
      */
     void
     reset_http3_stream(std::uint64_t connection_id, std::uint64_t stream_id, std::uint64_t app_error_code) {
-        this->reset_stream(connection_id, stream_id, app_error_code);
+        reset_stream(connection_id, stream_id, app_error_code);
     }
 
     /**
@@ -1518,7 +1638,7 @@ public:
      */
     void
     stop_http3_stream(std::uint64_t connection_id, std::uint64_t stream_id, std::uint64_t app_error_code) {
-        this->stop_stream(connection_id, stream_id, app_error_code);
+        stop_stream(connection_id, stream_id, app_error_code);
     }
 
     /**
@@ -1529,7 +1649,52 @@ public:
      */
     void
     close_http3_connection(std::uint64_t connection_id, std::uint64_t app_error_code, std::string_view reason) {
-        this->close_connection(connection_id, app_error_code, reason);
+        close_connection(connection_id, app_error_code, reason);
+    }
+
+    /**
+     * @brief The endpoint's close of a connection, hidden by the server's own (Huly QB-1288): once this side asks it --
+     *        by this member called on the server, close_http3_connection(), a cut, an ALPN refusal, a connection error
+     *        it raises --, nothing more of the connection is served: its close is told at the end of the batch of
+     *        transport events, and what the batch still holds of its streams is not read, no request after the
+     *        decision dispatched (dispatch(stream_data)). @p connection_id 0 names the sole peer, as the endpoint
+     *        resolves it. A close the transport decides itself -- its send queue overflowing, a protocol error it
+     *        raises -- is known when told, at the batch's end: what that batch had read of the connection is dispatched.
+     */
+    void
+    close_connection(std::uint64_t connection_id, std::uint64_t application_error_code = 0, std::string_view reason = {}) {
+        if (auto *conn = connection(sole_peer(connection_id)))
+            conn->mark_close_asked();
+        qb::io::async::quic::endpoint::close_connection(connection_id, application_error_code, reason);
+    }
+    /// The endpoint's close of the listener and of every connection, through the server: from a handler the closes are
+    /// told at the end of its batch, and nothing more of any connection is served meanwhile (Huly QB-1288).
+    void
+    close(std::uint64_t application_error_code = 0, std::string_view reason = {}) {
+        for (auto const &[id, conn] : _connections)
+            conn->mark_close_asked();
+        qb::io::async::quic::endpoint::close(application_error_code, reason);
+    }
+    /// The QUIC endpoint's reset of a stream, through the server: a stream this side resets is never the client's
+    /// cancellation, whatever member asked it (Huly QB-1288). @p connection_id 0 names the sole peer.
+    void
+    reset_stream(std::uint64_t stream_id, std::uint64_t application_error_code = 0) {
+        reset_stream(0, stream_id, application_error_code);
+    }
+    void
+    reset_stream(std::uint64_t connection_id, std::uint64_t stream_id, std::uint64_t application_error_code) {
+        mark_given_up_here(sole_peer(connection_id), stream_id); // first: its close may be told under the call
+        qb::io::async::quic::endpoint::reset_stream(connection_id, stream_id, application_error_code);
+    }
+    /// The QUIC endpoint's stop of a stream's reading, through the server: as reset_stream() (Huly QB-1288).
+    void
+    stop_stream(std::uint64_t stream_id, std::uint64_t application_error_code = 0) {
+        stop_stream(0, stream_id, application_error_code);
+    }
+    void
+    stop_stream(std::uint64_t connection_id, std::uint64_t stream_id, std::uint64_t application_error_code) {
+        mark_given_up_here(sole_peer(connection_id), stream_id); // first: its close may be told under the call
+        qb::io::async::quic::endpoint::stop_stream(connection_id, stream_id, application_error_code);
     }
 
     /**
@@ -1599,6 +1764,11 @@ public:
      */
     void
     on_http3_stream_output_drained(std::uint64_t connection_id, std::uint64_t stream_id) {
+        // Handed after this side asked the connection's close, the response never leaves: it is not told sent, and no
+        // POST_RESPONSE_SEND runs for bytes the closing connection drops (Huly QB-1288).
+        if (auto *conn = connection(connection_id); conn && conn->close_asked()) {
+            return;
+        }
         if (auto const *found = find_session(connection_id, stream_id))
             std::shared_ptr<SessionType>{*found}->mark_response_sent(); // on a reference of its own: the call runs the program's hook
     }
@@ -1635,6 +1805,9 @@ public:
     on_http3_request(std::uint64_t connection_id, std::uint64_t stream_id, qb::http::Request request) {
         auto session      = ensure_session(connection_id, stream_id);
         request.stream_id = stream_id;
+        session->mark_dispatched(); // counted below the premature cancellations (Huly QB-1288)
+        if (auto *conn = connection(connection_id))
+            ++conn->cancellations().dispatched;
         session->bind_http3_request_method(request.method());
         // The cookies, as the HTTP/1.1 and HTTP/2 servers parse them; HTTP/3 parsed none (Huly QB-1174). A header the
         // parser refuses is served without cookies.

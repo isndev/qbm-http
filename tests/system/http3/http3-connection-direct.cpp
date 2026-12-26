@@ -1823,6 +1823,25 @@ TEST(Http3ConnectionDirect, AMovedConnectionKeepsItsShutdownState) {
 }
 
 /**
+ * @test A moved connection keeps its count of the client's cancellations and a close its owner asked (Huly QB-1288)
+ * @brief The server reads both on the engine, whichever object holds it.
+ */
+TEST(Http3ConnectionDirect, AMovedConnectionKeepsItsCancellationCountAndItsCloseAsked) {
+    ServerOwner server_owner;
+    auto        source = std::make_unique<ServerConnection>(server_owner, 1, ServerConnection::role::server);
+    ASSERT_TRUE(source->bind_local_streams());
+    source->cancellations().dispatched = 7;
+    source->cancellations().premature  = 5;
+    source->mark_close_asked();
+
+    ServerConnection server{std::move(*source)};
+    source.reset();
+    EXPECT_EQ(server.cancellations().dispatched, 7u);
+    EXPECT_EQ(server.cancellations().premature, 5u);
+    EXPECT_TRUE(server.close_asked()) << "a close asked before the move must hold after it";
+}
+
+/**
  * @test A moved connection keeps its control stream and what the peer acknowledged of it (Huly QB-1242)
  * @brief The move took the streams, the bindings and a started shutdown, not the control stream's id nor the bytes
  *        sent and acknowledged on it: after a move, control_stream_acknowledged() read their defaults -- every byte of a

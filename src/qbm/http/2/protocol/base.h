@@ -104,7 +104,8 @@ constexpr std::size_t MAX_IDLE_TIMEOUT_SECONDS = 300; // 5 minutes
  *  (CVE-2023-44487) and the resets it provokes (CVE-2025-8671). A legitimate client resets very few streams, so the
  *  guard only fires once resets ALSO outnumber half the streams opened — see ServerHttp2Protocol::on(RstStreamFrame)
  *  and ServerHttp2Protocol::send_provoked_rst_stream(). A reset of a stream the server still has open counts only when
- *  premature (RAPID_RESET_WINDOW_SECONDS). */
+ *  premature (RAPID_RESET_WINDOW_SECONDS). The HTTP/3 server counts its client's premature cancellations by the same
+ *  rule and these two constants, and closes H3_EXCESSIVE_LOAD (count_client_cancellation(), Huly QB-1288). */
 constexpr std::uint32_t MAX_RAPID_RESETS = 100;
 
 /** @brief A reset of a stream the server still has open counts toward MAX_RAPID_RESETS only when PREMATURE, as Envoy
