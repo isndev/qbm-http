@@ -3,8 +3,8 @@
  * @brief What an HTTP/3 server keeps for a client that stops doing its part has an end (Huly QB-1304).
  *
  * The server and the client over loopback QUIC. The client's transport is made to stop its part of one stream -- it gives no
- * credit back for a response --, while small requests keep the connection from the QUIC idle timeout. What is read is the
- * server's own count of the streams it keeps state for (`http3_stream_state_count()`).
+ * credit back for a response, or sends no more of a body --, while small requests keep the connection from the QUIC idle timeout. What is read
+ * is the server's own count of the streams it keeps state for (`http3_stream_state_count()`).
  *
  * The times are the sweep's (`http3_sweep_streams(now)`), chosen; one case waits for the server's own timer. The rules of
  * the sweep are the engine's cases, `Http3StreamSweep` in http3-output-bounds.cpp.
@@ -52,14 +52,19 @@ using Context = qb::http::Context<Session>;
 using Stream  = qb::http::ResponseStream<Session>;
 
 /// The native QUIC backend of a peer that stops doing its part on one stream: the credit of `unread` is never given back
-/// -- its response is not read. Everything else goes as it is.
+/// -- its response is not read --, and what is sent on `stalled` past its first `let_through` bytes stays here -- its body
+/// stops arriving. Everything else goes as it is.
 class StallingBackend final : public qb::io::quic::backend {
     std::unique_ptr<qb::io::quic::backend> _native  = qb::io::quic::make_native_backend();
     bool                                   _started = false; ///< a native backend starts once: a fresh one for each start
+    std::uint64_t                          _passed  = 0;
 
 public:
     std::optional<std::uint64_t> unread;
     std::uint64_t                withheld = 0; ///< the credit kept, in bytes
+    std::optional<std::uint64_t> stalled;
+    std::uint64_t                let_through = 0;
+    std::uint64_t                swallowed   = 0; ///< the sends kept
 
     void
     configure(qb::io::quic::settings const &config) override {
@@ -112,6 +117,13 @@ public:
     }
     void
     send_stream_data(std::uint64_t connection_id, std::uint64_t stream_id, std::span<const std::byte> data, bool fin) override {
+        if (stalled && *stalled == stream_id) {
+            if (swallowed != 0 || _passed + data.size() > let_through) {
+                ++swallowed;
+                return;
+            }
+            _passed += data.size();
+        }
         _native->send_stream_data(connection_id, stream_id, data, fin);
     }
     void
@@ -332,6 +344,34 @@ TEST_F(Http3PeerBounds, ADrainEndsOnceWhatWaitsIsGivenUp) {
     EXPECT_EQ(server->http3_sweep_streams(still + 31s), 1u);
     ASSERT_TRUE(pump([&] { return outcome.has_value(); }));
     EXPECT_EQ(*outcome, qb::http::drain_outcome::drained);
+}
+
+// A request whose body stops on its way: what came of it was kept as long as the connection lived.
+TEST_F(Http3PeerBounds, ARequestWhoseBodyStopsArrivingIsGivenUp) {
+    int uploads = 0;
+    server->router().post("/upload", [&](std::shared_ptr<Context> ctx) {
+        ++uploads;
+        ctx->text("whole");
+    });
+    listen();
+    settle();
+    peer->stalled     = 4;
+    peer->let_through = 128 * 1024;
+    ask(1, "/upload", text_of(512 * 1024));
+    ASSERT_TRUE(pump([&] { return peer->swallowed != 0 && server->http3_stream_state_count() > own; }))
+        << "the case proves nothing: the body did not stop on its way";
+    beat();
+    beat();
+    const auto still = std::chrono::steady_clock::now();
+    EXPECT_EQ(server->http3_sweep_streams(still), 0u);
+    beat();
+    EXPECT_EQ(server->http3_sweep_streams(still + 10s), 0u);
+    beat();
+    EXPECT_EQ(server->http3_sweep_streams(still + 10s + 1ms), 1u);
+    EXPECT_EQ(server->http3_stream_state_count(), own);
+    beat();
+    EXPECT_EQ(uploads, 0);
+    EXPECT_TRUE(client->is_connected()) << "the stream alone is to end";
 }
 
 // The server sweeps by itself, from a timer of each connection's: the response was seen to wait 30 s ago, the next tick ends

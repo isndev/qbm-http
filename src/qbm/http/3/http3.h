@@ -1522,9 +1522,10 @@ public:
     }
 
     /**
-     * @brief Sweep the request streams of every connection once: a response its peer has not taken is given up, its stream
-     *        reset with `H3_REQUEST_CANCELLED`, once nothing of it was handed to QUIC and nothing of it acknowledged for
-     *        `qb::http3::constants::STREAM_IDLE_TIMEOUT` (Huly QB-1304).
+     * @brief Sweep the request streams of every connection once (Huly QB-1304). Reset with `H3_REQUEST_CANCELLED`: a response
+     *        its peer has not taken, once nothing of it was handed to QUIC and nothing of it acknowledged for
+     *        `qb::http3::constants::STREAM_IDLE_TIMEOUT`; a request not complete, once no octet of its body came for
+     *        `STREAM_INCOMPLETE_TIMEOUT`.
      *
      * Each connection's own timer sweeps its streams every `CLEANUP_INTERVAL` while it has some, whoever else calls this.
      * Public as the HTTP/2 session's `http2_sweep_streams()` is: for a test, which steps @p now, and for an application that
@@ -1549,7 +1550,8 @@ public:
         std::uint32_t reset = 0;
         for (auto const connection_id : connection_ids) {
             if (auto *conn = connection(connection_id))
-                reset += conn->cleanup_idle_streams(now, qb::http3::constants::STREAM_IDLE_TIMEOUT);
+                reset +=
+                    conn->cleanup_idle_streams(now, qb::http3::constants::STREAM_IDLE_TIMEOUT, qb::http3::constants::STREAM_INCOMPLETE_TIMEOUT);
         }
         return reset;
     }

@@ -1271,7 +1271,8 @@ TEST(Http3OutputBounds, AStreamAloneTakesLittleMoreThanAQuarterOfItsConnection) 
 }
 
 // The sweep of a server's streams (Huly QB-1304), its times chosen: a response is reset once nothing of it was handed to
-// QUIC, and nothing of it acknowledged, for STREAM_IDLE_TIMEOUT.
+// QUIC, and nothing of it acknowledged, for STREAM_IDLE_TIMEOUT; a request not complete, once no octet of its body came for
+// STREAM_INCOMPLETE_TIMEOUT.
 struct Sweeps {
     Pair                                 &pair;
     std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
@@ -1280,7 +1281,8 @@ struct Sweeps {
     std::uint32_t
     operator()(qb::duration later) {
         now += later;
-        return pair.server->cleanup_idle_streams(now, qb::http3::constants::STREAM_IDLE_TIMEOUT);
+        return pair.server->cleanup_idle_streams(now, qb::http3::constants::STREAM_IDLE_TIMEOUT,
+                                                 qb::http3::constants::STREAM_INCOMPLETE_TIMEOUT);
     }
 };
 using Ids = std::vector<std::uint64_t>;
@@ -1333,6 +1335,83 @@ TEST(Http3StreamSweep, OnlyWhatWaitsForThePeerCounts) {
     EXPECT_EQ(sweep(30s), 0u);
     EXPECT_EQ(sweep(1ms), 1u);
     EXPECT_EQ(pair.server_side.resets, Ids{4});
+}
+
+/// The bytes of a request's stream, whole: what a client that nothing holds back would send.
+std::string
+upload_bytes(std::size_t body) {
+    Pair              alone{{}};
+    qb::http::Request request{qb::http::method::POST, qb::io::uri("https://example.test/")};
+    request.body() = pattern(body);
+    EXPECT_TRUE(alone.client->submit_request(0, request));
+    EXPECT_TRUE(alone.client_side.streams[0].fin);
+    return alone.client_side.streams[0].wire;
+}
+
+TEST(Http3StreamSweep, ARequestWhoseBodyStopsIsReset) {
+    const auto bytes = upload_bytes(3000);
+    Pair       pair{{}};
+    Sweeps     sweep{pair};
+    ASSERT_TRUE(pair.server->read_stream(0, bytes.substr(0, 1500), false));
+    EXPECT_EQ(sweep(0s), 0u);
+    EXPECT_EQ(sweep(10s), 0u) << "its time is not past yet";
+    EXPECT_EQ(sweep(1ms), 1u);
+    EXPECT_EQ(pair.server_side.resets, Ids{0});
+    EXPECT_TRUE(pair.server_side.requests.empty());
+    EXPECT_EQ(sweep(1h), 0u) << "neither twice, nor the connection's own streams";
+}
+
+TEST(Http3StreamSweep, ABodyThatMovesIsServedHoweverSlowly) {
+    const auto bytes = upload_bytes(40);
+    Pair       pair{{}};
+    Sweeps     sweep{pair};
+    ASSERT_TRUE(pair.server->read_stream(0, bytes.substr(0, bytes.size() - 40), false));
+    EXPECT_EQ(sweep(0s), 0u);
+    for (auto at = bytes.size() - 40; at < bytes.size(); ++at) {
+        EXPECT_EQ(sweep(9s), 0u);
+        ASSERT_TRUE(pair.server->read_stream(0, bytes.substr(at, 1), at + 1 == bytes.size()));
+        EXPECT_EQ(sweep(9s), 0u) << "one byte of it is progress";
+    }
+    ASSERT_EQ(pair.server_side.requests.count(0), 1u);
+    EXPECT_EQ(pair.server_side.requests.at(0).body().size(), 40u);
+    EXPECT_EQ(sweep(1h), 0u) << "complete: its handler's turn";
+}
+
+// A header section that does not end brings no octet of a body, as a header block does not on HTTP/2.
+TEST(Http3StreamSweep, AHeaderSectionThatDoesNotEndIsReset) {
+    const auto bytes = upload_bytes(40);
+    Pair       pair{{}};
+    Sweeps     sweep{pair};
+    ASSERT_TRUE(pair.server->read_stream(0, bytes.substr(0, 3), false));
+    EXPECT_EQ(sweep(0s), 0u);
+    ASSERT_TRUE(pair.server->read_stream(0, bytes.substr(3, 1), false));
+    EXPECT_EQ(sweep(11s), 1u);
+}
+
+// A request refused for its size has its answer, and its client is asked to stop. Until that is taken it is the response's
+// time; past it, the request's: one never ended leaves no state behind.
+TEST(Http3StreamSweep, ARequestAnsweredBeforeItsEndAndNeverEndedIsReset) {
+    const auto bytes = upload_bytes(3000);
+    Pair       pair{{}};
+    Sweeps     sweep{pair};
+    pair.server_side.max_body = 1000;
+    ASSERT_TRUE(pair.server->read_stream(0, bytes.substr(0, 1500), false));
+    ASSERT_TRUE(pair.server_side.streams[0].fin) << "not answered";
+    EXPECT_EQ(sweep(0s), 0u);
+    EXPECT_EQ(sweep(29s), 0u) << "its answer is not taken yet";
+    ASSERT_TRUE(pair.acknowledge_server(0));
+    EXPECT_EQ(sweep(0s), 0u);
+    ASSERT_TRUE(pair.server->read_stream(0, bytes.substr(1500, 1000), false));
+    EXPECT_EQ(sweep(10s), 0u);
+    EXPECT_EQ(sweep(1ms), 1u);
+
+    Pair   ended{{}};
+    Sweeps other{ended};
+    ended.server_side.max_body = 1000;
+    ASSERT_TRUE(ended.server->read_stream(0, bytes, true));
+    ASSERT_TRUE(ended.acknowledge_server(0));
+    EXPECT_EQ(other(0s), 0u);
+    EXPECT_EQ(other(1h), 0u) << "both halves ended: its close is on its way";
 }
 
 // The end of a response that left alone, no byte with it: nothing tells its acknowledgement but the stream's close.
@@ -1490,7 +1569,9 @@ TEST(Http3StreamSweep, TheTimerSweepsAConnectionThatMovedAndMayEndWithIt) {
     pair.ask(0);
     ASSERT_TRUE(pair.server->submit_response(0, answer(pattern(200 * 1024))));
     const auto before = std::chrono::steady_clock::now() - qb::http3::constants::STREAM_IDLE_TIMEOUT;
-    ASSERT_EQ(pair.server->cleanup_idle_streams(before, qb::http3::constants::STREAM_IDLE_TIMEOUT), 0u); // seen to wait since then
+    ASSERT_EQ(
+        pair.server->cleanup_idle_streams(before, qb::http3::constants::STREAM_IDLE_TIMEOUT, qb::http3::constants::STREAM_INCOMPLETE_TIMEOUT),
+        0u); // seen to wait since then
     pair.server                  = std::make_unique<ServerConnection>(std::move(*pair.server));
     pair.server_side.under_reset = [&](std::uint64_t) {
         pair.server.reset();
