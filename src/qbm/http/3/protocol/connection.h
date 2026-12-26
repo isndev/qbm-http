@@ -1655,6 +1655,18 @@ private:
         });
     }
 
+    // A client reads its response limit. Servers and older transport owners expose the HTTP/3 hook.
+    [[nodiscard]] std::uint64_t
+    body_limit() const {
+        if constexpr (requires { _owner.max_body_size(); }) {
+            if (_role == role::client)
+                return _owner.max_body_size();
+        }
+        if constexpr (requires { _owner.max_http3_body_size(); })
+            return _owner.max_http3_body_size();
+        return 0;
+    }
+
     static int
     recv_data_cb(nghttp3_conn *, int64_t stream_id, const uint8_t *data, size_t datalen, void *conn_user_data, void *) {
         return guard_callback(conn_user_data, [&]() -> int {
@@ -1667,26 +1679,24 @@ private:
                 return 0; // reset already: the rest of what the peer had in flight is dropped
             }
             const auto current_size = me->_role == role::server ? st.request.body().size() : st.response.body().size();
-            if constexpr (requires(Owner &owner) { owner.max_http3_body_size(); }) {
-                const auto limit = me->_owner.max_http3_body_size();
-                if (limit != 0 && current_size + datalen > limit) {
-                    // Refuse the STREAM, not the connection. This callback used to fail, which
-                    // fails nghttp3_conn_read_stream2, and read_stream() answers that by closing the
-                    // connection: every other exchange multiplexed on it went down with the
-                    // oversized one. And since nothing holds a CONNECTION_CLOSE back while the pacer
-                    // can hold the RESET_STREAM, the peer sometimes learned of the close first and
-                    // reported a lost connection (503) where the contract names a stream reset (502).
-                    // The rejected payload still consumed connection-level QUIC flow
-                    // control. Return its credit before answering or resetting the stream.
-                    me->_owner.extend_http3_stream_credit(me->_connection_id, static_cast<std::uint64_t>(stream_id), datalen);
-                    if (me->_role == role::server) {
-                        // A request is answered, 413, as HTTP/1.1 and HTTP/2 answer it (Huly QB-168).
-                        me->answer_refused_request(static_cast<std::uint64_t>(stream_id), st, qb::http::status::PAYLOAD_TOO_LARGE);
-                        return 0;
-                    }
-                    me->discard_response(static_cast<std::uint64_t>(stream_id), st, true); // a body past the client's limit
+            const auto limit        = me->body_limit();
+            if (limit != 0 && current_size + datalen > limit) {
+                // Refuse the STREAM, not the connection. This callback used to fail, which
+                // fails nghttp3_conn_read_stream2, and read_stream() answers that by closing the
+                // connection: every other exchange multiplexed on it went down with the
+                // oversized one. And since nothing holds a CONNECTION_CLOSE back while the pacer
+                // can hold the RESET_STREAM, the peer sometimes learned of the close first and
+                // reported a lost connection (503) where the contract names a stream reset (502).
+                // The rejected payload still consumed connection-level QUIC flow
+                // control. Return its credit before answering or resetting the stream.
+                me->_owner.extend_http3_stream_credit(me->_connection_id, static_cast<std::uint64_t>(stream_id), datalen);
+                if (me->_role == role::server) {
+                    // A request is answered, 413, as HTTP/1.1 and HTTP/2 answer it (Huly QB-168).
+                    me->answer_refused_request(static_cast<std::uint64_t>(stream_id), st, qb::http::status::PAYLOAD_TOO_LARGE);
                     return 0;
                 }
+                me->discard_response(static_cast<std::uint64_t>(stream_id), st, true); // a body past the client's limit
+                return 0;
             }
             if (me->_role == role::server) {
                 st.request.body().raw().put(reinterpret_cast<const char *>(data), datalen);
@@ -1838,15 +1848,13 @@ private:
                                                               : qb::http::status::REQUEST_HEADER_FIELDS_TOO_LARGE);
                 return 0;
             }
-            if constexpr (requires(Owner &owner) { owner.max_http3_body_size(); }) {
-                // A request declaring a body over the server's cap is answered before a byte of it is read, as
-                // HTTP/1.1 and HTTP/2 answer it (Huly QB-168).
-                if (me->_role == role::server && st.expected_content_length) {
-                    const auto limit = me->_owner.max_http3_body_size();
-                    if (limit != 0 && *st.expected_content_length > limit) {
-                        me->answer_refused_request(static_cast<std::uint64_t>(stream_id), st, qb::http::status::PAYLOAD_TOO_LARGE);
-                        return 0;
-                    }
+            // A request declaring a body over the server's cap is answered before a byte of it is read, as
+            // HTTP/1.1 and HTTP/2 answer it (Huly QB-168).
+            if (me->_role == role::server && st.expected_content_length) {
+                const auto limit = me->body_limit();
+                if (limit != 0 && *st.expected_content_length > limit) {
+                    me->answer_refused_request(static_cast<std::uint64_t>(stream_id), st, qb::http::status::PAYLOAD_TOO_LARGE);
+                    return 0;
                 }
             }
             return 0;

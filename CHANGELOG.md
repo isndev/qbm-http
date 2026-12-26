@@ -9,6 +9,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Added
 
+- All three clients read their response body limit with `max_body_size()`. HTTP/3 keeps `max_http3_body_size()` as an alias. Its default is 64 MiB. Zero disables the limit.
+
 - **The end of a connection carries its error, a response an HTTP client made itself carries the failure it was made
   for, and the HTTP/1.1 clients can give up the TLS truncation check (Huly QB-1284).** `qb::http::event::disconnected`
   -- what a session and a server are told -- has an `error_code` member, qb-io's (empty for a clean end), and a

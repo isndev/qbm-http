@@ -639,8 +639,13 @@ public:
 
     /// @return The configured maximum response body size, in bytes; 0 = none.
     [[nodiscard]] std::size_t
-    max_http3_body_size() const noexcept {
+    max_body_size() const noexcept {
         return _max_body_size;
+    }
+    /// The HTTP/3 name retained for callers of 3.3.
+    [[nodiscard]] std::size_t
+    max_http3_body_size() const noexcept {
+        return max_body_size();
     }
     /// @return The base origin URI this client is bound to.
     [[nodiscard]] qb::io::uri const &

@@ -69,7 +69,7 @@ co_await qb::http::GET(std::move(req));        // qb::duration::zero() -> no tim
 
 On all three clients, setting `set_request_timeout` to zero or a negative duration disables the limit for queued and active requests as well as future requests.
 
-The persistent clients carry their own defaults: a 30-second connect timeout and a 60-second request timeout, both adjustable via `set_connect_timeout(qb::duration)` and `set_request_timeout(qb::duration)`. The persistent HTTP/1.1 client also takes the largest response body it accepts, `set_max_body_size(std::size_t)` (100 MiB by default, `qb::http::protocol_limits::MAX_BODY_SIZE`; 0 = none; Huly QB-1248): a response past it fails with a 502 whose error names the limit, a body that declares its length before a byte of it is read. The one-shot verbs read under the default, and fail past it the same way; the persistent client is the way past it. The connection's read cap (`QB_MAX_READ_BUFFER_SIZE`, 200 MiB) bounds a response whatever the limit -- one of declared or close-delimited length is held in the input buffer until it completes, a chunked one's decoded body is held to the same cap (Huly QB-1280) -- and a response it cut, under a limit of none or one raised past it, fails with a 502 that names that cap, not the limit. A response whose header or trailer section passes the raw octets its field limits allow fails with a 502 that names the section and its bound (Huly QB-1280). The HTTP/2 client takes the same setting, `set_max_body_size()` (100 MiB by default, 0 = none): a response past it has its stream reset and its request fails with a 502 whose error names the limit, the connection serving its other requests on (a stream reset, nothing to close). The HTTP/3 client's `set_max_body_size` takes 0 for none too.
+The persistent clients carry their own defaults: a 30-second connect timeout and a 60-second request timeout, both adjustable via `set_connect_timeout(qb::duration)` and `set_request_timeout(qb::duration)`. The persistent HTTP/1.1 client also takes the largest response body it accepts, `set_max_body_size(std::size_t)` (100 MiB by default, `qb::http::protocol_limits::MAX_BODY_SIZE`; 0 = none; Huly QB-1248): a response past it fails with a 502 whose error names the limit, a body that declares its length before a byte of it is read. The one-shot verbs read under the default, and fail past it the same way; the persistent client is the way past it. The connection's read cap (`QB_MAX_READ_BUFFER_SIZE`, 200 MiB) bounds a response whatever the limit -- one of declared or close-delimited length is held in the input buffer until it completes, a chunked one's decoded body is held to the same cap (Huly QB-1280) -- and a response it cut, under a limit of none or one raised past it, fails with a 502 that names that cap, not the limit. A response whose header or trailer section passes the raw octets its field limits allow fails with a 502 that names the section and its bound (Huly QB-1280). The HTTP/2 client takes the same setting, `set_max_body_size()` (100 MiB by default, 0 = none): a response past it has its stream reset and its request fails with a 502 whose error names the limit, the connection serving its other requests on (a stream reset, nothing to close). All three clients read their response body limit with `max_body_size()`. HTTP/3 keeps `max_http3_body_size()` as an alias. Its default is 64 MiB. Zero disables the limit.
 
 ### `verify_peer` — TLS certificate verification
 
@@ -494,7 +494,7 @@ For HPACK, streams, flow control, and GOAWAY handling, see [HTTP/2 protocol spec
 
 HTTP/3 runs over QUIC. The entire `qb::http3` slice is compile-time gated behind `QBM_HTTP_HAS_HTTP3` — including its header — so guard any HTTP/3 code with that macro. Only ALPN `h3` is accepted, the base URI must be `https`, and (as with HTTP/2) requests must be same-origin.
 
-<!-- src: qbm/http/src/qbm/http/3/client.h:157-161,483-492,528-574,576-618,850 -->
+<!-- src: qbm/http/src/qbm/http/3/client.h:157-161,483-492,528-574,576-618,855 -->
 ```cpp
 #ifdef QBM_HTTP_HAS_HTTP3
 namespace qb::http3 {
@@ -515,6 +515,8 @@ namespace qb::http3 {
 
         void set_max_concurrent_streams(std::size_t value) noexcept;  // default 100
         void set_max_body_size(std::size_t value) noexcept;           // default 64 MiB
+        [[nodiscard]] std::size_t max_body_size() const noexcept;
+        [[nodiscard]] std::size_t max_http3_body_size() const noexcept;
         void set_connect_timeout(qb::duration value) noexcept;        // default 30s
         void set_request_timeout(qb::duration value) noexcept;        // default 60s
         void set_verify_peer(bool value) noexcept;                    // default true

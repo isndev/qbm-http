@@ -291,6 +291,17 @@ struct ClientTestPeer {
         EXPECT_FALSE(client._pending_requests.empty());
     }
 };
+TEST(Http3BodyLimit, BothReadersReturnTheSameLimitIncludingZero) {
+    qb::io::async::init();
+    const auto client = make_client("https://127.0.0.1:9");
+    static_assert(noexcept(client->max_body_size()));
+    EXPECT_EQ(client->max_body_size(), 64u * 1024 * 1024);
+    for (auto bytes : {17u, 0u}) {
+        client->set_max_body_size(bytes);
+        EXPECT_EQ(client->max_body_size(), bytes);
+        EXPECT_EQ(client->max_http3_body_size(), bytes);
+    }
+}
 TEST(Http3ClientClose, DisconnectContainsBothConnectAndRequestExceptions) {
     qb::io::async::init();
     ClientTestPeer::closing(*make_client("https://127.0.0.1:9"));

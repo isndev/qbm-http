@@ -890,6 +890,34 @@ TEST(Http3ConnectionDirect, AnAnnouncedForbiddenTrailerFieldStaysInTheHeaderSect
 
 namespace {
 
+TEST(Http3ConnectionDirect, TheClientBodyReaderBoundsResponseData) {
+    struct CappedClient : ClientOwner {
+        std::size_t
+        max_body_size() const noexcept {
+            return 4;
+        }
+    } client_owner;
+    using Client = connection<CappedClient>;
+    ServerOwner      server_owner;
+    Client           client{client_owner, 1, Client::role::client};
+    ServerConnection server{server_owner, 1, ServerConnection::role::server};
+    ASSERT_TRUE(client.bind_local_streams());
+    ASSERT_TRUE(server.bind_local_streams());
+    pump(client_owner, client, server_owner, server);
+
+    qb::http::Request request{qb::http::method::GET, qb::io::uri("https://example.test/")};
+    ASSERT_TRUE(client.submit_request(0, request));
+    pump(client_owner, client, server_owner, server);
+    qb::http::Response response;
+    response.status() = qb::http::status::OK;
+    response.body()   = "12345";
+    ASSERT_TRUE(server.submit_response(0, response));
+    pump(client_owner, client, server_owner, server);
+    EXPECT_TRUE(client_owner.responses.empty());
+    EXPECT_EQ(client_owner.resets.size(), 1u);
+    EXPECT_TRUE(client.ok());
+}
+
 // A server owner that advertises a tight body cap, so the `requires` arms are compiled in.
 struct CappedServerOwner : ServerOwner {
     std::uint64_t
