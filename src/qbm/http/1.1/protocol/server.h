@@ -56,7 +56,7 @@ public:
      * Creates an HTTP server protocol handler attached to the provided
      * IO handler, which manages the underlying socket connections.
      */
-    explicit server(IO_Handler &io) noexcept
+    explicit server(IO_Handler &io)
         : base_t(io) {}
 
     using request = qb::http::Request;
@@ -72,6 +72,7 @@ public:
      *
      * @security All cookie parsing exceptions are caught to prevent std::terminate() in noexcept context: a Cookie
      * header over max_cookie_header_size (the one refusal; a malformed pair is dropped) is logged, cookies left empty.
+     * Cookies there is no memory for are no such header: the request is answered 503, never handed over (Huly QB-1284).
      */
     void
     onMessage(std::size_t size) noexcept final {
@@ -81,6 +82,10 @@ public:
         try {
             if (qb::http::detail::header_section::has_cookie(this->_http_obj)) // without one, a new request's jar is what it reads
                 request_obj.parse_cookie_header();
+        } catch (std::bad_alloc const &) {
+            // Without its cookies the application would judge another request -- a session refused, a token missing.
+            this->refuse_complete_message(qb::http::status::SERVICE_UNAVAILABLE);
+            return;
         } catch (const std::exception &e) {
             // Log error but continue processing request without cookies
             // This prevents std::terminate() in noexcept context
@@ -89,7 +94,12 @@ public:
             LOG_HTTP_WARN("Failed to parse Cookie header: unknown exception");
         }
         _dispatching = size;
-        this->_io.on(std::move(request_obj));
+        try {
+            this->_io.on(std::move(request_obj));
+        } catch (...) { // what the io's handler did not contain ends its connection, never the process (Huly QB-1284)
+            base_t::parser_type::refuse_for_exception(&this->_http_obj);
+            qb::http::detail::refuse_both(*this, this->_io);
+        }
         _dispatching = 0;
         // Reset the parser without consuming (pipe API might have changed)
         this->_http_obj.reset();

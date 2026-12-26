@@ -23,6 +23,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <tuple>
 #include <vector>
@@ -33,6 +34,7 @@
 
 #include "../coro.h"
 #include "../detail/callable.h"
+#include "../detail/waiting_line.h"
 #include "../logger.h"
 #include "../request.h"
 #include "../response.h"
@@ -90,11 +92,13 @@ public:
  * @brief Internal bookkeeping for a single in-flight or pending request.
  */
 struct RequestContext {
-    std::uint64_t                         request_id = 0; /**< Monotonic id used to match pending timeouts: never used twice. */
-    qb::http::Request                     request;        /**< The prepared request to send. */
-    ResponseCallback                      callback;       /**< User callback to invoke with the response. */
-    std::chrono::steady_clock::time_point created_at;     /**< Enqueue time stamp. */
-    std::optional<pending_timer>          timer;          /**< Armed while the request waits in the queue. */
+    std::uint64_t                         request_id = 0;         /**< Monotonic id used to match pending timeouts: never used twice. */
+    qb::http::Request                     request;                /**< The prepared request to send. */
+    ResponseCallback                      callback;               /**< User callback to invoke with the response. */
+    std::chrono::steady_clock::time_point created_at;             /**< Enqueue time stamp. */
+    std::optional<pending_timer>          timer;                  /**< Armed while the request waits in the queue. */
+    RequestContext                       *waits_ahead  = nullptr; /**< In the queue: the request ahead of it (detail::waiting_line). */
+    RequestContext                       *waits_behind = nullptr; /**< In the queue: the request behind it. */
 };
 
 /**
@@ -164,7 +168,7 @@ class Client : public std::enable_shared_from_this<Client> {
     bool _deferred_connection_reset = false;
 
     std::unique_ptr<connection_base>                                       _connection;
-    std::deque<std::unique_ptr<RequestContext>>                            _pending_requests;
+    qb::http::detail::waiting_line<RequestContext>                         _pending_requests;
     std::unique_ptr<RequestContext>                                        _active_request;
     qb::unordered_map<std::uint64_t, std::unique_ptr<BatchRequestContext>> _active_batches;
     std::uint64_t                                                          _next_request_id = 1;
@@ -413,8 +417,8 @@ private:
     template <typename Callback, typename Answer>
     void               answer_by_itself(Callback &callback, Answer answer);
     void               tell_connect(ConnectionCallback &callback, bool ok, std::string const &error, from who) noexcept;
-    void               ask_turn() noexcept;       ///< The client's turn is asked of the loop, if it is not
-    void               run_turn() noexcept;       ///< The client's turn: what was owed as it starts is heard
+    bool               ask_turn() noexcept; ///< The client's turn is asked of the loop, if it is not; false when it cannot be (an allocation)
+    void               run_turn() noexcept; ///< The client's turn: what was owed as it starts is heard
     [[nodiscard]] bool can_send() const noexcept; ///< Connected, on a connection that is open
     void               enter_user_callback() noexcept;
     void               leave_user_callback() noexcept;
@@ -430,46 +434,66 @@ private:
     /// Its end is the program's code, so it runs as a callback does, but no hold is queued on the way in: one more behind
     /// the client's turn kept a client the program had let go of alive for that turn (Huly QB-1284).
     template <typename Fn>
-    void           within_a_call(Fn &&fn) noexcept;
-    void           reset_deferred_connection_if_ready();
-    void           retire_connection(bool defer_cleanup = true);
-    failure_cohort detach_failure_cohort(bool fail_pending);
+    void within_a_call(Fn &&fn) noexcept;
+    void reset_deferred_connection_if_ready() noexcept;
+    void retire_connection(bool defer_cleanup = true) noexcept;
+    /// A retired connection goes with a hold of the loop's turn, which starts what waits for it: asked again when there was
+    /// no memory for the one its close asked. Throws when there is none now (Huly QB-1284).
+    void           see_the_retirement_through();
+    failure_cohort detach_failure_cohort(bool fail_pending) noexcept;
     /// For the destructor: ends, unheard, what no close could answer. Allocates nothing.
     void let_go_of_unanswered_requests() noexcept;
-    void fail_retired_requests(failure_cohort &cohort, std::string const &error, qb::http::status active_status,
-                               std::string const &pending_error, qb::http::status pending_status, from who, std::error_code const &failure,
-                               std::error_code const &pending_failure);
+    void fail_retired_requests(failure_cohort &cohort, std::string_view error, qb::http::status active_status, std::string_view pending_error,
+                               qb::http::status pending_status, from who, std::error_code const &failure,
+                               std::error_code const &pending_failure) noexcept;
+    /// Sends the first request that waits, or connects for it. Throws when there is no memory to connect: under a push, its
+    /// outcome.
     void process_pending_requests();
+    /// The same under the loop, where no call of the program is there to throw to: with no memory to connect, what waits
+    /// fails (not_connected()).
+    void serve_queue() noexcept;
+    /// There was no memory to start a connection: every connect() that waits hears it, and every request, `unavailable`.
+    void not_connected() noexcept;
     /// For a request still queued; nothing otherwise. @return whether it is.
     bool arm_pending_timeout(std::uint64_t request_id);
     void time_waiting(RequestContext &queued);
     void time_waiting(std::uint64_t first, std::uint64_t end); ///< Those of ids in [@p first, @p end) still queued
     void batch_member_answered(std::uint64_t batch_id, std::size_t index, qb::http::Response &&response);
+    /// What a push_request() that throws leaves behind: its request, still queued, the callback ended unheard. @return false
+    /// when it is not queued: it was answered, which is its one outcome (Huly QB-1284).
+    bool withdraw_request(std::uint64_t request_id) noexcept;
     /// What a push_requests() that throws leaves behind: its members still queued, ids in [@p first, @p end), and its batch,
-    /// the callback ended unheard. A member already sent stays: its answer finds no batch.
-    void withdraw_batch(std::uint64_t batch_id, std::uint64_t first, std::uint64_t end) noexcept;
+    /// the callback ended unheard. A member already sent stays: its answer finds no batch. @return false when the batch was
+    /// answered.
+    bool withdraw_batch(std::uint64_t batch_id, std::uint64_t first, std::uint64_t end) noexcept;
     void pending_timed_out(std::uint64_t request_id) noexcept; ///< The timer of a queued request's wait fired
     /// The answer of one request -- its response, a failure --: its timer is stopped first, then its callback is called,
     /// or kept for the client's turn behind what is owed. Every answer of a request goes through here. @p make builds
     /// the response, under the callback's containment.
     template <typename Make>
     void give(RequestContext &ctx, Make &&make, from who = from::the_loop) noexcept;
-    bool fail_pending_request(std::uint64_t request_id, std::string const &error, qb::http::status status, std::error_code const &failure);
-    void handle_connection_success();
+    bool fail_pending_request(std::uint64_t request_id, std::string_view error, qb::http::status status,
+                              std::error_code const &failure) noexcept;
+    void handle_connection_success() noexcept;
     /// A connection that never opened: every request it was for fails, never written -- @p failure, `unavailable` at every
     /// call, a TLS handshake refused included --, @p error its text naming the cause (Huly QB-1284).
-    void handle_connection_failure(std::string const &error, std::error_code const &failure);
-    void handle_response(qb::http::Response response);
-    void handle_switched_protocols(qb::http::Response response); // a 101: the connection retired, one not offered failed
-    void handle_timeout();
-    void handle_disconnected(int reason, std::string const &cut = {}, std::error_code const &error = {}, std::error_code const &failure = {},
-                             std::string const &message = {});
-    void fail_active_request(std::string const &error, qb::http::status status, std::error_code const &failure);
-    void fail_all_requests(std::string const &error, qb::http::status status, std::error_code const &failure);
+    void handle_connection_failure(std::string_view error, std::error_code const &failure) noexcept;
+    void handle_response(qb::http::Response response) noexcept;
+    void handle_switched_protocols(qb::http::Response response) noexcept; // a 101: the connection retired, one not offered failed
+    void handle_timeout() noexcept;
+    void handle_disconnected(int reason, std::string_view cut, std::error_code const &error, std::error_code const &failure,
+                             std::string_view message) noexcept;
+    void fail_active_request(std::string_view error, qb::http::status status, std::error_code const &failure) noexcept;
+    /// The active request could not be written, for @p why: 503 `unavailable` when there was no memory for it -- nothing of it
+    /// left --, 400 `refused` for a request that cannot be sent.
+    void               fail_unsent_request(std::exception const &why) noexcept;
+    void               fail_all_requests(std::string_view error, qb::http::status status, std::error_code const &failure) noexcept;
     [[nodiscard]] bool has_pending_work() const noexcept;
     /// A response the client makes itself: @p status, @p message as its text/plain body, `Response::failure` @p failure.
     /// The failure is a required argument of every function that makes one, so that no site can leave it out (Huly QB-1284).
-    [[nodiscard]] qb::http::Response create_error_response(qb::http::status status, std::string const &message, std::error_code const &failure);
+    /// Never throws (qb::http::detail::made_by_the_client()).
+    [[nodiscard]] static qb::http::Response create_error_response(qb::http::status status, std::string_view message,
+                                                                  std::error_code const &failure) noexcept;
 
     std::size_t _max_body_size = qb::http::protocol_limits::MAX_BODY_SIZE; ///< set_max_body_size(); 0: none (QB-1248)
     bool        _truncation_ok = false; ///< set_ignore_tls_truncation(): a close-delimited TLS body needs no close_notify (QB-1284)

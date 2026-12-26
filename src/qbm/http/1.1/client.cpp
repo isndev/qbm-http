@@ -32,20 +32,30 @@
 namespace qb::http1 {
 
 using qb::http::detail::call_and_end; // a callback heard once, ended inside its call (Huly QB-1284)
+using qb::http::detail::logged_error_text;
+using qb::http::detail::reason_text;
 namespace {
 
+/// The failure of an attempt to connect that there was no memory to start.
+constexpr std::string_view NO_MEMORY_TO_CONNECT = "There was no memory to start a connection";
+
+/// Asks for no memory: the request it is read for is out of the client already (Huly QB-1284).
 [[nodiscard]] bool
-has_connection_close(qb::http::Response const &response) {
+has_connection_close(qb::http::Response const &response) noexcept {
     auto it = response.headers().find("Connection");
     if (it == response.headers().end()) {
         return false;
     }
     for (auto const &value : it->second) {
-        for (auto token : qb::http::utility::split_string<std::string>(value, ",")) {
-            token = std::string(qb::http::utility::trim_http_whitespace(token));
-            if (qb::http::utility::iequals(token, "close")) {
+        for (std::string_view rest = value;;) {
+            const auto comma = rest.find(',');
+            if (qb::http::utility::iequals(qb::http::utility::trim_http_whitespace(rest.substr(0, comma)), "close")) {
                 return true;
             }
+            if (comma == std::string_view::npos) {
+                break;
+            }
+            rest.remove_prefix(comma + 1);
         }
     }
     return false;
@@ -102,7 +112,9 @@ public:
                 auto const failed = socket.is_open() ? qb::http::detail::failed_connect{} : qb::http::detail::failed_connect_of(socket, code);
                 auto       owner_guard = _owner.weak_from_this().lock();
                 if (!socket.is_open()) {
-                    _owner.handle_connection_failure(failed.error ? "Connection failed: " + failed.text() : std::string("Connection failed"),
+                    _owner.handle_connection_failure(failed.error
+                                                         ? reason_text("Connection failed: ", logged_error_text(failed.error, failed.message))
+                                                         : reason_text("Connection failed"),
                                                      qb::http::client_errc::unavailable);
                     return;
                 }
@@ -132,17 +144,21 @@ public:
                 request.body().compress(request.header("Content-Encoding"));
             }
         } catch (std::exception const &e) {
-            _owner.fail_active_request(e.what(), qb::http::status::BAD_REQUEST, qb::http::client_errc::refused); // a body it cannot code
+            _owner.fail_unsent_request(e); // a body it cannot code
             return;
         }
 #else
         request.remove_header("Content-Encoding");
 #endif
+        const std::size_t queued = this->out().size();
         try {
             *this << request;
             this->setTimeout(timeout);
-        } catch (std::exception const &e) {
-            _owner.fail_active_request(e.what(), qb::http::status::BAD_REQUEST, qb::http::client_errc::refused); // a request it cannot write
+        } catch (std::exception const &e) { // a request it cannot write: what was put of it is taken back, the connection serves on
+            if (this->out().size() > queued) {
+                this->out().free_back(this->out().size() - queued);
+            }
+            _owner.fail_unsent_request(e);
         }
     }
 
@@ -172,9 +188,14 @@ public:
                 response.body().uncompress(response.header("Content-Encoding"));
             }
         } catch (std::exception const &e) {
-            response.status() = qb::http::status::BAD_GATEWAY; // the client cannot take the server's response (QB-1284)
-            response.body()   = std::string(e.what());
-            response.failure  = qb::http::client_errc::protocol;
+            const bool no_room = qb::http::detail::refused_memory(e); // e is read before anything here asks for more
+            response.status()  = qb::http::status::BAD_GATEWAY;       // the client cannot take the server's response (QB-1284)
+            response.failure = no_room ? std::make_error_code(std::errc::not_enough_memory) : make_error_code(qb::http::client_errc::protocol);
+            try {
+                response.body() = std::string_view(no_room ? "There was no memory to decode the response" : e.what());
+            } catch (std::exception const &) {
+                response.body().clear();
+            }
         }
 #endif
         _owner.handle_response(std::move(response));
@@ -267,9 +288,9 @@ public:
 };
 
 struct Client::failure_cohort {
-    std::unique_ptr<RequestContext>                            active;
-    std::optional<std::deque<std::unique_ptr<RequestContext>>> pending;
-    qb::http::detail::callable_list<ConnectionCallback>        callbacks;
+    std::unique_ptr<RequestContext>                     active;
+    qb::http::detail::waiting_line<RequestContext>      pending;
+    qb::http::detail::callable_list<ConnectionCallback> callbacks;
 };
 
 template <typename Fn>
@@ -344,13 +365,12 @@ void
 Client::let_go_of_unanswered_requests() noexcept {
     // An allocation failed: each request, each batch, each connect() still held ends unheard, out of its table, and so does
     // every callback refused meanwhile. The end of what one holds may still push or connect (Huly QB-1284). Nothing here
-    // asks for memory: the queue is emptied where it stands, since even an empty std::deque may allocate as it is made.
+    // asks for memory.
     {
         const auto request = std::move(_active_request);
     }
     while (!_pending_requests.empty()) {
-        const auto request = std::move(_pending_requests.front());
-        _pending_requests.pop_front();
+        const auto request = _pending_requests.take_first();
     }
     qb::unordered_map<std::uint64_t, std::unique_ptr<BatchRequestContext>> batches;
     batches.swap(_active_batches);
@@ -421,12 +441,13 @@ Client::connect(ConnectionCallback callback) {
     const auto *const waits = callback ? _connection_callbacks.push_back(std::move(callback)) : nullptr;
     _intentional_disconnect = false;
     _is_connecting          = true;
-    if (_deferred_connection_reset) {
-        // The request is accepted, but the old protocol/dispose dispatch may
-        // still be on the stack. Deferred cleanup starts this connection intent.
-        return true;
-    }
     try {
+        if (_deferred_connection_reset) {
+            // The request is accepted, but the old protocol/dispose dispatch may
+            // still be on the stack. Deferred cleanup starts this connection intent.
+            see_the_retirement_through();
+            return true;
+        }
         if (!_connection || !_connection->is_open()) {
             create_connection();
         }
@@ -446,7 +467,7 @@ Client::connect() {
     return qb::http::async::make_awaiter<ConnectResult>([weak_self](std::function<void(ConnectResult &&)> complete) mutable {
         auto self = weak_self.lock();
         if (!self) {
-            complete(ConnectResult{false, "HTTP/1.1 client no longer available"});
+            complete(ConnectResult{false, reason_text("HTTP/1.1 client no longer available")});
             return;
         }
         if (self->_deferred_connection_reset && self->_callback_depth > 0) {
@@ -455,13 +476,13 @@ Client::connect() {
             // run_sync() pumps the loop until it completes -- waited for ever (Huly QB-1246).
             // An answer the client gives by itself, as a refusal: kept for the client's turn, a callback being on the stack,
             // behind whatever is owed. The loop run_sync() runs hears it.
-            self->answer_by_itself([complete]() mutable { complete(ConnectResult{false, "HTTP/1.1 connection is closing"}); });
+            self->answer_by_itself([complete]() mutable { complete(ConnectResult{false, reason_text("HTTP/1.1 connection is closing")}); });
             return;
         }
         // The callback answers every outcome, a refusal included. The one that never calls it -- by a client being
         // destroyed -- cannot come from here: such a client is not locked above.
-        static_cast<void>(
-            self->connect([complete = std::move(complete)](bool ok, std::string const &err) mutable { complete(ConnectResult{ok, err}); }));
+        static_cast<void>(self->connect(
+            [complete = std::move(complete)](bool ok, std::string const &err) mutable { complete(ConnectResult{ok, reason_text(err)}); }));
     });
 }
 
@@ -510,7 +531,7 @@ Client::prepare_request(qb::http::Request &request) {
     // came, a connection made for it --, and a URI that failed to parse: made absolute below, it named another resource
     // than the one asked for, and was sent (Huly QB-1246).
     if (const char *why = qb::http::detail::unsendable_target(request.uri())) {
-        return create_error_response(qb::http::status::BAD_REQUEST, std::string("HTTP/1.1 request URI cannot be sent: ") + why,
+        return create_error_response(qb::http::status::BAD_REQUEST, reason_text("HTTP/1.1 request URI cannot be sent: ", why),
                                      qb::http::client_errc::refused);
     }
     ensure_absolute_uri(request);
@@ -599,9 +620,17 @@ Client::push_request(qb::http::Request request, ResponseCallback callback) {
         .created_at = std::chrono::steady_clock::now(),
         .timer      = {}
     }));
-    process_pending_requests();
-    // Timed here only while it waits: sent, its connection times it; refused where it is sent, nothing is left to time.
-    const bool rests = arm_pending_timeout(request_id) || (_active_request && _active_request->request_id == request_id);
+    bool rests = false;
+    try {
+        process_pending_requests();
+        // Timed here only while it waits: sent, its connection times it; refused where it is sent, nothing is left to time.
+        rests = arm_pending_timeout(request_id) || (_active_request && _active_request->request_id == request_id);
+    } catch (...) {
+        if (withdraw_request(request_id)) {
+            throw; // its one outcome (Huly QB-1284)
+        }
+        serve_queue(); // answered inside this push: that was its outcome, and what else waits goes on
+    }
     if (!rests && callback) {
         within_a_call([&] { callback = nullptr; }); // answered inside this push: a copy the move above left ends inside a call too
     }
@@ -615,11 +644,8 @@ Client::push_request(qb::http::Request request) {
         [weak_self, req = std::move(request)](std::function<void(qb::http::Response &&)> complete) mutable {
             auto self = weak_self.lock();
             if (!self) {
-                qb::http::Response response;
-                response.status() = qb::http::status::SERVICE_UNAVAILABLE;
-                response.body()   = "HTTP/1.1 client no longer available";
-                response.failure  = qb::http::client_errc::unavailable;
-                complete(std::move(response));
+                complete(create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/1.1 client no longer available",
+                                               qb::http::client_errc::unavailable));
                 return;
             }
             if (self->_deferred_connection_reset && self->_callback_depth > 0) {
@@ -712,8 +738,10 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
             process_pending_requests();
             time_waiting(first, end); // as push_request() times its own: what has come to rest in the queue
         } catch (...) {
-            withdraw_batch(batch_id, first, end);
-            throw;
+            if (withdraw_batch(batch_id, first, end)) {
+                throw;
+            }
+            serve_queue(); // answered inside this push, as push_request() there
         }
     } else { // every member refused where it is pushed: one refusal, answered as a single request's is
         const auto registered = _active_batches.find(batch_id);
@@ -744,26 +772,40 @@ Client::batch_member_answered(std::uint64_t batch_id, std::size_t index, qb::htt
     }
 }
 
-void
+bool
+Client::withdraw_request(std::uint64_t request_id) noexcept {
+    // The queue is in the order of the ids: behind it waits only what a callback pushed since.
+    for (auto *waits = _pending_requests.last(); waits != nullptr && waits->request_id >= request_id; waits = waits->waits_ahead) {
+        if (waits->request_id == request_id) {
+            ++_failed_requests;
+            const auto owner   = weak_from_this().lock(); // the end of its callback may drop the last reference
+            auto       request = _pending_requests.take(*waits);
+            within_a_call([&] { request.reset(); }); // unheard: its closure's end is the program's code
+            return true;
+        }
+    }
+    return false;
+}
+
+bool
 Client::withdraw_batch(std::uint64_t batch_id, std::uint64_t first, std::uint64_t end) noexcept {
     const auto owner = weak_from_this().lock(); // the end of its callback may drop the last reference
-    // The queue is in the order of the ids: behind these waits only what a callback pushed since.
-    for (auto queued = _pending_requests.end(); queued != _pending_requests.begin();) {
-        --queued;
-        if (!*queued || (*queued)->request_id >= end) {
-            continue;
+    for (auto *waits = _pending_requests.last(); waits != nullptr && waits->request_id >= first;) {
+        auto &queued = *waits;
+        waits        = queued.waits_ahead;
+        if (queued.request_id < end) {
+            ++_failed_requests;
+            const auto member = _pending_requests.take(queued);
         }
-        if ((*queued)->request_id < first) {
-            break;
-        }
-        ++_failed_requests;
-        queued = _pending_requests.erase(queued);
     }
-    if (const auto registered = _active_batches.find(batch_id); registered != _active_batches.end()) {
-        auto batch = std::move(registered->second);
-        _active_batches.erase(registered);
-        within_a_call([&] { batch.reset(); }); // unheard: its closure's end is the program's code
+    const auto registered = _active_batches.find(batch_id);
+    if (registered == _active_batches.end()) {
+        return false;
     }
+    auto batch = std::move(registered->second);
+    _active_batches.erase(registered);
+    within_a_call([&] { batch.reset(); }); // unheard: its closure's end is the program's code
+    return true;
 }
 
 qb::http::async::awaiter<std::vector<qb::http::Response>>
@@ -804,6 +846,7 @@ Client::process_pending_requests() {
         // An explicitly accepted connect owns these requests even when automatic
         // reconnect is disabled, including an intent waiting behind retirement.
         if (_is_connecting) {
+            see_the_retirement_through();
             return;
         }
         if (!_auto_reconnect) {
@@ -817,17 +860,34 @@ Client::process_pending_requests() {
         }
         return;
     }
-    _active_request = std::move(_pending_requests.front());
-    _pending_requests.pop_front();
+    _active_request = _pending_requests.take_first();
     _active_request->timer.reset(); // its wait is over: the connection times it from here
     try {
         _connection->send(_active_request->request, _request_timeout);
     } catch (std::exception const &e) { // no memory for the copy it is sent from: a request it cannot write, as in send()
-        fail_active_request(e.what(), qb::http::status::BAD_REQUEST, qb::http::client_errc::refused);
+        fail_unsent_request(e);
     }
     if (!_active_request) {
         process_pending_requests();
     }
+}
+
+void
+Client::serve_queue() noexcept {
+    try {
+        process_pending_requests();
+    } catch (...) {
+        not_connected();
+    }
+}
+
+void
+Client::not_connected() noexcept {
+    auto self_guard = weak_from_this().lock();
+    auto cohort     = detach_failure_cohort(true);
+    fail_retired_requests(cohort, NO_MEMORY_TO_CONNECT, qb::http::status::BAD_GATEWAY, NO_MEMORY_TO_CONNECT,
+                          qb::http::status::SERVICE_UNAVAILABLE, from::the_loop, qb::http::client_errc::connection_closed,
+                          qb::http::client_errc::unavailable);
 }
 
 void
@@ -893,13 +953,16 @@ Client::owe(Answer answer) noexcept {
         call_now([&] { kept ? (*kept)() : answer(); }); // no room to keep it (an allocation): heard now, never lost
         return;
     }
-    ask_turn();
+    if (!ask_turn()) {
+        _owed.pop_back(); // no turn could be asked either, and nothing else is due to ask one: heard now, as above
+        call_now([&] { (*kept)(); });
+    }
 }
 
-void
+bool
 Client::ask_turn() noexcept {
     if (_turn_asked) {
-        return;
+        return true;
     }
     try {
         // A task of its own, not the hold of a callback: several holds can be queued for one loop turn, and each one
@@ -911,8 +974,9 @@ Client::ask_turn() noexcept {
         });
         _turn_asked = true; // once it is asked: had defer() thrown, nothing would ask again
     } catch (...) {
-        // no turn could be asked (an allocation): the next answer kept asks, or the turn under way, or the destructor hears
+        // no turn could be asked (an allocation): what was kept for it is heard by who asked
     }
+    return _turn_asked;
 }
 
 void
@@ -949,7 +1013,9 @@ Client::tell_connect(ConnectionCallback &callback, bool ok, std::string const &e
         return;
     }
     // Kept inside a call as well: a copy of the closure that a move leaves behind ends here, and its end is the program's.
-    within_a_call([&] { owe([ok, error, callback = std::exchange(callback, nullptr)]() mutable { call_and_end(callback, ok, error); }); });
+    within_a_call([&] {
+        owe([ok, error = reason_text(error), callback = std::exchange(callback, nullptr)]() mutable { call_and_end(callback, ok, error); });
+    });
 }
 
 void
@@ -965,9 +1031,7 @@ Client::run_turn() noexcept {
         ++_owed_heard;
         call_now([&] { call_and_end(answer); }); // ended inside the call, where what its closure's end pushes is kept
     }
-    if (!_owed.empty()) {
-        ask_turn(); // asked already by the answer that was kept, unless that could not be (an allocation): asked again here
-    }
+    // What was kept meanwhile has asked its own turn: nothing stays owed that no turn was asked for (owe()).
 }
 
 void
@@ -998,7 +1062,7 @@ Client::leave_user_callback() noexcept {
 }
 
 void
-Client::reset_deferred_connection_if_ready() {
+Client::reset_deferred_connection_if_ready() noexcept {
     if (_callback_depth || !_deferred_connection_reset) {
         return;
     }
@@ -1007,14 +1071,25 @@ Client::reset_deferred_connection_if_ready() {
     _deferred_connection_reset = false;
     if (start_connection) {
         _is_connecting = false;
-        connect(nullptr);
+        try {
+            connect(nullptr);
+        } catch (...) {
+            not_connected();
+        }
     } else if (!_intentional_disconnect) {
-        process_pending_requests(); // a backstop: every close settles its queue inside itself, so nothing is left here to fail (QB-1246)
+        serve_queue(); // a backstop: every close settles its queue inside itself, so nothing is left here to fail (QB-1246)
     }
 }
 
 void
-Client::retire_connection(bool defer_cleanup) {
+Client::see_the_retirement_through() {
+    if (_deferred_connection_reset && _holds_queued == 0 && _callback_depth == 0) [[unlikely]] {
+        hold_through_current_tick(); // under a callback, leave_user_callback() asks it
+    }
+}
+
+void
+Client::retire_connection(bool defer_cleanup) noexcept {
     _is_connected  = false;
     _is_connecting = false;
     if (_deferred_connection_reset) {
@@ -1025,78 +1100,71 @@ Client::retire_connection(bool defer_cleanup) {
         _connection->disconnect();
     }
     if (defer_cleanup) {
-        hold_through_current_tick();
+        try {
+            hold_through_current_tick();
+        } catch (...) {
+            // No memory for it: the hold of the next callback, or the next request, sees the retirement through.
+        }
     }
 }
 
 Client::failure_cohort
-Client::detach_failure_cohort(bool fail_pending) {
-    failure_cohort cohort;
-    if (fail_pending && !_pending_requests.empty()) {
-        cohort.pending.emplace(std::move(_pending_requests));
-        _pending_requests.clear();
-        for (auto &ctx : *cohort.pending) {
-            if (ctx) {
-                ctx->timer.reset(); // each is answered by this close: none waits any more, whatever its callbacks run
-            }
+Client::detach_failure_cohort(bool fail_pending) noexcept {
+    failure_cohort cohort{std::move(_active_request), {}, {}};
+    if (fail_pending) {
+        while (!_pending_requests.empty()) {
+            auto request = _pending_requests.take_first();
+            request->timer.reset(); // each is answered by this close: none waits any more, whatever its callbacks run
+            cohort.pending.push_back(std::move(request));
         }
     }
-    cohort.active = std::move(_active_request); // after what may allocate: a failure leaves the client all it had
     cohort.callbacks.splice_back(std::move(_connection_callbacks));
     return cohort;
 }
 
 void
-Client::fail_retired_requests(failure_cohort &cohort, std::string const &error, qb::http::status active_status,
-                              std::string const &pending_error, qb::http::status pending_status, from who, std::error_code const &failure,
-                              std::error_code const &pending_failure) {
+Client::fail_retired_requests(failure_cohort &cohort, std::string_view error, qb::http::status active_status, std::string_view pending_error,
+                              qb::http::status pending_status, from who, std::error_code const &failure,
+                              std::error_code const &pending_failure) noexcept {
     // The active request fails with @p failure, what ended its connection. A queued one was never written: it fails
     // @p pending_failure, `client_errc::unavailable` whatever ended the connection before it -- a TLS handshake refused
     // included: the value tells an application whether a request may have reached the server --, its text naming that
     // end for people (QB-1284).
     while (const auto waited = cohort.callbacks.take_first()) {
-        tell_connect(waited->callable, false, error, who);
+        tell_connect(waited->callable, false, reason_text(error), who);
     }
     if (cohort.active) {
         auto ctx = std::move(cohort.active);
         ++_failed_requests;
         give(*ctx, [&] { return create_error_response(active_status, error, failure); }, who);
     }
-    if (cohort.pending) {
-        while (!cohort.pending->empty()) {
-            auto ctx = std::move(cohort.pending->front());
-            cohort.pending->pop_front();
-            ++_failed_requests;
-            give(*ctx, [&] { return create_error_response(pending_status, pending_error, pending_failure); }, who);
-        }
+    while (!cohort.pending.empty()) {
+        const auto ctx = cohort.pending.take_first();
+        ++_failed_requests;
+        give(*ctx, [&] { return create_error_response(pending_status, pending_error, pending_failure); }, who);
     }
 }
 
 bool
 Client::arm_pending_timeout(std::uint64_t request_id) {
-    RequestContext *queued = nullptr; // still in the queue: its last request, unless a callback of the push queued behind it
-    for (auto ctx = _pending_requests.rbegin(); ctx != _pending_requests.rend() && queued == nullptr; ++ctx) {
-        if (*ctx && (*ctx)->request_id == request_id) {
-            queued = ctx->get();
+    // Still in the queue: its last request, unless a callback of the push queued behind it.
+    for (auto *queued = _pending_requests.last(); queued != nullptr && queued->request_id >= request_id; queued = queued->waits_ahead) {
+        if (queued->request_id == request_id) {
+            time_waiting(*queued);
+            return true;
         }
     }
-    if (queued == nullptr) {
-        return false; // sent or answered already
-    }
-    time_waiting(*queued);
-    return true;
+    return false; // sent or answered already
 }
 
 void
 Client::time_waiting(std::uint64_t first, std::uint64_t end) {
-    auto from = _pending_requests.end();
-    while (from != _pending_requests.begin() && (!*std::prev(from) || (*std::prev(from))->request_id >= first)) {
-        --from;
+    RequestContext *from = nullptr;
+    for (auto *queued = _pending_requests.last(); queued != nullptr && queued->request_id >= first; queued = queued->waits_ahead) {
+        from = queued;
     }
-    for (; from != _pending_requests.end(); ++from) {
-        if (*from && (*from)->request_id < end) {
-            time_waiting(**from);
-        }
+    for (; from != nullptr && from->request_id < end; from = from->waits_behind) {
+        time_waiting(*from);
     }
 }
 
@@ -1126,35 +1194,29 @@ Client::pending_timed_out(std::uint64_t request_id) noexcept {
     if (!owner) {
         return;
     }
-    qb::http::detail::contained(
-        "HTTP/1.1",
-        [&] {
-            if (fail_pending_request(request_id, "HTTP/1.1 request timeout while pending", qb::http::status::REQUEST_TIMEOUT,
-                                     qb::http::client_errc::timeout)) {
-                process_pending_requests();
-            }
-        },
-        "timeout of a queued request");
+    if (fail_pending_request(request_id, "HTTP/1.1 request timeout while pending", qb::http::status::REQUEST_TIMEOUT,
+                             qb::http::client_errc::timeout)) {
+        serve_queue();
+    }
 }
 
 bool
-Client::fail_pending_request(std::uint64_t request_id, std::string const &error, qb::http::status status, std::error_code const &failure) {
+Client::fail_pending_request(std::uint64_t request_id, std::string_view error, qb::http::status status,
+                             std::error_code const &failure) noexcept {
     auto self_guard = weak_from_this().lock();
-    for (auto it = _pending_requests.begin(); it != _pending_requests.end(); ++it) {
-        if (!*it || (*it)->request_id != request_id) {
-            continue;
+    for (auto *queued = _pending_requests.first(); queued != nullptr; queued = queued->waits_behind) {
+        if (queued->request_id == request_id) {
+            const auto ctx = _pending_requests.take(*queued);
+            ++_failed_requests;
+            give(*ctx, [&] { return create_error_response(status, error, failure); });
+            return true;
         }
-        auto ctx = std::move(*it);
-        _pending_requests.erase(it);
-        ++_failed_requests;
-        give(*ctx, [&] { return create_error_response(status, error, failure); });
-        return true;
     }
     return false;
 }
 
 void
-Client::handle_connection_success() {
+Client::handle_connection_success() noexcept {
     if (_deferred_connection_reset) {
         return;
     }
@@ -1169,11 +1231,11 @@ Client::handle_connection_success() {
     if (_intentional_disconnect) {
         return;
     }
-    process_pending_requests();
+    serve_queue();
 }
 
 void
-Client::handle_connection_failure(std::string const &error, std::error_code const &failure) {
+Client::handle_connection_failure(std::string_view error, std::error_code const &failure) noexcept {
     if (_deferred_connection_reset) {
         return;
     }
@@ -1188,7 +1250,7 @@ Client::handle_connection_failure(std::string const &error, std::error_code cons
 }
 
 void
-Client::handle_response(qb::http::Response response) {
+Client::handle_response(qb::http::Response response) noexcept {
     auto self_guard = weak_from_this().lock();
     if (!_active_request) {
         return;
@@ -1199,7 +1261,7 @@ Client::handle_response(qb::http::Response response) {
     if (keep_alive) {
         give(*ctx, [&] { return std::move(response); });
         if (!_intentional_disconnect) {
-            process_pending_requests();
+            serve_queue();
         }
         return;
     }
@@ -1210,12 +1272,12 @@ Client::handle_response(qb::http::Response response) {
     retire_connection();
     give(*ctx, [&] { return std::move(response); });
     if (!_intentional_disconnect) {
-        process_pending_requests();
+        serve_queue();
     }
 }
 
 void
-Client::handle_timeout() {
+Client::handle_timeout() noexcept {
     if (_deferred_connection_reset) {
         return;
     }
@@ -1233,24 +1295,24 @@ Client::handle_timeout() {
                           qb::http::status::SERVICE_UNAVAILABLE, from::the_loop, qb::http::client_errc::timeout,
                           qb::http::client_errc::unavailable);
     if (!_intentional_disconnect) {
-        process_pending_requests(); // the queue kept for reconnection, settled inside the close: a callback may have ended that (QB-1246)
+        serve_queue(); // the queue kept for reconnection, settled inside the close: a callback may have ended that (QB-1246)
     }
 }
 
 void
-Client::handle_disconnected(int reason, std::string const &cut, std::error_code const &system_error, std::error_code const &failure,
-                            std::string const &message) {
+Client::handle_disconnected(int reason, std::string_view cut, std::error_code const &system_error, std::error_code const &failure,
+                            std::string_view message) noexcept {
     if (_deferred_connection_reset) {
         return;
     }
     // A connection that ended with an error is named by it (Huly QB-1284): "Connection lost: Connection reset by peer".
     auto       self_guard = weak_from_this().lock();
-    const auto lost       = std::string(_intentional_disconnect || reason != 0 ? "Connection closed" : "Connection lost");
-    const auto error      = !cut.empty() ? cut : system_error ? lost + ": " + qb::http::detail::error_text(system_error, message) : lost;
+    const auto lost       = std::string_view(_intentional_disconnect || reason != 0 ? "Connection closed" : "Connection lost");
+    const auto why_lost   = system_error ? reason_text(": ", logged_error_text(system_error, message)) : std::string();
+    const auto error      = !cut.empty() ? reason_text(cut) : reason_text(lost, why_lost);
     // A queued request was never written: "Connection lost", and the error that ended the connection when there is one.
-    const auto ended =
-        system_error ? "Connection lost: " + qb::http::detail::error_text(system_error, message) : std::string("Connection lost");
-    auto cohort = detach_failure_cohort(!_auto_reconnect);
+    const auto ended  = reason_text("Connection lost", why_lost);
+    auto       cohort = detach_failure_cohort(!_auto_reconnect);
     // Retired before any callback, a cut response's included: what one pushes is for the next connection, never this one (QB-1248).
     retire_connection();
     // `failure` is always set (Huly QB-1284): cut_of() names one for every end, and the connection's protocol, which its
@@ -1259,12 +1321,12 @@ Client::handle_disconnected(int reason, std::string const &cut, std::error_code 
     fail_retired_requests(cohort, error, qb::http::status::BAD_GATEWAY, ended, qb::http::status::SERVICE_UNAVAILABLE, from::the_loop, why,
                           qb::http::client_errc::unavailable);
     if (!_intentional_disconnect) {
-        process_pending_requests(); // as after a timeout: the queue settled inside the close (QB-1246)
+        serve_queue(); // as after a timeout: the queue settled inside the close (QB-1246)
     }
 }
 
 void
-Client::fail_active_request(std::string const &error, qb::http::status status, std::error_code const &failure) {
+Client::fail_active_request(std::string_view error, qb::http::status status, std::error_code const &failure) noexcept {
     auto self_guard = weak_from_this().lock();
     if (!_active_request) {
         return;
@@ -1278,13 +1340,21 @@ Client::fail_active_request(std::string const &error, qb::http::status status, s
 }
 
 void
-Client::fail_all_requests(std::string const &error, qb::http::status status, std::error_code const &failure) {
+Client::fail_unsent_request(std::exception const &why) noexcept {
+    if (qb::http::detail::refused_memory(why)) {
+        fail_active_request("HTTP/1.1 request not sent: there was no memory for it", qb::http::status::SERVICE_UNAVAILABLE,
+                            qb::http::client_errc::unavailable);
+    } else {
+        fail_active_request(why.what(), qb::http::status::BAD_REQUEST, qb::http::client_errc::refused);
+    }
+}
+
+void
+Client::fail_all_requests(std::string_view error, qb::http::status status, std::error_code const &failure) noexcept {
     auto self_guard = weak_from_this().lock();
     auto pending    = std::move(_pending_requests);
-    _pending_requests.clear();
     while (!pending.empty()) {
-        auto ctx = std::move(pending.front());
-        pending.pop_front();
+        const auto ctx = pending.take_first();
         ++_failed_requests;
         give(*ctx, [&] { return create_error_response(status, error, failure); });
     }
@@ -1296,13 +1366,8 @@ Client::has_pending_work() const noexcept {
 }
 
 qb::http::Response
-Client::create_error_response(qb::http::status status, std::string const &message, std::error_code const &failure) {
-    qb::http::Response response;
-    response.status() = status;
-    response.failure  = failure;
-    response.body()   = message;
-    response.set_header("content-type", "text/plain");
-    response.set_header("content-length", std::to_string(response.body().raw().size()));
+Client::create_error_response(qb::http::status status, std::string_view message, std::error_code const &failure) noexcept {
+    auto response       = qb::http::detail::made_by_the_client(status, message, failure);
     response.keep_alive = false;
     return response;
 }
@@ -1324,12 +1389,12 @@ make_client(qb::io::uri const &uri) {
 // send (section 7.8), fails it with 502, as a response the client cannot use. The queue goes to a new connection,
 // with auto-reconnect (the default); without it, the queue fails as after any connection retired.
 void
-Client::handle_switched_protocols(qb::http::Response response) {
+Client::handle_switched_protocols(qb::http::Response response) noexcept {
     auto self_guard = weak_from_this().lock();
     if (!_active_request) {
         retire_connection();
         if (!_intentional_disconnect) {
-            process_pending_requests(); // inside the close, as every close settles its queue (QB-1246)
+            serve_queue(); // inside the close, as every close settles its queue (QB-1246)
         }
         return;
     }
@@ -1338,7 +1403,7 @@ Client::handle_switched_protocols(qb::http::Response response) {
         fail_active_request("HTTP/1.1 server switched to a protocol the request did not offer", qb::http::status::BAD_GATEWAY,
                             qb::http::client_errc::protocol);
         if (!_intentional_disconnect) {
-            process_pending_requests(); // the queue settled inside the close, as handle_response() settles it (QB-1246)
+            serve_queue(); // the queue settled inside the close, as handle_response() settles it (QB-1246)
         }
         return;
     }

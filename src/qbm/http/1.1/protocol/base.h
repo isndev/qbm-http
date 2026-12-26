@@ -262,6 +262,7 @@ private:
         return fail_with_reason(parser, reason);
     }
 
+protected:
     /// Refuses the message for the exception a callback caught. llhttp is C and calls every callback from its own
     /// frames, which no exception may unwind: each callback is noexcept, and each that allocates -- the target, a field
     /// line, the Host value it rewrites, a chunk, a trailer field -- ends in a handler that calls this. The exception
@@ -269,6 +270,7 @@ private:
     /// (Huly QB-1186). An allocation failure is 503: the server cannot take the request now, which a client may send
     /// again (RFC 9110 §15.6.4), not a request it judged; any other exception 500, a condition it did not expect
     /// (§15.6.1). The session answers it as any refusal, and closes the connection if it cannot build the answer.
+    /// The h1 protocol refuses a body it cannot keep with it too (keep_body(), Huly QB-1284).
     static int
     refuse_for_exception(http_t *parser) noexcept {
         try {
@@ -280,6 +282,7 @@ private:
         }
     }
 
+private:
     /// Ends @p value at its last octet that is no whitespace: the OWS around a field line value is not part of it (RFC
     /// 9112 §5), and llhttp drops only the run before it -- `Host: a ` was the value `a `, no host (Huly QB-1186).
     /// Forced inline on MSVC, as note_header_field() and check_host_field() are: left out of line there -- three calls
@@ -889,7 +892,8 @@ protected:
 
 public:
     /// Constructor: initializes the parser and immediately calls reset() to prepare it for parsing a new message.
-    Parser() noexcept
+    /// @throws std::bad_alloc There is no memory for the body's buffer (Huly QB-1284).
+    Parser()
         : http__internal_s() {
         reset();
     };
@@ -1081,6 +1085,16 @@ struct header_section {
         return parser._cookie;
     }
 };
+
+/// What a handler of @p io's threw ends its connection. The protocol that called the handler refuses more, and so does the one
+/// the io reads with now, another when the handler switched protocols before it threw: the connection is that one's.
+template <typename Protocol, typename IO>
+void
+refuse_both(Protocol &caller, IO &io) noexcept {
+    caller.not_ok();
+    if constexpr (requires { io.protocol()->not_ok(); })
+        io.protocol()->not_ok();
+}
 } // namespace qb::http::detail
 
 namespace qb::protocol::http {
@@ -1146,10 +1160,26 @@ class base : public qb::io::async::AProtocol<IO_Handler> {
     }
 
 protected:
+    /// Refuses the message onMessage() was given, for which there is no memory: its io answers @p status and ends the
+    /// connection, as fail_message() has it do -- what follows the message is dropped by the next getMessageSize(), the
+    /// message itself by the read loop, which counted its octets already. An io that cannot answer is closed (Huly QB-1284).
+    void
+    refuse_complete_message(qb::http::Status const status) noexcept {
+        _http_obj.reset();
+        if constexpr (requires(IO_Handler &io) { io.http1_refuse_request(qb::http::Status{}); }) {
+            _refused = true;
+            this->_io.http1_refuse_request(status);
+        } else {
+            (void) status;
+            this->not_ok();
+        }
+    }
+
     /// The parser: its declared-body reserve off (this protocol copies a declared body from its input buffer), its HEAD flag exposed (QB-1248).
     struct parser_type : qb::http::Parser<std::remove_const_t<Trait>> {
         using qb::http::Parser<std::remove_const_t<Trait>>::_body_forbidden; // set as each response begins (QB-1248)
-        parser_type() noexcept {
+        using qb::http::Parser<std::remove_const_t<Trait>>::refuse_for_exception;
+        parser_type() {
             this->_reserve_declared_body = false;
         }
     } _http_obj; ///< HTTP parser
@@ -1169,8 +1199,9 @@ public:
      * @param io IO handler to use for I/O operations
      *
      * Creates a protocol handler that uses the given IO handler for reading and writing data.
+     * @throws std::bad_alloc There is no memory for its parser: a connection refused it is not served (Huly QB-1284).
      */
-    explicit base(IO_Handler &io) noexcept
+    explicit base(IO_Handler &io)
         : qb::io::async::AProtocol<IO_Handler>(io) {}
 
     /**
@@ -1259,8 +1290,6 @@ public:
             header_parsed = 0;
         }
 
-        auto &msg = _http_obj.get_parsed_message();
-
         if constexpr (std::remove_const_t<Trait>::type == HTTP_RESPONSE) {
             if constexpr (requires(IO_Handler &io) { io.http1_response_body_forbidden(); }) {
                 if (_http_obj._body_forbidden) { // the answer the response began with (QB-1248)
@@ -1313,8 +1342,8 @@ public:
             return read_progress(); // incomplete body, keep accumulating: a read of it restarts the inactivity timeout
         }
 
-        if (_http_obj.content_length)
-            msg.body() = std::string_view(this->_io.in().cbegin() + body_offset, _http_obj.content_length);
+        if (_http_obj.content_length && !keep_body(_http_obj.content_length)) [[unlikely]]
+            return fail_message();
 
         body_offset = 0;
 
@@ -1324,7 +1353,8 @@ public:
     /// Deliver a close-delimited response body on connection EOF: a response with no Content-Length and no Transfer-Encoding
     /// (RFC 9112 §6.3) has its body delimited by the connection close; getMessageSize() buffered it (returning 0) rather than
     /// framing an empty body. The client calls this on disconnect to hand the accumulated body to the message handler exactly
-    /// once. No-op unless such a body is pending.
+    /// once. No-op unless such a body is pending. One there is no memory for is not delivered: the message fails (not_ok()),
+    /// and the client answers its request for it (Huly QB-1284).
     void
     flush_eof() noexcept {
         // this->ok() guards the oversize/error path: getMessageSize calls not_ok() (and clears
@@ -1334,12 +1364,10 @@ public:
             return;
         }
         _close_delimited = false; // deliver exactly once
-        auto      &msg   = _http_obj.get_parsed_message();
         const auto total = this->_io.in().size();
-        if (total > body_offset) {
-            // OWNING copy: the input buffer is discarded once the socket closes, and the async
-            // pipeline requires the body to outlive the read that produced it.
-            msg.body() = std::string(this->_io.in().cbegin() + body_offset, this->_io.in().cbegin() + total);
+        if (total > body_offset && !keep_body(total - body_offset)) {
+            this->not_ok();
+            return;
         }
         body_offset = 0;
         this->onMessage(total); // derived onMessage: parse cookies, dispatch to handler, reset()
@@ -1356,6 +1384,20 @@ public:
     }
 
 private:
+    /// The message keeps the @p size octets of its body, at body_offset of the input buffer: a copy, the buffer goes with the
+    /// read. False when there is no memory for it: the message is refused, 503, as for a field or a chunk that cannot be
+    /// kept, and the caller ends it (Huly QB-1284).
+    [[nodiscard]] bool
+    keep_body(std::size_t const size) noexcept {
+        try {
+            _http_obj.get_parsed_message().body() = std::string_view(this->_io.in().cbegin() + body_offset, size);
+            return true;
+        } catch (...) {
+            parser_type::refuse_for_exception(&_http_obj);
+            return false;
+        }
+    }
+
     /// A read brought part of a request -- its first byte, a piece of its body: a server's io restarts its inactivity
     /// timeout (`http1_request_progress()`, Huly QB-1248). 0: what getMessageSize() answers while more is needed.
     std::size_t

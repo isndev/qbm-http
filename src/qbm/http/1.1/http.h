@@ -265,13 +265,7 @@ private:
         }
 
         if (_active_request_method == qb::http::method::HEAD) {
-            // The response to HEAD describes the content a GET would carry (RFC 9110 §9.3.2): the
-            // body's length becomes its Content-Length -- unless it already declares its framing,
-            // a Transfer-Encoding included (the two never go together, RFC 9112 §6.2).
-            if (!response.has_header("Content-Length") && !response.has_header("Transfer-Encoding") && !response.body().empty()) {
-                response.set_header("Content-Length", std::to_string(response.body().size()));
-            }
-            response.body().clear();
+            qb::http::detail::keep_the_head_of(response);
         }
 
         if (!_active_should_keep_alive && !response.has_header("Connection")) {
@@ -932,7 +926,12 @@ public:
             end_session(DisconnectedReason::ServerError);
             return;
         }
-        _ready_response = ctx.response();
+        try {
+            _ready_response = ctx.response();
+        } catch (...) { // not taken, and nobody makes it again: the client is not left waiting (Huly QB-1284)
+            end_session(DisconnectedReason::ServerError);
+            throw;
+        }
         drain_ready_response();
     }
 
@@ -1411,7 +1410,7 @@ using protocol = typename internal::side<IO_Handler>::protocol;
 namespace detail {
 /// A response an HTTP client makes itself: @p status, `Response::failure` @p why (Huly QB-1284).
 [[nodiscard]] inline Response
-made_by_the_client(Status status, client_errc why) {
+made_by_the_client(Status status, client_errc why) noexcept {
     Response response{status};
     response.failure = why;
     return response;
@@ -1564,8 +1563,8 @@ public:
         : _func(std::forward<Func>(func))
         , _request(std::move([](auto &req) -> auto & {
             if (!req.has_header("User-Agent"))
-                req.headers()["User-Agent"] = {std::string(default_user_agent)};
-            req.headers()["Accept-Encoding"] = {accept_encoding()};
+                req.set_header("User-Agent", default_user_agent);
+            req.set_header("Accept-Encoding", accept_encoding());
             return req;
         }(request))) {
         LOG_HTTP_DEBUG("HTTP/1.1 client session created for " << _request.method() << " " << _request.uri().source());
@@ -1611,19 +1610,16 @@ public:
                 if (!transport.is_open()) {
                     // The connect's error, typed: no slot of the thread is read (Huly QB-1284).
                     auto const failed = qb::http::detail::failed_connect_of(transport, code);
-                    LOG_HTTP_ERROR("HTTP/1.1 client connection failed to " << remote_uri
-                                                                           << (failed.error ? ": " + failed.text() : std::string()));
-                    Response response;
-                    response.status() = qb::http::status::SERVICE_UNAVAILABLE;
+                    auto const why    = qb::http::detail::logged_error_text(failed.error, failed.message);
+                    LOG_HTTP_ERROR("HTTP/1.1 client connection failed to " << remote_uri << (failed.error ? ": " : "")
+                                                                           << (failed.error ? why : ""));
                     // Never written: `unavailable` whatever failed -- a TLS handshake refused included --, the cause
                     // named in the text (Huly QB-1284).
-                    response.failure = qb::http::client_errc::unavailable;
-                    if (failed.error) {
-                        response.body() = "HTTP/1.1 connection failed: " + failed.text();
-                        response.set_header("content-type", "text/plain");
-                    }
-
-                    answer(std::move(response));
+                    answer(failed.error
+                               ? qb::http::detail::made_by_the_client(qb::http::status::SERVICE_UNAVAILABLE,
+                                                                      qb::http::detail::reason_text("HTTP/1.1 connection failed: ", why),
+                                                                      make_error_code(client_errc::unavailable))
+                               : qb::http::detail::made_by_the_client(qb::http::status::SERVICE_UNAVAILABLE, client_errc::unavailable));
                     delete this;
                 } else {
                     LOG_HTTP_DEBUG("HTTP/1.1 client connection established to " << remote_uri);
@@ -1645,7 +1641,11 @@ public:
                         *this << _request;
                     } catch (std::exception const &e) {
                         LOG_HTTP_ERROR("HTTP/1.1 client cannot send the request: " << e.what());
-                        answer(qb::http::detail::made_by_the_client(qb::http::status::BAD_REQUEST, client_errc::refused));
+                        // With no memory for it, nothing of it leaves: what was put of it goes with the output.
+                        this->out().reset();
+                        answer(qb::http::detail::refused_memory(e)
+                                   ? qb::http::detail::made_by_the_client(qb::http::status::SERVICE_UNAVAILABLE, client_errc::unavailable)
+                                   : qb::http::detail::made_by_the_client(qb::http::status::BAD_REQUEST, client_errc::refused));
                         this->disconnect(1);
                         return;
                     }
@@ -1678,7 +1678,8 @@ public:
         } catch (std::exception &e) {
             LOG_HTTP_WARN("Failed to decompress response: " << e.what());
             response.status() = qb::http::status::BAD_GATEWAY; // the client cannot take the server's response (QB-1284)
-            response.failure  = client_errc::protocol;
+            response.failure  = qb::http::detail::refused_memory(e) ? std::make_error_code(std::errc::not_enough_memory)
+                                                                    : make_error_code(client_errc::protocol);
         }
 #endif
         answer(std::move(response));
@@ -1714,8 +1715,8 @@ public:
         }
         if (!_answered) {
             LOG_HTTP_WARN("HTTP/1.1 client disconnected before a complete response. Reason: "
-                          << event.reason
-                          << (event.error_code ? ", " + qb::http::detail::error_text(event.error_code, event.message) : std::string()));
+                          << event.reason << (event.error_code ? ", " : "")
+                          << qb::http::detail::logged_error_text(event.error_code, event.message));
             // A response a bound cut -- the body limit, the read cap -- comes from a server that is still sending what this
             // client refused: the peer to reset, closed at once (a linger of zero, read by the dispose() this handler runs
             // under), not handed to the loop to be read for linger() (Huly QB-1270).
@@ -1791,17 +1792,20 @@ _execute_async_request_internal(Request request, _Func &&func, qb::duration time
     }
 #endif
     LOG_HTTP_DEBUG("Executing HTTP/1.1 " << method_name_for_log << " request: " << request.method() << " " << request.uri().source());
-#if QB_HAS_SSL
-    if (is_https) {
-        auto *const session = new async::HTTPS<_Func>(std::forward<_Func>(func), request);
+    // The session is its own from the moment it connects: refused before, it goes, and the exception is what the caller hears
+    // (Huly QB-1284).
+    const auto start = [&](auto session) {
         session->set_tls_truncation(truncation);
         session->connect(timeout, verify_peer);
+        static_cast<void>(session.release());
+    };
+#if QB_HAS_SSL
+    if (is_https) {
+        start(std::make_unique<async::HTTPS<_Func>>(std::forward<_Func>(func), request));
         return;
     }
 #endif
-    auto *const session = new async::HTTP<_Func>(std::forward<_Func>(func), request);
-    session->set_tls_truncation(truncation);
-    session->connect(timeout, verify_peer);
+    start(std::make_unique<async::HTTP<_Func>>(std::forward<_Func>(func), request));
 }
 } // namespace detail
 

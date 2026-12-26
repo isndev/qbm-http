@@ -19,6 +19,10 @@
  * origin::request_target_uri() throws as std::bad_alloc: 503 (Huly QB-1248). They terminated the process before, and
  * the target was read as one that names no resource, 400.
  *
+ * The body the h1 protocol copies out of its input buffer -- a declared one, or one the connection's close ends -- is no
+ * callback's: its copy was refused in getMessageSize() and flush_eof(), noexcept, which ended the process (Huly QB-1284).
+ * The message is refused as for the rest: 503 from a server, and a client's response is not delivered but failed, for memory.
+ *
  * @author qb - C++ Actor Framework
  * @copyright Copyright (c) 2011-2026 qb - isndev (cpp.actor)
  * Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
@@ -38,6 +42,7 @@
 #include <qb/system/allocator/pipe.h>
 
 #include <qbm/http/1.1/protocol/base.h>
+#include <qbm/http/1.1/protocol/client.h>
 
 #include "qb_test_global_allocation.h" // qb's tests/shared: the twenty global allocation forms, replaced
 #include <qbm/http/1.1/protocol/server.h>
@@ -281,6 +286,103 @@ TEST(Http1ParseAllocFailure, TheServerAnswersARequestItCannotStore503) {
     EXPECT_EQ(io.request_count, 0);
     EXPECT_EQ(io.refusals, std::vector<int>{HTTP_STATUS_SERVICE_UNAVAILABLE});
     EXPECT_TRUE(proto.ok()) << "the io answers before the connection ends";
+}
+
+/// Puts @p bytes in the input buffer of @p io, as a read does.
+template <typename Io>
+void
+read(Io &io, std::string_view const bytes) {
+    std::memcpy(io.input.allocate_back(bytes.size()), bytes.data(), bytes.size());
+}
+
+// A body its request declares is copied out of the input buffer once it is there: what that copy asks for, refused.
+TEST(Http1ParseAllocFailure, TheServerAnswersADeclaredBodyItCannotKeep503) {
+    if (kStlAllocatesInNoexcept)
+        GTEST_SKIP() << kStlAllocatesInNoexceptReason;
+    for (std::size_t nth = 1;; ++nth) {
+        ASSERT_LT(nth, 20u);
+        RefusingServerFakeIO                             io;
+        qb::protocol::http::server<RefusingServerFakeIO> proto(io);
+        read(io, "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 5120\r\n\r\n");
+        ASSERT_EQ(proto.getMessageSize(), 0u);
+        read(io, kChunk);
+        arm(nth);
+        const auto size = proto.getMessageSize();
+        if (!disarm()) {
+            EXPECT_GT(size, kChunk.size());
+            EXPECT_GT(nth, 1u) << "the body asked for no memory: the case proves nothing";
+            proto.onMessage(size);
+            EXPECT_EQ(io.request_count, 1);
+            break;
+        }
+        EXPECT_EQ(size, 0u) << "allocation " << nth;
+        EXPECT_EQ(io.request_count, 0) << "allocation " << nth;
+        EXPECT_EQ(io.refusals, std::vector<int>{HTTP_STATUS_SERVICE_UNAVAILABLE}) << "allocation " << nth;
+        EXPECT_TRUE(proto.ok()) << "the io answers before the connection ends";
+    }
+}
+
+/// A client's io: what it is handed.
+struct ClientFakeIO {
+    using base_io_t = ClientFakeIO;
+
+    qb::allocator::pipe<char> input;
+    int                       delivered = 0;
+    qb::http::Response        last;
+
+    qb::allocator::pipe<char> &
+    in() noexcept {
+        return input;
+    }
+
+    void
+    on(qb::http::Response &&response) {
+        ++delivered;
+        last = std::move(response); // asks for no memory: what is refused here is the protocol's
+    }
+};
+
+// The client's side, a body declared and one the connection's close ends: not delivered, whole or in part, and the response
+// fails for memory -- not for the body limit, which a close-delimited one failed for alone.
+TEST(Http1ParseAllocFailure, TheClientFailsAResponseItCannotKeep) {
+    if (kStlAllocatesInNoexcept)
+        GTEST_SKIP() << kStlAllocatesInNoexceptReason;
+    for (bool const declared : {true, false}) {
+        for (std::size_t nth = 1;; ++nth) {
+            ASSERT_LT(nth, 20u);
+            SCOPED_TRACE(std::string(declared ? "declared" : "close-delimited") + ", allocation " + std::to_string(nth));
+            ClientFakeIO                             io;
+            qb::protocol::http::client<ClientFakeIO> proto(io);
+            read(io, declared ? "HTTP/1.1 200 OK\r\nContent-Length: 5120\r\n\r\n" : "HTTP/1.1 200 OK\r\n\r\n");
+            ASSERT_EQ(proto.getMessageSize(), 0u);
+            read(io, kChunk);
+            std::size_t size = 0;
+            if (declared) {
+                arm(nth);
+                size = proto.getMessageSize();
+            } else {
+                ASSERT_EQ(proto.getMessageSize(), 0u);
+                arm(nth);
+                proto.flush_eof();
+            }
+            if (!disarm()) {
+                if (declared)
+                    proto.onMessage(size);
+                EXPECT_EQ(io.delivered, 1);
+                EXPECT_EQ(io.last.body().as<std::string>(), kChunk);
+                EXPECT_GT(nth, 1u) << "the body asked for no memory: the case proves nothing";
+                break;
+            }
+            EXPECT_EQ(size, 0u);
+            EXPECT_FALSE(proto.ok());
+            proto.flush_eof(); // the connection's end that follows delivers nothing
+            EXPECT_EQ(io.delivered, 0);
+            const auto failed = proto.failed_response({});
+            EXPECT_EQ(failed.status(), qb::http::status::BAD_GATEWAY);
+            EXPECT_EQ(failed.failure, std::make_error_code(std::errc::not_enough_memory)) << failed.failure.message();
+            EXPECT_EQ(failed.body().as<std::string>(), "HTTP/1.1 response refused: there is no memory to keep it");
+        }
+    }
 }
 
 } // namespace http1_parse_alloc_failure_test
