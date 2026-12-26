@@ -18,6 +18,7 @@
 #include "./1.1/protocol/base.h"
 #include <algorithm>
 #include <charconv>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -140,15 +141,36 @@ Body::Body(Body const &rhs)
 Body &
 Body::operator=(Body const &rhs) {
     if (this != &rhs) {
-        _data = rhs._data; // Explicitly use pipe's copy assignment
+        if (rhs._data)
+            store(rhs._data->begin(), rhs._data->size());
+        else
+            _data.reset();
     }
     return *this;
 }
 
+namespace {
+/// One a process, never written: what a body without a pipe reads as.
+qb::allocator::pipe<char> const &
+the_empty_pipe() {
+    static const qb::allocator::pipe<char> empty;
+    return empty;
+}
+
+/// Made as the program is loaded, or by the first body read before that: a read asks for no memory after it (Huly QB-1284).
+[[maybe_unused]] qb::allocator::pipe<char> const &made_at_load = the_empty_pipe();
+} // namespace
+
 qb::allocator::pipe<char> const &
 Body::empty_pipe() noexcept {
-    static const qb::allocator::pipe<char> empty; // one a process, never written: what a body without a pipe reads as
-    return empty;
+    return the_empty_pipe();
+}
+
+void
+Body::store_aside(char const *const data, std::size_t const size) {
+    auto next = empty_pipe(); // the copy of an empty pipe: it has no memory yet
+    std::memcpy(next.allocate_back(size), data, size);
+    _data = std::move(next);
 }
 
 /**
@@ -547,12 +569,19 @@ Body::get_compressor_from_header(const std::string &encoding) {
  */
 std::size_t
 Body::compress(std::string const &encoding) {
-    if (!size() || encoding.empty())
-        return size();
-    auto compressor = get_compressor_from_header(encoding);
+    if (auto coded = detail::coded_form(*this, encoding))
+        *this = std::move(*coded);
+    return size();
+}
+
+std::optional<qb::allocator::pipe<char>>
+detail::coded_form(Body const &source, std::string const &encoding) {
+    if (source.empty() || encoding.empty())
+        return std::nullopt;
+    auto compressor = Body::get_compressor_from_header(encoding);
     if (!compressor)
-        return size();
-    auto                     &body = raw();
+        return std::nullopt;
+    auto const               &body = source.raw();
     qb::allocator::pipe<char> out;
     std::size_t               i_processed{}, o_processed{};
     bool                      done{};
@@ -572,8 +601,7 @@ Body::compress(std::string const &encoding) {
             throw std::runtime_error("Body::compress: the " + encoding + " codec stopped making progress before the end of its stream");
     }
     out.free_back(out.size() - o_processed);
-    _data = std::move(out);
-    return o_processed;
+    return out;
 }
 
 /**
@@ -674,10 +702,8 @@ Body::uncompress(const std::string &encoding) {
  * This does not transfer the string's allocation into the pipe.
  */
 template <>
-Body &Body::operator= <std::string>(std::string &&str) noexcept {
-    auto &p = pipe();
-    p.clear();
-    p << str;
+Body &Body::operator= <std::string>(std::string &&str) {
+    store(str.data(), str.size());
     str.clear();
     return *this;
 }
@@ -690,10 +716,8 @@ Body &Body::operator= <std::string>(std::string &&str) noexcept {
  * Move assignment operator for std::string_view.
  */
 template <>
-Body &Body::operator= <std::string_view>(std::string_view &&str) noexcept {
-    auto &p = pipe();
-    p.clear();
-    p << str;
+Body &Body::operator= <std::string_view>(std::string_view &&str) {
+    store(str.data(), str.size());
     return *this;
 }
 
@@ -706,9 +730,7 @@ Body &Body::operator= <std::string_view>(std::string_view &&str) noexcept {
  */
 template <>
 Body &Body::operator= <std::string>(std::string const &str) {
-    auto &p = pipe();
-    p.clear();
-    p << str;
+    store(str.data(), str.size());
     return *this;
 }
 
@@ -721,9 +743,7 @@ Body &Body::operator= <std::string>(std::string const &str) {
  */
 template <>
 Body &Body::operator= <std::vector<char>>(std::vector<char> const &rhs) {
-    auto &p = pipe();
-    p.clear();
-    p << rhs;
+    store(rhs.data(), rhs.size());
     return *this;
 }
 
@@ -736,10 +756,8 @@ Body &Body::operator= <std::vector<char>>(std::vector<char> const &rhs) {
  * This specialization is optimized to clear the source vector after moving.
  */
 template <>
-Body &Body::operator= <std::vector<char>>(std::vector<char> &&rhs) noexcept {
-    auto &p = pipe();
-    p.clear();
-    p << rhs;
+Body &Body::operator= <std::vector<char>>(std::vector<char> &&rhs) {
+    store(rhs.data(), rhs.size());
     rhs.clear();
     return *this;
 }
@@ -754,9 +772,7 @@ Body &Body::operator= <std::vector<char>>(std::vector<char> &&rhs) noexcept {
  */
 template <>
 Body &Body::operator= <Multipart>(Multipart const &mp) {
-    auto &p = pipe();
-    p.clear();
-    p << mp;
+    rewrite([&mp](qb::allocator::pipe<char> &p) { p << mp; });
     return *this;
 }
 
@@ -896,20 +912,20 @@ Body::as<Multipart>() const {
  */
 template <>
 Body &Body::operator= <Form>(Form const &form) {
-    auto &p = pipe();
-    p.clear();
-    bool first_pair = true;
-    for (const auto &field_pair : form.fields()) {
-        for (const auto &value : field_pair.second) {
-            if (!first_pair) {
-                p << '&';
+    rewrite([&form](qb::allocator::pipe<char> &p) {
+        bool first_pair = true;
+        for (const auto &field_pair : form.fields()) {
+            for (const auto &value : field_pair.second) {
+                if (!first_pair) {
+                    p << '&';
+                }
+                p << qb::io::uri::encode(field_pair.first);
+                p << '=';
+                p << qb::io::uri::encode(value);
+                first_pair = false;
             }
-            p << qb::io::uri::encode(field_pair.first);
-            p << '=';
-            p << qb::io::uri::encode(value);
-            first_pair = false;
         }
-    }
+    });
     return *this;
 }
 
@@ -922,21 +938,8 @@ Body &Body::operator= <Form>(Form const &form) {
  * Serializes the form content into the body as x-www-form-urlencoded.
  */
 template <>
-Body &Body::operator= <Form>(Form &&form) noexcept {
-    auto &p = pipe();
-    p.clear();
-    bool first_pair = true;
-    for (const auto &field_pair : form.fields()) {
-        for (const auto &value : field_pair.second) {
-            if (!first_pair) {
-                p << '&';
-            }
-            p << qb::io::uri::encode(field_pair.first);
-            p << '=';
-            p << qb::io::uri::encode(value);
-            first_pair = false;
-        }
-    }
+Body &Body::operator= <Form>(Form &&form) {
+    operator= <Form>(static_cast<Form const &>(form));
     form.clear(); // Clear the source form after moving its content
     return *this;
 }
@@ -994,20 +997,14 @@ Body::as<Form>() const {
 // Specialization for const std::string_view&
 template <>
 Body &Body::operator= <std::string_view>(std::string_view const &str) {
-    auto &p = pipe();
-    p.clear();
-    p << str;
+    store(str.data(), str.size());
     return *this;
 }
 
 // Specialization for const char* const&
 template <>
 Body &Body::operator= <const char *>(char const *const &str) {
-    clear();
-    if (str) {
-        // Check for nullptr before attempting to stream
-        pipe() << str;
-    }
+    store(str, str ? std::strlen(str) : 0); // null: an empty body
     return *this;
 }
 

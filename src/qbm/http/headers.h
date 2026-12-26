@@ -288,7 +288,7 @@ protected:
     }
 
     /// Derives the typed `Content-Type` from the raw map: the first value of the header, or the defaults.
-    void derive_content_type() const noexcept;
+    void derive_content_type() const;
 
     /**
      * @brief Whether a field is named `name` (any case) when `name` is longer than the map folds on
@@ -465,13 +465,13 @@ public:
      * absent) on the first read after the message was built, parsed or had that header changed
      * through a typed mutator or `refresh_content_type()`; later reads return the cached object.
      * A message whose typed Content-Type is never read never parses it. That first read may
-     * allocate (a type or charset longer than the small-string capacity); as a `noexcept` read, an
-     * allocation failure there terminates the program, as one in qb's `push` does (Huly QB-1068).
+     * allocate (a type or charset longer than the small-string capacity).
      *
      * @return A constant reference to the internal `ContentType` object.
+     * @throws std::bad_alloc when there is no memory for it: the next read derives it again.
      */
     [[nodiscard]] const ContentType &
-    content_type() const noexcept {
+    content_type() const {
         if (!_content_type_derived) [[unlikely]] {
             derive_content_type();
         }
@@ -485,14 +485,20 @@ public:
      * @tparam HeaderValueType Type of the header value (convertible to `std::string`).
      * @param name The name of the header. Forwarded to map key construction.
      * @param value The value for the header. Forwarded to `std::string` construction and pushed into vector.
+     * @throws std::bad_alloc when there is no memory for it: the headers are as they were.
      */
     template <typename HeaderNameType, typename HeaderValueType>
     void
     add_header(HeaderNameType &&name, HeaderValueType &&value) {
         const bool is_content_type = is_content_type_header(name);
-        // Map/vector operations can allocate
-        auto &values_vec = _headers[std::forward<HeaderNameType>(name)];
-        values_vec.emplace_back(std::forward<HeaderValueType>(value));
+        const auto [entry, made]   = _headers.try_emplace(std::forward<HeaderNameType>(name));
+        try {
+            entry->second.emplace_back(std::forward<HeaderValueType>(value));
+        } catch (...) {
+            if (made)
+                _headers.erase(entry); // a name with no value reads as a header that is there
+            throw;
+        }
         if (is_content_type) {
             _content_type_derived = false;
         }
@@ -545,10 +551,14 @@ public:
         const bool is_content_type = is_content_type_header(name);
         // Build the new value FIRST: clear() destroys the storage `value` may point into (Huly QB-490).
         std::string new_value(std::forward<HeaderValueType>(value));
-        // Map/vector operations can allocate
-        auto &values_vec = _headers[std::forward<HeaderNameType>(name)];
-        values_vec.clear();
-        values_vec.emplace_back(std::move(new_value));
+        const auto  entry = _headers.try_emplace(std::forward<HeaderNameType>(name)).first;
+        entry->second.clear();
+        try {
+            entry->second.emplace_back(std::move(new_value)); // asks for memory only where there was no value
+        } catch (...) {
+            _headers.erase(entry); // as in add_header()
+            throw;
+        }
         if (is_content_type) {
             _content_type_derived = false;
         }

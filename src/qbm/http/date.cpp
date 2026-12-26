@@ -120,7 +120,7 @@ make_time_point_utc(int year, int month, int day, int hour, int minute, int seco
  *         last date the format holds, one before the year 1 the first.
  */
 std::string
-format_http_date(std::chrono::system_clock::time_point const tp) noexcept {
+format_http_date(std::chrono::system_clock::time_point const tp) {
     constexpr std::int64_t first = qb::date::from_ymd(1, 1, 1).days_since_epoch() * 86400;
     constexpr std::int64_t last  = qb::date::from_ymd(10000, 1, 1).days_since_epoch() * 86400 - 1;
     const auto             time  = static_cast<std::int64_t>(std::chrono::system_clock::to_time_t(tp));
@@ -149,7 +149,7 @@ format_http_date(std::chrono::system_clock::time_point const tp) noexcept {
  * @return Formatted date string conforming to RFC 6265
  */
 std::string
-format_cookie_date(std::chrono::system_clock::time_point const tp) noexcept {
+format_cookie_date(std::chrono::system_clock::time_point const tp) {
     // Cookie dates use the same format as HTTP dates
     return format_http_date(tp);
 }
@@ -448,7 +448,7 @@ parse_cookie_date(std::string const &str) noexcept {
  * @return Current time formatted as an HTTP date
  */
 std::string
-now() noexcept {
+now() {
     return format_http_date(std::chrono::system_clock::now());
 }
 
@@ -473,24 +473,3 @@ format_timestamp(const std::chrono::system_clock::time_point &tp) {
     return std::string(text, p);
 }
 } // namespace qb::http::date
-
-// Implement the Date class methods for backward compatibility
-namespace qb::http {
-class Date {
-public:
-    static std::string
-    to_string(std::chrono::system_clock::time_point const tp) noexcept {
-        return date::format_http_date(tp);
-    }
-
-    static qb::wall_time
-    parse(std::string_view const str) noexcept {
-        return date::parse_http_date(str).value_or(qb::wall_time{});
-    }
-
-    static qb::wall_time
-    parse(std::string const &str) noexcept {
-        return date::parse_http_date(str).value_or(qb::wall_time{});
-    }
-};
-} // namespace qb::http

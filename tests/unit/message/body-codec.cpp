@@ -15,9 +15,9 @@ using namespace qb::http;
 
 static_assert(!std::is_nothrow_assignable_v<Body &, qb::json &&>);
 static_assert(!std::is_nothrow_assignable_v<Body &, const qb::json &>);
-static_assert(std::is_nothrow_assignable_v<Body &, std::string &&>);
-static_assert(std::is_nothrow_assignable_v<Body &, std::vector<char> &&>);
-static_assert(std::is_nothrow_assignable_v<Body &, Form &&>);
+static_assert(!std::is_nothrow_assignable_v<Body &, std::string &&>); // copied, or serialized: it may be refused memory
+static_assert(!std::is_nothrow_assignable_v<Body &, std::vector<char> &&>);
+static_assert(!std::is_nothrow_assignable_v<Body &, Form &&>);
 
 // Helper function to create a simple multipart body
 Multipart

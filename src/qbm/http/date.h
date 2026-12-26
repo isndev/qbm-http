@@ -45,9 +45,9 @@ namespace date {
  * @param tp The `time_point` to format.
  * @return A string representing the time_point in the format "Wdy, DD Mon YYYY HH:MM:SS GMT".
  *         Returns an empty string if formatting fails.
- * @note This function is `noexcept` and handles internal errors by returning an empty string.
+ * @throws std::bad_alloc when there is no memory for the string.
  */
-[[nodiscard]] std::string format_http_date(std::chrono::system_clock::time_point tp) noexcept;
+[[nodiscard]] std::string format_http_date(std::chrono::system_clock::time_point tp);
 
 /**
  * @brief Formats a `std::chrono::system_clock::time_point` as a cookie expiration date string.
@@ -59,9 +59,9 @@ namespace date {
  * @param tp The `time_point` to format for a cookie's `Expires` attribute.
  * @return A formatted date string (e.g., "Sun, 06 Nov 1994 08:49:37 GMT").
  *         Returns an empty string if formatting fails.
- * @note This function is `noexcept`.
+ * @throws std::bad_alloc when there is no memory for the string.
  */
-[[nodiscard]] std::string format_cookie_date(std::chrono::system_clock::time_point tp) noexcept;
+[[nodiscard]] std::string format_cookie_date(std::chrono::system_clock::time_point tp);
 
 /**
  * @brief Parses an HTTP date string into a `std::chrono::system_clock::time_point`.
@@ -109,19 +109,19 @@ namespace date {
  * @brief Gets the current system time formatted as an HTTP date string (RFC 1123).
  * Useful for generating `Date` headers in HTTP responses.
  * @return A string representing the current time in HTTP date format.
- * @note This function is `noexcept`.
+ * @throws std::bad_alloc when there is no memory for the string.
  */
-[[nodiscard]] std::string now() noexcept;
+[[nodiscard]] std::string now();
 
 /**
  * @brief Convenience function to format a `std::chrono::system_clock::time_point` to an HTTP date string.
  * Equivalent to `date::format_http_date(tp)`.
  * @param tp The `time_point` to format.
  * @return HTTP date string.
- * @note This function is `noexcept`.
+ * @throws std::bad_alloc when there is no memory for the string.
  */
 [[nodiscard]] inline std::string
-to_string(std::chrono::system_clock::time_point tp) noexcept {
+to_string(std::chrono::system_clock::time_point tp) {
     return date::format_http_date(tp);
 }
 

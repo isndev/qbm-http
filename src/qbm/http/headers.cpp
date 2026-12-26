@@ -16,6 +16,7 @@
 #include "./headers.h" // Includes utility, types, icase_unordered_map, string, string_view, etc.
 #include <algorithm>   // For std::find, std::transform (trailer_section_fields)
 #include <charconv>    // For std::to_chars (used in accept_encoding)
+#include <new>
 #include <optional>
 #include <stdexcept> // For std::runtime_error (thrown by parse_header_attributes)
 #include <vector>
@@ -459,7 +460,7 @@ namespace {
  * with whitespace inside (the machine joins its pieces).
  */
 bool
-plain_charset(std::string_view params, std::string &out) noexcept {
+plain_charset(std::string_view params, std::string &out) {
     if (params.size() > 256) {
         return false;
     }
@@ -522,6 +523,8 @@ Headers::ContentType::assign(std::string_view content_type_str) {
                     _charset = std::move(value); // empty keeps the default
                 }
             });
+        } catch (std::bad_alloc const &) {
+            throw; // no memory for the charset is no malformed list
         } catch (...) {
             _charset.clear(); // keep the default charset
         }
@@ -535,7 +538,7 @@ Headers::ContentType::parse(std::string_view content_type_str) {
 }
 
 void
-Headers::derive_content_type() const noexcept {
+Headers::derive_content_type() const {
     const auto it = _headers.find(content_type_name);
     if (it != _headers.cend() && !it->second.empty()) {
         _content_type.assign(it->second.front());

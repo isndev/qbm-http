@@ -15,7 +15,10 @@
 #pragma once
 
 #include <algorithm>
+#include <charconv>
 #include <concepts>
+#include <exception>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -60,7 +63,7 @@ enum class client_errc {
     /// the connection's last stream identifier used or a GOAWAY read with reconnection off, the reconnection attempts
     /// exhausted --; https in a build without TLS. HTTP/2: a header list past the server's SETTINGS_MAX_HEADER_LIST_SIZE
     /// (safe to send again, and refused again unchanged). HTTP/3: a request queued or pushed once the server is shutting
-    /// down (its GOAWAY), a stream the transport would not open
+    /// down (its GOAWAY), a stream the transport would not open. A request there was no memory to send, of which nothing left
     unavailable,
     /// The request's deadline passed: it may have been processed. HTTP/1.1: 504 once written, 408 while queued; HTTP/2
     /// and HTTP/3: 408 for both -- the text says which: "while pending" is a request that never left the queue
@@ -160,18 +163,37 @@ logged_error_text(std::error_code const &error, std::string_view const message) 
     }
 }
 
-/// The reason of a cancellation, @p more behind @p what; empty when there is no memory for it: the request is cancelled
-/// all the same (Huly QB-1284).
-[[nodiscard]] inline std::string
-reason_text(std::string_view const what, std::string_view const more = {}) noexcept {
+/// A text for people, @p parts one after the other: the reason of a cancellation, of a failure. What there is no memory for
+/// is left out, from the first part that does not fit: the request is cancelled, or fails, all the same (Huly QB-1284).
+template <typename... Parts>
+[[nodiscard]] std::string
+reason_text(Parts const &...parts) noexcept {
+    std::string text;
     try {
-        std::string text(what);
-        if (!more.empty())
-            text.append(more);
-        return text;
+        (text.append(std::string_view(parts)), ...);
     } catch (std::exception const &) {
-        return {};
+        // what was put is kept
     }
+    return text;
+}
+
+/// A number for such a text, in decimal or hexadecimal digits, lower case: no memory is asked for.
+struct digits {
+    char        text[20];
+    std::size_t size;
+
+    template <std::integral Number>
+    explicit digits(Number const value, int const base = 10) noexcept
+        : size(static_cast<std::size_t>(std::to_chars(text, text + sizeof(text), value, base).ptr - text)) {}
+    operator std::string_view() const noexcept {
+        return {text, size};
+    }
+};
+
+/// Whether @p why is a refusal of memory: the request it stopped is not at fault, and may be sent again (Huly QB-1284).
+[[nodiscard]] inline bool
+refused_memory(std::exception const &why) noexcept {
+    return dynamic_cast<std::bad_alloc const *>(&why) != nullptr;
 }
 
 /// What a connect that failed told its completion (Huly QB-1284, qb-io's connector since 3.4), to NAME it: the connect's
@@ -550,6 +572,40 @@ public:
 
 /** @brief Shorthand alias for `Response`. */
 using response = Response;
+
+namespace detail {
+/// The response a client makes itself for a request no server answered: @p status, @p failure and, for people, @p text as
+/// its body. Never throws: what there is no memory for is left out -- a header, the body --, never the status nor the
+/// failure, the two the program decides on. A request whose failure is memory is told of it all the same (Huly QB-1284).
+[[nodiscard]] inline Response
+made_by_the_client(Status const status, std::string_view const text, std::error_code const &failure) noexcept {
+    Response response(status);
+    response.failure = failure;
+    try {
+        response.body() = text;
+        response.set_header("content-type", "text/plain");
+        response.set_header("content-length", std::to_string(text.size()));
+    } catch (std::exception const &) {
+        // left out, as said above
+    }
+    return response;
+}
+
+/// Makes @p response a @p status that carries nothing of the answer it held: no body, and no header that describes one --
+/// type, framing, coding, range, language, location, disposition, validators, caching policy. A length kept without its body
+/// leaves the peer waiting for bytes that never come, or reading the next answer as this one's; a validator lets a cache
+/// refresh a stored error with the resource's. What answers in the place of a task that threw starts from here (Huly
+/// QB-1284), and what answers a stream cancelled before its head left (Huly QB-101).
+void answer_afresh(Response &response, Status status) noexcept;
+/// The same, saying @p text, plain. The text is left out when there is no memory for it: the one who asked is answered all the
+/// same, and a coroutine that answers for its handler has nobody to tell.
+void answer_afresh(Response &response, Status status, std::string_view text) noexcept;
+
+/// Leaves of @p response what an HTTP/1.1 answer to a HEAD sends: the head that describes the content a GET would carry (RFC
+/// 9110 §9.3.2), the body's length its Content-Length -- unless it declares its framing already, a Transfer-Encoding
+/// included: the two never go together (RFC 9112 §6.2) --, and no body. Written as a `MessageHead`.
+void keep_the_head_of(Response &response);
+} // namespace detail
 } // namespace qb::http
 
 namespace qb::allocator {

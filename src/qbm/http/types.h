@@ -997,7 +997,7 @@ struct hash<qb::http::status> {
  * @see http_method_name from `llhttp.h`
  */
 [[nodiscard]] inline std::string
-to_string(qb::http::method m) noexcept {
+to_string(qb::http::method m) {
     return std::string(m);
 }
 
@@ -1008,7 +1008,7 @@ to_string(qb::http::method m) noexcept {
  * @see http_status_name from `llhttp.h`
  */
 [[nodiscard]] inline std::string
-to_string(qb::http::status s) noexcept {
+to_string(qb::http::status s) {
     // Use qb's own status→reason lookup, NOT llhttp's http_status_name (which abort()s on
     // any code absent from its sparse map — a remote-triggerable process crash, since a peer
     // can put an arbitrary 3-digit status on the wire). Returns "Unknown Status" for gaps.

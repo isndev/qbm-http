@@ -385,6 +385,8 @@ if (NOT (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT APPLE
     # HTTP/1.1 allocation failures (Huly QB-1186): the binary replaces the global operator new to fail one allocation
     # of a parse at a time, so it shares its binary with no other test.
     qhttp_test(unit http1-parse-alloc-failure unit/http1/http1-parse-alloc-failure.cpp EXTRA_LABELS http1)
+    # A body assigned what there is no memory to copy (Huly QB-1284): the same, for each allocation of each assignment.
+    qhttp_test(unit body-alloc-failure unit/message/body-alloc-failure.cpp EXTRA_LABELS message)
     # A cancellation whose reason cannot be allocated (Huly QB-1284): the same, for each allocation of Context::cancel().
     qhttp_test(unit context-cancel-alloc-failure unit/routing/context-cancel-alloc-failure.cpp EXTRA_LABELS routing)
     # A request cancelled with no memory for its reason, on the three servers (Huly QB-1284): the same.

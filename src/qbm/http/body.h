@@ -15,6 +15,7 @@
 
 #include <array>
 #include <concepts>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <optional>
@@ -69,8 +70,39 @@ class Body {
         return *_data;
     }
 
-    /// What an empty body reads as: one empty pipe a process, never written.
+    /// What an empty body reads as: one empty pipe a process, never written, made as the program is loaded.
     [[nodiscard]] static qb::allocator::pipe<char> const &empty_pipe() noexcept;
+
+    /// The body becomes the @p size octets at @p data, which may be octets of its own. Refused its memory, it stays what it
+    /// was: what the pipe has no room for is written in another one first (Huly QB-1284).
+    void
+    store(char const *data, std::size_t const size) {
+        if (_data && size <= _data->capacity()) [[likely]] {
+            _data->clear();
+            if (size)
+                std::memmove(_data->allocate_back(size), data, size); // there is room: nothing is asked for
+        } else if (size)
+            store_aside(data, size);
+    }
+
+    /// store() for what the pipe has no room for, or for a body without one.
+    void store_aside(char const *data, std::size_t size);
+
+    /// The body becomes what @p write puts in a pipe: after its own octets, which go once all is written. Thrown out of,
+    /// the body stays what it was (Huly QB-1284).
+    template <typename Write>
+    void
+    rewrite(Write const &write) {
+        auto      &p      = pipe();
+        const auto before = p.size();
+        try {
+            write(p);
+        } catch (...) {
+            p.free_back(p.size() - before);
+            throw;
+        }
+        p.free_front(before);
+    }
 
 public:
     Body() = default;
@@ -94,7 +126,8 @@ public:
      * @param rhs Body to copy from
      * @return Reference to this body
      *
-     * Copies the underlying pipe buffer from @p rhs. Self-assignment safe.
+     * Copies the underlying pipe buffer from @p rhs. Self-assignment safe. A copy refused its memory throws
+     * `std::bad_alloc` and leaves the body as it was, as every assignment below does (Huly QB-1284).
      */
     Body &operator=(Body const &rhs);
 
@@ -211,12 +244,12 @@ public:
      * @param rhs Data to move
      * @return Reference to this body
      *
-     * Moves the content of the provided data into the body.
-     * This version avoids unnecessary copying when possible. JSON serialization
-     * can throw; its rvalue specialization propagates the error.
+     * A pipe is adopted, and nothing can fail. Any other type is copied, or serialized, into the body's own pipe -- a
+     * std::string or a vector given away is left empty --, which may ask for memory: refused, the assignment throws
+     * `std::bad_alloc` and the body stays as it was (Huly QB-1284). A qb::json that cannot be serialized leaves it empty.
      */
     template <typename T>
-    Body &operator=(T &&) noexcept(!std::is_same_v<std::remove_cvref_t<T>, qb::json>);
+    Body &operator=(T &&) noexcept(std::is_same_v<T, qb::allocator::pipe<char>>);
 
     /**
      * @brief Assign a C string to the body
@@ -225,10 +258,8 @@ public:
      */
     template <std::size_t N>
     Body &
-    operator=(const char (&str)[N]) noexcept {
-        auto &p = pipe();
-        p.clear();
-        p << str;
+    operator=(const char (&str)[N]) {
+        store(str, N - 1);
         return *this;
     }
 
@@ -408,19 +439,22 @@ public:
     }
 
     /**
-     * @brief Non-throwing variant of `as<T>()` for untrusted input.
+     * @brief Variant of `as<T>()` for untrusted input: a malformed body is no exception.
      * @tparam T One of the `as<T>()` specialisations (qb::json / Multipart / Form / std::string[_view]).
      * @return The converted value, or `std::nullopt` if conversion threw (e.g. malformed JSON /
      *         multipart in an untrusted request body). The string conversions never fail.
+     * @throws std::bad_alloc when there is no memory for the value: the body was not judged (Huly QB-1284).
      *
      * Prefer this over `as<T>()` when parsing client-supplied bodies so a malformed payload yields
      * a clean `std::nullopt` (→ 400) instead of an exception that must be caught at the call site.
      */
     template <typename T>
     [[nodiscard]] std::optional<T>
-    try_as() const noexcept {
+    try_as() const {
         try {
             return as<T>();
+        } catch (std::bad_alloc const &) {
+            throw;
         } catch (...) {
             return std::nullopt;
         }
@@ -440,10 +474,10 @@ using body = Body;
 
 // Specializations of templates for Body
 template <>
-Body &Body::operator= <std::string>(std::string &&str) noexcept;
+Body &Body::operator= <std::string>(std::string &&str);
 
 template <>
-Body &Body::operator= <std::string_view>(std::string_view &&str) noexcept;
+Body &Body::operator= <std::string_view>(std::string_view &&str);
 
 template <>
 Body &Body::operator= <std::string>(std::string const &str);
@@ -452,7 +486,7 @@ template <>
 Body &Body::operator= <std::vector<char>>(std::vector<char> const &str);
 
 template <>
-Body &Body::operator= <std::vector<char>>(std::vector<char> &&str) noexcept;
+Body &Body::operator= <std::vector<char>>(std::vector<char> &&str);
 
 template <>
 Body &Body::operator= <qb::json>(qb::json const &json);
@@ -467,7 +501,7 @@ template <>
 Body &Body::operator= <Form>(Form const &form);
 
 template <>
-Body &Body::operator= <Form>(Form &&form) noexcept;
+Body &Body::operator= <Form>(Form &&form);
 
 template <>
 Body &Body::operator= <std::string_view>(std::string_view const &str);
@@ -493,4 +527,13 @@ Multipart Body::as<Multipart>() const;
 
 template <>
 Form Body::as<Form>() const;
+
+#ifdef QB_HAS_COMPRESSION
+namespace detail {
+/// What @p encoding makes of the octets of @p body, which stays as it is; nothing when there is nothing to code -- an empty
+/// body, no encoding, `identity` or `chunked` alone. Throws as Body::compress() does, which is this and an assignment: a
+/// response whose head must agree with its body keeps both until both are ready (Huly QB-1284).
+[[nodiscard]] std::optional<qb::allocator::pipe<char>> coded_form(Body const &body, std::string const &encoding);
+} // namespace detail
+#endif
 } // namespace qb::http

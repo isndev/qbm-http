@@ -86,6 +86,8 @@ Request::cookie_value_exact(std::string_view const name) const {
             for (auto &[pair_name, value] : parse_cookie_pairs(std::string_view(lines->second[i]), false))
                 if (pair_name == name)
                     return std::move(value);
+        } catch (std::bad_alloc const &) {
+            throw; // no memory to read the cookie is no missing cookie
         } catch (...) {
             return {}; // the jar's parse accepted these lines; a refusal here reads as none
         }
@@ -233,7 +235,7 @@ declared_content_length(Message const &msg) {
 
 template <typename Message>
 [[nodiscard]] transfer_encoding_result
-transfer_encoding(Message const &msg) noexcept {
+transfer_encoding(Message const &msg) {
     auto it = msg.headers().find("Transfer-Encoding");
     if (it == msg.headers().end()) {
         return {};

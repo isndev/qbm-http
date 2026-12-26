@@ -81,6 +81,43 @@ client_category() noexcept {
 }
 
 void
+detail::answer_afresh(Response &response, Status const status) noexcept {
+    response.status() = status;
+    response.body().clear();
+    response.remove_header("Content-Type");
+    response.remove_header("Content-Length");
+    response.remove_header("Transfer-Encoding");
+    response.remove_header("Content-Encoding");
+    response.remove_header("Content-Range");
+    response.remove_header("Content-Language");
+    response.remove_header("Content-Location");
+    response.remove_header("Content-Disposition");
+    response.remove_header("ETag");
+    response.remove_header("Last-Modified");
+    response.remove_header("Cache-Control");
+    response.remove_header("Expires");
+}
+
+void
+detail::answer_afresh(Response &response, Status const status, std::string_view const text) noexcept {
+    answer_afresh(response, status);
+    try {
+        response.set_header("Content-Type", "text/plain; charset=utf-8");
+        response.body() = text;
+    } catch (std::exception const &) {
+        answer_afresh(response, status); // the status says it alone
+    }
+}
+
+void
+detail::keep_the_head_of(Response &response) {
+    if (!response.has_header("Content-Length") && !response.has_header("Transfer-Encoding") && !response.body().empty()) {
+        response.set_header("Content-Length", std::to_string(response.body().size()));
+    }
+    response.body().clear();
+}
+
+void
 Response::parse_set_cookie_headers() {
     _cookies.clear();
     const auto &set_cookie_iter = this->_headers.find("Set-Cookie");
@@ -118,25 +155,26 @@ Response::update_cookie_header(const std::string &name) {
     if (!modified_cookie) {
         return;
     }
-    auto &set_cookie_headers = this->_headers["Set-Cookie"];
-    set_cookie_headers.erase(std::remove_if(set_cookie_headers.begin(), set_cookie_headers.end(),
-                                            [&](const std::string &header_val) {
-                                                const auto eq_pos = header_val.find('=');
-                                                if (eq_pos == std::string::npos) {
-                                                    return false;
-                                                }
-                                                return utility::iequals(std::string_view(header_val.data(), eq_pos), modified_cookie->name());
-                                            }),
-                             set_cookie_headers.end());
+    // The new line first: refused its memory, the lines that were there stay.
     this->add_header("Set-Cookie", modified_cookie->to_header());
+    auto      &lines    = this->_headers["Set-Cookie"];
+    const auto replaced = std::remove_if(lines.begin(), lines.end() - 1, [&](const std::string &header_val) {
+        const auto eq_pos = header_val.find('=');
+        return eq_pos != std::string::npos && utility::iequals(std::string_view(header_val.data(), eq_pos), modified_cookie->name());
+    });
+    lines.erase(replaced, lines.end() - 1);
 }
 
 void
 Response::update_cookie_headers() {
-    this->_headers.erase("Set-Cookie"); // Remove all current Set-Cookie headers
+    std::vector<std::string> lines; // beside those that are there, which stay when one of these is refused its memory
     for (const auto &pair : _cookies.all()) {
-        this->add_header("Set-Cookie", pair.second.to_header());
+        lines.push_back(pair.second.to_header());
     }
+    if (lines.empty())
+        this->_headers.erase("Set-Cookie");
+    else
+        this->_headers["Set-Cookie"] = std::move(lines);
 }
 
 } // namespace qb::http
@@ -208,7 +246,7 @@ declared_content_length(Message const &msg) {
 
 template <typename Message>
 [[nodiscard]] transfer_encoding_result
-transfer_encoding(Message const &msg) noexcept {
+transfer_encoding(Message const &msg) {
     auto it = msg.headers().find("Transfer-Encoding");
     if (it == msg.headers().end()) {
         return {};
