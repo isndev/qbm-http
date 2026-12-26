@@ -1712,6 +1712,10 @@ All notable changes to the qbm-http module are documented here. The format is ba
 - **A WebSocket upgrade whose accept key cannot be computed is answered `500` (Huly QB-1284).** Where OpenSSL refused the
   SHA-1 of the key -- a provider without it, no memory --, the server answered `101` with a key no client accepts, and
   opened its session; 3.3.0 does the same. A request that is no valid upgrade is still answered `400`.
+- **An HTTP/2 connect that runs out of time says "Connection timeout", always (Huly QB-1284).** The client's own timer
+  and the one of qb-io's connector end at the same instant, and the callback heard the text of whichever the loop served
+  first: "Connection timeout", or "TCP/SSL connection failed". Both now read the same. A connect refused, or whose TLS
+  handshake failed, still names its cause.
 - **An HTTP/2 response of status 204 or 304 ends at its head (Huly QB-1284).** A body or trailers the handler had left in
   it were sent after the header section, and a 204 kept the `content-length` it declared: a client may take either for a
   malformed message and reset the stream (RFC 9110 §8.6, §15). 3.3.0 does the same. The body is left out now, with a line

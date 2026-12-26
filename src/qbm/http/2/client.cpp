@@ -1208,13 +1208,13 @@ Client::start_connection() {
                 return;
             }
             self->_connector_pending = false;
-            if (!transport_socket.is_open() || !transport_socket.ssl_handle()) {
-                // The connect's error, typed: no slot of the thread is read (Huly QB-1284).
+            if (!transport_socket.is_open() || !transport_socket.ssl_handle()) { // one out of time reads as this client's own timer tells it
                 auto const failed = qb::http::detail::failed_connect_of(transport_socket, code);
-                self->handle_connection_failure(
-                    failed.error ? reason_text("TCP/SSL connection failed: ", qb::http::detail::logged_error_text(failed.error, failed.message))
-                                 : reason_text("TCP/SSL connection failed"),
-                    qb::http::client_errc::unavailable);
+                bool const late   = failed.error == std::errc::timed_out && self->connect_deadline_expired(std::chrono::steady_clock::now());
+                auto const why    = failed.error ? qb::http::detail::logged_error_text(failed.error, failed.message) : std::string();
+                self->handle_connection_failure(late ? std::string_view("Connection timeout")
+                                                     : reason_text("TCP/SSL connection failed", failed.error ? ": " : "", why),
+                                                qb::http::client_errc::unavailable);
                 return;
             }
             LOG_HTTP_DEBUG_PA(self->_client_id, "TCP/SSL connection established, starting handshake");

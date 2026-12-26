@@ -2038,6 +2038,26 @@ TEST_F(Http2ClientTest, ARunSyncOfConnectFromTheCallbackOfAConnectDeadlineAnswer
     EXPECT_FALSE(client->is_connecting()) << "nothing was queued for it";
 }
 
+// The time of a connect is watched twice, by the connector and by the client's own timer, for the same instant: the loop
+// serves the one or the other first, and what the program hears is the same (Huly QB-1284).
+TEST_F(Http2ClientTest, AConnectThatRunsOutOfTimeIsToldInTheSameWordsWhicheverTimerIsServedFirst) {
+    qb::io::tcp::listener silent; // completes TCP, never answers the ClientHello
+    ASSERT_EQ(silent.listen_v4(0, "127.0.0.1"), 0);
+    // Many at once: which of its two timers comes first is each attempt's own, at the last digits of a clock.
+    constexpr std::size_t                           attempts = 40;
+    std::vector<std::string>                        told;
+    std::vector<std::shared_ptr<qb::http2::Client>> clients;
+    for (std::size_t i = 0; i < attempts; ++i) {
+        auto &client = clients.emplace_back(reconnect::make_client_for(silent.local_endpoint().port()));
+        client->set_auto_reconnect(false);
+        client->set_connect_timeout(300ms);
+        ASSERT_TRUE(client->connect([&](bool ok, const std::string &why) { told.push_back(ok ? "connected" : why); }));
+    }
+    ASSERT_TRUE(ServerThread::pump_until([&] { return told.size() == attempts; }));
+    EXPECT_EQ(std::count(told.begin(), told.end(), "Connection timeout"), static_cast<std::ptrdiff_t>(attempts))
+        << "another text: " << *std::find_if(told.begin(), told.end(), [](auto const &text) { return text != "Connection timeout"; });
+}
+
 // A connection started right after an explicit disconnect() whose failure callback ran the loop for a pass -- a refused
 // run_sync(client->connect()) -- is not cut by that close's flush limit. The pass delivered the GOAWAY and ended the
 // transport; the close then armed its limit for a transport already gone, and the new connection was closed by it,
