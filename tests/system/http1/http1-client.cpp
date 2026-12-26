@@ -2503,8 +2503,8 @@ TEST(Http1ClientTest, PushRequestAwaiterErrorsWhenClientExpiresBeforeAwait) {
     EXPECT_FALSE(response.body().empty());
 }
 
-// Same self-expiry contract for the batch awaiter: a destroyed client resolves
-// the awaiter with an EMPTY response vector (complete({})).
+// If the client expires before the first await, each batch member gets a 503
+// explaining why the client could not send it.
 TEST(Http1ClientTest, PushRequestsBatchAwaiterErrorsWhenClientExpiresBeforeAwait) {
     auto responses = qb::io::async::run_sync([]() -> qb::io::async::task<std::vector<qb::http::Response>> {
         auto                           client = qb::http1::make_client("http://127.0.0.1:1");
@@ -2515,7 +2515,10 @@ TEST(Http1ClientTest, PushRequestsBatchAwaiterErrorsWhenClientExpiresBeforeAwait
         co_return co_await awaiter;
     }());
 
-    EXPECT_TRUE(responses.empty());
+    ASSERT_EQ(responses.size(), 1u);
+    EXPECT_EQ(responses.front().status(), qb::http::status::SERVICE_UNAVAILABLE);
+    EXPECT_EQ(responses.front().failure, qb::http::client_errc::unavailable);
+    EXPECT_EQ(responses.front().body().as<std::string>(), "HTTP/1.1 client no longer available");
 }
 
 #ifdef QB_HAS_COMPRESSION
