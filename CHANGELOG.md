@@ -279,7 +279,15 @@ All notable changes to the qbm-http module are documented here. The format is ba
   response with nothing to send have no bound here: a silent event stream still ends at QUIC's idle timeout. New:
   `http3_sweep_streams(now)` on the server runs at once the sweep that each connection's timer runs every 5 s while it
   has requests. In a program with an owner of its own for the HTTP/3 engine, a connection of the server role now arms
-  that timer; its sweep is `cleanup_idle_streams(now, max_idle)`.
+  that timer; its sweep is `cleanup_idle_streams(now, max_idle, max_incomplete)`.
+
+- **The HTTP/3 server resets a request whose body stops for 10 s (Huly QB-1304).** No octet of the body of a request that
+  is not complete came for `qb::http3::constants::STREAM_INCOMPLETE_TIMEOUT`, HTTP/2's bound: its stream is reset,
+  `H3_REQUEST_CANCELLED`, its handler never called, and the connection serves on. 3.3.0 waited as long as the connection
+  lived. A slow body that moves is served, however slow. The bound is each request's own: one whose client sends its body
+  only after another's, more than 10 s later, is reset too, as on HTTP/2. A header section has the same time to end. What
+  a refused request leaves open, answered `413`, `414` or `431` and never ended by its client, is reset by the same
+  bound once the answer was taken.
 
 - **The HTTP/2 server bounds a stream by whose turn it is, on every connection (Huly QB-1248).** A request whose
   handler writes nothing for the session's inactivity timeout (60 s by default) is reset `RST_STREAM(CANCEL)`, its
