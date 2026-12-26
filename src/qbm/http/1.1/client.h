@@ -304,12 +304,21 @@ public:
      */
     [[nodiscard]] qb::http::async::awaiter<qb::http::Response> push_request(qb::http::Request request);
     /**
-     * @brief Queue multiple requests, delivering all responses once via a single callback.
-     * @param requests The requests to send; an empty vector answers @p callback with `{}`, as a refusal is heard.
-     * @param callback Invoked once with responses in request order -- as push_request()'s callback, inside this
-     *                 call or on the client's turn of the loop when every member is refused at once.
-     * @return `false` if @p callback is empty or any request failed to queue -- and then, pushed from inside the
-     *         answer of a push the destructor refused, with @p callback never called; `true` otherwise.
+     * @brief Queue a batch and deliver its responses in request order.
+     *
+     * The return value and the callback answer different questions. Never resubmit the batch because the call
+     * returned `false`. Read each response at its request's index.
+     *
+     * @return A member refused by the pending request limit gets a 503 and makes the call return `false`. Other
+     * members can still run. A validation error alone does not make the call return `false`. With a callback, the
+     * call otherwise returns `true` and an empty batch produces an empty vector. The callback runs once in request
+     * order, even after a limit refusal. For an empty or fully refused batch it can run inside the call or on the
+     * client's turn of the loop.
+     *
+     * One exception applies during destruction. A push made inside the answer to a push the destructor refused
+     * returns `false` without calling its callback, even for an empty batch. Without a callback, a nonempty batch
+     * returns `false` and queues nothing. With both arguments empty, HTTP/1.1 returns `false` and HTTP/2 and HTTP/3
+     * return `true`.
      */
     bool push_requests(std::vector<qb::http::Request> requests, BatchResponseCallback callback);
     /**

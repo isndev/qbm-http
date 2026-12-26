@@ -337,7 +337,7 @@ llm/qbm-http.llm.api.md	src/qbm/http/2/client.cpp:597-692	f4360158e4a3	Client::c
 llm/qbm-http.llm.api.md	src/qbm/http/2/client.cpp:876-883	bc81daa2929c	batch_context->responses.resize(batch_context->requests.size());
 llm/qbm-http.llm.api.md	src/qbm/http/2/client.cpp:907-918	273a93c400d4	// Each member is admitted as push_request() admits one, against the ...
 llm/qbm-http.llm.api.md	src/qbm/http/2/client.h:198-198	b5d9130b44cc	class Client
-llm/qbm-http.llm.api.md	src/qbm/http/2/client.h:703-733	b1a4184d3932	enable_auto_reconnect(RetryPolicy policy = RetryPolicy{}) noexcept {
+llm/qbm-http.llm.api.md	src/qbm/http/2/client.h:710-740	b1a4184d3932	enable_auto_reconnect(RetryPolicy policy = RetryPolicy{}) noexcept {
 llm/qbm-http.llm.api.md	src/qbm/http/2/client.h:98-98	99ed1922a069	using RetryPolicy = qb::http::RetryPolicy;
 llm/qbm-http.llm.api.md	src/qbm/http/2/http2.h:1200-1249	31a9571001b2	on(qb::io::async::event::pending_write &&event) {
 llm/qbm-http.llm.api.md	src/qbm/http/2/http2.h:235-352	37a5463fe2ab	/// Whether the context of @p stream_id leaves the table at a write: ...
@@ -537,7 +537,7 @@ llm/qbm-http.llm.md	src/qbm/http/2/client.cpp:1942-1942	b5f195258c69	if (event.s
 llm/qbm-http.llm.md	src/qbm/http/2/client.cpp:2136-2154	47312d8d7b6e	Client::on(qb::io::async::event::dispose const &) {
 llm/qbm-http.llm.md	src/qbm/http/2/client.cpp:469-485	352075b2591a	Client::batch_member_answered(std::uint64_t batch_id, std::size_t ind...
 llm/qbm-http.llm.md	src/qbm/http/2/client.cpp:597-692	f4360158e4a3	Client::close_connection(std::string_view error_message, from who, st...
-llm/qbm-http.llm.md	src/qbm/http/2/client.h:703-733	b1a4184d3932	enable_auto_reconnect(RetryPolicy policy = RetryPolicy{}) noexcept {
+llm/qbm-http.llm.md	src/qbm/http/2/client.h:710-740	b1a4184d3932	enable_auto_reconnect(RetryPolicy policy = RetryPolicy{}) noexcept {
 llm/qbm-http.llm.md	src/qbm/http/2/http2.h:1126-1133	d7d973dc64ac	auto it           = _contexts.find(constants::HTTP11_STREAM_ID); // a...
 llm/qbm-http.llm.md	src/qbm/http/2/http2.h:1200-1249	31a9571001b2	on(qb::io::async::event::pending_write &&event) {
 llm/qbm-http.llm.md	src/qbm/http/2/http2.h:1221-1225	79096bd68330	const auto it = _contexts.find(constants::HTTP11_STREAM_ID);

@@ -198,7 +198,7 @@ client->push_request(std::move(request), [](qb::http::Response res) {
 The awaiter overloads integrate with the module's coroutine layer (`#include <qbm/http/http.h>` already pulls in `coro.h`):
 
 ```cpp
-// src: qbm/http/src/qbm/http/3/client.h:489,548,574
+// src: qbm/http/src/qbm/http/3/client.h:489,548,573
 qb::http::async::awaiter<ConnectResult>            connect();
 qb::http::async::awaiter<qb::http::Response>       push_request(qb::http::Request request);
 qb::http::async::awaiter<std::vector<qb::http::Response>>
@@ -217,6 +217,12 @@ if (result) {
 
 ### Batch requests
 
+**Callback batches with `push_requests`.** The return value and the callback answer different questions. Never resubmit the batch because the call returned `false`. Read each response at its request's index.
+
+A member refused by the pending request limit gets a 503 and makes the call return `false`. Other members can still run. A validation error alone does not make the call return `false`. With a callback, the call otherwise returns `true` and an empty batch produces an empty vector. The callback runs once in request order, even after a limit refusal. For an empty or fully refused batch it can run inside the call or on the client's turn of the loop.
+
+One exception applies during destruction. A push made inside the answer to a push the destructor refused returns `false` without calling its callback, even for an empty batch. Without a callback, a nonempty batch returns `false` and queues nothing. With both arguments empty, HTTP/1.1 returns `false` and HTTP/2 and HTTP/3 return `true`.
+
 If the client is gone when you first await `push_requests`, each request gets a 503 with `client_errc::unavailable` at its original index.
 
 `push_requests` issues a vector of requests concurrently over independent QUIC streams and completes once with the responses in submission order:
@@ -232,7 +238,7 @@ client->push_requests(std::move(requests), [](std::vector<qb::http::Response> re
 });
 ```
 
-The members are admitted one by one, in order, exactly as `push_request` admits a single request: an invalid member completes with its `400`, and a member that would take the queued + active count past `set_max_pending_requests` completes with a `503` — both at their index, before any state is allocated for them. The callback runs once with every result, at once when no member was admitted. `push_requests` returns `false` as soon as the cap refused a member — as `push_request` answers a refused request, and as the HTTP/1.1 and HTTP/2 batches do — and `true` otherwise. <!-- src: qbm/http/src/qbm/http/3/client.cpp:1120-1131, qbm/http/src/qbm/http/3/client.h:549-567 -->
+The members are admitted one by one, in order, exactly as `push_request` admits a single request: an invalid member completes with its `400`, and a member that would take the queued + active count past `set_max_pending_requests` completes with a `503` — both at their index, before any state is allocated for them. <!-- src: qbm/http/src/qbm/http/3/client.cpp:1120-1131, qbm/http/src/qbm/http/3/client.h:549-566 -->
 
 ### Cancellation
 

@@ -393,6 +393,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Changed
 
+- Clarified `push_requests(requests, callback)` on all three clients. The return value and the callback answer different questions. Never resubmit the batch because the call returned `false`. Read each response at its request's index. A member refused by the pending request limit gets a 503 and makes the call return `false`. Other members can still run. A validation error alone does not make the call return `false`.
+
 - The new session setter is now `set_stream_high_watermark(bytes)` on all three protocols. The getter `stream_high_watermark()` still returns the configured value, including zero.
 
 - On all three clients, `disconnect()` logs callback exceptions and continues delivering the remaining answers.

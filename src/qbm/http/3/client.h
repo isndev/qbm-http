@@ -547,22 +547,21 @@ public:
      */
     [[nodiscard]] qb::http::async::awaiter<qb::http::Response> push_request(qb::http::Request request);
     /**
-     * @brief Queue a batch of requests, delivering all responses via @p callback -- or throw, as push_request() does.
+     * @brief Queue a batch and deliver its responses in request order.
      *
-     * The members are admitted in order, each exactly as push_request() would admit it: an
-     * invalid member completes with its 400, and a member that would take the queued + active
-     * count past set_max_pending_requests() completes with a 503, both at its index and before
-     * any state is allocated for it. @p callback runs once, with every result in request order.
-     * When no member was admitted the batch is one refusal, heard as push_request() hears one:
-     * inside this call, or on the client's turn of the loop when a callback of this client is on
-     * the stack or an answer is owed.
+     * The return value and the callback answer different questions. Never resubmit the batch because the call
+     * returned `false`. Read each response at its request's index.
      *
-     * @param requests Requests to send; an empty batch is answered with an empty vector, as a refusal is heard.
-     * @param callback Batch handler; must be non-null for a non-empty batch.
-     * @return @c false if @p callback is null; if the bound refused at least one member, as
-     *         push_request() answers a refused request and the HTTP/1.1 and HTTP/2 batches do; or if
-     *         the batch is pushed from inside the answer of a push the destructor refused, where
-     *         @p callback is never called. @c true otherwise.
+     * @return A member refused by the pending request limit gets a 503 and makes the call return `false`. Other
+     * members can still run. A validation error alone does not make the call return `false`. With a callback, the
+     * call otherwise returns `true` and an empty batch produces an empty vector. The callback runs once in request
+     * order, even after a limit refusal. For an empty or fully refused batch it can run inside the call or on the
+     * client's turn of the loop.
+     *
+     * One exception applies during destruction. A push made inside the answer to a push the destructor refused
+     * returns `false` without calling its callback, even for an empty batch. Without a callback, a nonempty batch
+     * returns `false` and queues nothing. With both arguments empty, HTTP/1.1 returns `false` and HTTP/2 and HTTP/3
+     * return `true`.
      */
     bool push_requests(std::vector<qb::http::Request> requests, BatchResponseCallback callback);
     /**
