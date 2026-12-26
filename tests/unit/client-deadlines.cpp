@@ -36,6 +36,31 @@ struct ClientTestPeer {
     };
 
     static void
+    count_responses(Client &client) {
+        client._connection   = std::make_unique<Connection>();
+        client._is_connected = true;
+        int answers          = 0;
+        for (bool local : {false, true}) {
+            ASSERT_TRUE(client.push_request(qb::http::Request{qb::io::uri("/one")}, [&, local](auto result) {
+                ++answers;
+                EXPECT_EQ(result.status().code(), 502);
+                const auto [total, success, failed] = client.get_stats();
+                EXPECT_EQ(total, local ? 2u : 1u);
+                EXPECT_EQ(success, 1u);
+                EXPECT_EQ(failed, local ? 1u : 0u);
+            }));
+            qb::http::Response response;
+            response.keep_alive = true;
+            response.status()   = qb::http::status::BAD_GATEWAY;
+            if (local)
+                response.failure = make_error_code(qb::http::client_errc::protocol);
+            client.handle_response(std::move(response));
+        }
+        EXPECT_EQ(answers, 2);
+        client.disconnect();
+    }
+
+    static void
     queued(Client &client, qb::duration waited) {
         client.set_request_timeout(10s);
         client._is_connecting = true;
@@ -105,6 +130,10 @@ struct ClientTestPeer {
         EXPECT_TRUE(client._active_request);
     }
 };
+TEST(Http1Stats, ALocalFailureCountsAsFailedAndAPeerErrorStatusCountsAsSuccessful) {
+    qb::io::async::init();
+    ClientTestPeer::count_responses(*make_client("http://127.0.0.1:9"));
+}
 TEST(Http1Deadlines, TimeSpentQueuedReducesTheTimeForTheFinalResponse) {
     qb::io::async::init();
     for (auto waited : {7s, 11s})

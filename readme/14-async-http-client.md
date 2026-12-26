@@ -299,6 +299,8 @@ History retains complete request and response bodies. The cap bounds followed ho
 
 ## Persistent client capability matrix
 
+HTTP/1.1 `get_stats()` counts a response with a nonempty `failure` as failed. A 502 from the server with no client failure counts as successful.
+
 If the client is gone when you first await `push_requests`, each request gets a 503 with `client_errc::unavailable` at its original index.
 
 The three persistent clients share the connect / `push_request` / `push_requests` shape but differ in transport, gating, and a few protocol-specific knobs:
@@ -395,7 +397,7 @@ An HTTP/1.1 request now has one timeout from admission through the final respons
 An HTTP/1.1 connect timeout starts when the client accepts the attempt. It includes the wait for a previous close. Callbacks joining that attempt share its deadline.
 
 If a callback requests `connect()`, the new attempt is accepted but starts only after the old callbacks and protocol/I/O dispatch have unwound. `is_connecting()` can therefore be true while `is_connected()` remains false. Work queued behind this explicit intent is admitted even with `set_auto_reconnect(false)`; without such an intent, a disconnected client with automatic reconnect disabled still rejects work with 503. A direct `disconnect()` outside callback dispatch releases the retired connection before returning. Callback exceptions remain contained, so one throwing old callback does not prevent the remaining old notifications.
-<!-- src: qbm/http/src/qbm/http/1.1/client.cpp:354-373,431-476,505-522,870-889,1153-1198,1202-1236,1336-1429 -->
+<!-- src: qbm/http/src/qbm/http/1.1/client.cpp:354-373,431-476,505-522,870-889,1153-1198,1202-1236,1336-1432 -->
 
 ## Persistent HTTP/2 client (`qb::http2::Client`)
 

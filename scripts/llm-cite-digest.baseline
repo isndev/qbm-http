@@ -520,7 +520,7 @@ llm/qbm-http.llm.md	3/http3.h:1565-1649	12b885469477	graceful_shutdown() {
 llm/qbm-http.llm.md	3/http3.h:879-991	43572adb9b91	shutdown_notice_wait(std::uint64_t connection_id) const noexcept {
 llm/qbm-http.llm.md	qbm/http/tests/system/http3/http3-loopback.cpp:1394-1456	5c788c83bf47	TEST_F(Http3LoopbackTest, SequentialRequestsReuseOneConnection) {
 llm/qbm-http.llm.md	src/qbm/http/1.1/client.cpp:1153-1236	64cee3fd6d61	Client::reset_deferred_connection_if_ready() noexcept {
-llm/qbm-http.llm.md	src/qbm/http/1.1/client.cpp:1336-1429	e72712ee590f	Client::handle_connection_failure(std::string_view error, std::error_...
+llm/qbm-http.llm.md	src/qbm/http/1.1/client.cpp:1336-1432	d71d9f6a2476	Client::handle_connection_failure(std::string_view error, std::error_...
 llm/qbm-http.llm.md	src/qbm/http/1.1/client.cpp:354-373	604a36f12a0a	Client::~Client() {
 llm/qbm-http.llm.md	src/qbm/http/1.1/client.cpp:431-476	fdc86c3cdd68	Client::connect(ConnectionCallback callback) {
 llm/qbm-http.llm.md	src/qbm/http/1.1/client.cpp:505-522	dfe8e2d69f4f	Client::disconnect() {

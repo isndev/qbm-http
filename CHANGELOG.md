@@ -1277,6 +1277,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Fixed
 
+- HTTP/1.1 `get_stats()` counts a response with a nonempty `failure` as failed. A 502 from the server with no client failure counts as successful.
+
 - Without a shared owner, an HTTP/2 client refuses `connect()` before dialing and calls the callback once with `false`. During destruction it returns `false` without calling the callback.
 
 - An HTTP/1.1 connect timeout starts when the client accepts the attempt. It includes the wait for a previous close. Callbacks joining that attempt share its deadline.

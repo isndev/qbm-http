@@ -399,7 +399,9 @@ public:
         return _truncation_ok;
     }
 
-    /** @return Tuple of {total, successful, failed} request counts since construction. */
+    /** @return Tuple of {total, successful, failed} request counts since construction.
+     * A response with a client failure counts as failed. A peer's HTTP error status alone counts as successful.
+     */
     [[nodiscard]] std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>
     get_stats() const noexcept {
         return {_total_requests, _successful_requests, _failed_requests};

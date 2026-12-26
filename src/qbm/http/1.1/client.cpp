@@ -1359,7 +1359,10 @@ Client::handle_response(qb::http::Response response) noexcept {
     }
     auto       ctx        = std::move(_active_request);
     const bool keep_alive = response.keep_alive && !has_connection_close(response);
-    ++_successful_requests;
+    if (response.failure)
+        ++_failed_requests;
+    else
+        ++_successful_requests;
     if (keep_alive) {
         give(*ctx, [&] { return std::move(response); });
         if (!_intentional_disconnect) {
