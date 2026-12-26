@@ -40,9 +40,13 @@
  * @ingroup Http
  */
 
+#include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <future>
 #include <memory>
 #include <string>
+#include <thread>
 
 #include <gtest/gtest.h>
 
@@ -275,6 +279,44 @@ TEST_F(CoroServerTest, CoroMiddlewareManualContinueDoesNotDoubleAdvanceChain) {
     // The handler ran AFTER MW2 resumed and wrote X-MW2: it observed "yes".
     // A double-advance would have run the handler early -> "observed:".
     EXPECT_EQ(response.body().template as<std::string>(), "observed:yes");
+}
+
+/// Ends the run it is called under once @p over is set.
+void
+break_once(std::atomic<bool> const &over) {
+    if (over.load())
+        qb::io::async::break_parent();
+    else
+        qb::io::async::callback([&over] { break_once(over); }, 5ms);
+}
+
+// A server without actors is run as this module's pages show it: by `qb::io::async::run()`, which only a break ends. Its
+// coroutine handlers and middlewares answer there as they do under a pump of the program's own (Huly QB-1350).
+TEST(CoroServerWithoutActors, CoroutinesAnswerUnderARunThatOnlyABreakEnds) {
+    std::promise<std::uint16_t> listening;
+    std::atomic<bool>           over{false};
+    std::thread                 serving([&] {
+        qb::io::async::init();
+        CoroServer server;
+        if (server.transport().listen_v4(0, "127.0.0.1") != 0)
+            return listening.set_value(0);
+        server.start();
+        break_once(over);
+        listening.set_value(server.transport().local_endpoint().port());
+        qb::io::async::run();
+    });
+
+    qb::io::async::init();
+    if (auto const port = listening.get_future().get(); port != 0) {
+        auto const response =
+            qb::http::run_sync(qb::http::GET(qb::http::Request{{"http://localhost:" + std::to_string(port) + "/coro/hello"}}, kClientTimeout))
+                .response;
+        EXPECT_EQ(response.status(), qb::http::status::OK);
+        EXPECT_EQ(response.body().template as<std::string>(), "hi:yes");
+    } else
+        ADD_FAILURE() << "the server does not listen";
+    over = true;
+    serving.join();
 }
 
 // ===========================================================================
