@@ -129,7 +129,7 @@ public:
     void
     on(Protocol::request &&request) {
         if (!this->switch_protocol<WS_Protocol>(*this, request)) {
-            disconnect();
+            close_after_deliver();
         }
     }
 

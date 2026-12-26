@@ -171,7 +171,7 @@ The lifecycle hazard is the request context. When you upgrade (or otherwise tran
 // src: qbm/http/tests/system/ws/ws-lifecycle.cpp:129-134 (shape)
 void on(Protocol::request&& request) {      // HTTP upgrade arrives
     if (!this->switch_protocol<WS_Protocol>(*this, request))
-        disconnect();
+        close_after_deliver();              // the 400 is queued: closed once it is delivered
 }
 ```
 

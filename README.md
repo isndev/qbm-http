@@ -203,7 +203,7 @@ public:
 
     void on(Protocol::request &&request) {          // the RFC 6455 upgrade arrives
         if (!this->switch_protocol<WS_Protocol>(*this, request))
-            disconnect();
+            close_after_deliver();                  // the 400 is queued: closed once it is delivered
     }
 
     void on(WS_Protocol::message &&event) {         // a framed WS message

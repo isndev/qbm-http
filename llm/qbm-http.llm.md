@@ -488,7 +488,7 @@ public:
 
     void on(Protocol::request &&request) {                    // HTTP upgrade arrives
         if (!this->switch_protocol<ws_protocol>(*this, request))  // validates, queues 101, installs framer
-            disconnect();
+            close_after_deliver();                            // not an upgrade: the 400 is queued, closed once delivered
     }
     void on(ws_protocol::message &&event) {                   // a complete framed message
         *this << event.ws;                                    // echo (event.ws owns; event.data/.size are a view)
