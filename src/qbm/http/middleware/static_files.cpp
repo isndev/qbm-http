@@ -32,6 +32,9 @@
 #include <io.h> // _lseeki64, _fstat64 on the descriptor qb-io wraps its HANDLE in
 #include <windows.h>
 #else
+#include <cerrno>
+#include <dirent.h> // the entries of a listing: each_entry()
+#include <memory>
 #include <unistd.h> // lseek
 #endif
 
@@ -257,6 +260,8 @@ sanitize_and_resolve_path(const std::filesystem::path &base_path, std::string_vi
     std::error_code       ec_canonical;
     std::filesystem::path fully_resolved_path = std::filesystem::weakly_canonical(combined_path, ec_canonical);
 
+    if (ec_canonical == std::errc::not_enough_memory)
+        throw std::bad_alloc(); // no path outside the base: a request answered 500, not 403 (Huly QB-1284)
     if (ec_canonical) {
         return {};
     }
@@ -391,11 +396,90 @@ parse_byte_range(std::string_view range_header_value, long long total_file_size)
     return std::make_pair(total_file_size - suffix, suffix);
 }
 
+namespace {
+/// What a listing tells of one entry.
+struct ListedEntry {
+    std::string                             name; ///< in UTF-8
+    bool                                    is_directory = false;
+    std::optional<std::uintmax_t>           size;     ///< of a regular file
+    std::optional<std::chrono::sys_seconds> modified; ///< the second it falls in
+};
+
+/// Calls @p told with each entry of @p directory, in the file system's order. One whose name no URL reaches, or that cannot be
+/// read, is passed over: its error is its own (Huly QB-1284). The answer is what stopped the reading of the directory itself.
+template <typename Told>
+[[nodiscard]] std::error_code
+each_entry(const std::filesystem::path &directory, Told const &told) {
+#ifdef _WIN32
+    std::error_code ec;
+    for (std::filesystem::directory_iterator entries(directory, ec); !ec && entries != std::filesystem::directory_iterator{};
+         entries.increment(ec)) {
+        const auto &entry = *entries;
+        auto        name  = utf8_from_path(entry.path().filename());
+        if (!name)
+            continue;
+        ListedEntry listed;
+        listed.name = std::move(*name);
+        std::error_code entry_ec;
+        listed.is_directory = entry.is_directory(entry_ec);
+        if (entry_ec)
+            continue;
+        if (entry.is_regular_file(entry_ec)) {
+            if (const auto size = std::filesystem::file_size(entry, entry_ec); !entry_ec)
+                listed.size = size;
+        }
+        if (const auto modified = std::filesystem::last_write_time(entry, entry_ec); !entry_ec)
+            listed.modified = file_time_to_second(modified);
+        told(listed);
+    }
+    return ec;
+#else
+    // Not std::filesystem::directory_iterator: libstdc++ makes the path of each entry in a function it declares noexcept, and
+    // ends the program when there is no memory for one (Huly QB-1284).
+    struct Closes {
+        void
+        operator()(DIR *opened) const noexcept {
+            ::closedir(opened);
+        }
+    };
+    const std::unique_ptr<DIR, Closes> opened{::opendir(directory.c_str())};
+    if (!opened)
+        return {errno, std::generic_category()};
+    for (;;) {
+        errno                   = 0;
+        const auto *const entry = ::readdir(opened.get());
+        if (entry == nullptr)
+            return {errno, std::generic_category()}; // 0 at the end
+        const std::string_view name{entry->d_name};
+        if (name == "." || name == "..")
+            continue;
+        struct stat st{};
+        const bool  read = ::fstatat(::dirfd(opened.get()), entry->d_name, &st, 0) == 0; // through a link, to what it names
+        if (!read && (entry->d_type == DT_UNKNOWN || entry->d_type == DT_LNK))
+            continue;
+        ListedEntry listed;
+        listed.name         = name;
+        listed.is_directory = read ? S_ISDIR(st.st_mode) : entry->d_type == DT_DIR;
+        if (read && S_ISREG(st.st_mode))
+            listed.size = static_cast<std::uintmax_t>(st.st_size);
+        if (read)
+            listed.modified = std::chrono::sys_seconds{std::chrono::seconds{st.st_mtime}};
+        told(listed);
+    }
+#endif
+}
+} // namespace
+
 std::string
 generate_directory_listing_html(const std::filesystem::path &directory_path,
                                 std::string_view             request_uri_path, // The original URI path for link construction
                                 const StaticFilesOptions    &opts) {
-    std::ostringstream html;
+    // Not a stream: refused its memory, one drops what it is given and goes on, and a page cut short left as if whole (Huly
+    // QB-1284).
+    std::string html;
+    const auto  add = [&html](auto const &...parts) {
+        (html.append(parts), ...);
+    };
 
     const auto last_name = [](const std::filesystem::path &path) {
         return utf8_from_path(path.filename()).value_or("?");
@@ -424,14 +508,13 @@ generate_directory_listing_html(const std::filesystem::path &directory_path,
         dir_display_name_str = "/";
     }
 
-    html << "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n"
-         << "<title>Index of " << utility::escape_html(dir_display_name_str) << "</title>\n"
-         << "<style>body{font-family: sans-serif;} table{border-collapse: collapse; width:80%; margin: 20px auto;} th,td{border:1px solid "
-            "#ddd; padding:8px; text-align:left;} th{background-color:#f2f2f2;} a{text-decoration:none; color:#007bff;} "
-            "a:hover{text-decoration:underline;}</style>\n"
-         << "</head>\n<body>\n"
-         << "<h1>Index of " << utility::escape_html(dir_display_name_str) << "</h1>\n"
-         << "<table>\n<tr><th>Name</th><th>Size</th><th>Last Modified</th></tr>\n";
+    add("<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n", "<title>Index of ", utility::escape_html(dir_display_name_str),
+        "</title>\n",
+        "<style>body{font-family: sans-serif;} table{border-collapse: collapse; width:80%; margin: 20px auto;} th,td{border:1px solid "
+        "#ddd; padding:8px; text-align:left;} th{background-color:#f2f2f2;} a{text-decoration:none; color:#007bff;} "
+        "a:hover{text-decoration:underline;}</style>\n",
+        "</head>\n<body>\n", "<h1>Index of ", utility::escape_html(dir_display_name_str), "</h1>\n",
+        "<table>\n<tr><th>Name</th><th>Size</th><th>Last Modified</th></tr>\n");
 
     // Normalize request_uri_path: ensure it ends with a slash for correct relative links. The
     // path is the request's own (already percent-encoded) bytes and may legally hold '&': it is
@@ -453,46 +536,23 @@ generate_directory_listing_html(const std::filesystem::path &directory_path,
 
     // Parent directory link, if not at the root_directory of the options
     if (directory_path != opts.root_directory && directory_path.has_parent_path()) {
-        html << "<tr><td><a href=\"../\">../</a></td><td>-</td><td>-</td></tr>\n";
+        add("<tr><td><a href=\"../\">../</a></td><td>-</td><td>-</td></tr>\n");
     }
 
-    std::error_code ec;
-    for (std::filesystem::directory_iterator entries(directory_path, ec); !ec && entries != std::filesystem::directory_iterator{};
-         entries.increment(ec)) {
-        const auto &entry = *entries;
-        // One entry's errors are its own: left in `ec`, that of a link to nothing hid every entry after it (Huly QB-1284).
-        std::error_code entry_ec;
-
-        const auto named = utf8_from_path(entry.path().filename());
-        if (!named)
-            continue; // no URL reaches it, and the names beside it are still told
-        const bool is_directory = entry.is_directory(entry_ec);
-        if (entry_ec)
-            continue;
-        const std::string_view slash = is_directory ? "/" : "";
-
-        html << "<tr><td><a href=\"" << base_link_path << utility::uri_encode_component(*named) << slash << "\">"
-             << utility::escape_html(*named) << slash << "</a></td>";
-
-        const bool is_file = entry.is_regular_file(entry_ec);
-        const auto size    = is_file ? std::filesystem::file_size(entry, entry_ec) : 0;
-        if (is_file && !entry_ec) {
-            html << "<td>" << size << "</td>";
-        } else {
-            html << "<td>-</td>";
-        }
-
-        const auto        last_write = std::filesystem::last_write_time(entry, entry_ec);
-        const std::string date       = entry_ec ? std::string{} : last_modified_date(file_time_to_second(last_write));
-        html << "<td>" << (date.empty() ? std::string_view{"-"} : std::string_view{date}) << "</td></tr>\n";
-    }
-    if (ec) {
+    const auto stopped = each_entry(directory_path, [&](ListedEntry const &entry) {
+        const std::string_view slash = entry.is_directory ? "/" : "";
+        const std::string      date  = entry.modified ? last_modified_date(*entry.modified) : std::string{};
+        add("<tr><td><a href=\"", base_link_path, utility::uri_encode_component(entry.name), slash, "\">", utility::escape_html(entry.name),
+            slash, "</a></td><td>", entry.size ? std::to_string(*entry.size) : std::string("-"), "</td><td>",
+            date.empty() ? std::string_view{"-"} : std::string_view{date}, "</td></tr>\n");
+    });
+    if (stopped) {
         // Error during iteration itself
-        html << "<tr><td colspan=\"3\">Error reading directory contents.</td></tr>\n";
+        add("<tr><td colspan=\"3\">Error reading directory contents.</td></tr>\n");
     }
 
-    html << "</table>\n</body>\n</html>";
-    return html.str();
+    add("</table>\n</body>\n</html>");
+    return html;
 }
 
 // The file a body is read from (Huly QB-101): qb-io's descriptor, so that on Windows it is opened sharing delete (Huly

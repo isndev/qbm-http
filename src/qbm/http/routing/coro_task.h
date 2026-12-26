@@ -115,6 +115,38 @@ namespace detail {
 /// without having called `ctx->complete(...)` or `ctx->cancel()`.
 enum class DefaultCoroOutcome { COMPLETE_RESPONSE, CONTINUE_CHAIN };
 
+/// The coroutine of one request: @p handler, then what its end says of the request. Its frame is made in the call that spawns
+/// it and holds the handler, whose closure lives as long: refused its memory, that call throws, and the router answers. The
+/// frame of a closure given to spawn() is asked for in the loop, before any `try` of the closure's body: refused there, the
+/// request was never answered (Huly QB-1284).
+template <typename SessionType, typename CoroFn>
+[[nodiscard]] qb::io::async::task<void>
+run_coro_handler(CoroFn handler, DefaultCoroOutcome const default_outcome, char const *const kind, std::shared_ptr<Context<SessionType>> ctx) {
+    const auto completion_count_before = ctx->completion_count();
+    try {
+        co_await handler(ctx);
+        // Auto-complete only if user code did not already signal an outcome.
+        if (ctx->completion_count() == completion_count_before && !ctx->is_completed() && !ctx->is_cancelled()) {
+            ctx->complete(default_outcome == DefaultCoroOutcome::COMPLETE_RESPONSE ? AsyncTaskResult::COMPLETE : AsyncTaskResult::CONTINUE);
+        }
+    } catch (const std::exception &e) {
+        LOG_HTTP_ERROR("Coro " << kind << " exception: method=" << ctx->request().method() << " path=" << ctx->request().uri().path()
+                               << " what=" << e.what());
+        if (!ctx->is_completed() && !ctx->is_cancelled() && !ctx->stream()) { // an open stream owns the answer (QB-86)
+            qb::http::detail::answer_afresh(ctx->response(), qb::http::status::INTERNAL_SERVER_ERROR,
+                                            "Internal server error in coroutine handler.");
+            ctx->complete(AsyncTaskResult::ERROR);
+        }
+    } catch (...) {
+        LOG_HTTP_ERROR("Coro " << kind << " unknown exception: method=" << ctx->request().method() << " path=" << ctx->request().uri().path());
+        if (!ctx->is_completed() && !ctx->is_cancelled() && !ctx->stream()) { // an open stream owns the answer (QB-86)
+            qb::http::detail::answer_afresh(ctx->response(), qb::http::status::INTERNAL_SERVER_ERROR,
+                                            "Unknown internal server error in coroutine handler.");
+            ctx->complete(AsyncTaskResult::ERROR);
+        }
+    }
+}
+
 template <typename SessionType, typename CoroFn>
 [[nodiscard]] inline std::function<void(std::shared_ptr<Context<SessionType>>)>
 make_coro_task_runner(CoroFn handler, DefaultCoroOutcome default_outcome, const char *kind) {
@@ -123,39 +155,7 @@ make_coro_task_runner(CoroFn handler, DefaultCoroOutcome default_outcome, const 
             LOG_HTTP_ERROR("Coro " << kind << ": null context; dropping");
             return;
         }
-
-        auto spawn = [handler, default_outcome, kind, ctx]() mutable -> qb::io::async::task<void> {
-            const auto completion_count_before = ctx->completion_count();
-            try {
-                co_await handler(ctx);
-                // Auto-complete only if user code did not already signal an outcome.
-                if (ctx->completion_count() == completion_count_before && !ctx->is_completed() && !ctx->is_cancelled()) {
-                    ctx->complete(default_outcome == DefaultCoroOutcome::COMPLETE_RESPONSE ? AsyncTaskResult::COMPLETE
-                                                                                           : AsyncTaskResult::CONTINUE);
-                }
-            } catch (const std::exception &e) {
-                LOG_HTTP_ERROR("Coro " << kind << " exception: method=" << ctx->request().method() << " path=" << ctx->request().uri().path()
-                                       << " what=" << e.what());
-                if (!ctx->is_completed() && !ctx->is_cancelled() && !ctx->stream()) { // an open stream owns the answer (QB-86)
-                    ctx->response().status() = qb::http::status::INTERNAL_SERVER_ERROR;
-                    ctx->response().body()   = "Internal server error in coroutine handler.";
-                    ctx->response().set_header("Content-Type", "text/plain; charset=utf-8");
-                    ctx->complete(AsyncTaskResult::ERROR);
-                }
-            } catch (...) {
-                LOG_HTTP_ERROR("Coro " << kind << " unknown exception: method=" << ctx->request().method()
-                                       << " path=" << ctx->request().uri().path());
-                if (!ctx->is_completed() && !ctx->is_cancelled() && !ctx->stream()) { // an open stream owns the answer (QB-86)
-                    ctx->response().status() = qb::http::status::INTERNAL_SERVER_ERROR;
-                    ctx->response().body()   = "Unknown internal server error in coroutine handler.";
-                    ctx->response().set_header("Content-Type", "text/plain; charset=utf-8");
-                    ctx->complete(AsyncTaskResult::ERROR);
-                }
-            }
-            co_return;
-        };
-
-        qb::io::async::coro_scheduler().spawn(std::move(spawn));
+        qb::io::async::coro_scheduler().spawn(run_coro_handler<SessionType>(handler, default_outcome, kind, std::move(ctx)));
     };
 }
 

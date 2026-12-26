@@ -101,13 +101,12 @@ public:
                 ctx->complete(AsyncTaskResult::CONTINUE);
             }
         } catch (...) {
-            if (ctx->is_cancelled() || ctx->is_completed() || ctx->completion_count() != completion_before) {
-                return;
+            if (ctx->is_cancelled() || ctx->is_completed() || ctx->completion_count() != completion_before || ctx->stream()) {
+                return; // an open stream owns the answer (QB-86)
             }
             // Protect the middleware chain from user predicate/child middleware exceptions.
-            ctx->response().status() = qb::http::status::INTERNAL_SERVER_ERROR;
-            ctx->response().body()   = "Error during conditional middleware evaluation.";
-            ctx->response().set_header("Content-Type", "text/plain; charset=utf-8");
+            qb::http::detail::answer_afresh(ctx->response(), qb::http::status::INTERNAL_SERVER_ERROR,
+                                            "Error during conditional middleware evaluation.");
             ctx->complete(AsyncTaskResult::ERROR);
         }
     }
@@ -117,7 +116,7 @@ public:
      * @return The name of the middleware.
      */
     [[nodiscard]] std::string
-    name() const noexcept override {
+    name() const override {
         return _name;
     }
 

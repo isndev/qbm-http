@@ -59,7 +59,7 @@ public:
      * - Preferred encodings: those of {"zstd", "br", "gzip", "deflate"} this build registers, in that order --
      *   {"gzip", "deflate"} unless qb was built with `QB_WITH_ZSTD` / `QB_WITH_BROTLI` (3.3, Huly QB-93)
      */
-    CompressionOptions() noexcept;
+    CompressionOptions();
 
     /**
      * @brief Enables or disables compression of HTTP response bodies.
@@ -116,7 +116,7 @@ public:
      * factory level trades ratio for speed) -- each only when this build registers it.
      * @return A `CompressionOptions` instance with settings for maximum compression.
      */
-    [[nodiscard]] static CompressionOptions max_compression() noexcept;
+    [[nodiscard]] static CompressionOptions max_compression();
 
     /**
      * @brief Provides a pre-configured `CompressionOptions` instance optimized for faster compression speed.
@@ -124,7 +124,7 @@ public:
      * than zlib on small bodies) -- each only when this build registers it.
      * @return A `CompressionOptions` instance with settings for fast compression.
      */
-    [[nodiscard]] static CompressionOptions fast_compression() noexcept;
+    [[nodiscard]] static CompressionOptions fast_compression();
 
     // --- Getters ---
     [[nodiscard]] bool
@@ -265,7 +265,7 @@ public:
      * @brief Constructs `CompressionMiddleware` with default `CompressionOptions`.
      * @param name An optional name for this middleware instance, for logging or identification.
      */
-    explicit CompressionMiddleware(std::string name = "CompressionMiddleware") noexcept
+    explicit CompressionMiddleware(std::string name = "CompressionMiddleware")
         : _options() // Default constructed CompressionOptions
         , _name(std::move(name)) {}
 
@@ -340,7 +340,7 @@ public:
 
     /** @brief Gets the name of this middleware instance. */
     [[nodiscard]] std::string
-    name() const noexcept override {
+    name() const override {
         return _name;
     }
 
@@ -412,11 +412,13 @@ private:
     }
 
     /**
-     * @brief Compresses the response body in-place if `QB_HAS_COMPRESSION` is defined and conditions are met.
+     * @brief Compresses the response body if `QB_HAS_COMPRESSION` is defined and conditions are met.
      * Modifies the response object by replacing its body with compressed content and setting
      * `Content-Encoding`, `Vary`, and `Content-Length` headers.
      * @param ctx_ref Reference to the `Context` object containing the response.
-     * @throws std::runtime_error if compression fails (e.g., unsupported encoding within Body::compress).
+     * @throws std::runtime_error if compression fails (e.g., an encoding this build does not register), `std::bad_alloc`
+     *         when there is no memory for it: the response keeps the body it had and no header that says it is coded --
+     *         a `Vary` or a weak `ETag` may be there already, both true of it too (Huly QB-1284).
      */
     static void
     compress_response_body(Context<SessionType> &ctx_ref, const CompressionOptions &options) {
@@ -441,18 +443,16 @@ private:
             return;
         }
 
-        const std::size_t original_size = response.body().size();
-        const std::string original_body = response.body().as<std::string>();
+        // The coded octets stand beside the body until the head says what they are: refused its memory anywhere before that,
+        // the response leaves as the handler made it.
+        auto coded = detail::coded_form(response.body(), selected_encoding);
+        if (!coded || coded->empty())
+            return;
 
-        // Body::compress can throw std::runtime_error
-        std::size_t compressed_size = response.body().compress(selected_encoding);
-
-        if (compressed_size > 0 && compressed_size < original_size) {
-            // Only set headers if compression was effective
-            response.set_header("Content-Encoding", selected_encoding);
+        if (coded->size() < response.body().size()) {
+            // Only set headers if compression was effective. First the two that are true of the response either way.
             if (!vary_lists_accept_encoding(response))
                 response.add_header("Vary", "Accept-Encoding");
-            response.set_header("Content-Length", std::to_string(compressed_size));
             // The coded representation is not byte-equal, and a client that resumed it under a Range without If-Range
             // would splice identity octets into it: a strong ETag turns weak, Accept-Ranges goes (as on a stream,
             // Huly QB-1208).
@@ -461,13 +461,19 @@ private:
                 if (tag.size() < 2 || tag[0] != 'W' || tag[1] != '/')
                     response.set_header("ETag", "W/" + tag);
             }
+            try {
+                response.set_header("Content-Length", std::to_string(coded->size()));
+                response.set_header("Content-Encoding", selected_encoding);
+            } catch (...) {
+                response.remove_header("Content-Encoding"); // none was there
+                response.remove_header("Content-Length");   // the serializer writes the body's own
+                throw;
+            }
+            response.body() = std::move(*coded);
             response.remove_header("Accept-Ranges");
-        } else if (compressed_size > 0) {
-            response.body() = original_body;
-            response.remove_header("Content-Encoding");
+        } else {
             response.remove_header("Content-Length");
         }
-        // If compressed_size is 0 (e.g. error or empty result from compress not throwing), headers are not set.
 #else
         (void) ctx_ref; // Avoid unused parameter warning
 #endif
@@ -523,7 +529,7 @@ private:
      * @return The name of the best matching encoding (e.g., "gzip") or an empty string if no suitable match.
      */
     [[nodiscard]] static std::string
-    select_best_encoding(const RequestType &request, const CompressionOptions &options) noexcept {
+    select_best_encoding(const RequestType &request, const CompressionOptions &options) {
         const std::string &accept_encoding_header_str = request.header("Accept-Encoding");
 
         if (accept_encoding_header_str.empty()) {
@@ -570,7 +576,7 @@ private:
             return milli;
         };
 
-        auto parse_q_value = [parse_q_value_milli](std::string_view token) noexcept -> int {
+        auto parse_q_value = [parse_q_value_milli](std::string_view token) -> int { // splits its token: that asks for memory
             auto params = utility::split_string<std::string_view>(token, ";");
             for (std::size_t i = 1; i < params.size(); ++i) {
                 auto       param  = utility::trim_http_whitespace(params[i]);
@@ -640,8 +646,8 @@ private:
      */
     [[nodiscard]] static bool
     is_precompressed_content_type(const std::string &content_type_header) noexcept {
-        static const std::vector<std::string_view> compressed_mime_types = {
-            // Use string_view for efficiency
+        static constexpr std::string_view compressed_mime_types[] = {
+            // no memory asked: this function is noexcept
             "image/jpeg",
             "image/png",
             "image/gif",

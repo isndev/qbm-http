@@ -125,7 +125,7 @@ public:
 
     /** @brief Gets the configured name of this middleware instance. */
     [[nodiscard]] std::string
-    name() const noexcept override {
+    name() const override {
         return _name;
     }
 

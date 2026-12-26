@@ -336,29 +336,13 @@ private:
     /**
      * @brief (Private) The answer of a cancelled context whose stream was begun but whose head never left (Huly QB-101):
      *        a PRE_RESPONSE_SEND hook cancelled it inside `begin_stream()` -- `cancel()` or `complete(CANCELLED)` -- or
-     *        the stream was buffered. It answers `503`, with no body and none of the representation headers of the head
-     *        the stream would have sent -- its type, framing, coding, range, language, location, disposition, validators
-     *        and caching policy describe a body this answer does not carry: a length kept with no body leaves the peer
-     *        waiting for bytes that never come, a validator lets a cache refresh a stored error with the resource's.
+     *        the stream was buffered. It answers `503`, with nothing of the head the stream would have sent (detail::answer_afresh()).
      *        Applied at the first cancellation of a stream whose answer was not decided yet (a buffered stream that
      *        ended keeps the answer it decided), before any finalisation is held back.
      */
     void
     answer_unsent_stream_cancelled_internal() noexcept {
-        _response.status() = qb::http::status::SERVICE_UNAVAILABLE;
-        _response.body().clear();
-        _response.remove_header("Content-Type");
-        _response.remove_header("Content-Length");
-        _response.remove_header("Transfer-Encoding");
-        _response.remove_header("Content-Encoding");
-        _response.remove_header("Content-Range");
-        _response.remove_header("Content-Language");
-        _response.remove_header("Content-Location");
-        _response.remove_header("Content-Disposition");
-        _response.remove_header("ETag");
-        _response.remove_header("Last-Modified");
-        _response.remove_header("Cache-Control");
-        _response.remove_header("Expires");
+        detail::answer_afresh(_response, qb::http::status::SERVICE_UNAVAILABLE);
     }
 
     /**
@@ -452,6 +436,8 @@ private:
                     // Only call complete() if context is not already finalized or cancelled
                     // This prevents double finalization and ensures robust error handling
                     if (!is_cancelled_or_done_internal()) {
+                        if (!_stream_completes)
+                            detail::answer_afresh(_response, qb::http::status::INTERNAL_SERVER_ERROR);
                         this->complete(AsyncTaskResult::ERROR);
                     }
                     // If already finalized/cancelled, the exception is ignored as the context

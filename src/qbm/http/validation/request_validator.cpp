@@ -128,6 +128,8 @@ RequestValidator::validate(qb::http::Request &request, Result &result, const qb:
                     for (const auto &sanitizer_func : it_sanitizers->second) {
                         try {
                             value_str = sanitizer_func(value_str);
+                        } catch (std::bad_alloc const &) {
+                            throw; // no memory to clean the value is no verdict on it
                         } catch (const std::exception &e) {
                             query_sanitize_result.add_error("query." + param_name, "sanitizeException.query",
                                                             "Query sanitizer threw exception: " + std::string(e.what()), value_str);
@@ -172,6 +174,8 @@ RequestValidator::validate(qb::http::Request &request, Result &result, const qb:
                             } else {
                                 value_str = sanitizer_func(value_str);
                             }
+                        } catch (std::bad_alloc const &) {
+                            throw; // no memory to clean the value is no verdict on it
                         } catch (const std::exception &e) {
                             header_sanitize_result.add_error("header." + header_name, "sanitizeException.header",
                                                              "Header sanitizer threw exception: " + std::string(e.what()), value_str);
@@ -204,6 +208,8 @@ RequestValidator::validate(qb::http::Request &request, Result &result, const qb:
             qb::json body_json = qb::json::parse(request.body().as<std::string_view>());
             try {
                 _body_sanitizer->sanitize(body_json);
+            } catch (std::bad_alloc const &) {
+                throw; // as above
             } catch (const std::exception &e) {
                 sanitize_body_result.add_error("body", "sanitizeException.body", "Body sanitizer threw exception: " + std::string(e.what()),
                                                request.body().as<std::string_view>());

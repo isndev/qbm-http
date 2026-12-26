@@ -415,7 +415,7 @@ public:
 
     /** @brief Gets the configured name of this middleware instance. */
     [[nodiscard]] std::string
-    name() const noexcept override {
+    name() const override {
         return _name;
     }
 
@@ -499,6 +499,8 @@ private:
                             return value;
                         }
                     }
+                } catch (std::bad_alloc const &) {
+                    throw; // no memory to read the form is no missing token
                 } catch (...) {
                     // Malformed/unsupported body format: treat as missing token.
                 }

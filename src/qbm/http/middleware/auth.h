@@ -182,7 +182,7 @@ public:
      * @return The name of the middleware.
      */
     [[nodiscard]] std::string
-    name() const noexcept override {
+    name() const override {
         return _name;
     }
 
@@ -243,8 +243,8 @@ public:
      * @return Reference to this `AuthMiddleware` instance for chaining.
      */
     AuthMiddleware &
-    with_options(const auth::Options &options) noexcept {
-        _auth_manager.set_options(options); // AuthManager::set_options is noexcept
+    with_options(const auth::Options &options) { // copies the options: that asks for memory
+        _auth_manager.set_options(options);
         return *this;
     }
 

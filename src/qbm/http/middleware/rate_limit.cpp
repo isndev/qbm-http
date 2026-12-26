@@ -17,7 +17,7 @@
 namespace qb::http {
 
 RateLimitOptions
-RateLimitOptions::permissive() noexcept {
+RateLimitOptions::permissive() {
     return RateLimitOptions()
         .max_requests(1000) // Higher limit
         .window(std::chrono::minutes(1))
@@ -25,7 +25,7 @@ RateLimitOptions::permissive() noexcept {
 }
 
 RateLimitOptions
-RateLimitOptions::secure() noexcept {
+RateLimitOptions::secure() {
     return RateLimitOptions()
         .max_requests(60) // Stricter limit
         .window(std::chrono::minutes(1))

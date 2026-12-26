@@ -565,6 +565,15 @@ TEST_F(JwtMiddlewareTest, ThrowingValidatorIsConvertedToUnauthorized) {
     EXPECT_FALSE(_session->_final_handler_called);
 }
 
+// No memory to judge a token is no verdict on it (Huly QB-1284): not the 401 of a validator that threw anything else.
+TEST_F(JwtMiddlewareTest, AValidatorRefusedItsMemoryIsNoVerdict) {
+    _jwt_mw->with_validator([](const qb::json &, JwtErrorInfo &) -> bool { throw std::bad_alloc(); });
+
+    EXPECT_NO_THROW(run(_jwt_mw, bearer(make_token({{"sub", "vt"}}))));
+    EXPECT_EQ(status(), qb::http::status::INTERNAL_SERVER_ERROR);
+    EXPECT_FALSE(_session->_final_handler_called);
+}
+
 // ---------------------------------------------------------------------------
 // Custom error / success handlers
 // ---------------------------------------------------------------------------
@@ -618,6 +627,26 @@ TEST_F(JwtMiddlewareTest, ThrowingSuccessHandlerReturnsInternalServerError) {
     EXPECT_NO_THROW(run(_jwt_mw, bearer(make_token({{"sub", "st"}}))));
     EXPECT_EQ(status(), qb::http::status::INTERNAL_SERVER_ERROR);
     EXPECT_NE(body().find("Error in JWT success handler"), std::string::npos);
+    EXPECT_FALSE(_session->_final_handler_called);
+}
+
+// A success handler that has begun a stream has answered: what it throws then writes no second answer.
+TEST_F(JwtMiddlewareTest, ASuccessHandlerThatThrowsOnceItsStreamIsOpenLeavesTheAnswerToIt) {
+    std::shared_ptr<qb::http::Context<MockJwtSession>>        kept; // as a producer keeps it until the stream ends
+    std::shared_ptr<qb::http::ResponseStream<MockJwtSession>> stream;
+    _jwt_mw->with_success_handler([&](std::shared_ptr<qb::http::Context<MockJwtSession>> ctx, const qb::json &) {
+        ctx->response().status() = qb::http::status::ACCEPTED;
+        stream                   = ctx->begin_stream();
+        kept                     = ctx;
+        throw std::runtime_error("success handler crash");
+    });
+
+    EXPECT_NO_THROW(run(_jwt_mw, bearer(make_token({{"sub", "st"}}))));
+    ASSERT_NE(stream, nullptr);
+    EXPECT_EQ(stream->write("the stream's"), qb::http::ResponseStream<MockJwtSession>::write_result::taken);
+    stream->end();
+    EXPECT_EQ(status(), qb::http::status::ACCEPTED);
+    EXPECT_EQ(body(), "the stream's");
     EXPECT_FALSE(_session->_final_handler_called);
 }
 

@@ -24,6 +24,7 @@
 #include <ctime>   // For std::time_t, std::time, std::gmtime (if timestamp_to_iso8601 were used)
 #include <iomanip> // For std::put_time, std::get_time (if ISO8601 helpers were used)
 #include <limits>
+#include <new>
 #include <sstream> // For std::ostringstream, std::istringstream (if ISO8601 helpers were used)
 
 namespace qb {
@@ -60,6 +61,8 @@ decode_unverified_payload(const std::string &token) {
     try {
         const auto token_parts = qb::jwt::decode(token);
         return json::parse(token_parts.payload);
+    } catch (std::bad_alloc const &) {
+        throw; // the token was not judged
     } catch (...) {
         return std::nullopt;
     }
@@ -386,6 +389,8 @@ Manager::verify_token(const std::string &token) const {
                     user.roles.push_back(role.get<std::string>());
                 }
             }
+        } catch (std::bad_alloc const &) {
+            throw; // a user with some of its roles would be refused for the others
         } catch (...) {
             // SECURITY FIX: Add logging for silent exception swallowing
             // In case of parsing error, leave roles empty but log for audit trail
@@ -406,6 +411,8 @@ Manager::verify_token(const std::string &token) const {
                     }
                 }
             }
+        } catch (std::bad_alloc const &) {
+            throw;
         } catch (...) {
             // SECURITY FIX: Add logging for silent exception swallowing
             // In case of parsing error, leave metadata empty but log for audit trail

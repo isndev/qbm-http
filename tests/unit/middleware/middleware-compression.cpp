@@ -59,13 +59,14 @@ protected:
 
     qb::http::RouteHandlerFn<MockMiddlewareSession>
     body_emitting_handler(const std::string &response_body, const std::string &content_type = "text/plain") {
-        return [this, response_body, content_type](std::shared_ptr<qb::http::Context<MockMiddlewareSession>> ctx) {
-            _session->_final_handler_called = true;
-            ctx->response().status()        = qb::http::status::OK;
-            ctx->response().set_header("Content-Type", content_type);
-            ctx->response().body() = response_body;
-            ctx->complete();
-        };
+        return
+            [this, response_body = response_body, content_type = content_type](std::shared_ptr<qb::http::Context<MockMiddlewareSession>> ctx) {
+                _session->_final_handler_called = true;
+                ctx->response().status()        = qb::http::status::OK;
+                ctx->response().set_header("Content-Type", content_type);
+                ctx->response().body() = response_body;
+                ctx->complete();
+            };
     }
 
     /** @brief Mounts @p mw ahead of a GET handler at @p path emitting @p body, then routes @p req. */

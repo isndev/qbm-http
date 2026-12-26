@@ -118,9 +118,8 @@ public:
             }
             // If middleware throws, it means it didn't call complete. We should signal error.
             if (ctx && !ctx->is_completed() && !ctx->is_cancelled() && !ctx->stream()) { // an open stream owns the answer (QB-86)
-                ctx->response().status()                     = qb::http::status::INTERNAL_SERVER_ERROR;
-                const qb::http::AsyncTaskResult error_result = qb::http::AsyncTaskResult::ERROR;
-                ctx->complete(error_result);
+                qb::http::detail::answer_afresh(ctx->response(), qb::http::status::INTERNAL_SERVER_ERROR);
+                ctx->complete(qb::http::AsyncTaskResult::ERROR);
             }
         } catch (...) {
             if (ctx) {
@@ -131,9 +130,8 @@ public:
                 LOG_HTTP_ERROR("MiddlewareTask [" << name() << "]: Unknown exception during process()");
             }
             if (ctx && !ctx->is_completed() && !ctx->is_cancelled() && !ctx->stream()) { // an open stream owns the answer (QB-86)
-                ctx->response().status()                     = qb::http::status::INTERNAL_SERVER_ERROR;
-                const qb::http::AsyncTaskResult error_result = qb::http::AsyncTaskResult::ERROR;
-                ctx->complete(error_result);
+                qb::http::detail::answer_afresh(ctx->response(), qb::http::status::INTERNAL_SERVER_ERROR);
+                ctx->complete(qb::http::AsyncTaskResult::ERROR);
             }
         }
     }
@@ -237,9 +235,7 @@ public:
                 LOG_HTTP_ERROR("FunctionalMiddleware [" << _name << "]: Exception during process() - " << e.what());
             }
             if (ctx && !ctx->is_completed() && !ctx->is_cancelled() && !ctx->stream()) { // an open stream owns the answer (QB-86)
-                ctx->response().status() = qb::http::status::INTERNAL_SERVER_ERROR;
-                ctx->response().body()   = "Internal Server Error";
-                ctx->response().set_header("Content-Type", "text/plain; charset=utf-8");
+                qb::http::detail::answer_afresh(ctx->response(), qb::http::status::INTERNAL_SERVER_ERROR, "Internal Server Error");
                 ctx->complete(qb::http::AsyncTaskResult::ERROR);
             }
         } catch (...) {
@@ -251,9 +247,7 @@ public:
                 LOG_HTTP_ERROR("FunctionalMiddleware [" << _name << "]: Unknown exception during process()");
             }
             if (ctx && !ctx->is_completed() && !ctx->is_cancelled() && !ctx->stream()) { // an open stream owns the answer (QB-86)
-                ctx->response().status() = qb::http::status::INTERNAL_SERVER_ERROR;
-                ctx->response().body()   = "Internal Server Error";
-                ctx->response().set_header("Content-Type", "text/plain; charset=utf-8");
+                qb::http::detail::answer_afresh(ctx->response(), qb::http::status::INTERNAL_SERVER_ERROR, "Internal Server Error");
                 ctx->complete(qb::http::AsyncTaskResult::ERROR);
             }
         }

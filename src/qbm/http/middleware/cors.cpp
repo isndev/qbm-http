@@ -16,12 +16,14 @@
 namespace qb::http {
 
 [[nodiscard]] bool
-regex_match_with_timeout(const std::string &origin, const std::regex &pattern, qb::duration /*timeout*/) noexcept {
+regex_match_with_timeout(const std::string &origin, const std::regex &pattern, qb::duration /*timeout*/) {
     try {
         if (origin.length() > cors_security_limits::MAX_ORIGIN_LENGTH) {
             return false;
         }
         return std::regex_match(origin, pattern);
+    } catch (std::bad_alloc const &) {
+        throw; // the origin was not judged
     } catch (...) {
         return false;
     }
@@ -75,8 +77,10 @@ CorsOptions::is_origin_allowed(const std::string &origin) const {
                 // A pattern given up on (a back-reference alone can be) has not matched: the next one is asked.
                 return std::any_of(_patterns.begin(), _patterns.end(),
                                    [&](auto const &pattern) { return pattern.matches(origin) == detail::pattern_answer::yes; });
+            } catch (std::bad_alloc const &) {
+                throw; // The origin was not judged: the exception grants nothing, and the request is answered 500.
             } catch (...) {
-                return false; // Fail closed: memory refused grants nothing.
+                return false; // Fail closed.
             }
         case OriginMatchStrategy::Function:
             if (!_origin_matcher_fn) {
@@ -84,6 +88,8 @@ CorsOptions::is_origin_allowed(const std::string &origin) const {
             }
             try {
                 return _origin_matcher_fn(origin);
+            } catch (std::bad_alloc const &) {
+                throw; // as above
             } catch (...) {
                 // Fail closed: an exception in user matcher must not
                 // grant CORS access or break request processing.

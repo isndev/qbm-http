@@ -70,6 +70,7 @@ constexpr qb::duration MAX_REGEX_EXECUTION_TIME = std::chrono::milliseconds{100}
  * @param origin The origin string to match
  * @param pattern The regex pattern
  * @return true if matches, false otherwise or if the origin exceeds the safety cut-off
+ * @throws std::bad_alloc when there is no memory to match: the origin was not judged (Huly QB-1284).
  *
  * @note ReDoS mitigation is enforced by bounding the origin length. qb's HTTP stack is
  *       strictly single-threaded per listener (see qb::io::async::listener contract), so
@@ -84,7 +85,7 @@ constexpr qb::duration MAX_REGEX_EXECUTION_TIME = std::chrono::milliseconds{100}
  */
 [[nodiscard]] bool regex_match_with_timeout(const std::string &origin, const std::regex &pattern,
                                             qb::duration /*timeout*/
-                                            = cors_security_limits::MAX_REGEX_EXECUTION_TIME) noexcept;
+                                            = cors_security_limits::MAX_REGEX_EXECUTION_TIME);
 
 /**
  * @brief Configuration options for Cross-Origin Resource Sharing (CORS).

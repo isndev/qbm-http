@@ -279,6 +279,27 @@ TEST_F(RateLimitFastTest, ThrowingCustomExtractorFallsBackToDefaultExtraction) {
     EXPECT_EQ(_session->_response.status(), qb::http::status::TOO_MANY_REQUESTS);
 }
 
+// Refused its memory, the extractor has not said who asks: counted under another name, the client got more than its share,
+// or used that of another (Huly QB-1284). The request is answered 500 and counted for nobody.
+TEST_F(RateLimitFastTest, AnExtractorRefusedItsMemoryCountsNobody) {
+    bool                       refused = true;
+    qb::http::RateLimitOptions options;
+    options.max_requests(1).window(std::chrono::minutes(5));
+    options.client_id_extractor<MockMiddlewareSession>([&refused](const qb::http::Context<MockMiddlewareSession> &) -> std::string {
+        if (refused)
+            throw std::bad_alloc();
+        return "10.0.0.1"; // what the built-in extractor reads too
+    });
+    auto mw = qb::http::rate_limit_middleware<MockMiddlewareSession>(options);
+
+    EXPECT_NO_THROW(configure_router_and_run(mw, request_for("/mw_test", "10.0.0.1")));
+    EXPECT_EQ(_session->_response.status(), qb::http::status::INTERNAL_SERVER_ERROR);
+
+    refused = false;
+    configure_router_and_run(mw, request_for("/mw_test", "10.0.0.1"));
+    EXPECT_EQ(_session->_response.status(), qb::http::status::OK);
+}
+
 TEST_F(RateLimitFastTest, EmptyClientIdIsASingleTrackedBucket) {
     qb::http::RateLimitOptions options;
     options.max_requests(1).window(std::chrono::minutes(5));

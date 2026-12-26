@@ -63,7 +63,7 @@ protected:
     /** @brief Terminal handler recording reachability. */
     qb::http::RouteHandlerFn<Session>
     success_route_handler(const std::string &id = "SuccessHandler") {
-        return [this, id](std::shared_ptr<qb::http::Context<Session>> ctx) {
+        return [this, id = id](std::shared_ptr<qb::http::Context<Session>> ctx) {
             if (_session) {
                 _session->_final_handler_called = true;
             }
@@ -385,6 +385,56 @@ TEST_F(ValidationMiddlewareTest, SanitizerGatesRuleSoValidationPassesAfterTransf
 
     EXPECT_TRUE(_session->_final_handler_called);
     EXPECT_EQ(_session->_response.status(), qb::http::status::OK);
+}
+
+// No memory to judge a value is no verdict on it (Huly QB-1284): 500, not the 400 of a value refused, whichever of the
+// program's functions had none.
+TEST_F(ValidationMiddlewareTest, AFunctionRefusedItsMemoryIsNoVerdict) {
+    struct Refused final : IRule {
+        [[nodiscard]] bool
+        validate(qb::json const &, std::string const &, Result &) const override {
+            throw std::bad_alloc();
+        }
+        [[nodiscard]] std::string
+        rule_name() const override {
+            return "refused";
+        }
+    };
+    auto const refused = [](std::string const &) -> std::string {
+        throw std::bad_alloc();
+    };
+    std::vector<std::pair<char const *, std::function<void(RequestValidator &)>>> const functions{
+        {"a query sanitizer", [&](RequestValidator &v) { v.add_query_param_sanitizer("name", refused); }},
+        {"a header sanitizer", [&](RequestValidator &v) { v.add_header_sanitizer("X-Name", refused); }},
+        {"a body sanitizer", [&](RequestValidator &v) { v.add_body_sanitizer("name", refused); }},
+        {"a parser",
+         [](RequestValidator &v) {
+             v.for_query_param(
+                 "name", ParameterRuleSet("name").set_custom_parser([](std::string const &, bool &) -> qb::json { throw std::bad_alloc(); }));
+         }},
+        {"a rule", [](RequestValidator &v) {
+             v.for_query_param("name", ParameterRuleSet("name").set_type(DataType::STRING).add_rule(std::make_shared<Refused>()));
+         }},
+    };
+    for (auto const &[which, add] : functions) {
+        SCOPED_TRACE(which);
+        auto const validator = std::make_shared<RequestValidator>();
+        add(*validator);
+        _router = std::make_unique<qb::http::Router<Session>>();
+        _router->use(qb::http::validation_middleware<Session>(validator));
+        _router->post("/judged", [this](std::shared_ptr<qb::http::Context<Session>> ctx) {
+            _session->_final_handler_called = true;
+            ctx->complete();
+        });
+        _router->compile();
+        _session->reset();
+        auto request = val_request("/judged?name=a", qb::http::method::POST);
+        request.set_header("X-Name", "a");
+        request.body() = std::string(R"({"name":"a"})");
+        _router->route(_session, std::move(request));
+        EXPECT_EQ(_session->_response.status(), qb::http::status::INTERNAL_SERVER_ERROR);
+        EXPECT_FALSE(_session->_final_handler_called);
+    }
 }
 
 } // namespace

@@ -104,9 +104,8 @@ public:
                 LOG_HTTP_ERROR("RouteLambdaTask [" << name() << "]: Exception in route handler - " << e.what());
             }
             if (ctx && !ctx->is_completed() && !ctx->is_cancelled() && !ctx->stream()) { // an open stream owns the answer (QB-86)
-                ctx->response().status() = qb::http::status::INTERNAL_SERVER_ERROR;
-                ctx->response().body()   = "Internal server error in route handler.";
-                ctx->response().set_header("Content-Type", "text/plain; charset=utf-8");
+                qb::http::detail::answer_afresh(ctx->response(), qb::http::status::INTERNAL_SERVER_ERROR,
+                                                "Internal server error in route handler.");
                 ctx->complete(AsyncTaskResult::ERROR);
             }
         } catch (...) {
@@ -119,9 +118,8 @@ public:
                 LOG_HTTP_ERROR("RouteLambdaTask [" << name() << "]: Unknown exception in route handler");
             }
             if (ctx && !ctx->is_completed() && !ctx->is_cancelled() && !ctx->stream()) { // an open stream owns the answer (QB-86)
-                ctx->response().status() = qb::http::status::INTERNAL_SERVER_ERROR;
-                ctx->response().body()   = "Unknown internal server error in route handler.";
-                ctx->response().set_header("Content-Type", "text/plain; charset=utf-8");
+                qb::http::detail::answer_afresh(ctx->response(), qb::http::status::INTERNAL_SERVER_ERROR,
+                                                "Unknown internal server error in route handler.");
                 ctx->complete(AsyncTaskResult::ERROR);
             }
         }
@@ -189,9 +187,8 @@ public:
                 LOG_HTTP_ERROR("CustomRouteAdapterTask [" << name() << "]: Exception in custom route handler - " << e.what());
             }
             if (ctx && !ctx->is_completed() && !ctx->is_cancelled() && !ctx->stream()) { // an open stream owns the answer (QB-86)
-                ctx->response().status() = qb::http::status::INTERNAL_SERVER_ERROR;
-                ctx->response().body()   = "Internal server error in custom route handler.";
-                ctx->response().set_header("Content-Type", "text/plain; charset=utf-8");
+                qb::http::detail::answer_afresh(ctx->response(), qb::http::status::INTERNAL_SERVER_ERROR,
+                                                "Internal server error in custom route handler.");
                 ctx->complete(AsyncTaskResult::ERROR);
             }
         } catch (...) {
@@ -204,9 +201,8 @@ public:
                 LOG_HTTP_ERROR("CustomRouteAdapterTask [" << name() << "]: Unknown exception in custom route handler");
             }
             if (ctx && !ctx->is_completed() && !ctx->is_cancelled() && !ctx->stream()) { // an open stream owns the answer (QB-86)
-                ctx->response().status() = qb::http::status::INTERNAL_SERVER_ERROR;
-                ctx->response().body()   = "Unknown internal server error in custom route handler.";
-                ctx->response().set_header("Content-Type", "text/plain; charset=utf-8");
+                qb::http::detail::answer_afresh(ctx->response(), qb::http::status::INTERNAL_SERVER_ERROR,
+                                                "Unknown internal server error in custom route handler.");
                 ctx->complete(AsyncTaskResult::ERROR);
             }
         }
@@ -310,7 +306,7 @@ public:
      * @return A string like "Route: GET /path/to/resource (HandlerName)".
      */
     [[nodiscard]] std::string
-    get_node_name() const noexcept override {
+    get_node_name() const override {
         return "Route: " + std::to_string(_http_method) + " (" + _route_name_for_log + ")";
     }
 

@@ -231,7 +231,7 @@ private:
          * @param t The type of the node.
          * @param seg The segment string or parameter/wildcard name associated with this node.
          */
-        Node(NodeType t = NodeType::STATIC, std::string_view seg = "") noexcept
+        Node(NodeType t = NodeType::STATIC, std::string_view seg = "")
             : type(t)
             , segment_match(seg) {}
     };

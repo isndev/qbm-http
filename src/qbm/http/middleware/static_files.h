@@ -21,6 +21,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <new> // For std::bad_alloc
 #include <optional>
 #include <sstream>
 #include <string>
@@ -355,6 +356,8 @@ trim_optional_whitespace(std::string_view value) noexcept {
  *                                   when a prefix was stripped (Huly QB-1187).
  * @return The fully-resolved, in-base path, or an empty path if the input is
  *         unsafe or escapes the base directory.
+ * @throws std::bad_alloc when there is no memory to resolve it, the system's
+ *         own included: that says nothing of where the path leads.
  */
 std::filesystem::path sanitize_and_resolve_path(const std::filesystem::path &base_path, std::string_view original_relative_path_sv);
 
@@ -695,6 +698,8 @@ public:
                 const std::filesystem::path index_file_path = target_file_abs / index_name;
                 std::error_code             index_canonical_ec;
                 const auto                  canonical_index = std::filesystem::weakly_canonical(index_file_path, index_canonical_ec);
+                if (index_canonical_ec == std::errc::not_enough_memory)
+                    throw std::bad_alloc(); // as sanitize_and_resolve_path(): no reason to refuse the index
 
                 // The configured index name is a filesystem path, not a URI: keep
                 // literal '%' bytes, but require the resulting file to remain below

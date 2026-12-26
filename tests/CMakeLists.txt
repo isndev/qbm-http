@@ -389,6 +389,8 @@ if (NOT (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT APPLE
     qhttp_test(unit body-alloc-failure unit/message/body-alloc-failure.cpp EXTRA_LABELS message)
     # A cancellation whose reason cannot be allocated (Huly QB-1284): the same, for each allocation of Context::cancel().
     qhttp_test(unit context-cancel-alloc-failure unit/routing/context-cancel-alloc-failure.cpp EXTRA_LABELS routing)
+    # A request through each middleware of the module, each of its allocations refused in turn (Huly QB-1284): the same.
+    qhttp_test(unit middleware-alloc-failure unit/middleware/middleware-alloc-failure.cpp EXTRA_LABELS middleware)
     # A request cancelled with no memory for its reason, on the three servers (Huly QB-1284): the same.
     qhttp_test(system cancel-alloc-failure system/server/cancel-alloc-failure.cpp REQUIRES ssl live EXTRA_LABELS http1 http2 ssl)
     # What throws while a request is routed, on the servers of the three protocols (Huly QB-1284): the same.

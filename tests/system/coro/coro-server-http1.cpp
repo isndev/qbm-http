@@ -97,6 +97,12 @@ public:
             co_return;
         });
 
+        router().get("/coro/boom/int", [](auto /*ctx*/) -> qb::io::async::task<void> {
+            co_await qb::io::async::sleep(1ms);
+            throw 1;
+            co_return;
+        });
+
         // ---- Coro MIDDLEWARE that throws: must also translate to 500 ----
         {
             auto throwing = router().group("/coro/mw-throws");
@@ -236,6 +242,8 @@ TEST_F(CoroServerTest, CoroHandlerExplicitCompleteIsPreserved) {
 
 TEST_F(CoroServerTest, CoroHandlerExceptionTranslatesTo500) {
     auto response = get("/coro/boom");
+    EXPECT_EQ(response.status(), qb::http::status::INTERNAL_SERVER_ERROR);
+    response = get("/coro/boom/int"); // whatever its type
     EXPECT_EQ(response.status(), qb::http::status::INTERNAL_SERVER_ERROR);
 }
 

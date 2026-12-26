@@ -79,7 +79,7 @@ public:
      * - Message on limit: "Rate limit exceeded. Please try again later."
      * Client ID extraction defaults to using X-Forwarded-For or a session placeholder.
      */
-    RateLimitOptions() noexcept
+    RateLimitOptions()
         : _max_requests(100)
         , _window(std::chrono::minutes(1))
         , _status_code(qb::http::status::TOO_MANY_REQUESTS)
@@ -178,7 +178,7 @@ public:
      * Defaults: 1000 requests per minute.
      * @return A `RateLimitOptions` instance with permissive settings.
      */
-    [[nodiscard]] static RateLimitOptions permissive() noexcept;
+    [[nodiscard]] static RateLimitOptions permissive();
 
     /**
      * @brief Provides a pre-configured `RateLimitOptions` instance with more restrictive, secure defaults.
@@ -186,7 +186,7 @@ public:
      * Defaults: 60 requests per minute.
      * @return A `RateLimitOptions` instance with secure settings.
      */
-    [[nodiscard]] static RateLimitOptions secure() noexcept;
+    [[nodiscard]] static RateLimitOptions secure();
 
     // --- Getters ---
     [[nodiscard]] size_t
@@ -237,6 +237,8 @@ public:
                 return _client_id_extractor_fn(static_cast<const void *>(&ctx));
             } catch (const std::bad_function_call & /*e*/) {
                 // Fallthrough to default if custom extractor fails (e.g. null after move)
+            } catch (std::bad_alloc const &) {
+                throw; // counted under another client's name otherwise
             } catch (...) {
                 // Fall through to the built-in extractor to keep middleware resilient.
             }
@@ -363,7 +365,7 @@ public:
      * @brief Constructs `RateLimitMiddleware` with default `RateLimitOptions`.
      * @param name An optional name for this middleware instance (for logging/debugging).
      */
-    explicit RateLimitMiddleware(std::string name = "RateLimitMiddleware") noexcept
+    explicit RateLimitMiddleware(std::string name = "RateLimitMiddleware")
         : _options(std::make_shared<RateLimitOptions>())
         , // Uses default RateLimitOptions
         _name(std::move(name)) {}
@@ -373,9 +375,7 @@ public:
      * @param options The rate limiting configuration. Passed by value and moved.
      * @param name An optional name for this middleware instance.
      */
-    explicit RateLimitMiddleware(
-        RateLimitOptions options,
-        std::string      name = "RateLimitMiddleware") noexcept // Assuming make_shared and RateLimitOptions move ctor are noexcept
+    explicit RateLimitMiddleware(RateLimitOptions options, std::string name = "RateLimitMiddleware")
         : _options(std::make_shared<RateLimitOptions>(std::move(options)))
         , _name(std::move(name)) {}
 
@@ -553,7 +553,7 @@ public:
 
     /** @brief Gets the configured name of this middleware instance. */
     [[nodiscard]] std::string
-    name() const noexcept override {
+    name() const override {
         return _name;
     }
 
@@ -774,7 +774,7 @@ rate_limit_middleware(RateLimitOptions   options = RateLimitOptions(), // Pass b
  */
 template <typename SessionType>
 [[nodiscard]] std::shared_ptr<RateLimitMiddleware<SessionType>>
-rate_limit_dev_middleware(const std::string &name = "DevRateLimitMiddleware") noexcept {
+rate_limit_dev_middleware(const std::string &name = "DevRateLimitMiddleware") {
     return std::make_shared<RateLimitMiddleware<SessionType>>(RateLimitOptions::permissive(), name);
 }
 
@@ -787,7 +787,7 @@ rate_limit_dev_middleware(const std::string &name = "DevRateLimitMiddleware") no
  */
 template <typename SessionType>
 [[nodiscard]] std::shared_ptr<RateLimitMiddleware<SessionType>>
-rate_limit_secure_middleware(const std::string &name = "SecureRateLimitMiddleware") noexcept {
+rate_limit_secure_middleware(const std::string &name = "SecureRateLimitMiddleware") {
     return std::make_shared<RateLimitMiddleware<SessionType>>(RateLimitOptions::secure(), name);
 }
 } // namespace qb::http

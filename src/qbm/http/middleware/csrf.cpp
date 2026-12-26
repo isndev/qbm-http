@@ -54,7 +54,7 @@ parse_origin(std::string_view const text) {
     if (!(iequals(scheme, "http") || iequals(scheme, "https")) || authority.empty()
         || authority.find_first_of("/?#@\\ \t") != std::string_view::npos)
         return std::nullopt;
-    auto parsed = qb::io::uri::parse(std::string(text));
+    qb::io::uri parsed{std::string(text)}; // the copy throws here: uri::parse() reads a text it cannot copy as an invalid one
     if (!parsed.is_valid() || parsed.host().empty() || !origin::effective_port_number(parsed))
         return std::nullopt;
     return parsed;
@@ -79,7 +79,7 @@ origin_is_request_authority(qb::io::uri const &origin_uri, Request const &reques
     auto const authority = request_authority(request);
     if (authority.empty() || authority.find_first_of("/?#@\\ \t") != std::string::npos)
         return false;
-    auto const self = qb::io::uri::parse(std::string(origin_uri.scheme()) + "://" + authority);
+    qb::io::uri const self{std::string(origin_uri.scheme()) + "://" + authority}; // as in parse_origin()
     return self.is_valid() && !self.host().empty() && origin::same(origin_uri, self);
 }
 
@@ -128,6 +128,8 @@ multipart_value(Request const &request, std::string const &name) {
             const auto attributes = parse_header_attributes(part.header("Content-Disposition"));
             if (const auto it = attributes.find("name"); it != attributes.end() && it->second == name)
                 return part.body;
+        } catch (std::bad_alloc const &) {
+            throw; // no memory to read the field is no missing token
         } catch (...) {
             // a malformed Content-Disposition names no field
         }

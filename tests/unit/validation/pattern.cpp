@@ -20,6 +20,7 @@
 #include <gtest/gtest.h>
 #include <memory>
 #include <new>
+#include <optional>
 #include <regex>
 #include <string>
 #include <string_view>
@@ -36,8 +37,8 @@
 #include <qbm/http/validation.h>
 
 namespace pattern_test {
-std::size_t g_made    = 0; ///< allocations asked for
-std::size_t g_fail_in = 0; ///< k > 0: the k-th from now fails, once
+thread_local std::size_t t_made    = 0; ///< allocations asked for
+thread_local std::size_t t_fail_in = 0; ///< k > 0: the k-th from now fails, once
 } // namespace pattern_test
 
 bool
@@ -46,8 +47,8 @@ qb::test::global_allocation::admit([[maybe_unused]] std::size_t size) noexcept {
     if (size == sizeof(std::_Container_proxy)) // MSVC's debug library: one for each container it makes, the empty ones too
         return true;
 #endif
-    ++pattern_test::g_made;
-    return pattern_test::g_fail_in == 0 || --pattern_test::g_fail_in != 0;
+    ++pattern_test::t_made;
+    return pattern_test::t_fail_in == 0 || --pattern_test::t_fail_in != 0;
 }
 
 namespace pattern_test {
@@ -254,39 +255,58 @@ TEST(Pattern, ABackReferenceIsGivenUpOnPastItsBound) {
     EXPECT_TRUE(cors.is_origin_allowed(a));
 }
 
-/// A question about a small pattern asks for no memory; one that needs some and is refused it says so, and for an Origin that
-/// is a "no", as it was: `is_origin_allowed()` never threw for it.
-TEST(Pattern, MemoryRefusedIsNoAnswerAndGrantsNothing) {
+/// What @p question answers, and how many allocations it alone asked for: nothing the test itself does is counted.
+template <typename Question>
+auto
+counted(Question const &question, std::size_t &made) {
+    std::size_t const before = t_made;
+    auto const        answer = question();
+    made                     = t_made - before;
+    return answer;
+}
+
+/// What @p question answers with its @p nth allocation refused, or nothing when it says so. No refusal outlives the question.
+template <typename Question>
+auto
+refused_one(Question const &question, std::size_t const nth) -> std::optional<decltype(question())> {
+    struct Armed {
+        explicit Armed(std::size_t const nth) noexcept {
+            t_fail_in = nth;
+        }
+        ~Armed() {
+            t_fail_in = 0;
+        }
+    } const armed{nth};
+    try {
+        return question();
+    } catch (std::bad_alloc const &) {
+        return std::nullopt;
+    }
+}
+
+/// A question about a small pattern asks for no memory; one that needs some and is refused it says so, about an Origin too: a
+/// "no" would be the answer to another question (Huly QB-1284).
+TEST(Pattern, MemoryRefusedIsNoAnswer) {
     if (!qb::test::global_allocation::replaced)
         GTEST_SKIP() << "this sanitizer's runtime keeps the global allocation functions";
     pattern const     small("^[a-z0-9_.-]{3,16}$");
     pattern const     large("(?=.*[0-9])[a-z0-9]{3,200}");
     std::string const text = "user-name.01", other = "abc123";
-    std::size_t       made = g_made;
-    EXPECT_EQ(small.matches(text), yes);
-    EXPECT_EQ(small.found_in(text), yes);
-    EXPECT_EQ(g_made - made, 0u);
-    made = g_made;
-    EXPECT_EQ(large.matches(other), yes);
-    std::size_t const needed = g_made - made;
+    std::size_t       made = 0;
+    EXPECT_EQ(counted([&] { return small.matches(text); }, made), yes);
+    EXPECT_EQ(made, 0u);
+    EXPECT_EQ(counted([&] { return small.found_in(text); }, made), yes);
+    EXPECT_EQ(made, 0u);
+    std::size_t needed = 0;
+    EXPECT_EQ(counted([&] { return large.matches(other); }, needed), yes);
     ASSERT_GT(needed, 0u);
     CorsOptions cors;
     cors.origin_patterns({"(?=.*[0-9])[a-z0-9]{3,200}"});
     ASSERT_TRUE(cors.is_origin_allowed(other));
     for (std::size_t nth = 1; nth <= needed; ++nth) {
         SCOPED_TRACE(nth);
-        bool refused = false;
-        g_fail_in    = nth;
-        try {
-            static_cast<void>(large.matches(other));
-        } catch (std::bad_alloc const &) {
-            refused = true;
-        }
-        EXPECT_TRUE(refused);
-        g_fail_in          = nth;
-        bool const allowed = cors.is_origin_allowed(other);
-        g_fail_in          = 0;
-        EXPECT_FALSE(allowed);
+        EXPECT_FALSE(refused_one([&] { return large.matches(other); }, nth).has_value());
+        EXPECT_FALSE(refused_one([&] { return cors.is_origin_allowed(other); }, nth).has_value());
         EXPECT_TRUE(cors.is_origin_allowed(other));
     }
 }

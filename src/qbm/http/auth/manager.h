@@ -44,7 +44,7 @@ public:
      * @param options The `Options` object containing configuration for token
      *                generation and verification. Defaults to default-constructed `Options`.
      */
-    explicit Manager(const Options &options = Options()) noexcept
+    explicit Manager(const Options &options = Options())
         : _options(options) {}
 
     /**
@@ -106,7 +106,7 @@ public:
      * @param options The new `Options` object to use.
      */
     void
-    set_options(const Options &options) noexcept {
+    set_options(const Options &options) {
         _options = options;
     }
 };

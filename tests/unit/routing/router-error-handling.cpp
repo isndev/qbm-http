@@ -30,6 +30,7 @@
 
 #include "../../shared/router_test_support.h" // qb::http::test::TaskExecutor
 #include <qbm/http/http.h>
+#include <qbm/http/middleware/conditional.h>
 
 using qb::http::test::TaskExecutor;
 
@@ -913,6 +914,122 @@ TEST_F(RouterErrorHandlingTest, CompleteAfterAsyncErrorChainLetsTheStrayComplete
     // First-to-finalize wins: the stray COMPLETE finalized before the deferred error chain could.
     EXPECT_EQ(_session->_response.status(), qb::http::status::OK);
     EXPECT_EQ(_session->_response.body().as<std::string>(), "late body that wins because the error chain is still in flight");
+}
+
+// --- What a task that threw had begun ------------------------------------------
+//
+// The head it had set -- a length, a coding, a range, a validator, a caching policy -- described a body the `500` in its
+// place does not carry: kept, the peer waits for bytes that never come or reads the next answer as this one's (Huly QB-1284).
+void
+begin_an_answer(qb::http::Response &response) {
+    response.status() = qb::http::status::PARTIAL_CONTENT;
+    response.set_header("Content-Length", "6000");
+    response.set_header("Content-Encoding", "gzip");
+    response.set_header("Content-Range", "bytes 0-5999/9000");
+    response.set_header("ETag", "\"half\"");
+    response.set_header("Cache-Control", "public, max-age=31536000");
+    response.set_header("X-Trace", "kept");
+    response.body() = std::string(100, 'h');
+}
+
+class HalfAnswered : public qb::http::IMiddleware<MockErrorSession> {
+public:
+    void
+    process(std::shared_ptr<qb::http::Context<MockErrorSession>> ctx) override {
+        begin_an_answer(ctx->response());
+        throw 1337;
+    }
+    [[nodiscard]] std::string
+    name() const override {
+        return "HalfAnswered";
+    }
+    void
+    cancel() override {}
+};
+
+class HalfAnsweredTask : public qb::http::IAsyncTask<MockErrorSession> {
+public:
+    void
+    execute(std::shared_ptr<qb::http::Context<MockErrorSession>> ctx) override {
+        begin_an_answer(ctx->response());
+        throw 1337;
+    }
+    [[nodiscard]] std::string
+    name() const override {
+        return "HalfAnsweredTask";
+    }
+    void
+    cancel() override {}
+};
+
+TEST_F(RouterErrorHandlingTest, NothingOfTheAnswerATaskHadBegunIsLeftInThe500) {
+    using Ctx = std::shared_ptr<qb::http::Context<MockErrorSession>>;
+    struct Way {
+        char const                                               *name;
+        std::function<void(qb::http::Router<MockErrorSession> &)> put;
+        std::string                                               body;
+    };
+    auto const handler = [](Ctx ctx) {
+        begin_an_answer(ctx->response());
+        throw std::runtime_error("half-way");
+    };
+    std::vector<Way> const ways = {
+        {"a handler", [&](auto &router) { router.get("/half", handler); }, "Internal server error in route handler."},
+        {"a handler, another type",
+         [](auto &router) {
+             router.get("/half", [](Ctx ctx) {
+                 begin_an_answer(ctx->response());
+                 throw 1337;
+             });
+         },
+         "Unknown internal server error in route handler."},
+        {"a middleware",
+         [&](auto &router) {
+             router.use(std::make_shared<HalfAnswered>());
+             router.get("/half", [](Ctx ctx) { ctx->complete(); });
+         },
+         ""},
+        {"a middleware's function",
+         [&](auto &router) {
+             router.use([](Ctx ctx, std::function<void()>) {
+                 begin_an_answer(ctx->response());
+                 throw std::runtime_error("half-way");
+             });
+             router.get("/half", [](Ctx ctx) { ctx->complete(); });
+         },
+         "Internal Server Error"},
+        {"the middleware of a condition",
+         [&](auto &router) {
+             router.use(std::make_shared<qb::http::ConditionalMiddleware<MockErrorSession>>([](auto const &) { return true; },
+                                                                                            std::make_shared<HalfAnswered>()));
+             router.get("/half", [](Ctx ctx) { ctx->complete(); });
+         },
+         "Error during conditional middleware evaluation."},
+        {"a task of the error chain",
+         [&](auto &router) {
+             router.get("/half", [](Ctx ctx) { ctx->complete(qb::http::AsyncTaskResult::ERROR); });
+             router.set_error_task_chain({std::make_shared<HalfAnsweredTask>()});
+         },
+         ""},
+    };
+    for (auto const &way : ways) {
+        SCOPED_TRACE(way.name);
+        qb::http::Router<MockErrorSession> router;
+        way.put(router);
+        router.compile();
+        _session->reset();
+        qb::http::Request request;
+        request.method() = qb::http::method::GET;
+        request.uri()    = qb::io::uri("/half");
+        router.route(_session, std::move(request));
+        ASSERT_TRUE(_session->_finalized);
+        auto const &response = _session->_response;
+        EXPECT_EQ(response.status(), qb::http::status::INTERNAL_SERVER_ERROR);
+        EXPECT_EQ(response.body().as<std::string>(), way.body);
+        for (char const *name : {"Content-Length", "Content-Encoding", "Content-Range", "ETag", "Cache-Control"})
+            EXPECT_FALSE(response.has_header(name)) << name;
+        EXPECT_EQ(response.header("X-Trace"), "kept");
+    }
 }
 
 // --- RouterCore::get_compiled_error_tasks() direct contract --------------------

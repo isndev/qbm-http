@@ -148,6 +148,8 @@ ParameterValidator::validate_single(const std::string &param_name, const std::op
     if (rules.custom_parser) {
         try {
             parsed_value = rules.custom_parser(current_value_str, parse_success);
+        } catch (std::bad_alloc const &) {
+            throw; // no memory to judge the value is no verdict on it
         } catch (const std::exception &e) {
             result.add_error(field_path, "customParseException", "Custom parser threw exception: " + std::string(e.what()), current_value_str);
             return nullptr;
@@ -184,6 +186,8 @@ ParameterValidator::validate_single(const std::string &param_name, const std::op
                 // However, the current loop continues, which might be desired if multiple errors for one param are needed.
                 // For now, let it collect all. If first-fail is desired, add 'break;' here.
             }
+        } catch (std::bad_alloc const &) {
+            throw; // as above
         } catch (const std::exception &e) {
             result.add_error(field_path, "ruleExecutionException", "Validation rule threw exception: " + std::string(e.what()), parsed_value);
             all_rules_passed = false;

@@ -42,20 +42,20 @@ registered_encodings(std::initializer_list<const char *> order) {
 // zstd compresses 1.6 to 4 times as fast as gzip at 4 KiB and 6.8 to 14 times as fast from 64 KiB, within 8 % of its
 // ratio, and this middleware compresses on the loop that serves the connection; brotli's output is 0 to 17 % smaller
 // than gzip's, as fast or faster from 64 KiB and up to 1.7 times slower at 4 KiB.
-CompressionOptions::CompressionOptions() noexcept
+CompressionOptions::CompressionOptions()
     : _compress_responses(true)
     , _decompress_requests(true)
     , _min_size_to_compress(1024)
     , _preferred_encodings(registered_encodings({"zstd", "br", "gzip", "deflate"})) {}
 
 CompressionOptions
-CompressionOptions::max_compression() noexcept {
+CompressionOptions::max_compression() {
     // Smallest output first; zstd at its factory level is 2 to 8 % larger than gzip on JSON.
     return CompressionOptions().min_size_to_compress(256).preferred_encodings(registered_encodings({"br", "gzip", "deflate", "zstd"}));
 }
 
 CompressionOptions
-CompressionOptions::fast_compression() noexcept {
+CompressionOptions::fast_compression() {
     // Cheapest encoder first; deflate keeps its place ahead of gzip (the same zlib stream without the gzip frame).
     return CompressionOptions().min_size_to_compress(2048).preferred_encodings(registered_encodings({"zstd", "deflate", "gzip", "br"}));
 }

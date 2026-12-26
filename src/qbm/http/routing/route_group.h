@@ -90,7 +90,7 @@ public:
      * @return A string in the format "RouteGroup: [path_prefix]".
      */
     [[nodiscard]] std::string
-    get_node_name() const noexcept override {
+    get_node_name() const override {
         return "RouteGroup: " + this->_path_segment;
     }
 

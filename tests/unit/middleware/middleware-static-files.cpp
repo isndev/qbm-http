@@ -35,9 +35,11 @@
 #include <qb/uuid.h>
 
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -51,6 +53,9 @@
 #ifndef _WIN32
 #include <fcntl.h> // AT_FDCWD
 #include <sys/stat.h>
+#if !defined(_WIN32)
+#include <unistd.h> // geteuid
+#endif
 #endif
 
 #include "../../shared/middleware_test_fixture.h"
@@ -61,6 +66,29 @@
 #include <qbm/http/routing/router.h>
 
 using qb::http::test::MockMiddlewareSession;
+
+#ifdef __GLIBC__
+#define QBM_STATIC_FILES_REALPATH 1
+namespace static_files_test {
+/// 0: every path is resolved. k > 0: the system has no memory for the k-th from now, and has some for the next ones.
+int g_no_memory_in = 0;
+} // namespace static_files_test
+
+/// What the standard library resolves a path with, in the place of the C library's.
+extern "C" char *
+realpath(char const *path, char *resolved) noexcept {
+    if (static_files_test::g_no_memory_in > 0 && --static_files_test::g_no_memory_in == 0) {
+        errno = ENOMEM;
+        return nullptr;
+    }
+    char *const made = ::canonicalize_file_name(path);
+    if (made == nullptr || resolved == nullptr)
+        return made;
+    std::strcpy(resolved, made);
+    std::free(made);
+    return resolved;
+}
+#endif
 
 namespace {
 
@@ -1263,6 +1291,24 @@ TEST_F(StaticFilesMiddlewareTest, AnEntryThatCannotBeReadHidesNoOther) {
     EXPECT_EQ(page.find("Error reading"), std::string::npos) << page;
 }
 
+#if !defined(_WIN32)
+// A directory that cannot be read is listed as one that could not be, never as an empty one.
+TEST_F(StaticFilesMiddlewareTest, ADirectoryThatCannotBeReadIsNotListedAsEmpty) {
+    if (::geteuid() == 0)
+        GTEST_SKIP() << "root reads every directory";
+    const auto dir = _test_root_dir / "closed";
+    create_test_file(dir / "file.txt", "x");
+    std::filesystem::permissions(dir, std::filesystem::perms::owner_exec);
+    qb::http::StaticFilesOptions options(_test_root_dir);
+    options.with_directory_listing(true).with_serve_index_file(false);
+    configure_router_and_run(make_mw(options), create_request(qb::http::method::GET, "/closed/"));
+    std::filesystem::permissions(dir, std::filesystem::perms::owner_all);
+    const auto page = _session->_response.body().as<std::string>();
+    EXPECT_NE(page.find("Error reading directory contents."), std::string::npos) << page;
+    EXPECT_TRUE(page.ends_with("</html>")) << page;
+}
+#endif
+
 // A URL is UTF-8 whatever the machine: the file it names is served, and the page of its directory tells its name in the
 // same octets. On Windows a path made of a `std::string`, and `path::string()`, go through the ANSI code page, which
 // takes the octets for others and throws for what it lacks: such a file was not found, and one such name lost the page
@@ -1795,6 +1841,26 @@ TEST_F(StaticFilesMiddlewareTest, WithRootDirectoryAndIndexFileNameSettersServeN
 }
 
 // --- cancel() is a no-op on the synchronous middleware ---------------------
+
+#ifdef QBM_STATIC_FILES_REALPATH
+TEST_F(StaticFilesMiddlewareTest, APathTheSystemHasNoMemoryToResolveIsNotForbidden) {
+    const auto files = make_mw(qb::http::StaticFilesOptions(_test_root_dir));
+    for (char const *path : {"/file1.txt", "/subdir/"}) {
+        SCOPED_TRACE(path);
+        int refused = 0;
+        for (int nth = 1; nth < 50; ++nth) {
+            static_files_test::g_no_memory_in = nth;
+            configure_router_and_run(files, create_request(qb::http::method::GET, path));
+            if (std::exchange(static_files_test::g_no_memory_in, 0) != 0)
+                break;
+            ++refused;
+            EXPECT_EQ(_session->_response.status(), qb::http::status::INTERNAL_SERVER_ERROR) << "path " << nth << " it resolves";
+        }
+        EXPECT_EQ(refused, std::string_view(path).ends_with('/') ? 2 : 1); // a directory's index is a second one
+        EXPECT_EQ(_session->_response.status(), qb::http::status::OK);
+    }
+}
+#endif
 
 TEST_F(StaticFilesMiddlewareTest, CancelIsNoop) {
     qb::http::StaticFilesOptions options(_test_root_dir);

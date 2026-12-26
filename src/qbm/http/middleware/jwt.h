@@ -18,6 +18,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -222,6 +223,8 @@ public:
                                           : JwtErrorInfo{JwtError::INVALID_CLAIM, "Custom JWT validation failed."});
                     return;
                 }
+            } catch (const std::bad_alloc &) {
+                throw; // no memory to judge the token is no verdict on it
             } catch (const std::exception &e) {
                 handle_error(ctx, {JwtError::INVALID_CLAIM, "Custom JWT validator threw exception: " + std::string(e.what())});
                 return;
@@ -237,9 +240,9 @@ public:
             try {
                 _success_handler(ctx, *payload_opt);
             } catch (...) {
-                ctx->response().status() = qb::http::status::INTERNAL_SERVER_ERROR;
-                ctx->response().set_header("Content-Type", "text/plain; charset=utf-8");
-                ctx->response().body() = "Error in JWT success handler.";
+                if (ctx->stream())
+                    return; // an open stream owns the answer (QB-86)
+                qb::http::detail::answer_afresh(ctx->response(), qb::http::status::INTERNAL_SERVER_ERROR, "Error in JWT success handler.");
                 ctx->complete(AsyncTaskResult::ERROR);
                 return;
             }
