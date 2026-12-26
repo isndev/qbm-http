@@ -369,7 +369,7 @@ TEST(WsHandshakeValidator, ServerRejectsNonCanonicalBase64Key) {
     // 24 chars that DO decode to exactly 16 bytes, but with non-zero trailing
     // bits in the final sextet — so re-encoding canonicalises them and the
     // round-trip differs from the input, tripping the canonical-form check
-    // (ws/ws.h:1001-1002). The decoder is noexcept, so this is the only way to fail
+    // (ws/ws.h:996-997). The decoder is noexcept, so this is the only way to fail
     // *after* a successful 16-byte decode.
     req.set_header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZR==");
     qb::http::Response                      resp;
@@ -380,7 +380,7 @@ TEST(WsHandshakeValidator, ServerRejectsNonCanonicalBase64Key) {
 TEST(WsHandshakeValidator, ServerRejectsWrongVersion) {
     HsServerFakeIO    io;
     qb::http::Request req = valid_upgrade_request();
-    req.set_header("Sec-WebSocket-Version", "8"); // != 13 => ws/ws.h:1005-1006
+    req.set_header("Sec-WebSocket-Version", "8"); // != 13 => ws/ws.h:1000-1001
     qb::http::Response                      resp;
     qb::protocol::ws_server<HsServerFakeIO> proto(io, req, resp);
     EXPECT_FALSE(proto.ok());
@@ -419,7 +419,7 @@ TEST(WsHandshakeValidator, ClientRejectsMissingUpgradeFlag) {
     HsClientFakeIO     io;
     const std::string  key  = "dGhlIHNhbXBsZSBub25jZQ==";
     qb::http::Response resp = valid_handshake_response(key);
-    resp.upgrade            = false; // ws/ws.h:1078-1079
+    resp.upgrade            = false; // ws/ws.h:1073-1074
     qb::protocol::ws_client<HsClientFakeIO> proto(io, resp, key);
     EXPECT_FALSE(proto.ok());
 }
@@ -428,7 +428,7 @@ TEST(WsHandshakeValidator, ClientRejectsWrongStatus) {
     HsClientFakeIO     io;
     const std::string  key  = "dGhlIHNhbXBsZSBub25jZQ==";
     qb::http::Response resp = valid_handshake_response(key);
-    resp.status()           = qb::http::status::OK; // not 101 => ws/ws.h:1080-1081
+    resp.status()           = qb::http::status::OK; // not 101 => ws/ws.h:1075-1076
     qb::protocol::ws_client<HsClientFakeIO> proto(io, resp, key);
     EXPECT_FALSE(proto.ok());
 }
@@ -437,7 +437,7 @@ TEST(WsHandshakeValidator, ClientRejectsWrongUpgradeHeader) {
     HsClientFakeIO     io;
     const std::string  key  = "dGhlIHNhbXBsZSBub25jZQ==";
     qb::http::Response resp = valid_handshake_response(key);
-    resp.set_header("Upgrade", "h2c"); // ws/ws.h:1082-1083
+    resp.set_header("Upgrade", "h2c"); // ws/ws.h:1077-1078
     qb::protocol::ws_client<HsClientFakeIO> proto(io, resp, key);
     EXPECT_FALSE(proto.ok());
 }
@@ -446,7 +446,7 @@ TEST(WsHandshakeValidator, ClientRejectsConnectionWithoutUpgradeToken) {
     HsClientFakeIO     io;
     const std::string  key  = "dGhlIHNhbXBsZSBub25jZQ==";
     qb::http::Response resp = valid_handshake_response(key);
-    resp.set_header("Connection", "close"); // ws/ws.h:1084-1085
+    resp.set_header("Connection", "close"); // ws/ws.h:1079-1080
     qb::protocol::ws_client<HsClientFakeIO> proto(io, resp, key);
     EXPECT_FALSE(proto.ok());
 }
@@ -455,7 +455,7 @@ TEST(WsHandshakeValidator, ClientRejectsEmptyAccept) {
     HsClientFakeIO     io;
     const std::string  key  = "dGhlIHNhbXBsZSBub25jZQ==";
     qb::http::Response resp = valid_handshake_response(key);
-    resp.set_header("Sec-WebSocket-Accept", ""); // ws/ws.h:1087-1089
+    resp.set_header("Sec-WebSocket-Accept", ""); // ws/ws.h:1082-1084
     qb::protocol::ws_client<HsClientFakeIO> proto(io, resp, key);
     EXPECT_FALSE(proto.ok());
 }
@@ -471,7 +471,7 @@ TEST(WsHandshakeValidator, ClientRejectsMismatchedAccept) {
 }
 
 // ===========================================================================
-// Coverage Wave-2: callback-based ws::Client event dispatch (ws/ws.h:1981-2156).
+// Coverage Wave-2: callback-based ws::Client event dispatch (ws/ws.h:2093-2268).
 //
 // The callback `Client` is default-constructible with no socket (the encode
 // tests already prove this). Registering each callback and dispatching the

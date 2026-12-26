@@ -261,7 +261,7 @@ TEST(WsHandshakeSecurity, WellFormedButWrongDecodedSizeKeyIsRejected) {
 
     // 24 valid base64 chars decoding to 18 bytes (not 16). "AAAAAAAAAAAAAAAAAAAAAAAA"
     // is 24 'A's = 18 zero bytes when base64-decoded, so the size check at
-    // ws/ws.h:999-1000 (decoded_key.size() != 16) fires → 400.
+    // ws/ws.h:994-995 (decoded_key.size() != 16) fires → 400.
     write_all(sock, raw_handshake_request(server.port, "AAAAAAAAAAAAAAAAAAAAAAAA"));
 
     const auto response = read_http_response(sock);

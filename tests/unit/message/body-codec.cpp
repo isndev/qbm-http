@@ -138,7 +138,7 @@ TEST_F(BodyTest, ChunkSerializationPreservesInternalZeroHexDigits) {
 }
 
 // Body::add_chunk / add_final_chunk are the chunked-transfer convenience wrappers
-// (body.h:241/251). They append a length-prefixed chunk and the terminating
+// (body.h:272/282). They append a length-prefixed chunk and the terminating
 // zero-length chunk respectively. Pin the exact wire bytes deterministically.
 TEST_F(BodyTest, AddChunkThenFinalChunkProducesChunkedWire) {
     Body chunked;
