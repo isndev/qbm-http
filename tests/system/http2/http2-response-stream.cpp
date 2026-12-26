@@ -173,8 +173,9 @@ bulk(std::shared_ptr<Stream> stream) {
         if (stream->write(piece) != Stream::write_result::taken)
             return;
     }
-    if (!stream->cancelled())
+    if (!stream->cancelled()) {
         EXPECT_TRUE(stream->on_drain([stream] { bulk(stream); }));
+    }
 }
 
 /// One cycle of a client that reads a bulk sibling in SIPS: at least `bytes` of stream `b` (a read pass takes up to 64 KiB
