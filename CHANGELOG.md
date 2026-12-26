@@ -131,6 +131,11 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Changed
 
+- **The request contexts of the three clients have more members (Huly QB-1284).** `RequestContext` of `qb::http1`,
+  `qb::http2` and `qb::http3`, and `BatchRequestContext` of the last two, hold what the deadline of a request, its place
+  in a batch and the queue of the requests that wait need. A program that reads their members by name compiles as
+  before; a structured binding of one must name them all. HTTP/1.1's `BatchRequestContext` is unchanged.
+
 - **`push_requests({}, nullptr)` returns `true` on the HTTP/1.1 client, as on the two others (Huly QB-1284).** 3.3.0
   returned `false`. The three clients now document one contract. The return value says whether every request was
   admitted, the callback brings the answers: `false` may come with a batch under way, so never send it again for that.
