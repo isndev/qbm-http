@@ -92,8 +92,7 @@ jobs:
     timeout-minutes: 90
 
     # The second row builds qb and this module without the logger (QB_WITH_LOGGING, ON by default): every QB_LOG_* line is
-    # then no code at all, and what only such a line reads is unused. Warnings are errors in the libraries too on that
-    # row, not in the tests alone: an unused name is all this configuration has to say of them (Huly QB-1284).
+    # then no code at all, and what only such a line reads is unused (Huly QB-1284).
     strategy:
       fail-fast: false
       matrix:
@@ -162,6 +161,7 @@ jobs:
       # The configure output is teed because the registration step reads the HTTP/3 capability
       # decision out of it. `set -o pipefail` is not the default in a `run:` block (it runs
       # under `bash -e {0}`), and without it a failing cmake piped into tee reports success.
+      # A warning is an error in the libraries too, on every row: QB_TESTS_WERROR is the tests' alone.
       - name: Configure
         run: |
           set -euo pipefail
@@ -169,7 +169,7 @@ jobs:
                 -DCMAKE_BUILD_TYPE=Release \
                 -DQB_CXX_STANDARD=20 \
                 -DQB_WITH_LOGGING=${{ matrix.logging }} \
-                -DCMAKE_COMPILE_WARNING_AS_ERROR=${{ matrix.logging == 'OFF' && 'ON' || 'OFF' }} \
+                -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
                 -DCMAKE_C_COMPILER="clang-${LLVM_VERSION}" \
                 -DCMAKE_CXX_COMPILER="clang++-${LLVM_VERSION}" \
                 -DQBM_CI_QB_DIR="${GITHUB_WORKSPACE}/qb" \
