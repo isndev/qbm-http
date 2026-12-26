@@ -1969,8 +1969,8 @@ public:
      *   room, its turn (resume_waiting_streams()) -- moves with the connection's DATA, any stream's, read the same way:
      *   the peer that takes it is taking the connection, and the turns bring each stream its share;
      * - a dispatched request with nothing waiting for its peer -- its handler has not answered, or not finished --,
-     *   by @p max_unanswered: the clock moves at the dispatch, then with the response as above. The bound holds as
-     *   it is handed in: one its caller lowered applies at once to a request that has been its handler's for longer.
+     *   by @p max_unanswered: the clock moves at the dispatch, then with the response as above. Zero or less disables
+     *   this bound. A shorter positive bound applies immediately, including time already spent with the handler.
      *
      * The frame path only marks, and the time is the sweep's (@p now, handed in: the caller's clock): a bound is met
      * within two sweeps of its expiry. A stream reset while its header block is still arriving leaves the block to be
@@ -1990,6 +1990,14 @@ public:
     uint32_t
     cleanup_idle_streams(std::chrono::steady_clock::time_point now, qb::duration max_idle, qb::duration max_incomplete,
                          qb::duration max_unanswered) {
+        if (max_unanswered <= qb::duration::zero())
+            max_unanswered = qb::duration::max();
+        return sweep_streams(now, max_idle, max_incomplete, max_unanswered);
+    }
+
+private:
+    uint32_t
+    sweep_streams(std::chrono::steady_clock::time_point now, qb::duration max_idle, qb::duration max_incomplete, qb::duration max_unanswered) {
         // A connection that has ended has nothing to reset: no frame leaves it (send_rst_stream()), so a stream past
         // its bound was erased without its RST_STREAM and without its observer, and counted -- under a session that
         // outlives its protocol for a delivery (the drain's last GOAWAY), a handler that answered later found no
@@ -2112,11 +2120,13 @@ public:
         return cleaned_count;
     }
 
+public:
+    /// A zero or negative idle limit still applies to every dispatched request in this overload.
     /// The sweep at the steady clock's time, with one bound for every dispatched request (@p max_idle), as it was before
     /// a response its peer has not taken and a request its handler has not answered were told apart.
     uint32_t
     cleanup_idle_streams(qb::duration max_idle = std::chrono::seconds(30), qb::duration max_incomplete = std::chrono::seconds(10)) {
-        return cleanup_idle_streams(std::chrono::steady_clock::now(), max_idle, max_incomplete, max_idle);
+        return sweep_streams(std::chrono::steady_clock::now(), max_idle, max_incomplete, max_idle);
     }
 
     /// Whether the connection has something the sweep may have to end -- a stream, or a refused header block left

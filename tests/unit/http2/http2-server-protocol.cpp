@@ -10127,6 +10127,23 @@ TEST(HTTP2ServerProtocol, TheIdleSweepBoundsAStreamByWhoseTurnItIs) {
     EXPECT_FALSE(c.protocol.has_streams());
 }
 
+TEST(HTTP2ServerProtocol, NonpositiveUnansweredLimitsLeaveTheHandlerRunning) {
+    for (const auto limit : {0s, -1s}) {
+        Connection c;
+        c.get(1, "/long-poll");
+        EXPECT_EQ(c.protocol.cleanup_idle_streams(c.t0, kIdle, kIncomplete, limit), 0u);
+        EXPECT_EQ(c.protocol.cleanup_idle_streams(c.t0 + 24h, kIdle, kIncomplete, limit), 0u);
+        EXPECT_FALSE(c.protocol.is_stream_closed(1));
+    }
+}
+
+TEST(HTTP2ServerProtocol, TwoArgumentSweepStillAppliesANegativeIdleLimitToHandlers) {
+    Connection c;
+    c.get(1, "/long-poll");
+    EXPECT_EQ(c.protocol.cleanup_idle_streams(-1s, kIncomplete), 1u);
+    EXPECT_TRUE(c.protocol.is_stream_closed(1));
+}
+
 // A session without a timeout hands the sweep no bound for a handler: the request waits for it.
 TEST(HTTP2ServerProtocol, WithoutASessionTimeoutAHandlerHasNoBound) {
     Connection c;

@@ -661,8 +661,7 @@ public:
         // The RST_STREAM frames leave as every frame of the protocol does: the session's operator<< arms the write.
         std::uint32_t reset = 0;
         or_end_session([&] {
-            reset = protocol->cleanup_idle_streams(now, constants::STREAM_IDLE_TIMEOUT, constants::STREAM_INCOMPLETE_TIMEOUT,
-                                                   unanswered > qb::duration::zero() ? unanswered : qb::duration::max());
+            reset = protocol->cleanup_idle_streams(now, constants::STREAM_IDLE_TIMEOUT, constants::STREAM_INCOMPLETE_TIMEOUT, unanswered);
         });
         return reset;
     }

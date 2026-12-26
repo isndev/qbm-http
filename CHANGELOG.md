@@ -1277,6 +1277,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Fixed
 
+- The four-argument HTTP/2 sweep treats `max_unanswered` of zero or less as unlimited. The two-argument overload still applies `max_idle` as supplied, even to a handler that has yet to answer.
+
 - HTTP/1.1 `get_stats()` counts a response with a nonempty `failure` as failed. A 502 from the server with no client failure counts as successful.
 
 - Without a shared owner, an HTTP/2 client refuses `connect()` before dialing and calls the callback once with `false`. During destruction it returns `false` without calling the callback.
