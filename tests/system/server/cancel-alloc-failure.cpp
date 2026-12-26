@@ -294,4 +294,28 @@ TEST_F(CancelAllocFailureHttp3, ByTheEndOfItsStream) {
         static_cast<void>(pump([&] { return ctx.is_completed(); }));
     });
 }
+// The program cancels a streamed response by its session: whatever was refused, the stream ends for its client too, at once
+// or on a turn that follows (Huly QB-1338).
+TEST_F(CancelAllocFailureHttp3, OfAStreamedResponseByItsSession) {
+    QBM_CANCEL_ALLOC_SKIP_IN_MSVC_DEBUG();
+    constexpr std::size_t                              own = 3; // the client's control and QPACK streams
+    const std::string                                  reason(200, 'r');
+    std::shared_ptr<qb::http::ResponseStream<Session>> stream;
+    each_allocation_refused(
+        reason,
+        [&](auto &ctx) {
+            const auto nth     = std::exchange(t_fail_in, 0);
+            const auto session = ctx.session();
+            stream             = ctx.begin_stream();
+            ASSERT_NE(stream, nullptr);
+            static_cast<void>(stream->write("a piece"));
+            ASSERT_GT(server->http3_stream_state_count(), own);
+            t_fail_in = nth;
+            session->cancel_context(reason);
+            t_fail_in = 0;
+            EXPECT_TRUE(stream->cancelled());
+            EXPECT_TRUE(pump([&] { return server->http3_stream_state_count() <= own; })) << "its stream is left open";
+        },
+        true);
+}
 #endif

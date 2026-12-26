@@ -326,15 +326,19 @@ public:
     }
 
     /**
-     * @brief The stream ends, or its connection: cancel the in-flight routing context and release it.
-     * @details An answer that had left whole is no cancelled request, though its session was not told yet: told under the
-     *          sends of the very drain that wrote it -- its own last send, or another stream's --, the end comes after it.
-     *          The program's POST_RESPONSE_SEND hook runs then, once, here or where the answer's sender completes its
-     *          context (Huly QB-1284).
-     * @param reason Human-readable cancellation reason forwarded to the context.
+     * @brief The program's own cancellation of the request in flight: its context is cancelled, and released.
+     * @details Called by a program, never by the library, and as `Context::cancel()` does (Huly QB-1338). The client has a
+     *          `503`, once the handler returns when it still runs. A streamed response is ended, from its producer's turn
+     *          too: the producer is told, and the stream reset, `H3_REQUEST_CANCELLED`. A request already answered is not
+     *          cancelled, and nothing is written or reset once its stream, its connection or its server has ended.
+     * @param reason Why, copied: `Context::cancellation_reason()`. Memory refused to the copy leaves it empty.
      */
     void
     cancel_context(std::string_view reason) noexcept {
+        if (_stream_gone)
+            return; // the end of the stream cancels the context itself, and the server may be gone
+        // The server lets go of this session as a live stream is reset.
+        const auto self = this->weak_from_this().lock();
         end_context(qb::http::detail::cancel_cause::application, [reason](ContextType &context) noexcept {
             std::string words;
             try {
@@ -346,26 +350,36 @@ public:
         });
     }
 
-    /// The same, for an end the library names: no memory asked. @p closed: that end is the whole stream's close, and nothing
-    /// is answered on it, now or later (Huly QB-1305).
+    /// The stream ends, or its connection, as the library names it: no memory asked. @p closed: that end is the whole
+    /// stream's close, and nothing is answered on it, now or later (Huly QB-1305).
     template <std::same_as<qb::http::detail::cancel_cause> Cause>
     void
     cancel_context(Cause const cause, bool const closed = false) noexcept {
         _stream_closed = _stream_closed || closed;
+        _stream_gone   = true; // the QUIC stream, or its connection, is gone: nothing to write or reset on it
+        cancel_live_stream();  // the producer first: the cancellation of the context then resets nothing (Huly QB-86)
         end_context(cause, [cause](ContextType &context) noexcept { context.cancel(cause); });
     }
 
 private:
+    /// The context cancelled and released. An answer that had left whole is no cancelled request, though its session was
+    /// not told yet: told under the sends of the very drain that wrote it -- its own last send, or another stream's --, the
+    /// end comes after it. The program's POST_RESPONSE_SEND hook runs then, once, here or where the answer's sender
+    /// completes its context (Huly QB-1284).
     template <typename Cancel>
     void
     end_context(qb::http::detail::cancel_cause const cause, Cancel const &cancel) noexcept {
         if (!_response_sent && _server->answer_left(_connection_id, _stream_id))
             mark_response_sent();
-        _stream_gone = true;  // the QUIC stream, or its connection, is gone: nothing to write or reset on it
-        cancel_live_stream(); // the producer first: the cancellation of the context then resets nothing (Huly QB-86)
         if (_response_sent)
             return; // a context still here is its sender's to complete (finish_streamed_response_sent(), attach_context())
-        if (const auto context = _context) { // a reference of its own: a hook the cancellation runs may end what holds its context
+        // A reference of its own: a hook the cancellation runs may end what holds its context. A handler that began its
+        // stream and has not returned yet: the context is the stream's.
+        auto context = _context;
+        if (!context)
+            if (const auto live = _stream.lock())
+                context = live->context();
+        if (context) {
             if (!context->is_completed() && !context->is_cancelled())
                 cancel(*context);
             _context.reset();
@@ -509,10 +523,11 @@ public:
     // as they come and leave as the QUIC stream's credit allows; `stream_pending()` is what the peer has not acknowledged.
 
     /// Whether this session can stream the response to `ctx` now: it answers `ctx` -- stored, or being routed for it
-    /// (a synchronous handler) -- no response was sent, no stream is live, and the QUIC stream is still there.
+    /// (a synchronous handler) -- no response was sent, no stream is live, the QUIC stream is still there, and the request
+    /// was not cancelled as it is routed.
     [[nodiscard]] bool
     stream_can_answer(ContextType &ctx) const noexcept {
-        if (_response_sent || _stream_live || _stream_gone)
+        if (_response_sent || _stream_live || _stream_gone || _cancelled_while_routed)
             return false;
         if (_context)
             return _context.get() == &ctx;
