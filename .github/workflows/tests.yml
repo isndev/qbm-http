@@ -206,7 +206,7 @@ jobs:
       # Apple; the configure step then prints `qbm-http tests not built under`, and eight are expected.
       #
       # So the floor is BUILT rather than written down, and is stronger than the constant it
-      # replaces: 102 non-http3 tests is host-independent -- macOS registers at least that many
+      # replaces: 173 non-http3 tests is host-independent -- macOS registers at least that many
       # beside the http3 group -- so it cannot be satisfied by the wrong host; and the http3
       # group is checked against the capability the configure step actually reported, so `all`
       # and `none` are the only accepted shapes. Editing a floor DOWN to make this lane
@@ -235,8 +235,8 @@ jobs:
           count() { ctest --test-dir build -N "$@" | grep -cE '^ *Test +#[0-9]+:' || true; }
 
           nonh3="$(count -L 'module:qbm-http' -LE http3)"
-          echo "qbm-http (non-http3) registered: ${nonh3} (floor 102)"
-          [ "${nonh3}" -ge 102 ] || { echo "::error::qbm-http registered ${nonh3} non-http3 tests, below its floor of 102"; fail=1; }
+          echo "qbm-http (non-http3) registered: ${nonh3} (floor 173)"
+          [ "${nonh3}" -ge 173 ] || { echo "::error::qbm-http registered ${nonh3} non-http3 tests, below its floor of 173"; fail=1; }
 
           h3="$(count -L http3)"
           echo "qbm-http http3-labelled registered: ${h3} (expected ${http3})"
@@ -245,9 +245,9 @@ jobs:
             fail=1
           fi
 
-          floor=$((102 + http3))
+          floor=$((173 + http3))
           total="$(ctest --test-dir build -N -L 'module:qbm-http' | sed -n 's/^Total Tests: //p')"
-          echo "qbm-http total registered: ${total} (floor ${floor} = 102 host-independent + ${http3} http3)"
+          echo "qbm-http total registered: ${total} (floor ${floor} = 173 host-independent + ${http3} http3)"
           [ "${total}" -ge "${floor}" ] || { echo "::error::qbm-http total ${total} below floor ${floor}"; fail=1; }
 
           # Every later step gates on the same number; computing it twice is how the two drift.
@@ -363,7 +363,7 @@ jobs:
           # The floor is computed once, in the registration step, and carried here through
           # GITHUB_ENV. A 0 means that step never ran, which is itself a failure: it would let
           # an empty report satisfy `total >= floor`.
-          if floor < 102:
+          if floor < 173:
               print(f"::error::floor is {floor}; the registration step did not run or did not export one"); bad = True
           if total < floor:
               print(f"::error::only {total} qbm-http tests in the report, floor is {floor}"); bad = True
