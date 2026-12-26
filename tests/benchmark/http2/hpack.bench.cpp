@@ -229,6 +229,37 @@ BM_Hpack_DecodeRequestC3(benchmark::State &state) {
     state.SetBytesProcessed(state.iterations() * static_cast<std::int64_t>(block.size()));
 }
 
+// The same C.3.1 block on ONE decoder kept across the blocks, as a connection keeps its own: the dynamic table
+// takes one entry a block and, once full, evicts one. BM_Hpack_DecodeRequestC3 above builds a decoder a block, so
+// most of what it times is the table's first allocation and its release, which a connection pays once; this cell
+// times what every later header block of a connection costs.
+void
+BM_Hpack_DecodeRequestC3KeptDecoder(benchmark::State &state) {
+    const std::vector<uint8_t> block = hex_to_bytes("828684410f7777772e6578616d706c652e636f6d");
+
+    Decoder decoder;
+    {
+        std::vector<HeaderField> out;
+        bool                     incomplete = false;
+        if (!decoder.decode(block, out, incomplete) || incomplete || out.size() != 4u) {
+            state.SkipWithError("decode of C.3.1 request block failed");
+            return;
+        }
+    }
+
+    for (auto _ : state) {
+        std::vector<HeaderField> out;
+        bool                     incomplete = false;
+        bool                     ok         = decoder.decode(block, out, incomplete);
+        benchmark::DoNotOptimize(ok);
+        benchmark::DoNotOptimize(out.data());
+        benchmark::ClobberMemory();
+    }
+
+    state.SetItemsProcessed(state.iterations() * 4);
+    state.SetBytesProcessed(state.iterations() * static_cast<std::int64_t>(block.size()));
+}
+
 // C.5.1 response block (no Huffman, 256-octet table): :status 302 + cache-
 // control / date / location literals, four dynamic-table inserts.
 void
@@ -508,6 +539,7 @@ BENCHMARK(BM_Hpack_EncodeRequest)->Unit(benchmark::kNanosecond);
 BENCHMARK(BM_Hpack_EncodeResponse)->Unit(benchmark::kNanosecond);
 BENCHMARK(BM_Hpack_EncodeRequestWarmDynamicTable)->Unit(benchmark::kNanosecond);
 BENCHMARK(BM_Hpack_DecodeRequestC3)->Unit(benchmark::kNanosecond);
+BENCHMARK(BM_Hpack_DecodeRequestC3KeptDecoder)->Unit(benchmark::kNanosecond);
 BENCHMARK(BM_Hpack_DecodeResponseC5)->Unit(benchmark::kNanosecond);
 BENCHMARK(BM_Hpack_DecodeEncodedRequest)->Unit(benchmark::kNanosecond);
 BENCHMARK(BM_Hpack_StaticTableFindName)->Unit(benchmark::kNanosecond);
