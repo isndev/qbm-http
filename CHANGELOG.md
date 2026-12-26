@@ -124,7 +124,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   `data:` line per line of the data -- LF, CR or CRLF, a trailing one giving an empty last line so the data arrives as
   sent -- and one at least, since a client dispatches nothing without it; nothing escaped, a CR or LF inside `name`,
   `id` or a comment dropped since it would start another field; a blank line ends it) with the stream's verdict, `comment(text)` the `: text` line a client ignores, `co_await send_async(event)` for a
-  coroutine (it writes again after a drain on `wait` and waits for one when the stream asks), `heartbeat(interval)` a
+  coroutine (it returns `write_result`, reports `taken` immediately and waits before the next event under pressure), `heartbeat(interval)` a
   comment line at that interval on a `qb::io::async::callback` timer holding the stream weakly -- it stops by itself
   at its next tick once the stream is gone, ended or cancelled, a dropped handle's timer firing once more and stopping -- `end()`, `abort()`;
   `sse::last_event_id(request)` is the `Last-Event-ID` a reconnecting client sends, `sse::format`, `comment_line`,

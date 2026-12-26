@@ -30,6 +30,7 @@
 #include <qbm/http/http.h>
 #include <qbm/http/routing/context.h>
 #include <qbm/http/routing/response_stream.h>
+#include <qbm/http/sse.h>
 
 namespace response_stream_taken_test {
 
@@ -243,6 +244,36 @@ struct Answer {
         return out;
     }
 };
+
+TEST(ResponseStream, AnAsyncEventIsTakenBeforeTheNextOneWaits) {
+    qb::io::async::init();
+    Answer<QueueSession> answer;
+    answer.begin(qb::http::stream_framing::end_of_stream, 0, false);
+    answer.stream->set_watermarks(1, 0);
+    using Events = qb::http::sse::Stream<QueueSession>;
+    auto events  = std::make_shared<Events>(answer.stream);
+    bool first = false, second = false;
+    auto producer = [&]() -> qb::io::async::task<void> {
+        auto result = co_await events->send_async({.data = "first"});
+        EXPECT_EQ(result, Events::write_result::taken);
+        first  = true;
+        result = co_await events->send_async({.data = "second"});
+        EXPECT_EQ(result, Events::write_result::closed);
+        second = true;
+    };
+    auto task = producer();
+    task.handle().resume();
+    for (int i = 0; i < 10; ++i)
+        qb::io::async::run(EVRUN_NOWAIT);
+    EXPECT_TRUE(first);
+    EXPECT_FALSE(second);
+    EXPECT_EQ(events->events_sent(), 1u);
+    events->abort();
+    for (int i = 0; i < 10 && !second; ++i)
+        qb::io::async::run(EVRUN_NOWAIT);
+    EXPECT_TRUE(second);
+    EXPECT_EQ(answer.session->wire, "data: first\n\n");
+}
 
 constexpr qb::http::stream_framing kFramings[] = {
     qb::http::stream_framing::chunked, qb::http::stream_framing::content_length, qb::http::stream_framing::end_of_stream

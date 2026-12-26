@@ -151,12 +151,11 @@ public:
     }
 
     /**
-     * @brief Write an event from a coroutine, waiting as the stream asks: when the piece must wait for a drain it is
-     *        written again after one, and when the stream wants a drain after it (`needs_drain()`) the drain is waited
-     *        for before resuming. `true` once the event is on its way and the producer may go on; `false` when the
-     *        stream is over -- cancelled by the client, ended -- or the event cannot fit (`too_large`).
+     * @brief Return taken as soon as the stream accepts this event. Pressure delays the next event.
+     * Retry after a drain on wait. A refused wait returns wait while the stream is open, otherwise closed.
+     * An event that cannot fit returns too_large.
      */
-    [[nodiscard]] qb::io::async::task<bool>
+    [[nodiscard]] qb::io::async::task<write_result>
     send_async(Event event) {
         // The frame owns the stream from its creation: a task is lazy, and a `shared_from_this()` taken at the first
         // resume would read a `this` the caller may have dropped between creating the task and awaiting it.
@@ -224,23 +223,18 @@ public:
 
 private:
     /// send_async()'s body, on a frame that owns the stream (`self`) from the task's creation.
-    static qb::io::async::task<bool>
+    static qb::io::async::task<write_result>
     send_async_on(std::shared_ptr<Stream> self, Event event) {
-        const std::string wire = format(event);
-        for (;;) {
-            const auto verdict = self->_stream->write(wire);
-            if (verdict == write_result::taken) {
-                ++self->_events;
-                break;
-            }
-            if (verdict != write_result::wait)
-                co_return false;
-            if (!co_await self->_stream->drain())
-                co_return false;
+        const std::string wire    = format(event);
+        auto              verdict = self->needs_drain() ? write_result::wait : self->_stream->write(wire);
+        while (verdict == write_result::wait) {
+            if (!co_await self->drain())
+                co_return self->cancelled() || self->ended() ? write_result::closed : write_result::wait;
+            verdict = self->_stream->write(wire);
         }
-        if (self->_stream->needs_drain() && !co_await self->_stream->drain())
-            co_return false;
-        co_return true;
+        if (verdict == write_result::taken)
+            ++self->_events;
+        co_return verdict;
     }
 
     static void

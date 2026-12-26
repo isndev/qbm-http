@@ -475,12 +475,12 @@ llm/qbm-http.llm.api.md	sse.h:120-120	8f5ddd80377d	class Stream : public std::en
 llm/qbm-http.llm.api.md	sse.h:134-134	b9221bf7f3e9	send(Event const &event) {
 llm/qbm-http.llm.api.md	sse.h:143-143	a4d18db31daa	comment(std::string_view text = {}) {
 llm/qbm-http.llm.api.md	sse.h:149-149	80b277f1b80c	retry(std::chrono::milliseconds reconnection) {
-llm/qbm-http.llm.api.md	sse.h:160-160	2a4a10fc3a3a	send_async(Event event) {
-llm/qbm-http.llm.api.md	sse.h:174-174	f9243eca6683	heartbeat(qb::duration interval, std::string text = {}) {
-llm/qbm-http.llm.api.md	sse.h:183-183	b35d041961a2	end() {
-llm/qbm-http.llm.api.md	sse.h:188-188	c13c9dc66c25	abort() {
-llm/qbm-http.llm.api.md	sse.h:193-221	a77d001c3a6c	needs_drain() const noexcept {
-llm/qbm-http.llm.api.md	sse.h:308-308	0aba32e37933	begin(std::shared_ptr<Context<SessionType>> const &ctx, Options const...
+llm/qbm-http.llm.api.md	sse.h:159-159	2a4a10fc3a3a	send_async(Event event) {
+llm/qbm-http.llm.api.md	sse.h:173-173	f9243eca6683	heartbeat(qb::duration interval, std::string text = {}) {
+llm/qbm-http.llm.api.md	sse.h:182-182	b35d041961a2	end() {
+llm/qbm-http.llm.api.md	sse.h:187-187	c13c9dc66c25	abort() {
+llm/qbm-http.llm.api.md	sse.h:192-220	a77d001c3a6c	needs_drain() const noexcept {
+llm/qbm-http.llm.api.md	sse.h:302-302	0aba32e37933	begin(std::shared_ptr<Context<SessionType>> const &ctx, Options const...
 llm/qbm-http.llm.api.md	sse.h:64-64	419e307207fa	struct Event {
 llm/qbm-http.llm.api.md	sse.h:72-72	e0ec83efe2e3	[[nodiscard]] std::string format(Event const &event);
 llm/qbm-http.llm.api.md	sse.h:76-76	dd4b0c4ed706	[[nodiscard]] std::string comment_line(std::string_view text);
@@ -686,7 +686,7 @@ llm/qbm-http.llm.md	src/qbm/http/routing/router.h:301-301	13269e8ed1eb	Router<Se
 llm/qbm-http.llm.md	src/qbm/http/routing/router_core.h:484-494	13eb14e65fc7	}
 llm/qbm-http.llm.md	src/qbm/http/routing/router_core.h:92-98	49e409b4133c	get_retained_error_tasks(std::shared_ptr<const std::vector<std::share...
 llm/qbm-http.llm.md	src/qbm/http/sse.h:120-120	8f5ddd80377d	class Stream : public std::enable_shared_from_this<Stream<SessionType...
-llm/qbm-http.llm.md	src/qbm/http/sse.h:308-308	0aba32e37933	begin(std::shared_ptr<Context<SessionType>> const &ctx, Options const...
+llm/qbm-http.llm.md	src/qbm/http/sse.h:302-302	0aba32e37933	begin(std::shared_ptr<Context<SessionType>> const &ctx, Options const...
 llm/qbm-http.llm.md	src/qbm/http/sse.h:64-64	419e307207fa	struct Event {
 llm/qbm-http.llm.md	src/qbm/http/sse.h:90-90	429212bc558d	struct Options {
 llm/qbm-http.llm.md	src/qbm/http/ws/coro.h:1022-1050	f7b38716d081	close_async(CloseStatus status = CloseStatus::Normal, std::string_vie...

@@ -189,7 +189,7 @@ install_routes(Router &r) {
         if (!events)
             co_return;
         for (int i = 0; i < 3; ++i) {
-            if (!co_await events->send_async(Event{.data = std::to_string(i)}))
+            if (const auto result = co_await events->send_async(Event{.data = std::to_string(i)}); result != decltype(result)::taken)
                 co_return;
         }
         events->end();
