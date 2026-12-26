@@ -11,9 +11,9 @@
 `Request` and `Response` both derive from an internal `MessageBase` that multiply-inherits `Headers` and `Body`, so the entire body API in this page is reachable directly on a message — `req.body()` returns the `Body`, and `req.body().as<qb::json>()` parses it (see [Core concepts](./01-core-concepts.md)). The `Body` class itself wraps a single `qb::allocator::pipe<char>` member and exposes three things on top of it:
 
 - **Append** through a compile-time-constrained `operator<<` (and the variadic constructor), accepting only byte-like ranges, `Chunk`, `Multipart`, `qb::json`, or arithmetic types. **Assign** through `operator=`, which additionally accepts `Form` (assignment-only — `Form` has no `pipe<char>::put<Form>` serializer, so it cannot be `<<`-appended). Anything else (a raw `nullptr`, a `std::map`) is rejected by the compiler rather than silently stringified.
-- **Typed reads** through `as<T>()` (throwing) and `try_as<T>()` (non-throwing, returns `std::optional<T>`), defined only for `std::string_view`, `std::string`, `qb::json`, `Multipart`, and `Form`. Any other `T` is a hard compile error.
+- **Typed reads** through `as<T>()` (throwing) and `try_as<T>()` (returns `std::optional<T>`: a malformed body is no exception), defined only for `std::string_view`, `std::string`, `qb::json`, `Multipart`, and `Form`. Any other `T` is a hard compile error.
 - **Optional compression** (`compress` / `uncompress`), gated on `QB_HAS_COMPRESSION`. Call these methods explicitly when you own encoding; HTTP/1.1 clients and the optional compression middleware invoke them in their own paths, not every protocol layer.
-<!-- src: qbm/http/src/qbm/http/body.h:256-328; qbm/http/src/qbm/http/1.1/http.h:1636-1683; qbm/http/src/qbm/http/middleware/compression.h:392-407,421-463 -->
+<!-- src: qbm/http/src/qbm/http/body.h:287-359; qbm/http/src/qbm/http/1.1/http.h:1632-1684; qbm/http/src/qbm/http/middleware/compression.h:392-407,423-463 -->
 
 The buffer is owning. The historical zero-copy `string_view` body mode was retired because the input pipe relocates bytes between socket reads and an async handler cannot guarantee a captured view outlives the read — so a `Body` always owns stable, movable bytes.
 
@@ -29,7 +29,7 @@ flowchart LR
 
 A `Body` holds exactly one private member, a pipe created at the body's FIRST write:
 
-<!-- src: qbm/http/src/qbm/http/body.h:57-62 -->
+<!-- src: qbm/http/src/qbm/http/body.h:58-63 -->
 ```cpp
 class Body {
     std::optional<qb::allocator::pipe<char>> _data;
@@ -44,7 +44,7 @@ the pipe first; `size()`, `empty()`, `clear()`, `as<>()` and the const `raw()` r
 
 `pipe<char>` is the same growable byte buffer qb-io uses for socket I/O (defined in `qb/system/allocator/pipe.h`). Reusing it here means a body can be appended to the output pipe without an intermediate copy, and an inbound body is constructed directly from parser output. You reach it through `raw()`:
 
-<!-- src: qbm/http/src/qbm/http/body.h:334-347 -->
+<!-- src: qbm/http/src/qbm/http/body.h:365-378 -->
 ```cpp
 [[nodiscard]] qb::allocator::pipe<char> const &raw() const noexcept; // an empty body: one shared empty pipe
 [[nodiscard]] qb::allocator::pipe<char>       &raw();                // a write: creates the pipe if the body has none
@@ -65,7 +65,7 @@ allocates for an empty body what the eager pipe allocated before.
 
 Copies are explicit and deep — the copy constructor and copy-assignment delegate to the pipe's copy semantics; move is defaulted and cheap:
 
-<!-- src: qbm/http/src/qbm/http/body.h:80-86, qbm/http/src/qbm/http/body.cpp:135-145 -->
+<!-- src: qbm/http/src/qbm/http/body.h:112-118, qbm/http/src/qbm/http/body.cpp:136-149 -->
 ```cpp
 Body(Body &&) noexcept = default;          // move: steals the pipe
 Body(Body const &);                        // copy: deep-copies the pipe
@@ -81,7 +81,7 @@ Prefer moving a `Body` into a message when you own it; the copy path duplicates 
 
 Both the variadic constructor and `operator<<` are constrained by a single compile-time predicate, `Body::is_body_appendable_v<T>`. The accepted categories are fixed:
 
-<!-- src: qbm/http/src/qbm/http/body.h:124-150 -->
+<!-- src: qbm/http/src/qbm/http/body.h:157-183 -->
 ```cpp
 // << / ctor-appendable: Body, Chunk, Multipart, qb::json,
 //           std::string, std::string_view, std::vector<char>,
@@ -109,7 +109,7 @@ body << "id=" << 42 << ";name=" << std::string_view{"qb"};
 
 The variadic constructor folds the same way, so you can build a body in one expression:
 
-<!-- src: qbm/http/src/qbm/http/body.h:152-167 -->
+<!-- src: qbm/http/src/qbm/http/body.h:185-200 -->
 ```cpp
 qb::http::Body body{"chunk-", 1, "-of-", 3};   // "chunk-1-of-3"
 ```
@@ -158,22 +158,22 @@ A `std::string_view` never owns its data, so the rvalue overload is a copy in di
 
 ## Typed reads with `as<T>()`
 
-`as<T>()` is a member template with exactly five specializations. Calling it with any other type is a compile error — the static_assert names the supported set. A non-throwing companion, `try_as<T>()`, wraps `as<T>()` in a `try`/`catch` and returns `std::optional<T>` (`std::nullopt` on conversion failure):
+`as<T>()` is a member template with exactly five specializations. Calling it with any other type is a compile error — the static_assert names the supported set. Its companion `try_as<T>()` wraps `as<T>()` in a `try`/`catch` and returns `std::optional<T>`: `std::nullopt` for a body that does not convert. `std::bad_alloc` alone goes on to the caller — a body there is no memory to read was not judged, and is no `400` (Huly QB-1284):
 
-<!-- src: qbm/http/src/qbm/http/body.h:401-408,419-427 -->
+<!-- src: qbm/http/src/qbm/http/body.h:432-439,451-461 -->
 ```cpp
 template<typename T>
 [[nodiscard]] T as() const;                   // throwing; only: string_view, string, qb::json, Multipart, Form
 
 template<typename T>
-[[nodiscard]] std::optional<T> try_as() const noexcept;   // same set; nullopt instead of throwing
+[[nodiscard]] std::optional<T> try_as() const;   // same set; nullopt for a malformed body, throws std::bad_alloc alone
 ```
 
 Prefer `try_as<T>()` when parsing client-supplied bodies: a malformed payload yields a clean `std::nullopt` you can turn into a `400` without a call-site `try`/`catch`. The string conversions never fail, so `try_as<std::string>()` / `try_as<std::string_view>()` always hold a value.
 
 ### `as<std::string_view>()` and `as<std::string>()`
 
-<!-- src: qbm/http/src/qbm/http/body.cpp:802-818 -->
+<!-- src: qbm/http/src/qbm/http/body.cpp:818-834 -->
 ```cpp
 std::string_view sv  = body.as<std::string_view>();   // zero-copy view of the pipe
 std::string      str = body.as<std::string>();         // owning copy
@@ -183,7 +183,7 @@ std::string      str = body.as<std::string>();         // owning copy
 
 ### `as<qb::json>()`
 
-<!-- src: qbm/http/src/qbm/http/body.cpp:826-830 -->
+<!-- src: qbm/http/src/qbm/http/body.cpp:842-846 -->
 ```cpp
 qb::json doc = body.as<qb::json>();   // qb::json::parse over the pipe view
 ```
@@ -213,7 +213,7 @@ if (auto doc = req.body().try_as<qb::json>()) {
 
 Parses `application/x-www-form-urlencoded` bytes into a [`Form`](#the-form-container). Keys and values are URI-decoded (so `%40` becomes `@`); a `+` in form data decodes to a space, consistent with the encoding used on assignment. A pair with no `=` is stored with an empty value; empty keys are dropped. The parser does not throw on odd input — it does its best and returns what it found.
 
-<!-- src: qbm/http/src/qbm/http/body.cpp:953-992 -->
+<!-- src: qbm/http/src/qbm/http/body.cpp:956-995 -->
 ```cpp
 #include <qbm/http/http.h>
 
@@ -229,7 +229,7 @@ form.get_first("flag").value_or("");    // ""          (key present, empty value
 
 Parses `multipart/form-data` into a [`Multipart`](#the-multipart-container). This overload extracts the boundary from the **first line of the body itself** (it expects the body to begin with `--<boundary>\r\n`), not from the `Content-Type` header. It throws `std::runtime_error` if no boundary is found, the boundary is empty, the underlying state machine reports an error, or the document is not closed by its final delimiter — a body that ends inside a part or its headers is a truncated document, not a shorter one. Bytes after the closing delimiter (the epilogue) are ignored.
 
-<!-- src: qbm/http/src/qbm/http/body.cpp:846-887 -->
+<!-- src: qbm/http/src/qbm/http/body.cpp:862-903 -->
 ```cpp
 #include <qbm/http/http.h>
 
@@ -244,7 +244,7 @@ try {
 }
 ```
 
-`try_as<Multipart>()` is the non-throwing equivalent — it returns `std::nullopt` for the same malformed-input cases instead of throwing.
+`try_as<Multipart>()` returns `std::nullopt` for the same malformed-input cases instead of throwing.
 
 If you have the boundary in a header instead, use [`parse_boundary`](#parsing-an-inbound-multipart-with-an-explicit-boundary) and the streaming parser directly — covered below.
 
@@ -268,7 +268,7 @@ namespace qb::http {
 
 A default-constructed `Chunk{}` (size 0) is the **terminating** chunk: serialized, it emits `0\r\n\r\n`, which marks the end of a chunked stream. `Body` gives you two helpers so you do not have to construct the terminator by hand:
 
-<!-- src: qbm/http/src/qbm/http/body.h:240-254 -->
+<!-- src: qbm/http/src/qbm/http/body.h:271-285 -->
 ```cpp
 Body &add_chunk(Chunk const &c);   // append one segment
 Body &add_final_chunk();           // append the 0-length terminator
@@ -288,7 +288,7 @@ body.add_final_chunk();   // 0\r\n\r\n terminator
 
 Serialization (the `pipe<char>::put<Chunk>` specialization) writes each segment as `<hex-size>\r\n<data>\r\n`, and the empty chunk as `0\r\n\r\n`; a segment past 64 KiB is written as frames of 64 KiB (`qb::http::chunk_frame_size`, the constant a streamed response's admission budgets the same frames with), which a qb server takes at any chunk limit of at least that (Huly QB-1248):
 
-<!-- src: qbm/http/src/qbm/http/body.cpp:42-63 -->
+<!-- src: qbm/http/src/qbm/http/body.cpp:43-64 -->
 ```text
 5\r\nfirst\r\n6\r\nsecond\r\n0\r\n\r\n
 ```
@@ -420,7 +420,7 @@ if (parser.hasError())
 
 Compression is **feature-gated** on `QB_HAS_COMPRESSION` (zlib, enabled via the qb `QB_WITH_COMPRESSION` build option). When the macro is defined, `Body` exposes:
 
-<!-- src: qbm/http/src/qbm/http/body.h:256-328 -->
+<!-- src: qbm/http/src/qbm/http/body.h:287-359 -->
 ```cpp
 #ifdef QB_HAS_COMPRESSION
 std::size_t compress(std::string const &encoding);     // returns compressed size
@@ -434,7 +434,7 @@ Both replace the body in place and return the new byte count. The `encoding` arg
 - `uncompress` throws `std::runtime_error` for an unsupported encoding or when more than one compression algorithm is stacked. It also caps decompressed output at `qb::http::protocol_limits::MAX_BODY_SIZE` and throws `std::length_error` if exceeded — an explicit zip-bomb guard.
 - Both run until the codec reports the stream DONE, not until the input is consumed. Since 3.3 (Huly QB-464) a body whose compressed stream ends before its end marker -- cut in transit, or truncated by the sender -- makes `uncompress` throw `std::runtime_error` instead of returning the prefix it decoded, and `compress` no longer ships a stream cut short when the codec's output outgrows the input (a large incompressible body under gzip or deflate lost its last blocks).
 
-<!-- src: qbm/http/src/qbm/http/body.cpp:545-667 -->
+<!-- src: qbm/http/src/qbm/http/body.cpp:567-695 -->
 ```cpp
 #include <qbm/http/http.h>
 
@@ -451,7 +451,7 @@ std::size_t back = body.uncompress("gzip");    // body holds the original bytes 
 ```
 
 The transformation belongs to the path you choose. With `QB_HAS_COMPRESSION`, HTTP/1.1 one-shot and persistent clients compress an **uncompressed** request body when `Content-Encoding` is set and decompress an encoded response; do not precompress that request. Server response serialization writes existing body bytes unchanged, even if `Content-Encoding` is set: either call `body().compress(...)` yourself before setting the header, or attach compression middleware to negotiate, compress when worthwhile, and set the header. That middleware can also decompress encoded requests before the handler; it skips response compression when a `Content-Encoding` header already exists. HTTP/2 and HTTP/3 have no such HTTP/1.1 client compression step, so manage their encoding explicitly. Always guard direct `Body` codec calls with `#ifdef QB_HAS_COMPRESSION`, since the methods do not exist in a build without it.
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:1636-1683; qbm/http/src/qbm/http/1.1/client.cpp:127-140,154-180; qbm/http/src/qbm/http/response.cpp:345-368; qbm/http/src/qbm/http/middleware/compression.h:392-407,421-463 -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:1632-1684; qbm/http/src/qbm/http/1.1/client.cpp:139-152,170-201; qbm/http/src/qbm/http/response.cpp:383-406; qbm/http/src/qbm/http/middleware/compression.h:392-407,423-463 -->
 
 ## Pitfalls
 

@@ -391,6 +391,30 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Changed
 
+- **A function that asks for memory is no longer declared `noexcept` (Huly QB-1284).** Refused it, each ended the program;
+  the `std::bad_alloc` now goes to its caller. `qb::http::Body`'s assignments; `Headers::content_type()`, which parses the
+  header at its first read; `std::to_string` of a `qb::http::method` and of a `qb::http::status`; `qb::http::date`'s
+  `format_http_date()`, `format_cookie_date()`, `now()` and `to_string()`; `auth::Manager`'s constructor and
+  `set_options()`, and `AuthMiddleware::with_options()`; `regex_match_with_timeout()`; `CompressionOptions` and
+  `RateLimitOptions`, their ready-made forms, and the constructors of the two middlewares; `name()` of every middleware of
+  the module and `get_node_name()` of a route and of a group; the functions of the HTTP/2 protocol classes that build a
+  frame, `send_request()` and `send_rst_stream()` among them. A program that calls them compiles as it did; one of its own
+  `noexcept` functions that calls them ends the program where the call used to.
+- **What there is no memory to judge is not refused (Huly QB-1284).** A `std::bad_alloc` is no verdict on a request: it now
+  leaves the middleware as any other exception of a task does, and the request is answered 500. `auth::Manager` and the JWT
+  middleware answered 401 when the check of a token, or the validator given to `with_validator()`, met one, and a user could
+  be read with some of its roles; the CSRF middleware answered 403 for an origin, a cookie or a form it had not read; the
+  CORS middleware answered an origin it allows as one it does not; the reCAPTCHA middleware read a form as one without its
+  token; the rate limiter counted a client under another name when the extractor given to it threw; a validator answered 400
+  for a value whose sanitizer, parser or rule threw it. The static files middleware answered 403 for a path the system had
+  no memory to resolve. `CorsOptions::is_origin_allowed()`, asked directly, throws it too.
+- **`Body::try_as<T>()` throws `std::bad_alloc` and is no longer `noexcept` (Huly QB-1284).** It returned `std::nullopt`, what
+  it returns for a malformed body, for one there was no memory to convert: a handler answered 400 to a sound request. Every
+  malformed body is `std::nullopt` as before.
+- **A request whose cookies there is no memory for is answered 503 (Huly QB-1284).** The three servers handed it over with an
+  empty jar, as they do a `Cookie` header over 16 KiB, and the application judged a request that said something else. On
+  HTTP/1.1 the connection closes after the answer, on HTTP/2 and HTTP/3 the stream alone ends. A client's response whose
+  `Set-Cookie` fields there is no memory for fails with `std::errc::not_enough_memory`.
 - **Upgrade note: a one-shot verb keeps a copy of a callback given by name (Huly QB-1284).** `auto callback = ...;
   qb::http::GET(request, callback);` -- and `REQUEST`, `POST`, `PUT`, `DEL`, `HEAD`, `OPTIONS`, `PATCH` -- kept a
   reference to the caller's object and read it when the answer came, which is after the function that made the request
@@ -1247,6 +1271,59 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Fixed
 
+- **A coroutine type of the program may be destroyed at any moment of a request or of a `drain()`, its wake queued too (Huly
+  QB-1292).** The module wakes the coroutine that waits by queuing it, and the loop resumes it later. Destroyed in between,
+  a `qb::io::async::task` leaves the queue; a coroutine of another type stayed there and the loop resumed freed memory; in
+  3.3.0 too. The wait now takes back the wake it queued, and only that one: a coroutine that goes on after it and queues
+  itself keeps its own. Witnessed in `qbm-http-test-system-queued-wake-teardown`.
+
+- **An exchange refused an allocation ends that exchange or its connection, never the program, and the one who waits is
+  told (Huly QB-1284).** On the servers and the clients of HTTP/1.1, HTTP/2, HTTP/3 and WebSocket, what a connection
+  receives is read, answered and told from functions that are `noexcept`: a `std::bad_alloc` that reached one ended the
+  process, and one contained too early lost an answer or a frame that nobody then waited out. Now each allocation of an
+  exchange can be refused: a push refused its memory throws to its caller, its request taken back; a request that cannot
+  be sent or read fails once, with `client_errc::unavailable` when it never left and `std::errc::not_enough_memory` when
+  it may have been processed; an answer a server cannot keep is a 503, or its stream is reset; a frame that does not leave
+  whole leaves nothing behind it. The next request, on that connection or a new one, is served. The suites refuse each
+  allocation of a whole exchange in turn, for every server and client of the module.
+- **An HTTP/3 client's response has its cookies (Huly QB-1284).** `Response::cookies()` was empty whatever the server set: the
+  HTTP/1.1 and HTTP/2 clients read the `Set-Cookie` fields into it, the HTTP/3 client did not.
+- **The `500` of a task that threw carries nothing of the answer it had begun (Huly QB-1284).** A handler or a middleware
+  that had set a `Content-Length`, a `Content-Encoding`, a `Content-Range`, a validator or a caching policy and then threw
+  left them on the error page sent in its place: the peer waited for octets that never came, or read the next answer as the
+  rest of this one, and a cache could keep the error as the resource. The headers that describe a body -- those, and
+  `Content-Type`, `Transfer-Encoding`, `Content-Language`, `Content-Location`, `Content-Disposition`, `Last-Modified` and
+  `Expires` -- and the body itself now go first; every other header stays. An object middleware that throws, whose `500`
+  has no text of its own, no longer sends the body it had put there.
+- **A header refused its memory is not there (Huly QB-1284).** `set_header()` and `add_header()` left the name with no value
+  when the value was refused: `has_header("Content-Length")` was then true, and the answer sent next left without one.
+  `update_cookie_header()` and `update_cookie_headers()` lost the `Set-Cookie` lines they were replacing.
+- **A directory listing is whole (Huly QB-1284).** Refused memory, the page was cut short and sent as if complete, and with
+  libstdc++ the reading of the directory ended the program. It is now read with `readdir()` off Windows, and answered whole
+  or 500.
+- **A coded answer leaves whole, or as the handler made it (Huly QB-1284).** The compression middleware replaced the body,
+  then said so in the head: with no memory for a header in between, the coded octets left with no `Content-Encoding`. The
+  coded body now stands aside until the head is ready; refused anywhere before, the response leaves uncoded. It no longer
+  copies the body it codes, and reading an `Accept-Encoding` no longer ends the program when memory is refused.
+- **An HTTP/2 server's HTTP/1.1 connection says it closes, and answers a `HEAD` with its head alone (Huly QB-1284).** A
+  client that negotiates `http/1.1` on an HTTP/2 server is served one exchange per connection, and nothing told it so: a
+  client that keeps its connections wrote its next request on the one being closed, and that request failed, every second
+  one of a queue. The answer now carries `Connection: close`, unless the handler set the header itself. The answer to a
+  `HEAD` carried the content too (RFC 9110 9.3.2 forbids it): it leaves as the head, its `Content-Length` that of the content.
+- **A coroutine handler whose frame there is no memory for is answered 500 (Huly QB-1284).** The frame of a coroutine handler,
+  middleware or WebSocket session was asked for by the event loop, after the call that starts it had returned and outside
+  what contains an exception: refused, nothing answered the request, and the client waited until its own deadline. The
+  frame is now made in that call: a request is answered 500, a WebSocket session ends. A starting handler takes one
+  allocation less.
+- **An error answer there is no memory to word still leaves (Huly QB-1284).** The `400`, `500` or `503` made for a request that
+  failed was refused its own text or headers in its turn, and the request had no answer at all. It then leaves with its
+  status alone.
+- **`drain()` begins whole or not at all, and HTTP/3's always ends (Huly QB-1284).** A `drain()` refused the memory of its
+  deadline had already closed the listener and marked itself begun: it could be neither restarted nor reported. What it
+  needs is now made first: it throws with nothing begun, and can be called again; `dual_stack_server::drain()` begins for
+  both of its servers or for neither. The HTTP/3 server's final GOAWAYs and its deadline listed their connections in
+  memory they asked for from a `noexcept` timer, which ended the program: they ask for none. A connection it has no memory
+  to shut down, to begin, or to read is closed `H3_INTERNAL_ERROR` instead of being left open until the deadline.
 - **A cancellation cancels when there is no memory to keep its reason (Huly QB-1284).** `Context::cancel()` is
   `noexcept` and copies its reason, and the sessions composed theirs in functions that are `noexcept` too: an allocation
   refused there ended the process, for a cancellation of the program's, for the abort of a streamed response on HTTP/1.1
@@ -4433,6 +4510,9 @@ All notable changes to the qbm-http module are documented here. The format is ba
   have stopped the process instead. They go through `qb::io::async::resume_via_current()`: queued on the thread's
   current scheduler while the loop lives -- the rule of qb-io's own wakers; it was the thread's listener's
   scheduler, which is the same one on a core -- and dropped once it is gone. Requires qb 3.4.
+- **An awaited WebSocket `connect()` whose address there is no memory to copy throws (Huly QB-1284).** The awaitable keeps
+  its own copy of the address. Built by cl as C++20, that copy was made where no exception may leave: refused, the
+  program ended, in 3.3.0 too. The call throws `std::bad_alloc` and nothing was begun, as with every other compiler.
 - **An awaited request that throws as it starts unwinds its coroutine rightly under MSVC (Huly QB-1284).** MSVC 19.51,
   optimising, unwinds a coroutine wrongly for an exception that leaves an `await_suspend` returning `void`: it can destroy
   objects declared after the `co_await`, which nothing had constructed. In 3.3.0 as well. The two awaiters of the module,

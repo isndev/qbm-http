@@ -97,12 +97,12 @@ The string second argument to `use()` names the task for logs and diagnostics. I
 
 When you register a `(ctx, next)` lambda, the router wraps it in a `FunctionalMiddleware<SessionType>` adapter (an `IMiddleware` itself). The adapter, not you, owns the completion call:
 
-<!-- src: qbm/http/src/qbm/http/routing/middleware.h:183-263 -->
+<!-- src: qbm/http/src/qbm/http/routing/middleware.h:181-257 -->
 
 1. The adapter opens a `defer_finalization_scope()` for the duration of your lambda. While that scope is open, the response is **not** published even if a downstream task completes.
 2. Your lambda runs. If you call `next()`, the adapter checks an atomic `next_called` flag, then — if the context is neither completed nor cancelled — calls `ctx->complete(AsyncTaskResult::CONTINUE)` to advance the chain.
 3. Calling `next()` **more than once** is detected (atomic exchange) and the duplicate is ignored with a warning. You cannot double-advance the chain.
-4. If your lambda throws, the adapter catches it, sets `500 Internal Server Error` with a `text/plain` body, and completes with `AsyncTaskResult::ERROR`. You do not need a top-level try/catch in the lambda for safety — only for cleanup.
+4. If your lambda throws, the adapter catches it, answers `500 Internal Server Error` with a `text/plain` body in the place of whatever the lambda had begun, and completes with `AsyncTaskResult::ERROR`. You do not need a top-level try/catch in the lambda for safety — only for cleanup.
 
 ### Pre and post processing
 
@@ -243,7 +243,7 @@ private:
 };
 ```
 
-The router adapts your `IMiddleware` into the task chain through `MiddlewareTask<SessionType>`, which catches any exception from `process()`, logs it with method/path context, sets `500`, and completes with `AsyncTaskResult::ERROR` — the same safety net the functional adapter provides.
+The router adapts your `IMiddleware` into the task chain through `MiddlewareTask<SessionType>`, which catches any exception from `process()`, logs it with method/path context, answers `500` in the place of whatever it had begun, and completes with `AsyncTaskResult::ERROR` — the same safety net the functional adapter provides.
 
 `TransformMiddleware` in `qbm/http/src/qbm/http/middleware/transform.h` is a compact production example of this shape: it holds a user-supplied `std::function<void(Request&)>`, applies it inside a try/catch, and completes `CONTINUE` on success or `ERROR` on a thrown transformer.
 
@@ -277,7 +277,7 @@ Middleware communicates with downstream middleware and the route handler through
 
 **String-keyed** access — quick, untyped:
 
-<!-- src: qbm/http/src/qbm/http/routing/context.h:909-997 -->
+<!-- src: qbm/http/src/qbm/http/routing/context.h:895-983 -->
 
 ```cpp
 ctx->set("request_id", std::string("abc-123"));        // store
@@ -294,7 +294,7 @@ bool present = ctx->has("payload");                    // contains() is an alias
 
 **Typed slots** — compile-time keys, the safer choice for state that crosses module boundaries:
 
-<!-- src: qbm/http/src/qbm/http/routing/slot.h:79-95, qbm/http/src/qbm/http/routing/context.h:1056-1168 -->
+<!-- src: qbm/http/src/qbm/http/routing/slot.h:79-95, qbm/http/src/qbm/http/routing/context.h:1042-1154 -->
 
 ```cpp
 // Declare once, in a shared header.
