@@ -77,10 +77,10 @@ class Body {
     /// was: what the pipe has no room for is written in another one first (Huly QB-1284).
     void
     store(char const *data, std::size_t const size) {
-        if (_data && size <= _data->capacity()) [[likely]] {
-            _data->clear();
+        if (auto *const held = _data ? &*_data : nullptr; held && size <= held->capacity()) [[likely]] { // g++ 13 reads this form
+            held->clear();
             if (size)
-                std::memmove(_data->allocate_back(size), data, size); // there is room: nothing is asked for
+                std::memmove(held->allocate_back(size), data, size); // there is room: nothing is asked for
         } else if (size)
             store_aside(data, size);
     }
