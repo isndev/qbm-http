@@ -120,7 +120,7 @@ public:
 
 ### Broadcasting from a server
 
-A server (or `io_handler`) owns its sessions, so `stream(...)` fans a frame out to every connected session and `stream_if(predicate, ...)` to a filtered subset. Build the frame once and pass it by value: <!-- src: qb/src/qb/io/async/io_handler.h:1099-1142, examples/06-modules/ws/01-chat-server.cpp:693-699 -->
+A server (or `io_handler`) owns its sessions, so `stream(...)` fans a frame out to every connected session and `stream_if(predicate, ...)` to a filtered subset. Build the frame once and pass it by value: <!-- src: qb/src/qb/io/async/io_handler.h:1099-1142, examples/06-modules/ws/01-chat-server.cpp:695-701 -->
 
 ```cpp
 qb::http::ws::MessageText msg;
