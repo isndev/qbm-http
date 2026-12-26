@@ -1698,6 +1698,12 @@ All notable changes to the qbm-http module are documented here. The format is ba
   and the state is read after. Twelve cases of `http1-`, `http2-` and `http3-client-failure` do each of these from a copy
   of the closure and from its end, through a push, a batch, a `connect()` and one that waits.
 
+- **A cancelled request tells one reason for one event, whatever the version of HTTP (Huly QB-1284).** A client that left
+  read "Cancelled by application" on HTTP/1.1, where the application had cancelled nothing, "Session disconnected" on HTTP/2
+  and "HTTP/3 connection closed" on HTTP/3. `cancellation_reason()` answers "Session disconnected" on the three, and
+  "Session extracted", "Streamed response aborted" or "Response head not sent" likewise. These texts ask for no memory: none
+  reads empty for want of it. A program that compares the text must take the new one; one that calls `cancel()` reads
+  "Cancelled by application" as before.
 - **A WebSocket upgrade whose accept key cannot be computed is answered `500` (Huly QB-1284).** Where OpenSSL refused the
   SHA-1 of the key -- a provider without it, no memory --, the server answered `101` with a key no client accepts, and
   opened its session; 3.3.0 does the same. A request that is no valid upgrade is still answered `400`.

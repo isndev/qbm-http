@@ -133,6 +133,7 @@ expect_extraction_runs_the_handler(bool expect_hook_silent) {
         ASSERT_TRUE(ok);
         EXPECT_TRUE(server.sessions().empty());
         EXPECT_TRUE(ctx->is_cancelled()) << "the extraction did not cancel the context its session was answering";
+        EXPECT_EQ(ctx->cancellation_reason(), "Session extracted");
         EXPECT_FALSE(session->watching()) << "the session still watches a socket it gave away";
 
         // The peer writes on: the bytes are the new owner's. Once they are readable, the loop runs before anyone reads

@@ -56,9 +56,9 @@
 #include "../1.1/protocol/base.h" // qb::http::protocol_limits::MAX_BODY_SIZE (a buffered body's bound)
 #include "../chunk.h"
 #include "../logger.h"
-#include "../response.h" // detail::reason_text
-#include "../types.h"    // qb::http::status
-#include "./types.h"     // AsyncTaskResult
+#include "../response.h"
+#include "../types.h" // qb::http::status
+#include "./types.h"  // AsyncTaskResult
 
 namespace qb::http {
 
@@ -522,12 +522,14 @@ public:
         // dropped its handle runs from the destructor, when it no longer is.
         if (ctx && ctx->_streamed)
             ctx->_streamed_bytes = _written;
+        if (ctx)
+            ctx->name_cause_internal(qb::http::detail::cancel_cause::response_aborted);
         if (auto session = _session.lock()) {
             if constexpr (streaming_session<SessionType>)
                 session->stream_abort(*this); // cancels the context, then ends the exchange
         }
         if (ctx && !ctx->is_completed())
-            ctx->cancel("stream aborted"); // the session was already gone; in words a std::string holds without memory
+            ctx->cancel(qb::http::detail::cancel_cause::response_aborted); // the session was already gone
     }
 
     /// Whether the producer should wait for `drain()` before writing on.
@@ -1010,7 +1012,7 @@ private:
                 } catch (...) {
                     // A custom session may throw from stream_abort after abort marked the stream ended.
                     if (auto ctx = _ctx.lock())
-                        ctx->cancel("stream aborted");
+                        ctx->cancel(qb::http::detail::cancel_cause::response_aborted);
                 }
                 return;
             }

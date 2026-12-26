@@ -21,9 +21,11 @@
 #pragma once
 
 #include <concepts> // C++20 concepts for modern template constraints
+#include <cstdint>
 #include <functional>
-#include <memory>     // Required for std::shared_ptr
-#include <string>     // For std::string
+#include <memory> // Required for std::shared_ptr
+#include <string> // For std::string
+#include <string_view>
 #include "../types.h" // For qb::http::method, qb::http::status
 
 namespace qb::http {
@@ -45,6 +47,49 @@ enum class HookPoint {
     REQUEST_COMPLETE
     ///< Called when all processing for the request is finished and the context is about to be destroyed.
 };
+
+namespace detail {
+/// Why the library, or a `cancel()` given no reason, cancels a request. One event has one cause, and one text, whatever the
+/// version of the protocol: a route serves the three. A context keeps the octet, so that a cancellation asks for no memory
+/// (Huly QB-1284). An end a protocol explains -- the reset of an HTTP/2 stream -- is told in that protocol's words instead.
+enum class cancel_cause : std::uint8_t {
+    application,          ///< `Context::cancel()`
+    session_disconnected, ///< the connection ended
+    session_extracted,    ///< the transport left for another handler
+    request_replaced,     ///< the HTTP/1.1 fallback of an HTTP/2 session took another request
+    stream_closed,        ///< the HTTP/3 stream closed under its request
+    request_stopped,      ///< the HTTP/3 client asked for no answer: STOP_SENDING
+    response_aborted,     ///< the streamed response was aborted, or dropped before its end
+    head_unsent,          ///< the head of a streamed response did not leave
+    end_unsent            ///< the end of a streamed response did not leave
+};
+
+/// The text `Context::cancellation_reason()` answers for @p cause.
+[[nodiscard]] constexpr std::string_view
+text_of(cancel_cause const cause) noexcept {
+    switch (cause) {
+        case cancel_cause::application:
+            return "Cancelled by application";
+        case cancel_cause::session_disconnected:
+            return "Session disconnected";
+        case cancel_cause::session_extracted:
+            return "Session extracted";
+        case cancel_cause::request_replaced:
+            return "New HTTP/1.1 request replacing previous context";
+        case cancel_cause::stream_closed:
+            return "HTTP/3 stream closed";
+        case cancel_cause::request_stopped:
+            return "HTTP/3 request stopped by the client";
+        case cancel_cause::response_aborted:
+            return "Streamed response aborted";
+        case cancel_cause::head_unsent:
+            return "Response head not sent";
+        case cancel_cause::end_unsent:
+            return "Response end not sent";
+    }
+    return {};
+}
+} // namespace detail
 
 /**
  * @brief Represents the outcome of an asynchronous task (e.g., a middleware or route handler)

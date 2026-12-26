@@ -119,6 +119,24 @@ TYPED_TEST_SUITE(ContextLetGo, Protocols, Names);
 
 using namespace context_let_go_test;
 
+// The reason of a request the library cancels is its event's, in the same words for the three protocols.
+TYPED_TEST(ContextLetGo, TheReasonNamesTheEvent) {
+    for (const bool extracted : {false, true}) {
+        SCOPED_TRACE(extracted ? "extracted" : "disconnected");
+        ASSERT_NO_FATAL_FAILURE(this->request(HookPoint::PRE_ROUTING, TestFixture::deed::drops_its_own));
+        const auto session = this->kept->session();
+        ASSERT_NE(session, nullptr);
+        if (!extracted)
+            TypeParam::disconnect(*this->server, *session);
+        else if constexpr (requires { this->server->extractSession(session->id()); })
+            static_cast<void>(this->server->extractSession(session->id()));
+        else
+            return; // a QUIC connection is not handed over
+        ASSERT_TRUE(pump([this] { return this->kept->is_cancelled(); }));
+        EXPECT_EQ(this->kept->cancellation_reason(), extracted ? "Session extracted" : "Session disconnected");
+    }
+}
+
 TYPED_TEST(ContextLetGo, ByAHookOfItsCompletionThatLetsBothOwnersGo) {
     using deed = typename TestFixture::deed;
     for (const auto when : {HookPoint::POST_HANDLER_EXECUTION, HookPoint::PRE_RESPONSE_SEND}) {

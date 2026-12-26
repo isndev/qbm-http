@@ -18,6 +18,7 @@
 
 #include <any>          // For std::any (custom_data)
 #include <charconv>     // For std::from_chars (typed path/query params)
+#include <concepts>     // For std::same_as
 #include <cstdint>      // For std::uint64_t
 #include <functional>   // For std::function (LifecycleHook, _on_finalized_callback)
 #include <limits>       // For the lifecycle hook dispatch nesting limit
@@ -135,11 +136,9 @@ private:
     PathParameters                         _path_parameters; ///< Path parameters extracted from the route match.
     detail::callable_copies<LifecycleHook> _routed_hooks;    ///< The router's lifecycle hooks, copied before anything runs; called first.
     detail::callable_list<LifecycleHook>   _lifecycle_hooks; ///< Those registered on this context.
-    detail::callable_list<LifecycleHook>   _deferred_lifecycle_hooks; ///< Those registered during a hook dispatch, until it returns.
-    CustomDataMap                          _custom_data;              ///< Map for storing arbitrary custom data.
-    std::optional<std::string>             _cancellation_reason_internal;
-    ///< Stores the reason given if context processing is cancelled.
-    static constexpr std::string_view no_reason_text = "Cancelled by application"; ///< The reason of a `cancel()` given none.
+    detail::callable_list<LifecycleHook>   _deferred_lifecycle_hooks;     ///< Those registered during a hook dispatch, until it returns.
+    CustomDataMap                          _custom_data;                  ///< Map for storing arbitrary custom data.
+    std::optional<std::string>             _cancellation_reason_internal; ///< The text a `cancel()` was given; see `Lifecycle::cause`.
 
     /// The current chain of tasks to be executed. Held by `shared_ptr<const ...>` so the immutable,
     /// shared compiled chain is referenced — not deep-copied — per request (a route's task list is
@@ -201,17 +200,18 @@ private:
     enum class InFlightTask : std::uint8_t { None = 0, Task = 1, SelectedChild = 2 };
 
     struct Lifecycle {
-        State           state               = State::Ready;
-        ProcessingPhase phase               = ProcessingPhase::INITIAL;
-        AsyncTaskResult last_result         = AsyncTaskResult::COMPLETE;
-        std::uint64_t   completion_count    = 0;
-        bool            is_cancelled        = false;
-        InFlightTask    task_in_flight      = InFlightTask::None;
-        bool            observers_told_end  = false; ///< `IRequestObserver::on_response` ran (exactly once)
-        bool            no_reason_given     = false; ///< cancelled by `cancel()`: the reason is `no_reason_text`, built when it is read
-        bool            has_hooks           = false; ///< A lifecycle hook was given to this context
-        bool            held_by_route       = false; ///< Under `RouterCore::route_request()`, which owns the context to its end
-        std::uint32_t   hook_dispatch_depth = 0;
+        State                state               = State::Ready;
+        ProcessingPhase      phase               = ProcessingPhase::INITIAL;
+        AsyncTaskResult      last_result         = AsyncTaskResult::COMPLETE;
+        std::uint64_t        completion_count    = 0;
+        bool                 is_cancelled        = false;
+        InFlightTask         task_in_flight      = InFlightTask::None;
+        bool                 observers_told_end  = false; ///< `IRequestObserver::on_response` ran (exactly once)
+        bool                 has_cause           = false; ///< cancelled for `cause`, whose text is built when it is read
+        detail::cancel_cause cause               = detail::cancel_cause::application;
+        bool                 has_hooks           = false; ///< A lifecycle hook was given to this context
+        bool                 held_by_route       = false; ///< Under `RouterCore::route_request()`, which owns the context to its end
+        std::uint32_t        hook_dispatch_depth = 0;
     };
     Lifecycle _lc;
     // The compiled task owns the conditional and its children transitively. This
@@ -1478,9 +1478,17 @@ public:
      */
     void
     cancel() noexcept {
+        cancel(detail::cancel_cause::application);
+    }
+
+    /// The library's own cancellations: `cancel()` for @p cause, whose text `cancellation_reason()` answers. No memory asked.
+    /// A template, which a braced list does not reach: `cancel({})` is an empty text, as in 3.3.0.
+    template <std::same_as<detail::cancel_cause> Cause>
+    void
+    cancel(Cause const cause) noexcept {
         if (is_cancelled_or_done_internal())
             return;
-        _lc.no_reason_given = true;
+        name_cause_internal(cause);
         cancel_internal();
     }
 
@@ -1513,10 +1521,21 @@ public:
     }
 
 private:
+    /// The first event named is the reason: the abort of a stream resets it, and the reset cancels the request in its own words.
+    void
+    name_cause_internal(detail::cancel_cause const cause) noexcept {
+        if (!_lc.has_cause && !is_cancelled_or_done_internal()) {
+            _lc.has_cause = true;
+            _lc.cause     = cause;
+        }
+    }
+
     /// Copies the reason of a cancellation. Memory refused leaves an empty one: the request is cancelled all the same.
     template <typename Text>
     QB_GNU_ALWAYS_INLINE void
     keep_reason_internal(const Text &reason) noexcept {
+        if (_lc.has_cause) [[unlikely]]
+            return;
         try {
             _cancellation_reason_internal.emplace(reason);
         } catch (std::exception const &) {
@@ -1673,7 +1692,7 @@ private:
                 _pending_filter.reset();
                 _stream_completes = false;
                 if (!is_cancelled())
-                    cancel(detail::reason_text("the response head could not be prepared"));
+                    cancel(detail::cancel_cause::head_unsent);
             }
             throw;
         }
@@ -1761,7 +1780,7 @@ private:
                         stream->_written = preamble.size();
                         complete(AsyncTaskResult::COMPLETE);
                     } else
-                        cancel(detail::reason_text("the response head's send threw"));
+                        cancel(detail::cancel_cause::head_unsent);
                 }
                 throw;
             }
@@ -1769,7 +1788,7 @@ private:
                 // The head could not be written (the session closed the connection): the request is over.
                 stream->cancel();
                 _stream_completes = false;
-                cancel(detail::reason_text("the response head could not be sent"));
+                cancel(detail::cancel_cause::head_unsent);
                 return stream;
             }
             if (head_only) {
@@ -1977,13 +1996,15 @@ public:
      * @brief Retrieves the reason for cancellation, if the context was cancelled.
      * @return An `std::optional<std::string>` containing the cancellation reason if `cancel()` was called: the text it was
      *         given, "Cancelled by application" when it was given none, and an empty one where memory for a copy is refused.
+     *         A request the library cancels tells what ended it, in the same words for the three versions of HTTP: "Session
+     *         disconnected", "Session extracted", "Streamed response aborted"...
      *         Returns `std::nullopt` if the context has not been cancelled, or was by `complete(AsyncTaskResult::CANCELLED)`.
      */
     [[nodiscard]] std::optional<std::string>
     cancellation_reason() const noexcept {
         try {
-            if (_lc.no_reason_given)
-                return std::optional<std::string>(std::in_place, no_reason_text);
+            if (_lc.has_cause)
+                return std::optional<std::string>(std::in_place, detail::text_of(_lc.cause));
             return _cancellation_reason_internal;
         } catch (...) {
             return std::optional<std::string>(std::in_place);

@@ -562,7 +562,7 @@ private:
             mark_cut_tls_stream();
         cancel_live_stream();
         if (const auto context = _context) { // held across its cancellation: a hook may extract the session again (Huly QB-1246)
-            context->cancel();               // no-op when suppress_response() was already called
+            context->cancel(qb::http::detail::cancel_cause::session_extracted); // no-op when suppress_response() was already called
             _context.reset();
         }
         clear_queue();
@@ -613,12 +613,13 @@ private:
             // The connection ended under a streamed response: the producer is told and the context ends, whatever the
             // reason -- the message can no longer be completed (Huly QB-86).
             cancel_live_stream();
-            if (const auto context = _context; context && !context->is_completed()) // held across it: a hook may extract
-                context->cancel(qb::http::detail::reason_text("the connection ended during a streamed response")); // the session (Huly QB-1246)
+            if (const auto context = _context; context && !context->is_completed())    // held across it: a hook may extract
+                context->cancel(qb::http::detail::cancel_cause::session_disconnected); // the session (Huly QB-1246)
         }
         if (const auto context = _context; e.reason == DisconnectedReason::ByUser && context && !context->is_completed()) {
             LOG_HTTP_DEBUG_PA(this->id(), "Cancelling incomplete context due to user disconnection.");
-            context->cancel(); // held across it: a hook it runs may extract the session (Huly QB-1246)
+            // held across it: a hook it runs may extract the session (Huly QB-1246)
+            context->cancel(qb::http::detail::cancel_cause::session_disconnected);
         }
         clear_queue();
         _ready_response.reset();
@@ -938,7 +939,7 @@ public:
         _stream_live = false;
         _stream.reset();
         if (_context && !_context->is_completed())
-            _context->cancel(qb::http::detail::reason_text("the streamed response was aborted"));
+            _context->cancel(qb::http::detail::cancel_cause::response_aborted);
         end_session(DisconnectedReason::ServerError);
     }
 

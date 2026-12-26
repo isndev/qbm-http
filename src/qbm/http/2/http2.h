@@ -845,7 +845,7 @@ public:
             // would, and the peer waited (Huly QB-1283). What threw first goes on.
             _streams.erase(stream_id);
             give_up_stream(stream_id, qb::protocol::http2::ErrorCode::CANCEL);
-            ctx.cancel(qb::http::detail::reason_text("the response head could not be sent"));
+            ctx.cancel(qb::http::detail::cancel_cause::head_unsent);
             throw;
         }
     }
@@ -1126,8 +1126,7 @@ private:
         auto it           = _contexts.find(constants::HTTP11_STREAM_ID); // a previous context is cancelled, then replaced
         if (const auto previous = it != _contexts.end() ? std::move(it->second) : nullptr) {
             _contexts.erase(it); // detached before it is cancelled: a hook its cancellation runs may extract the session
-            previous->cancel(
-                qb::http::detail::reason_text("New HTTP/1.1 request replacing previous context")); // and empty this table (Huly QB-1246)
+            previous->cancel(qb::http::detail::cancel_cause::request_replaced); // and empty this table (Huly QB-1246)
         }
         if (_connection_left) // the hook extracted the session, or its connection ended: the request is no longer its own
             return;
@@ -1165,7 +1164,10 @@ public:
         } else if (_connection_left || (routed.stream_ended && !context->is_completed())) {
             // Its stream, or the connection, ended under its handler: the context leaves with it, cancelled as the
             // table's are (Huly QB-1284). One completed too waits below for the write that lets it go, as any other.
-            context->cancel(routed.stream_ended ? std::move(routed.reason) : qb::http::detail::reason_text("Session disconnected"));
+            if (routed.stream_ended)
+                context->cancel(routed.reason);
+            else
+                context->cancel(qb::http::detail::cancel_cause::session_disconnected);
         } else {
             // Only store valid contexts
             _contexts[stream_id] = std::move(context);
@@ -1241,7 +1243,7 @@ public:
             auto contexts = std::exchange(_contexts, {});                                   // out of the session first: a hook a
             for (auto it = contexts.begin(); it != contexts.end(); it = contexts.erase(it)) // cancellation runs may extract the
                 if (it->second)                                                             // session again, and finds its table
-                    it->second->cancel(qb::http::detail::reason_text("Session extracted")); // empty (Huly QB-1246); one walk
+                    it->second->cancel(qb::http::detail::cancel_cause::session_extracted);  // empty (Huly QB-1246); one walk
         }
     }
 
@@ -1280,7 +1282,7 @@ public:
             auto contexts = std::exchange(_contexts, {});
             for (auto it = contexts.begin(); it != contexts.end(); it = contexts.erase(it))
                 if (it->second)
-                    it->second->cancel(qb::http::detail::reason_text("Session disconnected"));
+                    it->second->cancel(qb::http::detail::cancel_cause::session_disconnected);
         }
     }
 

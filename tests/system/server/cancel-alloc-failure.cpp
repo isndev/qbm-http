@@ -170,10 +170,11 @@ protected:
             qb::io::async::run(EVRUN_NOWAIT);
     }
 
-    /// Runs @p call on the context of a request in flight, once for each allocation it makes, that one refused.
+    /// Runs @p call on the context of a request in flight, once for each allocation it makes, that one refused. The reason
+    /// then read is @p words: the program's own text is a copy, empty where its memory was refused; the library's never is.
     template <typename Call>
     void
-    each_allocation_refused(Call const &call) {
+    each_allocation_refused(std::string_view const words, Call const &call, bool const copied = false) {
         int unread = 0;
         for (std::size_t nth = 1;; ++nth) {
             ASSERT_LT(nth, 500u) << "no end to the allocations of one call";
@@ -207,16 +208,13 @@ protected:
             EXPECT_TRUE(ctx->is_completed());
             EXPECT_EQ(told, 1);
             ASSERT_TRUE(ctx->cancellation_reason().has_value());
-            unread += ctx->cancellation_reason()->empty();
-            if (!fired) {
-                EXPECT_FALSE(ctx->cancellation_reason()->empty());
-                if (*ctx->cancellation_reason() == "Cancelled by application") {
-                    // Cancelled with no reason given: the context keeps none, and builds this text where it is read.
-                    // Nothing of it is allocated by the cancellation, so no allocation refused there loses it.
-                    EXPECT_EQ(unread, 0) << "a cancellation given no reason read as an empty one";
-                } else if (ctx->cancellation_reason()->size() > std::string{}.capacity()) {
-                    EXPECT_GT(unread, 0) << "no allocation refused was the reason's";
-                }
+            const bool empty = ctx->cancellation_reason()->empty();
+            unread += empty;
+            if (!(copied && fired && empty)) {
+                EXPECT_EQ(*ctx->cancellation_reason(), words);
+            }
+            if (!fired && copied) {
+                EXPECT_GT(unread, 0) << "no allocation refused was the reason's";
             }
             TearDown();
             if (!fired)
@@ -239,13 +237,13 @@ using namespace cancel_alloc_failure_test;
 TYPED_TEST(CancelAllocFailure, ByTheProgram) {
     QBM_CANCEL_ALLOC_SKIP_IN_MSVC_DEBUG();
     const std::string reason(200, 'r');
-    this->each_allocation_refused([&](auto &ctx) { ctx.cancel(reason); });
+    this->each_allocation_refused(reason, [&](auto &ctx) { ctx.cancel(reason); }, true);
 }
 
 TYPED_TEST(CancelAllocFailure, ByTheAbortOfItsStream) {
     QBM_CANCEL_ALLOC_SKIP_IN_MSVC_DEBUG();
     std::shared_ptr<qb::http::ResponseStream<typename TypeParam::Session>> stream;
-    this->each_allocation_refused([&](auto &ctx) {
+    this->each_allocation_refused("Streamed response aborted", [&](auto &ctx) {
         const auto nth = std::exchange(t_fail_in, 0);
         stream         = ctx.begin_stream();
         t_fail_in      = nth;
@@ -268,7 +266,7 @@ class CancelAllocFailureAtTheEnd : public CancelAllocFailure<Protocol> {};
 TYPED_TEST_SUITE(CancelAllocFailureAtTheEnd, CutShort, CutShortNames);
 TYPED_TEST(CancelAllocFailureAtTheEnd, OfItsConnection) {
     QBM_CANCEL_ALLOC_SKIP_IN_MSVC_DEBUG();
-    this->each_allocation_refused([&](auto &ctx) {
+    this->each_allocation_refused("Session disconnected", [&](auto &ctx) {
         const auto nth = std::exchange(t_fail_in, 0);
         this->client.reset();
         t_fail_in = nth;
@@ -282,7 +280,7 @@ TYPED_TEST(CancelAllocFailureAtTheEnd, OfItsConnection) {
 using CancelAllocFailureHttp3 = CancelAllocFailure<TellsItsEnds>;
 TEST_F(CancelAllocFailureHttp3, ByTheEndOfItsConnection) {
     QBM_CANCEL_ALLOC_SKIP_IN_MSVC_DEBUG();
-    each_allocation_refused([&](auto &ctx) {
+    each_allocation_refused("Session disconnected", [&](auto &ctx) {
         server->refused = std::exchange(t_fail_in, 0);
         client.reset();
         static_cast<void>(pump([&] { return ctx.is_completed(); }));
@@ -290,7 +288,7 @@ TEST_F(CancelAllocFailureHttp3, ByTheEndOfItsConnection) {
 }
 TEST_F(CancelAllocFailureHttp3, ByTheEndOfItsStream) {
     QBM_CANCEL_ALLOC_SKIP_IN_MSVC_DEBUG();
-    each_allocation_refused([&](auto &ctx) {
+    each_allocation_refused("HTTP/3 request stopped by the client", [&](auto &ctx) {
         server->refused = std::exchange(t_fail_in, 0);
         ASSERT_TRUE(client->cancel_request(request));
         static_cast<void>(pump([&] { return ctx.is_completed(); }));

@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <concepts>
 #include <exception>
 #include <filesystem>
 #include <limits>
@@ -195,7 +196,8 @@ private:
     /// Cancelled while its request was routed -- no context attached yet: the generation's end under the handler, by a
     /// set_backend() or a restart it calls (the server's end_generation(), Huly QB-1284) --: the context is cancelled
     /// when it is attached.
-    bool _cancelled_while_routed = false;
+    bool                           _cancelled_while_routed = false;
+    qb::http::detail::cancel_cause _routed_cause           = qb::http::detail::cancel_cause::application; ///< what cancelled it then
     /// The request's dispatch on the steady clock -- a session is made at the dispatch alone (on_http3_request()) --,
     /// whether a response was begun -- a buffered one handed, a streamed one ended, or one sent whole -- and whether
     /// this side reset or stopped the stream itself (Huly QB-1288): a client's cancellation of a request with no work
@@ -310,7 +312,7 @@ public:
     attach_context(std::shared_ptr<ContextType> context) noexcept {
         _context = std::move(context);
         if (_cancelled_while_routed && _context) {
-            _context->cancel(qb::http::detail::reason_text("HTTP/3 connection closed")); // its connection's generation ended under its handler
+            _context->cancel(_routed_cause); // its stream, or its connection, ended under its handler
             _context.reset();
             return;
         }
@@ -330,6 +332,28 @@ public:
      */
     void
     cancel_context(std::string_view reason) noexcept {
+        end_context(qb::http::detail::cancel_cause::application, [reason](ContextType &context) noexcept {
+            std::string words;
+            try {
+                words = reason;
+            } catch (...) {
+                // cancelled without them: their memory was refused
+            }
+            context.cancel(words);
+        });
+    }
+
+    /// The same, for an end the library names: no memory asked.
+    template <std::same_as<qb::http::detail::cancel_cause> Cause>
+    void
+    cancel_context(Cause const cause) noexcept {
+        end_context(cause, [cause](ContextType &context) noexcept { context.cancel(cause); });
+    }
+
+private:
+    template <typename Cancel>
+    void
+    end_context(qb::http::detail::cancel_cause const cause, Cancel const &cancel) noexcept {
         if (!_response_sent && _server->answer_left(_connection_id, _stream_id))
             mark_response_sent();
         _stream_gone = true;  // the QUIC stream, or its connection, is gone: nothing to write or reset on it
@@ -337,21 +361,16 @@ public:
         if (_response_sent)
             return; // a context still here is its sender's to complete (finish_streamed_response_sent(), attach_context())
         if (const auto context = _context) { // a reference of its own: a hook the cancellation runs may end what holds its context
-            if (!context->is_completed() && !context->is_cancelled()) {
-                std::string words;
-                try {
-                    words = reason;
-                } catch (...) {
-                    // cancelled without them: their memory was refused
-                }
-                context->cancel(words);
-            }
+            if (!context->is_completed() && !context->is_cancelled())
+                cancel(*context);
             _context.reset();
         } else {
             _cancelled_while_routed = true; // no context yet: its request is being routed (attach_context())
+            _routed_cause           = cause;
         }
     }
 
+public:
     /// The request was dispatched now (the server's on_http3_request(), Huly QB-1288).
     void
     mark_dispatched() noexcept {
@@ -529,11 +548,11 @@ public:
                 const ending_flag ending{_stream_ending};
                 left = _server->begin_streamed_response(_connection_id, _stream_id, response);
             } catch (...) {
-                ctx.cancel(head_unsent);
+                ctx.cancel(qb::http::detail::cancel_cause::head_unsent);
                 throw;
             }
             if (!left) {
-                ctx.cancel(head_unsent); // first: the context completes a HEAD whose head's sends threw
+                ctx.cancel(qb::http::detail::cancel_cause::head_unsent); // first: the context completes a HEAD whose head's sends threw
                 call.finish();
                 return false;
             }
@@ -550,25 +569,18 @@ public:
         try {
             begun = _server->begin_streamed_response(_connection_id, _stream_id, response);
         } catch (...) {
-            ctx.cancel(head_unsent);
+            ctx.cancel(qb::http::detail::cancel_cause::head_unsent);
             throw;
         }
         if (begun) {
             _stream      = stream;
             _stream_live = true;
         } else
-            ctx.cancel(head_unsent); // here: the words begin_stream() has for it take memory
+            ctx.cancel(qb::http::detail::cancel_cause::head_unsent);
         call.finish();
         return begun;
     }
 
-private:
-    // Why a request is cancelled whose head, or end, could not leave: nobody else would (Huly QB-1283). A std::string holds
-    // these without memory, which may be what was refused, and which cancel(), noexcept, would take for a longer text.
-    static constexpr char const *head_unsent = "head not sent";
-    static constexpr char const *end_unsent  = "end not sent";
-
-public:
     /// Append a piece of a streamed body: handed to nghttp3 now, sent as the QUIC stream's credit allows. What it throws
     /// may leave after the piece was taken -- from its sends --: stream_taken() tells.
     void
@@ -638,7 +650,7 @@ public:
         }
         if (!ended) {
             if (ctx && !ctx->is_completed() && !ctx->is_cancelled())
-                ctx->cancel(end_unsent); // its stream was reset
+                ctx->cancel(qb::http::detail::cancel_cause::end_unsent); // its stream was reset
         } else {
             _work_done = true; // a streamed response ended: work done (premature_cancellation(), Huly QB-1288)
             finish_streamed_response_sent();
@@ -1205,7 +1217,7 @@ protected:
             _sessions.erase(own);
             for (auto const &[stream_id, session] : sessions) {
                 ++_step_reads.sessions_at_close;
-                session->cancel_context(qb::http::detail::reason_text("HTTP/3 connection closed"));
+                session->cancel_context(qb::http::detail::cancel_cause::session_disconnected);
             }
         }
         if (auto *conn = connection(ev.connection_id); conn && !closing(*conn)) {
@@ -1284,7 +1296,7 @@ protected:
             const bool clients =
                 ev.reason == qb::io::quic::stream_close_reason::reset && !session->given_up_here(); // sessions: request streams alone
             const bool premature = clients && session->premature_cancellation();
-            session->cancel_context(qb::http::detail::reason_text("HTTP/3 stream closed"));
+            session->cancel_context(qb::http::detail::cancel_cause::stream_closed);
             erase_session(ev.connection_id, ev.id);
             if (clients)
                 count_client_cancellation(ev.connection_id, premature);
@@ -1327,7 +1339,7 @@ protected:
                 // read before the cancellation answers anything (Huly QB-1288).
                 const bool clients   = !session->given_up_here();
                 const bool premature = clients && session->premature_cancellation();
-                session->cancel_context(qb::http::detail::reason_text("HTTP/3 request stopped by the client"));
+                session->cancel_context(qb::http::detail::cancel_cause::request_stopped);
                 erase_session(ev.connection_id, ev.id);
                 if (clients)
                     count_client_cancellation(ev.connection_id, premature);
@@ -1377,9 +1389,7 @@ protected:
      */
     void
     end_generation() noexcept {
-        std::string reason;
         try {
-            reason = "HTTP/3 connection closed";
             _ended_engines.reserve(_ended_engines.size() + _connections.size());
         } catch (...) {
             _generation_end_owed = true;
@@ -1391,7 +1401,7 @@ protected:
         _sessions.clear();
         for (auto const &[connection_id, own] : sessions)
             for (auto const &[stream_id, session] : own)
-                session->cancel_context(reason);
+                session->cancel_context(qb::http::detail::cancel_cause::session_disconnected);
         _shutdown_connections.clear();
         _noticed_connections.clear();
         if (_notice_timer)
