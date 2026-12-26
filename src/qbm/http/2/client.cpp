@@ -269,6 +269,13 @@ Client::call_now(Fn &&fn) {
     std::forward<Fn>(fn)();
 }
 
+template <typename Callback>
+void
+Client::keep(Callback &place, Callback &callback) noexcept {
+    const CallbackScope called{*this};
+    place = std::move(callback);
+}
+
 bool
 Client::given_now(from who) const noexcept {
     if (_owed.empty() && (who == from::the_loop || _callback_depth == 0)) [[likely]] {
@@ -525,14 +532,21 @@ Client::connect(ConnectionCallback callback) {
         tell_connect(callback, true, "", from::the_client); // an answer the client gives by itself: now, or on its turn
         return true;
     }
+    // The callback comes to its place first, and the state is read again after: a standard library may end a copy of its closure
+    // inside that move, the program's code, which may connect this client or give up the attempt under way (Huly QB-1284).
+    auto place = callback ? _connection_callbacks.vacant() : nullptr;
+    if (place) {
+        keep(place->callable, callback);
+        if (_is_connected) {
+            tell_connect(place->callable, true, "", from::the_client);
+            return true;
+        }
+    }
+    const auto *const waits = place ? _connection_callbacks.push_back(std::move(place)) : nullptr;
     if (_is_connecting) {
         LOG_HTTP_DEBUG_PA(_client_id, "Connection already in progress");
-        if (callback) {
-            _connection_callbacks.push_back(std::move(callback));
-        }
         return true;
     }
-    const auto *const waits = callback ? _connection_callbacks.push_back(std::move(callback)) : nullptr;
     _is_connecting          = true;
     _handshake_completed    = false;
     _intentional_disconnect = false;
@@ -786,9 +800,8 @@ Client::push_request(qb::http::Request request, ResponseCallback callback) {
         return false;
     }
 
-    // Moved, a callable of the program may run the program's code: a standard library copies a small closure, or ends the
-    // one it moved from, inside the move. It may let go of the last owner of this client, which lives to the end of the
-    // call: its request is then answered by the client's end (Huly QB-1284).
+    // Moved, a callable of the program may run the program's code (keep()). It may let go of the last owner of this client,
+    // which lives to the end of the call: its request is then answered by the client's end (Huly QB-1284).
     const auto owner = weak_from_this().lock();
     if (!owner) {
         // connect() refuses a client nobody shares: queued, the request waited for a connection nothing starts, to its timeout
@@ -800,12 +813,14 @@ Client::push_request(qb::http::Request request, ResponseCallback callback) {
         });
         return true;
     }
+    auto context = std::unique_ptr<RequestContext>(
+        new RequestContext{.request = std::move(request), .callback = {}, .created_at = {}, .timeout = _request_timeout, .id = 0});
+    keep(context->callback, callback);
+    // Read after the move: a request it pushed is before this one in the queue, which is in the order of these two.
     const auto pushed    = _next_request_id++;
     const auto pushed_at = std::chrono::steady_clock::now(); // what takes this push back reads the requests in flight back to it
-    const auto timeout   = _request_timeout;
-    auto       context   = std::unique_ptr<RequestContext>(new RequestContext{
-        .request = std::move(request), .callback = std::move(callback), .created_at = pushed_at, .timeout = timeout, .id = pushed
-    });
+    context->id          = pushed;
+    context->created_at  = pushed_at;
     LOG_HTTP_DEBUG_PA(_client_id, "Queuing request: " << context->request.method() << " " << context->request.uri().path());
 
     // Queue the request
@@ -891,7 +906,7 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
     auto        created       = std::make_unique<BatchRequestContext>();
     auto *const batch_context = created.get();
     batch_context->requests   = std::move(requests);
-    batch_context->callback   = std::move(callback);
+    keep(batch_context->callback, callback);
     batch_context->created_at = std::chrono::steady_clock::now();
     const auto timeout        = _request_timeout;
     batch_context->responses.resize(batch_context->requests.size());

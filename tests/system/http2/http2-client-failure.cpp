@@ -1945,6 +1945,20 @@ TEST(Http2ClosureEndAtAPush, AnAcceptedPushWhoseEndsOfAClosureHeldByValueDropThe
     closure_end_test::accepted_with_its_push_armed<closure_end_test::Http2>(closure_end_test::Does::drops_the_last_reference);
 }
 
+// A callback the client takes: what the end of a copy of its closure does as it is moved into the client (closure_end.h).
+TEST(Http2ClosureEndWhereItIsTaken, ByAPush) {
+    closure_end_test::taken<closure_end_test::Http2>(closure_end_test::Taken::by_a_push);
+}
+TEST(Http2ClosureEndWhereItIsTaken, ByABatch) {
+    closure_end_test::taken<closure_end_test::Http2>(closure_end_test::Taken::by_a_batch);
+}
+TEST(Http2ClosureEndWhereItIsTaken, ByAConnect) {
+    closure_end_test::taken<closure_end_test::Http2>(closure_end_test::Taken::by_a_connect);
+}
+TEST(Http2ClosureEndWhereItIsTaken, ByAConnectThatWaits) {
+    closure_end_test::taken<closure_end_test::Http2>(closure_end_test::Taken::by_a_connect_that_waits);
+}
+
 // ---- the hook of a reconnection policy
 // `on_retry` is the program's, kept with its policy: called before a wait, ended when another policy replaces it.
 namespace closure_end_test {

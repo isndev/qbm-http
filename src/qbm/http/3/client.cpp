@@ -174,6 +174,13 @@ Client::call_now(Fn &&fn) {
     std::forward<Fn>(fn)();
 }
 
+template <typename Callback>
+void
+Client::keep(Callback &place, Callback &callback) noexcept {
+    const CallbackScope called{*this};
+    place = std::move(callback);
+}
+
 bool
 Client::given_now(from who) const noexcept {
     if (_owed.empty() && (who == from::the_loop || _callback_depth == 0)) [[likely]] {
@@ -413,21 +420,28 @@ Client::connect_from(ConnectionCallback &callback, std::chrono::steady_clock::ti
         return false;
     }
     pay_owed_end();
-    auto owner = weak_from_this().lock();
-    if (_end_owed) {
-        // The end of a replaced connection could not be scheduled twice: nothing starts, and the callback is told so (Huly QB-1284).
-        tell_connect(callback, false, "HTTP/3 connection ended: its QUIC backend was replaced", from::the_client);
-        return false;
+    const auto owner = weak_from_this().lock();
+    if (const auto answered = connect_answered(callback)) {
+        return *answered;
     }
-    if ((_deferred_close && (_read_depth > 0 || _deferred_close->empty())) || _ended_by_replacement) {
+    // The callback comes to its place first, and the state is read again after: a standard library may end a copy of its closure
+    // inside that move, the program's code, which may connect this client or give up the attempt under way (Huly QB-1284).
+    auto place = callback ? _connection_callbacks.vacant() : nullptr;
+    if (place) {
+        keep(place->callable, callback);
+        if (const auto answered = connect_answered(place->callable)) {
+            return *answered;
+        }
+    }
+    if (old_connection_closes()) {
         // The old connection is still on nghttp3's stack, or its explicit close is notifying: a new handshake waits for that
         // teardown. The connect is queued and started once it has completed (start_deferred_connect()), so its callback hears the
         // attempt's own outcome -- it used to hear `false` here, inside the call, and a callback that dialled again on `false`
         // recursed without end (Huly QB-1246; the HTTP/2 client's `_connect_after_close` does the same). Two places complete
         // such a teardown: disconnect(), for an explicit close, and dispatch(stream_data) once its read has returned, for a
         // connection lost during that read. A close deferred by a submission alone queues nothing: no read is on the stack.
-        if (callback) {
-            _deferred_connects.push_back(std::move(callback));
+        if (place) {
+            _deferred_connects.push_back(std::move(place));
         }
         if (!_connect_after_close) {
             // One timeout from here, the moment connect() is asked: the wait for that teardown, then the attempt. The
@@ -437,13 +451,9 @@ Client::connect_from(ConnectionCallback &callback, std::chrono::steady_clock::ti
         _connect_after_close = true;
         return true;
     }
-    if (_is_connected) {
-        tell_connect(callback, true, {}, from::the_client); // an answer the client gives by itself: now, or on its turn
-        return true;
-    }
     if (_is_connecting) {
-        if (callback) {
-            _connection_callbacks.push_back(std::move(callback));
+        if (place) {
+            _connection_callbacks.push_back(std::move(place));
         }
         return true;
     }
@@ -460,7 +470,26 @@ Client::connect_from(ConnectionCallback &callback, std::chrono::steady_clock::ti
     } catch (...) {
         // the lookup could not allocate its answer: no address
     }
-    return dial(std::move(candidates), callback, began, resolution);
+    return dial(std::move(candidates), std::move(place), began, resolution);
+}
+
+std::optional<bool>
+Client::connect_answered(ConnectionCallback &callback) {
+    if (_end_owed) {
+        // The end of a replaced connection could not be scheduled twice: nothing starts, and the callback is told so (Huly QB-1284).
+        tell_connect(callback, false, "HTTP/3 connection ended: its QUIC backend was replaced", from::the_client);
+        return false;
+    }
+    if (_is_connected && !old_connection_closes()) {
+        tell_connect(callback, true, {}, from::the_client); // an answer the client gives by itself: now, or on its turn
+        return true;
+    }
+    return std::nullopt;
+}
+
+bool
+Client::old_connection_closes() const noexcept {
+    return (_deferred_close && (_read_depth > 0 || _deferred_close->empty())) || _ended_by_replacement;
 }
 
 std::error_code
@@ -469,10 +498,10 @@ Client::ended_in_flight() const noexcept {
 }
 
 bool
-Client::dial(std::vector<qb::io::endpoint> candidates, ConnectionCallback &callback, std::chrono::steady_clock::time_point began,
+Client::dial(std::vector<qb::io::endpoint> candidates, std::unique_ptr<connect_place> place, std::chrono::steady_clock::time_point began,
              std::error_code const &resolution) {
     auto              owner = weak_from_this().lock();
-    const auto *const waits = callback ? _connection_callbacks.push_back(std::move(callback)) : nullptr;
+    const auto *const waits = place ? _connection_callbacks.push_back(std::move(place)) : nullptr;
     const auto        epoch = ++_connect_epoch;
     _is_connecting          = true;
     _h3_ready               = false;
@@ -960,19 +989,18 @@ Client::admit_request(qb::http::Request request, ResponseCallback &callback, boo
                                                          qb::http::client_errc::unavailable));
         return 0;
     }
-    // Moved, a callable of the program may run the program's code: a standard library copies a small closure, or ends the
-    // one it moved from, inside the move. It may let go of the last owner of this client, which lives to the end of the
-    // call: its request is then answered by the client's end (Huly QB-1284).
-    const auto owner      = weak_from_this().lock();
+    // Moved, a callable of the program may run the program's code (keep()). It may let go of the last owner of this client,
+    // which lives to the end of the call: its request is then answered by the client's end. It may push: that request is
+    // before this one in the queue, so this one's number and instant are read after it (Huly QB-1284).
+    const auto owner   = weak_from_this().lock();
+    auto       context = std::unique_ptr<RequestContext>(new RequestContext{
+        .request = std::move(request), .callback = {}, .created_at = {}, .timeout = _request_timeout, .request_id = 0, .timer = {}
+    });
+    keep(context->callback, callback);
     const auto request_id = _next_request_id++;
-    _pending_requests.push_back(std::unique_ptr<RequestContext>(new RequestContext{
-        .request    = std::move(request),
-        .callback   = std::move(callback),
-        .created_at = std::chrono::steady_clock::now(),
-        .timeout    = _request_timeout,
-        .request_id = request_id,
-        .timer      = {}
-    }));
+    context->request_id   = request_id;
+    context->created_at   = std::chrono::steady_clock::now();
+    _pending_requests.push_back(std::move(context));
     // Its timeout is armed once it has come to rest -- left in the queue, or in flight --, not here: a request refused
     // where it is submitted would have a timer armed only for its answer to stop it, one for each push of a callback that
     // pushes back at every refusal (Huly QB-1246). process_pending_requests() arms it, for what it submits and leaves.
@@ -1097,7 +1125,7 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
     const auto  batch_id = _next_batch_id++;
     auto        created  = std::make_unique<BatchRequestContext>();
     auto *const batch    = created.get();
-    batch->callback      = std::move(callback);
+    keep(batch->callback, callback);
     batch->responses.resize(requests.size());
     batch->first_member = batch->members_end = _next_request_id; // the ids its queued members are given: none yet
     batch->completed.assign(requests.size(), false);

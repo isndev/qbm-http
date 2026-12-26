@@ -466,6 +466,11 @@ private:
     /// the client's turn kept a client the program had let go of alive for that turn (Huly QB-1284).
     template <typename Fn>
     void within_a_call(Fn &&fn) noexcept;
+    /// Moves @p callback, the program's, to its @p place in this client. A standard library may copy or end a closure inside
+    /// that move, which is the program's code: it runs inside a call of this client, which the caller holds. No state read
+    /// before it stands after it (Huly QB-1284).
+    template <typename Callback>
+    void keep(Callback &place, Callback &callback) noexcept;
     void reset_deferred_connection_if_ready() noexcept;
     void retire_connection(bool defer_cleanup = true) noexcept;
     /// A retired connection goes with a hold of the loop's turn, which starts what waits for it: asked again when there was

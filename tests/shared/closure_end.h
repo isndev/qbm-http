@@ -101,6 +101,7 @@ struct Plan {
     bool                  armed  = false; ///< set by the case: what ends while it makes the callback does nothing
     int                   acted  = 0;     ///< the ends that ran `then`
     int                   before = 0;     ///< those of them that came before the callback was called
+    int                   copies = 0;     ///< the copies made while armed, of a closure that acts at one (ActsAsItIsMoved)
 
     explicit Plan(Seen &seen_by_the_case) noexcept
         : seen(seen_by_the_case) {}
@@ -134,8 +135,33 @@ public:
     }
 };
 
+/// The same, that acts once, as the client moves the callback to its place: a library that keeps a closure in the function
+/// object copies it for that (libc++, Microsoft's). The first copy is the case's, which hands the callback over.
+class ActsAsItIsMoved {
+    Plan *_plan;
+
+public:
+    explicit ActsAsItIsMoved(Plan &plan) noexcept
+        : _plan(&plan) {}
+    ActsAsItIsMoved(ActsAsItIsMoved const &other) noexcept
+        : _plan(other._plan) {
+        if (_plan->armed && ++_plan->copies == 2) {
+            ++_plan->acted;
+            _plan->then();
+        }
+    }
+    ActsAsItIsMoved &operator=(ActsAsItIsMoved const &) = delete;
+    ~ActsAsItIsMoved() {
+        ++_plan->seen.ends;
+    }
+    [[nodiscard]] Seen &
+    seen() const noexcept {
+        return _plan->seen;
+    }
+};
+
 /// What the closure's end does.
-enum class Does { nothing, disconnects, connects, pushes, drops_the_last_reference, disconnects_then_pushes };
+enum class Does { nothing, disconnects, connects, pushes, drops_the_last_reference, disconnects_then_pushes, connects_and_runs_the_loop };
 /// Where the client keeps the closure: in the callback object itself -- one pointer wide, which a standard library may
 /// copy where the client moves the callback --, or apart from it.
 enum class Kept { in_place, apart };
@@ -186,6 +212,9 @@ settled(Does const does, Plan &plan, Seen &seen, std::shared_ptr<Client> &client
     if (does == Does::pushes) {
         EXPECT_TRUE(pump([&] { return seen.second == plan.acted; })) << seen.second << " answers to " << plan.acted << " pushes";
     }
+    if (does == Does::connects || does == Does::connects_and_runs_the_loop) {
+        EXPECT_TRUE(pump([&] { return seen.connects == plan.acted; })) << seen.connects << " answers to " << plan.acted << " connect()s";
+    }
     if (does == Does::drops_the_last_reference) {
         EXPECT_EQ(client, nullptr);
     }
@@ -224,6 +253,10 @@ deed(Does const does, std::shared_ptr<Client> &client, Seen &seen, qb::http::Req
                 break;
             case Does::drops_the_last_reference:
                 client.reset();
+                break;
+            case Does::connects_and_runs_the_loop:
+                static_cast<void>(raw->connect([&seen](bool, std::string const &) { ++seen.connects; }));
+                static_cast<void>(pump([raw] { return raw->is_connected(); }));
                 break;
             case Does::disconnects_then_pushes:
                 raw->disconnect();
@@ -551,6 +584,122 @@ accepted_with_its_push_armed(Does const does) {
     plan.armed = true;
     ASSERT_TRUE(pump([&] { return seen.answered == 1 && plan.acted >= 1; })) << "told " << seen.answered << ", ends " << plan.acted;
     settled(does, plan, seen, client, kit);
+}
+
+/// Whether a move of a std::function ends, there and then, the closure the one moved from kept in itself. Microsoft's library
+/// does. libstdc++ keeps in place only a closure whose end does nothing, and libc++ leaves the copy where it was, to end
+/// with the function moved from: a move ends nothing. Any other library is taken for one that does.
+#if defined(__GLIBCXX__) || defined(_LIBCPP_VERSION)
+inline constexpr bool a_move_ends_a_closure = false;
+#else
+inline constexpr bool a_move_ends_a_closure = true;
+#endif
+/// Whether it copies that closure, which is the program's code as well: libstdc++ alone copies its octets.
+#if defined(__GLIBCXX__)
+inline constexpr bool a_move_copies_a_closure = false;
+#else
+inline constexpr bool a_move_copies_a_closure = true;
+#endif
+
+/// Where a client takes a callback of the program, and moves it into what it keeps: a push, a batch, a connect() that
+/// starts an attempt, one that waits for the attempt under way.
+enum class Taken { by_a_push, by_a_batch, by_a_connect, by_a_connect_that_waits };
+
+/// When the closure of the callback acts, inside the call that takes it: at the end of the copy moved from, or at the copy.
+enum class Acting { as_it_ends, as_it_is_moved };
+
+/// A callback of any signature whose closure holds its object by value and is kept in place, as watched() makes one.
+template <typename... Args>
+[[nodiscard]] std::function<void(Args...)>
+heard(Plan &plan, Acting const when) {
+    if (when == Acting::as_it_is_moved) {
+        return [acts = ActsAsItIsMoved{plan}](Args...) {
+            ++acts.seen().answered;
+        };
+    }
+    return [acts = Acts{plan}](Args...) {
+        ++acts.seen().answered;
+    };
+}
+
+/// A callback the client takes, what the call that takes it copies or ends of its closure armed. A library that copies a
+/// closure to move it, or ends it where it is moved from, runs the program's code half way through that call, and it does
+/// what a callback may do. The program hears the callback once, and every callback of what that code asked for. The case
+/// hands a copy, as above. What is pushed there to @p another_origin is refused inside its push: under that call, its answer
+/// waits for the client's turn.
+template <typename Kit>
+void
+taken(Taken const where, Does const does, Acting const when, bool const another_origin = false) {
+    ASSERT_TRUE(Kit::ready());
+    qb::io::async::init();
+    Seen              seen;
+    Plan              plan(seen);
+    qb::http::Request request;
+    request.method() = qb::http::Method::GET;
+    request.uri()    = qb::io::uri("/ok");
+    Kit kit;
+    kit.server->router().get("/ok", [](auto ctx) { ctx->text("ok"); });
+    kit.server->router().compile();
+    ASSERT_TRUE(kit.listen());
+    auto client = kit.client();
+    client->set_request_timeout(30s);
+    qb::http::Request elsewhere = request;
+    elsewhere.uri()             = qb::io::uri("http://127.0.0.1:1/ok");
+    const bool waits            = where == Taken::by_a_connect_that_waits;
+    if (waits) {
+        ASSERT_TRUE(client->connect([&seen](bool, std::string const &) { ++seen.first; }));
+    } else if (where != Taken::by_a_connect) {
+        ASSERT_TRUE(client->push_request(request, [&seen](qb::http::Response) { ++seen.first; }));
+        ASSERT_TRUE(pump([&seen] { return seen.first == 1; })) << "the client never had its connection";
+    }
+
+    plan.then        = deed(does, client, seen, another_origin ? elsewhere : request);
+    const auto armed = [&plan](auto made, auto const &take) {
+        plan.armed = true;
+        take(made);
+        plan.armed = false; // the case's own copy ends with this
+    };
+    if (where == Taken::by_a_push) {
+        armed(heard<qb::http::Response>(plan, when), [&](auto const &made) { static_cast<void>(client->push_request(request, made)); });
+    } else if (where == Taken::by_a_batch) {
+        armed(heard<std::vector<qb::http::Response>>(plan, when),
+              [&](auto const &made) { static_cast<void>(client->push_requests({request, request}, made)); });
+    } else {
+        armed(heard<bool, std::string const &>(plan, when), [&](auto const &made) { static_cast<void>(client->connect(made)); });
+    }
+    std::cout << "[closure held by value] acted inside the call or as it returned " << plan.acted << std::endl;
+    const bool inside = when == Acting::as_it_is_moved ? a_move_copies_a_closure : a_move_ends_a_closure;
+    if (inside) {
+        EXPECT_GE(plan.acted, 1) << "the case proves nothing: nothing of the closure ran inside the call";
+    }
+    if (inside && another_origin) {
+        EXPECT_EQ(seen.second, 0) << "a refusal was heard inside the call that takes a callback";
+    }
+    if (inside && does == Does::connects_and_runs_the_loop) {
+        EXPECT_TRUE(client->is_connected()) << "the case proves nothing: nothing of the closure ran inside the call";
+        EXPECT_FALSE(client->is_connecting()) << "connected under the call that takes a callback, the client dialled again";
+    }
+    plan.armed = true;
+    EXPECT_TRUE(pump([&] { return seen.answered == 1 && seen.first == (where == Taken::by_a_connect ? 0 : 1); }))
+        << "the callback told " << seen.answered << ", the one before it " << seen.first << ", ends " << plan.acted;
+    settled(does, plan, seen, client, kit);
+}
+
+/// What that code may do, each in its turn.
+template <typename Kit>
+void
+taken(Taken const where) {
+    for (const auto when : {Acting::as_it_ends, Acting::as_it_is_moved}) {
+        SCOPED_TRACE(when == Acting::as_it_ends ? "the closure acts as it ends" : "the closure acts as it is moved");
+        for (const auto does :
+             {Does::nothing, Does::disconnects, Does::connects, Does::connects_and_runs_the_loop, Does::pushes,
+              Does::drops_the_last_reference}) {
+            SCOPED_TRACE(static_cast<int>(does));
+            taken<Kit>(where, does, when);
+        }
+        SCOPED_TRACE("pushes to another origin");
+        taken<Kit>(where, Does::pushes, when, true);
+    }
 }
 
 /// On a connection that carries one request at a time: a request the client refuses where it sends it -- a field it

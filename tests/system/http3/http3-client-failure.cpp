@@ -2658,3 +2658,17 @@ TEST(Http3ClosureEndAtAPush, AnAcceptedPushWhoseEndsOfAClosureHeldByValuePush) {
 TEST(Http3ClosureEndAtAPush, AnAcceptedPushWhoseEndsOfAClosureHeldByValueDropTheLastReference) {
     closure_end_test::accepted_with_its_push_armed<closure_end_test::Http3>(closure_end_test::Does::drops_the_last_reference);
 }
+
+// A callback the client takes: what the end of a copy of its closure does as it is moved into the client (closure_end.h).
+TEST(Http3ClosureEndWhereItIsTaken, ByAPush) {
+    closure_end_test::taken<closure_end_test::Http3>(closure_end_test::Taken::by_a_push);
+}
+TEST(Http3ClosureEndWhereItIsTaken, ByABatch) {
+    closure_end_test::taken<closure_end_test::Http3>(closure_end_test::Taken::by_a_batch);
+}
+TEST(Http3ClosureEndWhereItIsTaken, ByAConnect) {
+    closure_end_test::taken<closure_end_test::Http3>(closure_end_test::Taken::by_a_connect);
+}
+TEST(Http3ClosureEndWhereItIsTaken, ByAConnectThatWaits) {
+    closure_end_test::taken<closure_end_test::Http3>(closure_end_test::Taken::by_a_connect_that_waits);
+}

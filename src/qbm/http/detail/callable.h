@@ -59,6 +59,7 @@ public:
         node *_next = nullptr;
 
     public:
+        node() noexcept = default;
         explicit node(Fn &&fn)
             : callable(std::move(fn)) {}
     };
@@ -84,6 +85,19 @@ public:
     node *
     push_back(Fn &&fn) {
         return link(std::make_unique<node>(std::move(fn)));
+    }
+
+    /// A node that holds nothing yet, for a callable moved to its place before the list is read: that move is the program's
+    /// code (callable_slot::set()). Throws what the allocation throws.
+    [[nodiscard]] static std::unique_ptr<node>
+    vacant() {
+        return std::make_unique<node>();
+    }
+
+    /// Puts @p one behind the others; @return it. Nothing runs, nothing ends.
+    node *
+    push_back(std::unique_ptr<node> one) noexcept {
+        return link(std::move(one));
     }
 
     /// Takes the first one out: null when there is none. Nothing runs, nothing ends.

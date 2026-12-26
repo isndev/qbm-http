@@ -328,6 +328,18 @@ Client::within_a_call(Fn &&fn) noexcept {
     leave_user_callback(); // asks for the hold a callback leaves if none is queued
 }
 
+template <typename Callback>
+void
+Client::keep(Callback &place, Callback &callback) noexcept {
+    ++_callback_depth;
+    place = std::move(callback);
+    if (_deferred_connection_reset) [[unlikely]] {
+        leave_user_callback(); // the program's code disconnected: a hold sees to what it retired
+    } else {
+        --_callback_depth;
+    }
+}
+
 template <typename Make>
 void
 Client::give(RequestContext &ctx, Make &&make, from who) noexcept {
@@ -446,14 +458,24 @@ Client::connect(ConnectionCallback callback) {
         tell_connect(callback, false, "HTTP/1.1 client no longer available", from::the_client);
         return false;
     }
+    // The callback comes to its place first, and the state is read again after: a standard library may end a copy of its closure
+    // inside that move, the program's code, which may connect this client or give up the attempt under way (Huly QB-1284).
+    auto place = callback ? _connection_callbacks.vacant() : nullptr;
+    if (place) {
+        keep(place->callable, callback);
+        if (_is_connected) {
+            tell_connect(place->callable, true, "", from::the_client);
+            return true;
+        }
+    }
     if (_is_connecting) {
-        if (callback) {
-            _connection_callbacks.push_back(std::move(callback));
+        if (place) {
+            _connection_callbacks.push_back(std::move(place));
             return true;
         }
         return false;
     }
-    const auto *const waits = callback ? _connection_callbacks.push_back(std::move(callback)) : nullptr;
+    const auto *const waits = place ? _connection_callbacks.push_back(std::move(place)) : nullptr;
     _intentional_disconnect = false;
     _is_connecting          = true;
     _attempt_timeout        = _connect_timeout;
@@ -625,19 +647,18 @@ Client::push_request(qb::http::Request request, ResponseCallback callback) {
         answer_by_itself(callback, std::move(*error));
         return !past_the_bound;
     }
-    // Moved, a callable of the program may run the program's code: a standard library copies a small closure, or ends the
-    // one it moved from, inside the move. It may let go of the last owner of this client, which lives to the end of the
-    // call: its request is then answered by the client's end (Huly QB-1284).
-    const auto owner      = weak_from_this().lock();
+    // Moved, a callable of the program may run the program's code (keep()). It may let go of the last owner of this client,
+    // which lives to the end of the call: its request is then answered by the client's end. It may push: that request is
+    // before this one in the queue, so this one's number and instant are read after it (Huly QB-1284).
+    const auto owner   = weak_from_this().lock();
+    auto       context = std::unique_ptr<RequestContext>(new RequestContext{
+        .request_id = 0, .request = std::move(request), .callback = {}, .created_at = {}, .timeout = _request_timeout, .timer = {}
+    });
+    keep(context->callback, callback);
     const auto request_id = _next_request_id++;
-    _pending_requests.push_back(std::unique_ptr<RequestContext>(new RequestContext{
-        .request_id = request_id,
-        .request    = std::move(request),
-        .callback   = std::move(callback),
-        .created_at = std::chrono::steady_clock::now(),
-        .timeout    = _request_timeout,
-        .timer      = {}
-    }));
+    context->request_id   = request_id;
+    context->created_at   = std::chrono::steady_clock::now();
+    _pending_requests.push_back(std::move(context));
     bool rests = false;
     try {
         process_pending_requests();
@@ -711,7 +732,7 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
     const auto  batch_id = _next_batch_id++;
     auto        created  = std::make_unique<BatchRequestContext>();
     auto *const batch    = created.get();
-    batch->callback      = std::move(callback);
+    keep(batch->callback, callback);
     batch->responses.resize(requests.size());
     // Its members follow one another in the queue, under ids that do: nothing of the program runs until the last is there.
     // What this call throws takes the batch back whole: a request of it no pass sends later, its callback ended unheard

@@ -1689,6 +1689,15 @@ All notable changes to the qbm-http module are documented here. The format is ba
   that acts at each copy and at each end in turn (18 cases, 16 of them red before), and the unit test `callable` holds
   the places the callables are kept in.
 
+- **A client reads its state once the callback it is given is in its place (Huly QB-1284).** The program's code that a
+  standard library runs as it moves a closure (the entry above) may disconnect the client, connect it, or push. A
+  `connect()` read the state before that move, on the three clients: one that disconnected there gave up the attempt the
+  callback was about to wait for, and that callback was never called; one that connected the client left the `connect()`
+  dialling a second time. A request refused there was answered inside the call that takes the callback, not on the
+  client's turn. 3.3.0 reads in the same order. The callback now comes to its place first, inside a call of the client,
+  and the state is read after. Twelve cases of `http1-`, `http2-` and `http3-client-failure` do each of these from a copy
+  of the closure and from its end, through a push, a batch, a `connect()` and one that waits.
+
 - **What an `on_retry` hook pushes is answered after the hook has returned (Huly QB-1284).** The hook of an HTTP/2
   reconnection policy was not counted among the callbacks the client runs: an empty batch, or a request the client
   refuses, pushed from it was answered inside that very push, where the same push from any other callback is answered on

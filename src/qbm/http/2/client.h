@@ -915,6 +915,11 @@ private:
     /// Calls @p fn, a callback of the program, now: counted while it runs. What @p fn throws goes on to the caller.
     template <typename Fn>
     void call_now(Fn &&fn);
+    /// Moves @p callback, the program's, to its @p place in this client. A standard library may copy or end a closure inside
+    /// that move, which is the program's code: it runs inside a call of this client, which the caller holds. No state read
+    /// before it stands after it (Huly QB-1284).
+    template <typename Callback>
+    void keep(Callback &place, Callback &callback) noexcept;
     /// Keeps @p answer, a closure that ends its callback as it calls it, for the client's turn, which is asked.
     /// @p request / @p batch: whose answer it is, 0 for neither.
     /// One there is no memory to keep is heard now instead, once, inside the call that gives it: ahead of those owed before

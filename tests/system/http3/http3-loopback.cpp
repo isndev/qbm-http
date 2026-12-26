@@ -2223,7 +2223,7 @@ struct ClientTestPeer {
     static bool
     dial(Client &client, std::vector<qb::io::endpoint> candidates, ConnectionCallback callback,
          std::chrono::steady_clock::time_point began = std::chrono::steady_clock::now()) {
-        return client.dial(std::move(candidates), callback, began);
+        return client.dial(std::move(candidates), callback ? std::make_unique<Client::connect_place>(std::move(callback)) : nullptr, began);
     }
     /// start_attempt() with nothing left of the connect timeout -- where the timer of a share that fired at the deadline
     /// finds it --: how many of @p candidates it dialled.

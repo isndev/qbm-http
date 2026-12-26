@@ -407,6 +407,7 @@ private:
     qb::duration _request_timeout        = std::chrono::seconds(60);
     bool         _auto_reconnect         = true;
     bool         _verify_peer            = true;
+    using connect_place                  = qb::http::detail::callable_list<ConnectionCallback>::node;
     qb::http::detail::callable_list<ConnectionCallback> _connection_callbacks;
     qb::http::detail::callable_list<ConnectionCallback>
         _deferred_connects; ///< The callbacks of the connect() calls `_connect_after_close` holds
@@ -776,6 +777,11 @@ private:
     /// goes on to it.
     template <typename Fn>
     void call_now(Fn &&fn);
+    /// Moves @p callback, the program's, to its @p place in this client. A standard library may copy or end a closure inside
+    /// that move, which is the program's code: it runs inside a call of this client, which the caller holds. No state read
+    /// before it stands after it (Huly QB-1284).
+    template <typename Callback>
+    void keep(Callback &place, Callback &callback) noexcept;
     /// Keeps @p answer, a closure that ends its callback as it calls it, for the client's turn, which is asked.
     /// @p request / @p batch: whose answer it is, 0 for neither.
     /// One there is no memory to keep is heard now instead, once, inside the call that gives it: ahead of those owed before
@@ -810,7 +816,8 @@ private:
     /// Arm the one-shot connect-timeout callback, for what is left of the connect timeout.
     void arm_connect_timeout();
     /// connect() once the host is resolved: dials @p candidates in turn, under the connect timeout counted from @p began.
-    bool dial(std::vector<qb::io::endpoint> candidates, ConnectionCallback &callback, std::chrono::steady_clock::time_point began,
+    /// @p place holds the callback of that connect(), none when it is null.
+    bool dial(std::vector<qb::io::endpoint> candidates, std::unique_ptr<connect_place> place, std::chrono::steady_clock::time_point began,
               std::error_code const &resolution = {});
     /// Dials the next address that takes an attempt, and arms its share; false when none is left.
     [[nodiscard]] bool start_attempt();
@@ -827,6 +834,11 @@ private:
     void give_up_deferred_connects();
     /// connect(), its timeout counted from @p asked when that is a time: the moment a connect() held back was asked.
     [[nodiscard]] bool connect_from(ConnectionCallback &callback, std::chrono::steady_clock::time_point asked);
+    /// Whether connect() is answered where it stands, @p callback told: this client is connected (@c true), or the end of a
+    /// replaced connection is owed still (@c false). No value: it has to wait, or to dial.
+    [[nodiscard]] std::optional<bool> connect_answered(ConnectionCallback &callback);
+    /// Whether the connection before is being torn down, so that a connect() waits for that.
+    [[nodiscard]] bool old_connection_closes() const noexcept;
     /// Times @p ctx, once: it has come to rest. Its timer is armed when a request timeout is set.
     void time(RequestContext &ctx);
     /// The refusal of a request that was queued: the request ends here, its timer with it, and its callback hears
