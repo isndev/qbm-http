@@ -163,7 +163,7 @@ public:
     explicit FileSession(FileServer &server_ref)
         : Base(server_ref) {
         if (const auto high = g_high_mark.load())
-            this->stream_high_watermark(high);
+            this->set_stream_high_watermark(high);
     }
 
     /// The session's own answer, its peak recorded: a stream asks it before every write.

@@ -588,7 +588,7 @@ public:
         router().get("/session-mark", [](std::shared_ptr<Ctx> ctx) {
             ctx->response().status() = qb::http::status::OK;
             if (auto session = ctx->session())
-                session->stream_high_watermark(96 * 1024);
+                session->set_stream_high_watermark(96 * 1024);
             auto stream = ctx->begin_stream();
             record(ctx, stream);
             g_seen.high = stream->high_watermark();

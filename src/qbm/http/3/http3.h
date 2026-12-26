@@ -599,13 +599,13 @@ public:
         return QB_MAX_WRITE_BUFFER_SIZE;
     }
 
-    /// The bytes a producer may leave unacknowledged before it should wait (1 MiB by default).
+    /// Configured bytes for new streams. Zero selects 1 MiB. The stream's high_watermark() reports the clamped value.
     [[nodiscard]] std::size_t
     stream_high_watermark() const noexcept {
         return _stream_high_watermark;
     }
     Derived &
-    stream_high_watermark(std::size_t bytes) noexcept {
+    set_stream_high_watermark(std::size_t bytes) noexcept {
         _stream_high_watermark = bytes;
         return static_cast<Derived &>(*this);
     }

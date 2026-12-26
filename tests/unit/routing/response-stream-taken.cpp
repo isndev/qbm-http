@@ -34,6 +34,27 @@
 
 namespace response_stream_taken_test {
 
+template <typename Session, typename Server>
+void
+check_session_watermark() {
+    Server  server;
+    Session session(server);
+    static_assert(noexcept(session.set_stream_high_watermark(42)));
+    EXPECT_EQ(&session.set_stream_high_watermark(42), &session);
+    EXPECT_EQ(session.stream_high_watermark(), 42u);
+    session.set_stream_high_watermark(0);
+    EXPECT_EQ(session.stream_high_watermark(), 0u);
+}
+
+TEST(ResponseStream, SessionsReturnTheConfiguredWatermarkIncludingZero) {
+    qb::io::async::init();
+    check_session_watermark<qb::http::DefaultSession, qb::http::Server<qb::http::DefaultSession>>();
+    check_session_watermark<qb::http2::DefaultSession, qb::http2::Server<qb::http2::DefaultSession>>();
+#ifdef QBM_HTTP_HAS_HTTP3
+    check_session_watermark<qb::http3::DefaultSession, qb::http3::Server<qb::http3::DefaultSession>>();
+#endif
+}
+
 /// Where the next write throws from.
 enum class leaves { returning, before, in_part, after };
 

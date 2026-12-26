@@ -289,7 +289,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   counts a piece as soon as the session holds it, and a piece held in part, or coded and not taken, aborts the stream
   (Huly QB-1284; `response-stream-taken`, 8 cases over sessions that throw before, within and after). `needs_drain()` says when the
   session holds `high_watermark()` bytes the socket has not taken (1 MiB by default; `set_watermarks()` per stream,
-  `stream_high_watermark()` per session, the high mark at most half the session's hard output cap, the low one under
+  `set_stream_high_watermark()` per session, the high mark at most half the session's hard output cap, the low one under
   it); `co_await drain()` or `on_drain(fn)` waits until the output falls to `low_watermark()`. The stream owns the
   completion: `complete()` is ignored until `end()`, `abort()` or the stream's destruction completes the context, so a
   handler -- a coroutine included -- may hand its stream to a producer and return, on every protocol, and a handler
@@ -390,6 +390,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
   member: rebuild what includes it (qb promises no binary compatibility between versions).
 
 ### Changed
+
+- The new session setter is now `set_stream_high_watermark(bytes)` on all three protocols. The getter `stream_high_watermark()` still returns the configured value, including zero.
 
 - On all three clients, `disconnect()` logs callback exceptions and continues delivering the remaining answers.
 
