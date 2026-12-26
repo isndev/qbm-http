@@ -1273,6 +1273,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Fixed
 
+- If a live stream cannot arm its idle deadline or minimum rate, the setter logs the failure and aborts the stream. Subsequent writes return `closed` and `end()` does nothing.
+
 - If the client is gone when you first await `push_requests`, each request gets a 503 with `client_errc::unavailable` at its original index.
 
 - An HTTP/2 sweep that runs out of memory while preparing a reset keeps the connection open. It returns the number of resets sent and retries unfinished work on the next tick.

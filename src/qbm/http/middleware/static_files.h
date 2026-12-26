@@ -1106,8 +1106,13 @@ private:
             // by an earlier middleware once its next() returns (nothing runs behind this one for a streamed file),
             // replaces these: armed already, the watch takes a change at once.
             stream->set_idle_deadline(_options.stream_idle_deadline);
-            if (_options.stream_min_rate != 0)
+            if (stream->ended())
+                return;
+            if (_options.stream_min_rate != 0) {
                 stream->set_min_rate(_options.stream_min_rate, _options.stream_min_rate_window);
+                if (stream->ended())
+                    return;
+            }
             std::make_shared<internal::StaticFileStreamer<SessionType>>(std::move(stream), std::move(file), length)->run();
         }
     }

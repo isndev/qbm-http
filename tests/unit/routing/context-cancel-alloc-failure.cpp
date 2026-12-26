@@ -15,6 +15,7 @@
  * Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
  * @ingroup Http
  */
+#include <chrono>
 #include <cstddef>
 #include <functional>
 #include <gtest/gtest.h>
@@ -248,6 +249,41 @@ qb::test::global_allocation::admit(std::size_t) noexcept {
 }
 
 namespace context_cancel_alloc_failure_test {
+
+TEST(ContextCancelAllocFailure, AHandlerCanWriteAndEndAfterTheStallWatchWasRefused) {
+    if (!kOwnAllocationsAlone)
+        GTEST_SKIP();
+    qb::io::async::init();
+    for (bool rate : {false, true}) {
+        for (auto nth : {std::size_t{1}, kEvery}) {
+            qb::http::Router<StreamingSession> router;
+            router.get("/watch", [=](std::shared_ptr<StreamingSession::Ctx> ctx) {
+                auto stream = ctx->begin_stream();
+                ASSERT_TRUE(stream);
+                if (rate)
+                    stream->set_idle_deadline(std::chrono::seconds(1));
+                arm(nth);
+                if (rate)
+                    stream->set_min_rate(100);
+                else
+                    stream->set_idle_deadline(std::chrono::seconds(1));
+                const bool refused = disarm();
+                EXPECT_TRUE(refused);
+                EXPECT_TRUE(stream->aborted());
+                EXPECT_EQ(stream->write("late"), StreamingSession::Stream::write_result::closed);
+                stream->end();
+            });
+            router.compile();
+            auto              session = std::make_shared<StreamingSession>();
+            qb::http::Request request{qb::http::method::GET, qb::io::uri("/watch")};
+            request.major_version = 1;
+            request.minor_version = 1;
+            auto ctx              = router.route(session, std::move(request));
+            EXPECT_TRUE(ctx->is_cancelled());
+            EXPECT_EQ(session->aborted, 1);
+        }
+    }
+}
 
 TEST(ContextCancelAllocFailure, ARequestIsCancelledWhateverMemoryIsRefused) {
     if (!kOwnAllocationsAlone)

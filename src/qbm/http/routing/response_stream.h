@@ -55,6 +55,7 @@
 
 #include "../1.1/protocol/base.h" // qb::http::protocol_limits::MAX_BODY_SIZE (a buffered body's bound)
 #include "../chunk.h"
+#include "../logger.h"
 #include "../response.h" // detail::reason_text
 #include "../types.h"    // qb::http::status
 #include "./types.h"     // AsyncTaskResult
@@ -654,6 +655,7 @@ public:
      *        timer, an unwatched one a flag test at each write and report. The watch runs while the stream is open:
      *        once `end()` was called, what still waits in the output -- a body of at most the high watermark leaves in
      *        one go -- is the session's inactivity timeout's, the producer released already.
+     *        If the watch cannot start, the setter logs the failure and aborts the stream before returning.
      */
     void
     set_idle_deadline(qb::duration deadline) noexcept {
@@ -676,6 +678,7 @@ public:
      *        peer); under the floor the stream is aborted as at the idle deadline. The floor is a download's: a
      *        producer that writes less than it itself, with bytes waiting at every sample, is cut as a slow peer is.
      *        0 disables it (the default, the static files middleware's too); `window` is at least 10 ms.
+     *        If the window or timer cannot be allocated, the setter logs the failure and aborts the stream.
      */
     void
     set_min_rate(std::size_t bytes_per_second, qb::duration window = std::chrono::seconds(10)) noexcept {
@@ -684,13 +687,6 @@ public:
             return; // the same floor again: the window runs on
         _min_rate    = bytes_per_second;
         _rate_window = wanted_window;
-        if (_min_rate != 0 && !_rate) {
-            try {
-                _rate = std::make_unique<RateRing>();
-            } catch (...) {
-                _min_rate = 0; // no window: no floor, as if none had been asked
-            }
-        }
         if (_min_rate == 0)
             _rate.reset();
         update_watch();
@@ -1003,15 +999,29 @@ private:
             _last_pending = 0;
             if (auto session = _session.lock())
                 _last_pending = waiting_now(*session, session->stream_pending(*this));
-            if (_rate)
-                _rate->count = 0;
-            if (!_watch) {
-                try {
+            try {
+                if (_min_rate && !_rate)
+                    _rate = std::make_unique<RateRing>();
+                if (_rate)
+                    _rate->count = 0;
+                if (!_watch)
                     _watch = std::make_unique<Watch>(this);
+            } catch (...) {
+                // Cancellation can release the producer and its last reference to the stream.
+                const auto self = this->weak_from_this().lock();
+                try {
+                    LOG_HTTP_ERROR("Aborting response stream because the stall watch could not be armed");
                 } catch (...) {
-                    _watching = false; // no timer: the stream runs unwatched, as without a setting
-                    return;
+                    // Logging may need memory too.
                 }
+                try {
+                    abort();
+                } catch (...) {
+                    // A custom session may throw from stream_abort after abort marked the stream ended.
+                    if (auto ctx = _ctx.lock())
+                        ctx->cancel("stream aborted");
+                }
+                return;
             }
             _watching = true;
             _watch->setTimeout(next_tick());
