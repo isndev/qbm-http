@@ -14,6 +14,32 @@ using namespace std::chrono_literals;
 namespace qb::http1 {
 struct ClientTestPeer {
     static void
+    during_close(Client &client) {
+        client._deferred_connection_reset = true;
+        client.set_connect_timeout(1ns);
+        int                failed  = 0;
+        ConnectionCallback closing = [&](bool, const std::string &) {
+            auto heard = [&](bool ok, auto const &) {
+                if (!ok)
+                    ++failed;
+            };
+            EXPECT_TRUE(client.connect(heard));
+            EXPECT_TRUE(client.connect(heard));
+            for (int i = 0; i < 32 && failed != 2; ++i)
+                qb::io::async::run(EVRUN_NOWAIT);
+            EXPECT_EQ(failed, 2);
+            EXPECT_FALSE(client._is_connecting);
+            if (client._is_connecting)
+                client.disconnect();
+        };
+        client.tell_connect(closing, false, "closing", Client::from::the_loop);
+        for (int i = 0; i < 8; ++i)
+            qb::io::async::run(EVRUN_NOWAIT);
+        EXPECT_EQ(failed, 2);
+        EXPECT_FALSE(client._connection);
+    }
+
+    static void
     disable(Client &client, qb::duration limit) {
         client._is_connecting = true;
         ASSERT_TRUE(client.push_request(qb::http::Request{qb::io::uri("/one")}, [](auto) {}));
@@ -32,6 +58,10 @@ struct ClientTestPeer {
         EXPECT_TRUE(client._active_request);
     }
 };
+TEST(Http1Deadlines, AConnectAcceptedDuringCloseCanExpireBeforeTheCallbackReturns) {
+    qb::io::async::init();
+    ClientTestPeer::during_close(*make_client("http://127.0.0.1:9"));
+}
 TEST(Http1Deadlines, DisablingTheTimeoutProtectsQueuedAndActiveRequestsAtAnOldWake) {
     qb::io::async::init();
     for (const auto limit : {0s, -1s})

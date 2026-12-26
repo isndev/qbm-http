@@ -120,7 +120,7 @@ The HTTP/1.1 one-shot and persistent clients fill in these standard headers for 
 - **User-Agent** — defaults to `qb::http::default_user_agent` (`qb/<framework version>`, derived at compile time) if you do not set one.
 - **Accept-Encoding** — populated with supported codecs when compression is compiled in (`QB_HAS_COMPRESSION`); these HTTP/1.1 clients decompress `Content-Encoding` responses transparently.
 - **Content-Length** — computed from the body for requests that carry one.
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:1588-1594,1698-1710; qbm/http/src/qbm/http/1.1/client.cpp:175-206,532-561; qbm/http/src/qbm/http/headers.cpp:321-326 -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:1588-1594,1698-1710; qbm/http/src/qbm/http/1.1/client.cpp:175-206,534-563; qbm/http/src/qbm/http/headers.cpp:321-326 -->
 
 The HTTP/2 and HTTP/3 clients do not add `Accept-Encoding` or decode `Content-Encoding` responses for you. Set the negotiation header yourself, and decode a response explicitly when your application needs its plaintext body (`Body::uncompress` requires `QB_HAS_COMPRESSION`).
 <!-- src: qbm/http/src/qbm/http/2/client.cpp:718-743,1421-1435; qbm/http/src/qbm/http/3/client.cpp:874-895,2085-2096; qbm/http/src/qbm/http/body.h:338-359 -->
@@ -326,7 +326,7 @@ When you make many requests to the *same origin*, the one-shot helpers reconnect
 
 The client must be owned by a `std::shared_ptr` — use `qb::http1::make_client`. Late transport completions cannot access a destroyed client. Destruction and an explicit `disconnect()` both report a pending connect's cancelled attempt to its observers, once: each hears `false`. A client with no shared owner cannot connect: its `connect()` returns `false`, and its callback hears `false`, once, inside the call.
 
-<!-- src: qbm/http/src/qbm/http/1.1/client.h:125-205,286-287 -->
+<!-- src: qbm/http/src/qbm/http/1.1/client.h:125-219,301-302 -->
 ```cpp
 namespace qb::http1 {
     std::shared_ptr<Client> make_client(std::string const& base_uri);
@@ -390,8 +390,10 @@ Notes specific to the persistent HTTP/1.1 client:
 
 A closing response marks the client disconnected **before** its callback runs. The active response is delivered once; the queued remainder follows the normal reconnect policy, settled inside that close -- a connection asked for it with automatic reconnection on, each request failed with 503 with it off -- while the connection still reads retired, so a `connect()` awaited from one of those callbacks is answered at once (Huly QB-1246). A timeout or a lost connection, which keeps the queued remainder for automatic reconnection, settles it the same way, inside the close once the failed request's callback has run: a callback that turns automatic reconnection off -- a policy that gives up -- has it failed there, with 503 (Huly QB-1246). On disconnect, connect failure, or timeout, the old request and connect-callback cohort is detached before its notifications. A response a bound cut -- the body limit, qb-io's read cap -- fails the same way: its callback runs once the connection is retired, so a request it pushes is sent on a new connection -- or, with automatic reconnection off, refused at once with 503, as any work a disconnected client is given. Until 3.4 that one callback ran first, while the client still read connected: the request next in line -- one the callback pushed, or one already queued behind the cut one -- was written to the connection being closed and failed with it, 502 "Connection closed", whatever the reconnection policy (Huly QB-1248). A request submitted by one of those callbacks belongs to the next cycle and cannot be consumed by the old failure loop. Batch order, callback counts, and existing pending-request deadlines are preserved.
 
+An HTTP/1.1 connect timeout starts when the client accepts the attempt. It includes the wait for a previous close. Callbacks joining that attempt share its deadline.
+
 If a callback requests `connect()`, the new attempt is accepted but starts only after the old callbacks and protocol/I/O dispatch have unwound. `is_connecting()` can therefore be true while `is_connected()` remains false. Work queued behind this explicit intent is admitted even with `set_auto_reconnect(false)`; without such an intent, a disconnected client with automatic reconnect disabled still rejects work with 503. A direct `disconnect()` outside callback dispatch releases the retired connection before returning. Callback exceptions remain contained, so one throwing old callback does not prevent the remaining old notifications.
-<!-- src: qbm/http/src/qbm/http/1.1/client.cpp:346-365,423-466,495-512,852-871,1075-1118,1122-1156,1250-1339 -->
+<!-- src: qbm/http/src/qbm/http/1.1/client.cpp:346-365,423-468,497-514,854-873,1121-1166,1170-1204,1302-1391 -->
 
 ## Persistent HTTP/2 client (`qb::http2::Client`)
 

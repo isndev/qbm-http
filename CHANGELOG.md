@@ -1273,6 +1273,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Fixed
 
+- An HTTP/1.1 connect timeout starts when the client accepts the attempt. It includes the wait for a previous close. Callbacks joining that attempt share its deadline.
+
 - Each HTTP/2 retry uses `RetryPolicy::connect_timeout` when positive and the client's `set_connect_timeout()` otherwise. One deadline covers the wait for the previous connection to close, TCP, TLS and HTTP/2 readiness. Explicit connects use the client setting.
 
 - On all three clients, setting `set_request_timeout` to zero or a negative duration disables the limit for queued and active requests as well as future requests.

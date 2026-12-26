@@ -446,19 +446,21 @@ Client::connect(ConnectionCallback callback) {
     const auto *const waits = callback ? _connection_callbacks.push_back(std::move(callback)) : nullptr;
     _intentional_disconnect = false;
     _is_connecting          = true;
+    _attempt_timeout        = _connect_timeout;
+    _connect_started_at     = std::chrono::steady_clock::now();
     try {
         if (_deferred_connection_reset) {
+            if (_attempt_timeout > qb::duration::zero())
+                _retirement_timer.emplace(*this, _attempt_timeout);
             // The request is accepted, but the old protocol/dispose dispatch may
             // still be on the stack. Deferred cleanup starts this connection intent.
             see_the_retirement_through();
             return true;
         }
-        if (!_connection || !_connection->is_open()) {
-            create_connection();
-        }
-        _connection->connect(_base_uri, _connect_timeout, _verify_peer);
+        dial();
     } catch (...) {
         // Nothing connects: the next call dials, and this one's callback ends unheard (Huly QB-1284).
+        _retirement_timer.reset();
         _is_connecting = false;
         within_a_call([&] { static_cast<void>(_connection_callbacks.take(waits)); });
         throw;
@@ -1071,6 +1073,50 @@ Client::leave_user_callback() noexcept {
     }
 }
 
+qb::duration
+Client::connect_remaining() const noexcept {
+    if (_attempt_timeout <= qb::duration::zero())
+        return qb::duration::zero();
+    const auto elapsed = std::chrono::duration_cast<qb::duration>(std::chrono::steady_clock::now() - _connect_started_at);
+    return elapsed < _attempt_timeout ? _attempt_timeout - elapsed : qb::duration::zero();
+}
+
+void
+Client::dial() {
+    if (!_connection || !_connection->is_open())
+        create_connection();
+    const auto remaining = connect_remaining();
+    if (_attempt_timeout > qb::duration::zero() && remaining == qb::duration::zero()) {
+        handle_connection_failure("Connection timeout", qb::http::client_errc::unavailable);
+        return;
+    }
+    _connection->connect(_base_uri, remaining, _verify_peer);
+}
+
+void
+Client::retirement_timer::on(qb::io::async::event::timer const &) noexcept {
+    client.retirement_tick(); // the tick may destroy this timer
+}
+
+void
+Client::retirement_tick() noexcept {
+    const auto owner = weak_from_this().lock();
+    if (!owner || !_retirement_timer)
+        return;
+    const auto remaining = connect_remaining();
+    if (remaining > qb::duration::zero()) {
+        _retirement_timer->setTimeout(remaining);
+        return;
+    }
+    // Leave the retiring dispatch in place. A callback can start a new wait on it.
+    _retirement_timer.reset();
+    _is_connecting = false;
+    auto cohort    = detach_failure_cohort(true);
+    fail_retired_requests(cohort, "Connection timeout", qb::http::status::BAD_GATEWAY, "Connection timeout",
+                          qb::http::status::SERVICE_UNAVAILABLE, from::the_loop, qb::http::client_errc::unavailable,
+                          qb::http::client_errc::unavailable);
+}
+
 void
 Client::reset_deferred_connection_if_ready() noexcept {
     if (_callback_depth || !_deferred_connection_reset) {
@@ -1080,10 +1126,11 @@ Client::reset_deferred_connection_if_ready() noexcept {
     _connection.reset();
     _deferred_connection_reset = false;
     if (start_connection) {
-        _is_connecting = false;
+        _retirement_timer.reset();
         try {
-            connect(nullptr);
+            dial();
         } catch (...) {
+            _is_connecting = false;
             not_connected();
         }
     } else if (!_intentional_disconnect) {
@@ -1100,6 +1147,7 @@ Client::see_the_retirement_through() {
 
 void
 Client::retire_connection(bool defer_cleanup) noexcept {
+    _retirement_timer.reset();
     _is_connected  = false;
     _is_connecting = false;
     if (_deferred_connection_reset) {
@@ -1230,6 +1278,10 @@ Client::fail_pending_request(std::uint64_t request_id, std::string_view error, q
 void
 Client::handle_connection_success() noexcept {
     if (_deferred_connection_reset) {
+        return;
+    }
+    if (_attempt_timeout > qb::duration::zero() && connect_remaining() == qb::duration::zero()) {
+        handle_connection_failure("Connection timeout", qb::http::client_errc::unavailable);
         return;
     }
     auto self_guard         = weak_from_this().lock();

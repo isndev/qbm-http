@@ -169,6 +169,20 @@ class Client : public std::enable_shared_from_this<Client> {
     // record a new intent, but only deferred cleanup can replace that owner.
     bool _deferred_connection_reset = false;
 
+    struct retirement_timer final : qb::io::async::with_timeout<retirement_timer> {
+        Client &client;
+        retirement_timer(Client &owner, qb::duration limit)
+            : qb::io::async::with_timeout<retirement_timer>(limit)
+            , client(owner) {}
+        void on(qb::io::async::event::timer const &) noexcept;
+    };
+    std::optional<retirement_timer>       _retirement_timer;
+    std::chrono::steady_clock::time_point _connect_started_at{};
+    qb::duration                          _attempt_timeout{};
+    void                                  dial();
+    void                                  retirement_tick() noexcept;
+    [[nodiscard]] qb::duration            connect_remaining() const noexcept;
+
     std::unique_ptr<connection_base>                                       _connection;
     qb::http::detail::waiting_line<RequestContext>                         _pending_requests;
     std::unique_ptr<RequestContext>                                        _active_request;
@@ -226,6 +240,7 @@ public:
      *                 is owed (as a refusal is heard: push_request()); queued while a connection is in progress. May be empty.
      *                 During retirement, the accepted next attempt starts after
      *                 the old callbacks and protocol/I/O dispatch have unwound.
+     *                 Its timeout starts at acceptance. Joining the attempt does not restart it.
      * @return `true` when the callback will hear the outcome -- as said above when already connected, with the attempt
      *         under way or the one this call starts otherwise. `false` when nothing starts: the client has no shared
      *         owner (`make_client`), and the callback hears `false`, once, inside this call; or it is being destroyed,
