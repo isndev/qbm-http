@@ -1,7 +1,8 @@
 /**
  * @file qbm/http/tests/system/http3/http3-peer-bounds.cpp
  * @brief What an HTTP/3 server keeps for a client that stops doing its part has an end (Huly QB-1304), and an answer made
- *        for a request whose stream has closed leaves nothing (Huly QB-1305).
+ *        for a request whose stream has closed leaves nothing (Huly QB-1305). Nor does a streamed response its program
+ *        cancels by the session (Huly QB-1338).
  *
  * The server and the client over loopback QUIC. The client's transport is made to stop its part of one stream -- it gives no
  * credit back for a response, or sends no more of a body --, while small requests keep the connection from the QUIC idle timeout. What is read
@@ -67,6 +68,8 @@ public:
     std::optional<std::uint64_t> stalled;
     std::uint64_t                let_through = 0;
     std::uint64_t                swallowed   = 0; ///< the sends kept
+    /// The streams the other side reset, by the code it gave; the first told of each.
+    std::map<std::uint64_t, std::uint64_t> reset_by_the_other;
 
     void
     configure(qb::io::quic::settings const &config) override {
@@ -107,7 +110,12 @@ public:
     }
     std::vector<qb::io::quic::backend_event>
     drain_events() override {
-        return _native->drain_events();
+        auto events = _native->drain_events();
+        for (auto const &event : events)
+            if (event.type == qb::io::quic::backend_event::kind::stream_closed
+                && event.stream_reason == qb::io::quic::stream_close_reason::reset)
+                reset_by_the_other.emplace(event.stream_id, event.error_code);
+        return events;
     }
     [[nodiscard]] std::uint64_t
     open_stream(qb::io::quic::stream_direction direction) override {
@@ -183,6 +191,13 @@ protected:
     std::map<int, qb::http::Response>    responses;
     StallingBackend                     *peer  = nullptr;
     int                                  beats = 0;
+    /// The producer of the response to `/streamed`, a coroutine that writes for as long as it is let.
+    struct {
+        std::shared_ptr<Context> context;
+        std::weak_ptr<Session>   session;
+        std::vector<bool>        drained; ///< what each of its waits answered
+        bool                     over = false;
+    } producer;
 
     void
     SetUp() override {
@@ -198,7 +213,8 @@ protected:
     void
     TearDown() override {
         client->disconnect();
-        server->close();
+        if (server)
+            server->close();
     }
     [[nodiscard]] std::string
     origin() const {
@@ -248,6 +264,43 @@ protected:
     settle() {
         ask(0, "/small");
         ASSERT_TRUE(pump([&] { return responses.count(0) == 1 && server->http3_stream_state_count() <= own; }));
+    }
+    /// `/streamed`, by the producer: @p in_its_turn is called once in a turn of its own, after its first wait.
+    void
+    stream_a_response(std::function<void(Session &)> in_its_turn = {}) {
+        server->router().get("/streamed", [this, in_its_turn](std::shared_ptr<Context> ctx) -> qb::io::async::task<void> {
+            auto      &told          = producer;
+            const auto once          = in_its_turn;
+            told.context             = ctx;
+            told.session             = ctx->session();
+            ctx->response().status() = qb::http::status::OK;
+            const auto stream        = ctx->begin_stream();
+            const auto piece         = text_of(64 * 1024);
+            while (stream->write(piece) != Stream::write_result::closed) {
+                if (!stream->needs_drain())
+                    continue;
+                const bool more = co_await stream->drain();
+                told.drained.push_back(more);
+                if (!more)
+                    break;
+                if (once && told.drained.size() == 1) {
+                    Session *const here = ctx->session().get(); // held by the server alone
+                    once(*here);
+                }
+            }
+            told.over = true;
+        });
+    }
+    /// What the client of a streamed response sees of its cancellation, and what is left of it: nothing.
+    void
+    ended_for_its_client(int tag, std::uint64_t stream_id) {
+        ASSERT_TRUE(pump([&] { return responses.count(tag) == 1; }, 5s)) << "cancelled, and its client never told";
+        EXPECT_NE(responses.at(tag).status(), qb::http::status::OK);
+        ASSERT_EQ(peer->reset_by_the_other.count(stream_id), 1u);
+        EXPECT_EQ(peer->reset_by_the_other.at(stream_id), 0x10cu); // H3_REQUEST_CANCELLED
+        EXPECT_TRUE(pump([&] { return server->http3_stream_state_count() <= own; }, 5s)) << "its stream is left open";
+        beat();
+        EXPECT_TRUE(client->is_connected()) << "the stream alone is to end";
     }
     static std::string
     text_of(std::size_t size) {
@@ -463,6 +516,200 @@ TEST_F(Http3PeerBounds, ARequestItsProgramCancelsHasItsAnswer) {
     ASSERT_TRUE(pump([&] { return responses.count(1) == 1; }, 5s)) << "cancelled, and its client never told";
     EXPECT_EQ(responses.at(1).status(), qb::http::status::SERVICE_UNAVAILABLE);
     EXPECT_TRUE(pump([&] { return server->http3_stream_state_count() <= own; }, 5s));
+}
+
+// The program cancels, by its session, a response that is streamed: its client, who has the head and a part of the body,
+// is told that no more of it comes, and the producer that waits is told once.
+TEST_F(Http3PeerBounds, AStreamedResponseItsProgramCancelsIsReset) {
+    stream_a_response();
+    listen();
+    settle();
+    peer->unread = 4;
+    ask(1, "/streamed");
+    static_cast<void>(nothing_moves()); // its client has what it took of it, and the producer waits
+    ASSERT_FALSE(producer.over);
+    const auto waits   = producer.drained.size();
+    const auto session = producer.session.lock();
+    ASSERT_NE(session, nullptr);
+    session->cancel_context("the program's");
+    EXPECT_TRUE(producer.context->is_cancelled());
+    EXPECT_EQ(producer.context->cancellation_reason(), "the program's");
+    EXPECT_FALSE(session->has_active_context());
+    ended_for_its_client(1, 4);
+    EXPECT_TRUE(producer.over);
+    ASSERT_EQ(producer.drained.size(), waits + 1);
+    EXPECT_FALSE(producer.drained.back());
+}
+
+// The same from a turn of the producer's own, through a reference: the session is let go under the call.
+TEST_F(Http3PeerBounds, AStreamedResponseItsProducerCancelsIsReset) {
+    stream_a_response([](Session &session) { session.cancel_context("the program's"); });
+    listen();
+    settle();
+    ask(1, "/streamed");
+    ASSERT_TRUE(pump([&] { return producer.over; }));
+    EXPECT_EQ(producer.drained, std::vector<bool>{true}) << "the write that follows the cancellation is refused";
+    EXPECT_TRUE(producer.context->is_cancelled());
+    EXPECT_EQ(producer.context->cancellation_reason(), "the program's");
+    ended_for_its_client(1, 4);
+    EXPECT_TRUE(producer.session.expired());
+}
+
+// The transport refuses the reset, for lack of memory say: the session lets go of its context all the same, and the reset
+// is asked again.
+TEST_F(Http3PeerBounds, AStreamedResponseIsCancelledThoughItsResetIsRefused) {
+    auto  watched = std::make_unique<qb::http::test::HeldQuicBackend>();
+    auto *probe   = watched.get();
+    server->set_backend(std::move(watched));
+    stream_a_response();
+    listen();
+    settle();
+    peer->unread = 4;
+    ask(1, "/streamed");
+    static_cast<void>(nothing_moves());
+    const auto session  = producer.session.lock();
+    auto       refused  = std::make_shared<int>(0);
+    probe->refuse_reset = [refused](std::uint64_t, std::uint64_t) {
+        return ++*refused == 1;
+    };
+    ASSERT_NE(session, nullptr);
+    session->cancel_context("the program's");
+    EXPECT_EQ(*refused, 1);
+    EXPECT_EQ(server->http3_stream_state_count(), own + 1) << "the case proves nothing: its stream is gone";
+    EXPECT_TRUE(producer.context->is_cancelled());
+    EXPECT_FALSE(session->has_active_context());
+    ended_for_its_client(1, 4);
+    EXPECT_TRUE(producer.over);
+}
+
+// The same from the handler that begins the stream, its request still being routed.
+TEST_F(Http3PeerBounds, AStreamedResponseItsHandlerCancelsIsReset) {
+    std::shared_ptr<Context>   held;
+    std::shared_ptr<Stream>    stream;
+    std::optional<std::string> reason;
+    Stream::write_result       late = Stream::write_result::taken;
+    server->router().get("/streamed", [&](std::shared_ptr<Context> ctx) {
+        ctx->response().status() = qb::http::status::OK;
+        stream                   = ctx->begin_stream();
+        EXPECT_EQ(stream->write("a piece"), Stream::write_result::taken);
+        ctx->session()->cancel_context("the program's");
+        reason = ctx->cancellation_reason();
+        late   = stream->write("one more");
+        held   = std::move(ctx);
+    });
+    listen();
+    settle();
+    ask(1, "/streamed");
+    ASSERT_TRUE(pump([&] { return held != nullptr; }));
+    EXPECT_EQ(reason, "the program's");
+    EXPECT_EQ(late, Stream::write_result::closed);
+    ended_for_its_client(1, 4);
+    EXPECT_EQ(held.use_count(), 1) << "its session holds its context still";
+}
+
+// A request the program cancels as it is routed, nothing of its answer begun, has its 503 once its handler returns: a
+// stream the handler begins after that gathers what is written, and none of it is sent.
+TEST_F(Http3PeerBounds, ARequestItsHandlerCancelsHasItsAnswer) {
+    std::shared_ptr<Context> held, begun;
+    std::shared_ptr<Stream>  stream;
+    server->router().get("/held", [&](std::shared_ptr<Context> ctx) {
+        ctx->session()->cancel_context("the program's");
+        held = std::move(ctx);
+    });
+    server->router().get("/begun", [&](std::shared_ptr<Context> ctx) {
+        ctx->session()->cancel_context("the program's");
+        stream = ctx->begin_stream();
+        ASSERT_NE(stream, nullptr);
+        EXPECT_EQ(stream->framing(), qb::http::stream_framing::buffered);
+        EXPECT_EQ(stream->write("a piece"), Stream::write_result::taken);
+        begun = std::move(ctx);
+    });
+    listen();
+    settle();
+    ask(1, "/held");
+    ask(2, "/begun");
+    ASSERT_TRUE(pump([&] { return responses.count(1) == 1 && responses.count(2) == 1; }, 5s)) << "cancelled, and its client never told";
+    for (const int tag : {1, 2}) {
+        EXPECT_EQ(responses.at(tag).status(), qb::http::status::SERVICE_UNAVAILABLE);
+        EXPECT_TRUE(responses.at(tag).body().empty());
+    }
+    EXPECT_TRUE(held->is_cancelled());
+    EXPECT_TRUE(begun->is_cancelled());
+    EXPECT_TRUE(pump([&] { return server->http3_stream_state_count() <= own; }, 5s));
+}
+
+// A session kept past the end of its stream, or of its connection: the program's cancellation finds nothing to end, and the
+// request keeps the reason of its own end.
+TEST_F(Http3PeerBounds, ACancellationAfterTheEndDoesNothing) {
+    auto  watched = std::make_unique<qb::http::test::HeldQuicBackend>();
+    auto *probe   = watched.get();
+    server->set_backend(std::move(watched));
+    std::shared_ptr<Context> held;
+    server->router().get("/held", [&](std::shared_ptr<Context> ctx) { held = std::move(ctx); });
+    stream_a_response();
+    listen();
+    int           done = 0; // to the stream `of`, sends and resets
+    std::uint64_t of   = 4;
+    auto          seen = [&](std::uint64_t, std::uint64_t stream_id) {
+        done += stream_id == of;
+        return false; // refuses none
+    };
+    probe->refuse_send = probe->refuse_reset = seen;
+    settle();
+    const auto id =
+        client->push_request_with_id(qb::http::Request{qb::http::method::GET, qb::io::uri(origin() + "/streamed")}, [](qb::http::Response) {});
+    ASSERT_NE(id, 0u);
+    ASSERT_TRUE(pump([&] { return !producer.drained.empty(); }));
+    const auto session = producer.session.lock();
+    ASSERT_NE(session, nullptr);
+    ASSERT_TRUE(client->cancel_request(id));
+    ASSERT_TRUE(pump([&] { return producer.over && server->http3_stream_state_count() <= own; }));
+    const auto reason = producer.context->cancellation_reason();
+    EXPECT_GT(done, 0) << "the case proves nothing: what is done to the stream is not counted";
+    done = 0;
+    session->cancel_context("the program's");
+    beat();
+    EXPECT_EQ(done, 0) << "written or reset on a stream that closed";
+    EXPECT_EQ(producer.context->cancellation_reason(), reason);
+
+    ask(1, "/held");
+    ASSERT_TRUE(pump([&] { return held != nullptr; }));
+    const auto left = held->session();
+    of              = left->id();
+    client->disconnect();
+    ASSERT_TRUE(pump([&] { return held->is_cancelled() && server->http3_stream_state_count() == 0; }));
+    done = 0;
+    left->cancel_context("the program's");
+    for (int turn = 0; turn < 20; ++turn)
+        static_cast<void>(qb::io::async::run(EVRUN_NOWAIT));
+    EXPECT_EQ(done, 0) << "written or reset on a connection that ended";
+    EXPECT_EQ(held->cancellation_reason(), "Session disconnected");
+}
+
+// Nor past the end of its server, whether its stream had closed before it or not.
+TEST_F(Http3PeerBounds, ACancellationAfterItsServerEndedDoesNothing) {
+    std::shared_ptr<Session> open;
+    std::shared_ptr<Context> held;
+    server->router().get("/held", [&](std::shared_ptr<Context> ctx) {
+        open = ctx->session();
+        held = std::move(ctx);
+    });
+    stream_a_response();
+    listen();
+    settle();
+    const auto id =
+        client->push_request_with_id(qb::http::Request{qb::http::method::GET, qb::io::uri(origin() + "/streamed")}, [](qb::http::Response) {});
+    ASSERT_NE(id, 0u);
+    ASSERT_TRUE(pump([&] { return !producer.drained.empty(); }));
+    const auto closed = producer.session.lock();
+    ASSERT_NE(closed, nullptr);
+    ASSERT_TRUE(client->cancel_request(id));
+    ASSERT_TRUE(pump([&] { return producer.over && server->http3_stream_state_count() <= own; }));
+    ask(1, "/held");
+    ASSERT_TRUE(pump([&] { return open != nullptr; }));
+    server.reset();
+    closed->cancel_context("the program's");
+    open->cancel_context("the program's");
 }
 
 // The server sweeps by itself, from a timer of each connection's: the response was seen to wait 30 s ago, the next tick ends
