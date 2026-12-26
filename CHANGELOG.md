@@ -1370,6 +1370,17 @@ All notable changes to the qbm-http module are documented here. The format is ba
   one is written over, and a 1xx, which ends no exchange, is given none. Witnesses: `qbm-http-test-system-http1-client`,
   `qbm-http-test-system-server-drain-h2`.
 
+- **The requests pipelined behind the one an HTTP/1.1 session answers are held to a bound in octets, beside their
+  number (Huly QB-1280).** The queue counts what each request holds (`held_octets()`): its object, its target, the
+  buffer of its body, and each field, cookie and query value it parsed with 320 octets for the node and the strings
+  around it. Past the queue's bound (`queue_bound()`) -- one body's, or one header section's when that is wider, the
+  connection's read cap at most -- the session suspends its reading (qb-io's `pause_reading()`): the request that
+  passed the bound is the last one framed, and what the peer sends next waits in its own buffers. The reading resumes
+  once the queue has drained. The suspension is one state of the session: a `pause_reading()` a handler made meanwhile
+  ends with it. The number of requests stays held to `max_pipelined_requests()`. A request the queue has no memory for
+  ends its connection. Witnesses: `qbm-http-test-system-server-pipelined-queue`,
+  `qbm-http-test-unit-http1-parse-alloc-failure`, `qbm-http-test-unit-http1-protocol-framing`.
+
 - **A cancellation cancels when there is no memory to keep its reason (Huly QB-1284).** `Context::cancel()` is
   `noexcept` and copies its reason, and the sessions composed theirs in functions that are `noexcept` too: an allocation
   refused there ended the process, for a cancellation of the program's, for the abort of a streamed response on HTTP/1.1

@@ -193,10 +193,12 @@ private:
     bool                         _active_should_keep_alive{false};
     bool                         _keep_alive{false}; ///< Application override for persistent connections
     std::size_t                  _max_pipelined_requests{128};
+    std::size_t                  _queued_octets{0}; ///< The octets the queued requests hold (queue_request(), Huly QB-1280)
     int  _refusal_status{0}; ///< The answer owed to a request the parser refused (a limit, a target, Host) once the ones before it are answered
     bool _closing{false};    ///< The connection's last response is published: the io closes once it is delivered
     bool _draining{false};   ///< The server drains (http1_begin_drain()): the last request received is answered `close`
     bool _drain_cut{false};  ///< Closed by the drain while idle: it reports DisconnectedReason::ServerDraining
+    bool _reading_held{false}; ///< The queue passed its bound: the session suspended its reading until it drains (queue_request())
     /// The active context's incremental body while its head is out and its end() is not (Huly QB-86). Weak: the
     /// producer owns the stream; a stream dropped without end() aborts, which reaches stream_abort().
     std::weak_ptr<ResponseStream<Derived>> _stream{};
@@ -357,9 +359,46 @@ private:
                 send_refusal(); // every request received before the refused one is answered
             return;
         }
+        start_request(dequeue_request());
+    }
+
+    /// Queues @p request behind the one being answered: what it holds (Protocol::held_octets()) joins the queue's count, and
+    /// past the queue's bound (Protocol::queue_bound()) the session suspends its reading (qb-io's pause_reading()) -- this
+    /// request is the last of its read pass, what the input buffer holds waits unframed, and the connection is read no more
+    /// until the queue has drained (Huly QB-1280). Each request queued past the bound suspends it, so that a
+    /// resume_reading() a handler made meanwhile lets one request in, not a queue without a bound. Throws what the queue's
+    /// allocation throws, the count unchanged.
+    void
+    queue_request(Request &&request) {
+        const auto octets = Protocol::held_octets(request);
+        _pending_requests.emplace_back(std::move(request));
+        _queued_octets += octets;
+        if (_queued_octets > static_cast<Protocol const *>(_http_protocol)->queue_bound()) [[unlikely]] {
+            _reading_held = true;
+            this->pause_reading();
+        }
+    }
+
+    /// The first request queued, what it holds taken off the count; with the last one, the reading the queue suspended
+    /// resumes (qb-io's resume_reading(): the loop frames what the input buffer holds, then reads the connection). The
+    /// suspension is one state of the session: a pause_reading() a handler made under the queue's ends with it.
+    [[nodiscard]] Request
+    dequeue_request() {
+        _queued_octets -= Protocol::held_octets(_pending_requests.front());
         auto request = std::move(_pending_requests.front());
         _pending_requests.pop_front();
-        start_request(std::move(request));
+        if (_pending_requests.empty() && std::exchange(_reading_held, false))
+            this->resume_reading();
+        return request;
+    }
+
+    /// Empties the queue of a session that has ended -- extracted, disconnected --, its count and its hold with it: the
+    /// suspension ends with the connection.
+    void
+    clear_queue() noexcept {
+        _pending_requests.clear();
+        _queued_octets = 0;
+        _reading_held  = false;
     }
 
     /**
@@ -379,8 +418,8 @@ private:
                 end_session(DisconnectedReason::ByProtocolError);
                 return;
             }
-            try { // from the protocol's noexcept onMessage, as start_request()
-                _pending_requests.emplace_back(std::move(request));
+            try {                                  // from the protocol's noexcept onMessage, as start_request()
+                queue_request(std::move(request)); // past the queue's bound, the connection is read no more (Huly QB-1280)
             } catch (...) {
                 LOG_HTTP_ERROR_PA(this->id(), "HTTP/1.1 request handling threw: no memory for a pipelined request");
                 end_session(DisconnectedReason::Undefined);
@@ -526,7 +565,7 @@ private:
             context->cancel();               // no-op when suppress_response() was already called
             _context.reset();
         }
-        _pending_requests.clear();
+        clear_queue();
         _ready_response.reset();
         _refusal_status = 0;
     }
@@ -581,7 +620,7 @@ private:
             LOG_HTTP_DEBUG_PA(this->id(), "Cancelling incomplete context due to user disconnection.");
             context->cancel(); // held across it: a hook it runs may extract the session (Huly QB-1246)
         }
-        _pending_requests.clear();
+        clear_queue();
         _ready_response.reset();
         _refusal_status = 0;
     }

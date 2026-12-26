@@ -3426,6 +3426,67 @@ TEST(Http1ProtocolFraming, NoOctetOfATrailerSectionNorOfTheHeaderSectionBeforeIt
     }
 }
 
+// The octets a request queued behind the one being answered holds (Huly QB-1280), which the session counts against the
+// queue's bound: its object and its slot in the queue, its target, its body at what its buffer holds, each field's name and
+// value -- a trailer field twice, the message keeping it in its trailers() and, for 3.x, in its header fields --, each
+// cookie's name twice and its value, each query value and its key, and for every one of those entries the charge of its
+// node and strings.
+TEST(Http1ProtocolFraming, TheOctetsAQueuedRequestHoldsAreItsTargetItsBodyItsFieldsItsCookiesAndItsQuery) {
+    using Server = qb::protocol::http::server<RefusingServerFakeIO>;
+    RefusingServerFakeIO io;
+    Server               proto(io);
+    feed(io, "POST /queued?a=1&b=22&a=3&c HTTP/1.1\r\nHost: h\r\nCookie: k=v; long=val\r\nX-Some: field\r\n"
+             "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trailer: tv\r\n\r\n");
+    ASSERT_GT(step(proto, io), 0u);
+    ASSERT_EQ(io.request_count, 1);
+    ASSERT_EQ(io.last_request->cookies().size(), 2u);
+    ASSERT_EQ(io.last_request->uri().queries().size(), 3u);
+    ASSERT_EQ(io.last_request->body().raw().capacity(), 4096u) << "\"hello\" in a buffer of the pipe's first size";
+    // The request's object and slot; the target and the buffer of "hello"; Host h, Cookie k=v; long=val, X-Some field,
+    // Transfer-Encoding chunked, X-Trailer tv twice: six entries; the cookies k=v and long=val: two; the query a=1, a=3,
+    // b=22 and c, which qb::io::uri gives an empty value: four -- 320 octets an entry.
+    EXPECT_EQ(Server::held_octets(*io.last_request), sizeof(qb::http::Request) + 320 + 22u + 4096 + (4 + 1) + (6 + 13) + (6 + 5) + (17 + 7)
+                                                         + 2 * (9 + 2) + (2 * 1 + 1) + (2 * 4 + 3) + 2 * (1 + 1) + (1 + 2) + (1 + 0)
+                                                         + 12 * 320);
+    // A request of no body is counted at none for it: its body has no buffer.
+    feed(io, "GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+    ASSERT_GT(step(proto, io), 0u);
+    ASSERT_EQ(io.request_count, 2);
+    EXPECT_EQ(Server::held_octets(*io.last_request), sizeof(qb::http::Request) + 320 + 1u + (4 + 1) + 320);
+}
+
+// The queue's bound is one body bound or one header section's raw bound, the wider (Huly QB-1280), and a section's raw
+// bound is none where a field limit is none. The io holds no section past its read cap, nor a body: the section's term is
+// held to it, and the queue's bound is the read cap at most.
+TEST(Http1ProtocolFraming, TheQueuesBoundIsTheReadCapAtMostWhateverTheLimits) {
+    constexpr std::size_t kCap = 4 * 1024 * 1024, kSection = 930258, kNone = std::numeric_limits<std::size_t>::max();
+    const auto            bound = [](qb::http::request_limits limits, std::size_t cap) {
+        http1_qb1280_framing_test::CappedServerFakeIO                             io;
+        qb::protocol::http::server<http1_qb1280_framing_test::CappedServerFakeIO> proto(io);
+        io.limits = limits;
+        io.cap    = cap;
+        feed(io, "GET / HTTP/1.1\r\nHost: h\r\n\r\n"); // the limits and the cap are read as a request begins
+        EXPECT_GT(step(proto, io), 0u);
+        EXPECT_TRUE(io.refusals.empty());
+        return proto.queue_bound();
+    };
+    qb::http::request_limits limits;
+    limits.max_body_size = 1024 * 1024;
+    EXPECT_EQ(bound(limits, kCap), 1024u * 1024) << "the body bound, wider than the default limits' section";
+    limits.max_body_size = 1024;
+    EXPECT_EQ(bound(limits, kCap), kSection) << "the default limits' section, wider than the body bound";
+    for (auto const field :
+         {&qb::http::request_limits::max_header_value_length, &qb::http::request_limits::max_header_name_length,
+          &qb::http::request_limits::max_headers_count, &qb::http::request_limits::max_url_length}) {
+        auto none   = limits;
+        none.*field = 0;
+        EXPECT_EQ(bound(none, kCap), kCap) << "a field limit of none left the queue no bound";
+    }
+    limits.max_body_size = 0;
+    EXPECT_EQ(bound(limits, kCap), kCap) << "under a body limit of none the read cap is the body's bound";
+    EXPECT_EQ(bound(limits, kNone), kNone) << "a read cap of none bounds nothing";
+}
+
 // A section is held to the raw octets its limits allow (Huly QB-1280): for each field its name, its value and four
 // octets, the CRLF that ends the section and, for a header section, its start line. llhttp skips the whitespace before
 // a field value without a callback: no field limit counts it, this bound does. Under the

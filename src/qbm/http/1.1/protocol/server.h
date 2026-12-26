@@ -123,6 +123,46 @@ public:
         return _dispatching != 0 ? input > _dispatching : this->message_begun();
     }
 
+    /// What the requests a session queues behind the one it answers may hold before it reads the connection no more (Huly
+    /// QB-1280): one body bound -- the body limit or, lower, the io's read cap, as the last request began -- or one header
+    /// section's raw bound when that is wider, so that a body limit set low does not hold back requests of no body; that
+    /// bound held to the io's read cap: a field limit of none leaves a section none, and the io holds no section past its cap.
+    [[nodiscard]] std::size_t
+    queue_bound() const noexcept {
+        return std::max(this->_http_obj.body_bound(), std::min(this->_http_obj.header_section_bound(), this->read_cap()));
+    }
+
+    /// What one parsed entry of a request holds beyond its octets (Huly QB-1280): a header or trailer field value, a cookie, a
+    /// query value -- its node, its strings, their allocator's rounding. Measured on Apple M4 (libc++, Release): 97 to 113
+    /// octets for a field value, 116 to 176 for a query value, 211 for a cookie, whose four strings take 32 octets each
+    /// under libstdc++ where they take 24 here. A constant of the format, not a knob: 320 holds each with a margin.
+    static constexpr std::size_t entry_charge = 320;
+
+    /// What a queued request holds whatever it parsed (Huly QB-1280): its object in the session's queue, and an entry_charge
+    /// for its slot there and their allocator's rounding. Measured on Apple M4 (libc++, Release): 448 octets a request of no
+    /// field and no body, 392 of them its object, in the deque's blocks of 16, which the allocator gives 7168 octets.
+    static constexpr std::size_t request_charge = sizeof(request) + entry_charge;
+
+    /// The octets @p queued holds while it waits behind the one being answered (Huly QB-1280): its object (request_charge), its
+    /// target, its body at what its buffer holds -- 4 KiB from its first octet, the buffer's first size, doubled as it grows;
+    /// a body of none has no buffer --, each field value with its name -- a trailer field twice, the message keeping it in its
+    /// trailers() and, for 3.x, in its header fields --, each cookie its jar parsed with its name twice (the jar's key, the
+    /// cookie's) and each query value with its key, every one of those entries with an entry_charge.
+    [[nodiscard]] static std::size_t
+    held_octets(request const &queued) noexcept {
+        auto octets = request_charge + queued.uri().source().size() + (queued.body().empty() ? 0u : queued.body().raw().capacity());
+        for (auto const *fields : {&queued.headers(), &queued.trailers().headers()})
+            for (auto const &[name, values] : *fields)
+                for (auto const &value : values)
+                    octets += name.size() + value.size() + entry_charge;
+        for (auto const &[name, cookie] : queued.cookies().all())
+            octets += 2 * name.size() + cookie.value().size() + entry_charge;
+        for (auto const &[key, values] : queued.uri().queries())
+            for (auto const &value : values)
+                octets += key.size() + value.size() + entry_charge;
+        return octets;
+    }
+
 private:
     std::size_t _dispatching = 0;
 };

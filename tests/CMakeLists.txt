@@ -399,6 +399,9 @@ if (NOT (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT APPLE
     qhttp_test(unit middleware-alloc-failure unit/middleware/middleware-alloc-failure.cpp EXTRA_LABELS middleware)
     # A request cancelled with no memory for its reason, on the three servers (Huly QB-1284): the same.
     qhttp_test(system cancel-alloc-failure system/server/cancel-alloc-failure.cpp REQUIRES ssl live EXTRA_LABELS http1 http2 ssl)
+    # What an HTTP/1.1 session's queue of pipelined requests holds, and when it reads no more (Huly QB-1280): the binary
+    # counts the heap, and refuses the queue one allocation.
+    qhttp_test(system server-pipelined-queue system/server/server-pipelined-queue.cpp REQUIRES live EXTRA_LABELS http1)
     # What throws while a request is routed, on the servers of the three protocols (Huly QB-1284): the same.
     qhttp_test(system routing-throws system/server/routing-throws.cpp REQUIRES ssl live EXTRA_LABELS http1 http2 ssl routing)
     # An exchange, each of its allocations refused in turn, on the servers of the three protocols (Huly QB-1284): the same.
@@ -439,7 +442,7 @@ if (NOT (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT APPLE
     endif()
 else ()
     # Not silent: what this runtime's strong new/delete keeps out, by name.
-    qb_status_message("qbm-http tests not built under QB_SANITIZE=${QB_SANITIZE} (clang off Apple): http1-parse-alloc-failure, body-alloc-failure, context-cancel-alloc-failure, middleware-alloc-failure, cancel-alloc-failure, routing-throws, refused-exchange, refused-exchange-http2, refused-exchange-http3, ws-refused-exchange, callable-alloc-failure, client-alloc-failure, batch-alloc-failure, http2-head-alloc-failure, http2-protocol-identity, http3-client-alloc-failure, http3-generation-alloc-failure")
+    qb_status_message("qbm-http tests not built under QB_SANITIZE=${QB_SANITIZE} (clang off Apple): http1-parse-alloc-failure, body-alloc-failure, context-cancel-alloc-failure, middleware-alloc-failure, cancel-alloc-failure, server-pipelined-queue, routing-throws, refused-exchange, refused-exchange-http2, refused-exchange-http3, ws-refused-exchange, callable-alloc-failure, client-alloc-failure, batch-alloc-failure, http2-head-alloc-failure, http2-protocol-identity, http3-client-alloc-failure, http3-generation-alloc-failure")
 endif ()
 
 # SSL resources are copied by qb_setup_test_resources() (qb/CMakeLists.txt); tests find them in CWD.

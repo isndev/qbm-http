@@ -22,6 +22,8 @@
  * The body the h1 protocol copies out of its input buffer -- a declared one, or one the connection's close ends -- is no
  * callback's: its copy was refused in getMessageSize() and flush_eof(), noexcept, which ended the process (Huly QB-1284).
  * The message is refused as for the rest: 503 from a server, and a client's response is not delivered but failed, for memory.
+ * The hook counts the heap too: what a parsed request gives back as it is destroyed is what it held, and a request
+ * queued behind the one being answered must hold no more than the server's held_octets() counts it (Huly QB-1280).
  *
  * @author qb - C++ Actor Framework
  * @copyright Copyright (c) 2011-2026 qb - isndev (cpp.actor)
@@ -31,6 +33,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <gtest/gtest.h>
 #include <new>
 #include <optional>
@@ -44,6 +47,7 @@
 #include <qbm/http/1.1/protocol/base.h>
 #include <qbm/http/1.1/protocol/client.h>
 
+#define QB_TEST_GLOBAL_ALLOCATION_LIVE // live(): the heap the process holds
 #include "qb_test_global_allocation.h" // qb's tests/shared: the twenty global allocation forms, replaced
 #include <qbm/http/1.1/protocol/server.h>
 #include <qbm/http/http.h>
@@ -197,6 +201,9 @@ constexpr bool kStlAllocatesInNoexcept =
 #endif
 constexpr char const *kStlAllocatesInNoexceptReason =
     "MSVC's debug STL allocates a container proxy in noexcept moves: an injected failure there terminates in the library";
+/// The same proxy is an allocation beside every string and container, which the charge of an entry does not measure: the
+/// count holds a release STL's heap.
+constexpr bool kStlAllocatesBesideEachContainer = kStlAllocatesInNoexcept;
 
 TEST(Http1ParseAllocFailure, EveryAllocationOfARequestThatFailsRefusesItWith503) {
     if (kStlAllocatesInNoexcept)
@@ -383,6 +390,161 @@ TEST(Http1ParseAllocFailure, TheClientFailsAResponseItCannotKeep) {
             EXPECT_EQ(failed.body().as<std::string>(), "HTTP/1.1 response refused: there is no memory to keep it");
         }
     }
+}
+
+/// A server's io that queues the requests it is handed, as a session queues them behind the one it answers.
+struct HoldingServerFakeIO {
+    using base_io_t = HoldingServerFakeIO;
+
+    qb::allocator::pipe<char>     input;
+    std::deque<qb::http::Request> queue;
+    std::vector<int>              refusals;
+
+    qb::allocator::pipe<char> &
+    in() noexcept {
+        return input;
+    }
+
+    void
+    http1_refuse_request(qb::http::Status status) noexcept {
+        refusals.push_back(status.code());
+    }
+
+    void
+    on(qb::http::Request &&request) {
+        queue.emplace_back(std::move(request));
+    }
+};
+
+using HoldingServer = qb::protocol::http::server<HoldingServerFakeIO>;
+
+/// What @p wire's requests hold queued, @p copies of them in a deque as a session's queue holds them, and what the server
+/// counts them: the heap the queue's destruction gives back -- each request's object and slot with what it allocated --,
+/// and the sum of their held_octets(). 128 copies, the session's default count: the deque's spare room at its ends -- up to
+/// a block at each, 16 requests a block in libc++'s -- is shared by as many requests as a queue holds.
+struct Weighed {
+    std::size_t heap    = 0;
+    std::size_t counted = 0;
+};
+
+Weighed
+weigh(std::string const &wire, std::size_t const copies = 128) {
+    HoldingServerFakeIO io;
+    HoldingServer       proto(io);
+    for (std::size_t copy = 0; copy < copies; ++copy) {
+        std::memcpy(io.input.allocate_back(wire.size()), wire.data(), wire.size());
+        for (std::size_t size = proto.getMessageSize(); size != 0; size = proto.getMessageSize()) {
+            proto.onMessage(size);
+            io.input.free_front(size);
+        }
+    }
+    EXPECT_TRUE(io.refusals.empty()) << "the shape was refused: " << (io.refusals.empty() ? 0 : io.refusals.front());
+    EXPECT_EQ(io.queue.size(), copies) << "the shape was not framed whole";
+    if (io.queue.size() != copies)
+        return {};
+    Weighed weighed;
+    for (auto const &queued : io.queue)
+        weighed.counted += HoldingServer::held_octets(queued);
+    const auto before = qb::test::global_allocation::live();
+    std::deque<qb::http::Request>{}.swap(io.queue);
+    weighed.heap = before - qb::test::global_allocation::live();
+    return weighed;
+}
+
+/// Distinct short names: a, b, ... z, aa, ab, ...
+std::string
+name_of(std::size_t i) {
+    std::string name;
+    for (++i; i != 0; i = (i - 1) / 26)
+        name.insert(name.begin(), static_cast<char>('a' + (i - 1) % 26));
+    return name;
+}
+
+/// Cookie lines of @p width-octet values under the cookie header's 16 KiB, in two lines of the field value's 8 KiB.
+std::string
+cookie_lines(std::size_t width) {
+    std::string lines;
+    std::size_t at = 0;
+    for (int line = 0; line < 2; ++line) {
+        std::string value;
+        for (;; ++at) {
+            const auto pair = name_of(at) + "=" + std::string(width, 'v');
+            if (value.size() + 2 + pair.size() > 8000)
+                break;
+            value += (value.empty() ? "" : "; ") + pair;
+        }
+        lines += "Cookie: " + value + "\r\n";
+    }
+    return lines;
+}
+
+/// A target whose query has as many @p width-octet values as the target's 8 KiB holds, under distinct keys or one.
+std::string
+query_target(std::size_t width, bool one_key) {
+    std::string target = "/q?";
+    for (std::size_t at = 0;; ++at) {
+        const auto pair = (one_key ? std::string("k") : name_of(at)) + "=" + std::string(width, 'v');
+        if (target.size() + 1 + pair.size() > 8000)
+            break;
+        target += (at == 0 ? "" : "&") + pair;
+    }
+    return target;
+}
+
+/// @p count fields of @p width-octet values, each under its own name.
+std::string
+field_lines(std::size_t count, std::size_t width) {
+    std::string lines;
+    for (std::size_t i = 0; i < count; ++i)
+        lines += "X-F" + std::to_string(i) + ": " + std::string(width, 'v') + "\r\n";
+    return lines;
+}
+
+// A request queued behind the one being answered is counted by held_octets(): its object in the queue, its octets -- its body
+// at what the body's buffer holds --, and for each entry it parsed -- a field value, a cookie, a query value -- a fixed charge
+// for what the entry's node and strings hold beyond them (Huly QB-1280): a request of thousands of cookies or query values
+// holds many times its octets on the wire, one of no field its object, one of a one-octet body 4 KiB. Each shape queued
+// as a session queues it: the heap the queue gives back as it is destroyed is no more than its requests are counted where
+// their entries are short -- each width across the small-string buffer --, and no more than twice that whatever they hold:
+// an allocator rounds a long value up.
+TEST(Http1ParseAllocFailure, AParsedRequestHoldsNoMoreHeapThanTheServerCountsIt) {
+    std::size_t shapes = 0;
+    const auto  check  = [&shapes](std::string const &shape, std::string const &wire, bool const short_entries) {
+        const auto weighed = weigh(wire);
+        ASSERT_NE(weighed.counted, 0u) << shape;
+        const auto said = [&] {
+            return shape + ": " + std::to_string(weighed.heap) + " octets held, " + std::to_string(weighed.counted) + " counted, for "
+                   + std::to_string(wire.size()) + " on the wire";
+        };
+        if (short_entries && !kStlAllocatesBesideEachContainer)
+            EXPECT_LE(weighed.heap, weighed.counted) << said();
+        EXPECT_LE(weighed.heap, 2 * weighed.counted) << said();
+        ::testing::Test::RecordProperty(shape, std::to_string(weighed.heap) + "/" + std::to_string(weighed.counted));
+        ++shapes;
+    };
+    for (std::size_t const width : {0u, 1u, 8u, 22u, 23u, 24u, 40u}) {
+        const auto w = std::to_string(width);
+        check("cookies of " + w, "GET / HTTP/1.1\r\nHost: h\r\n" + cookie_lines(width) + "\r\n", true);
+        check("query values of " + w, "GET " + query_target(width, false) + " HTTP/1.1\r\nHost: h\r\n\r\n", true);
+        check("query values of " + w + " under one key", "GET " + query_target(width, true) + " HTTP/1.1\r\nHost: h\r\n\r\n", true);
+        check("fields of " + w, "GET / HTTP/1.1\r\nHost: h\r\n" + field_lines(99, width) + "\r\n", true);
+        check("trailer fields of " + w,
+              "POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n" + field_lines(99, width) + "\r\n", true);
+    }
+    check("cookies and a query", "GET " + query_target(1, false) + " HTTP/1.1\r\nHost: h\r\n" + cookie_lines(1) + "\r\n", true);
+    for (std::size_t const width : {1000u, 1100u, 8000u, 8192u})
+        check("fields of " + std::to_string(width), "GET / HTTP/1.1\r\nHost: h\r\n" + field_lines(99, width) + "\r\n", false);
+    check("a chunked body", "POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n" + kChunkedBody + kChunkedBody + "0\r\n\r\n",
+          false);
+    check("a declared body", "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 40000\r\n\r\n" + std::string(40000, 'b'), false);
+    check("an HTTP/1.0 request of no field", "GET / HTTP/1.0\r\n\r\n", true);
+    check("a request of one field", "GET / HTTP/1.1\r\nHost: h\r\n\r\n", true);
+    check("a declared body of one octet", "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\n\r\nb", true);
+    check("a chunked body of one octet", "POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nb\r\n0\r\n\r\n", true);
+    check("a declared body past the buffer's first size", "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 4097\r\n\r\n" + std::string(4097, 'b'),
+          true);
+    check("a long target", "GET /" + std::string(7999, 'p') + " HTTP/1.1\r\nHost: h\r\n\r\n", false);
+    EXPECT_EQ(shapes, 7u * 5 + 1 + 4 + 2 + 6);
 }
 
 } // namespace http1_parse_alloc_failure_test
