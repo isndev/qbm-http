@@ -1610,6 +1610,15 @@ All notable changes to the qbm-http module are documented here. The format is ba
   decides -- its send queue overflowing, a protocol error it raises -- is known to the server when it is told, at the end
   of the batch: what that batch had read is dispatched. Cases of both entries: the system test `http3-own-streams`.
 
+- **The rate limiter's sweep removes two stale entries a request at most (Huly QB-1288).** The entries are kept in the
+  order of their window's start, so the stale ones are the oldest. The sweep keeps its schedule -- once a minute, and at
+  every request once the table holds 90 % of its 100 000 clients -- and one that could not finish goes on at the next
+  request: a request reads at most two entries, whatever the number tracked, and `tracked_client_count()` may count
+  stale ones for a few requests more. `evict_stale_entries_now()` still removes every stale entry in its one call, and a
+  new client is refused at the cap only when no tracked entry's window has elapsed. A copy of a `RateLimitMiddleware` is
+  a limiter of its own; one moved from is left empty, with its options, and serves requests. Cases: the unit test
+  `middleware-rate-limit`.
+
 - **An HTTP/3 connection begins once this side's control and QPACK streams are open (Huly QB-1287).** RFC 9114 §6.2: the
   transport parameters of both sides MUST allow the peer at least three unidirectional streams, and nghttp3 takes no
   request and no response before they are bound. A connection's start now opens, binds and first writes them before

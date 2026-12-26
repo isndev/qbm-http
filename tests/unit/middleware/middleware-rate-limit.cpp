@@ -25,10 +25,14 @@
  */
 #include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <cstdio>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -661,4 +665,404 @@ TEST(RateLimitMiddlewareConcurrency, PerListenerInstancesCountExactlyUnderThread
         EXPECT_EQ(allowed[t], static_cast<int>(kLimit)) << "thread " << t;
         EXPECT_EQ(limited[t], kRequestsPerThread - static_cast<int>(kLimit)) << "thread " << t;
     }
+}
+
+// ---------------------------------------------------------------------------
+// What one request reads of the table, and the order the table keeps (Huly QB-1288). No sleep: a window of an hour,
+// and the tests' door moves an entry's window start into the past where a case needs one to have elapsed -- every
+// entry by the same amount, or the oldest alone, which keeps the order of the windows' starts. A large table is
+// filled through the door too, each entry as a request of a new client adds it (a request through the router costs
+// a hundred times more under TSan, and four tables of 100 000 passed the unit tier's minute); the requests whose cost
+// a case reads go through process().
+// ---------------------------------------------------------------------------
+
+template <>
+struct qb::http::RateLimitTestPeer<qb::http::RateLimitMiddleware<MockMiddlewareSession>> {
+    using Limiter = qb::http::RateLimitMiddleware<MockMiddlewareSession>;
+    /// Every entry the limiter's sweeps have read so far.
+    [[nodiscard]] static std::size_t
+    examined(Limiter const &limiter) {
+        return limiter._entries_examined;
+    }
+    /// Every entry's window started @p by earlier: the time that passed with no request.
+    static void
+    age_all(Limiter &limiter, qb::duration by) {
+        for (auto &[id, data] : limiter._client_data)
+            data.last_reset_time -= by;
+    }
+    /// @p id's window started @p by earlier (the case ages the entry whose window started first).
+    static void
+    age(Limiter &limiter, std::string const &id, qb::duration by) {
+        limiter._client_data.find(id)->second.last_reset_time -= by;
+    }
+    /// A new client's entry, added as process() adds one -- its window starting now, at the newest end -- without a
+    /// request: what fills a large table at once (no sweep runs).
+    template <typename L = Limiter>
+    static void
+    track(L &limiter, std::string const &id) {
+        auto it = limiter._client_data.emplace(id, typename L::ClientData{}).first;
+        if constexpr (requires { limiter._oldest; }) { // the order, where the limiter keeps one
+            it->second.id = &it->first;
+            limiter.link_newest(it->second);
+        }
+    }
+    /// The order's invariant, read whole -- empty when it holds, else what breaks it: every entry of the table is on the
+    /// list exactly once and the list holds no other; each entry's `id` is the address of its own key in THIS table;
+    /// `last_reset_time` does not decrease from the oldest to the newest; the oldest has no older, the newest no newer;
+    /// an empty table has neither end.
+    [[nodiscard]] static std::string
+    invariant(Limiter const &limiter) {
+        using Entry = typename Limiter::ClientData;
+        if (limiter._client_data.empty())
+            return limiter._oldest == nullptr && limiter._newest == nullptr ? std::string{} : "an empty table has an end";
+        if (limiter._oldest == nullptr || limiter._newest == nullptr)
+            return "a table that holds entries has no end";
+        if (limiter._oldest->older != nullptr)
+            return "the oldest has an older";
+        if (limiter._newest->newer != nullptr)
+            return "the newest has a newer";
+        std::unordered_set<Entry const *> seen;
+        Entry const                      *before = nullptr;
+        for (Entry const *entry = limiter._oldest; entry != nullptr; entry = entry->newer) {
+            if (seen.size() == limiter._client_data.size())
+                return "the list holds more entries than the table";
+            if (!seen.insert(entry).second)
+                return "an entry is on the list twice";
+            if (entry->older != before)
+                return "an entry's older is not the entry before it on the list";
+            const auto it = limiter._client_data.find(*entry->id);
+            if (it == limiter._client_data.end() || &it->second != entry)
+                return "an entry on the list is not an entry of the table";
+            if (entry->id != &it->first)
+                return "an entry's id is not the address of its own key in its table";
+            if (before != nullptr && entry->last_reset_time < before->last_reset_time)
+                return "last_reset_time decreases from the oldest to the newest";
+            before = entry;
+        }
+        if (before != limiter._newest)
+            return "the walk from the oldest does not end at the newest";
+        if (seen.size() != limiter._client_data.size())
+            return "an entry of the table is not on the list";
+        return {};
+    }
+    /// The tracked entries whose window has elapsed now.
+    [[nodiscard]] static std::size_t
+    stale(Limiter const &limiter) {
+        const auto  now    = std::chrono::steady_clock::now();
+        std::size_t count  = 0;
+        const auto  window = limiter.get_options().get_window();
+        for (auto const &[id, data] : limiter._client_data)
+            count += now - data.last_reset_time >= window ? 1 : 0;
+        return count;
+    }
+};
+
+namespace rate_limit_order_test {
+
+using Peer                 = qb::http::RateLimitTestPeer<qb::http::RateLimitMiddleware<MockMiddlewareSession>>;
+constexpr std::size_t kCap = qb::http::rate_limit_security::MAX_TRACKED_CLIENTS;
+
+/// A limiter behind a router built once, its requests keyed by X-Forwarded-For: a request, its status and headers.
+struct Table {
+    std::shared_ptr<qb::http::RateLimitMiddleware<MockMiddlewareSession>> limiter;
+    qb::http::Router<MockMiddlewareSession>                               router;
+    qb::http::Response                                                    last;
+
+    explicit Table(std::shared_ptr<qb::http::RateLimitMiddleware<MockMiddlewareSession>> l)
+        : limiter(std::move(l)) {
+        router.use(limiter);
+        router.get("/r", [](std::shared_ptr<qb::http::Context<MockMiddlewareSession>> ctx) {
+            ctx->response().status() = qb::http::status::OK;
+            ctx->complete();
+        });
+        router.compile();
+    }
+    Table()
+        : Table(qb::http::rate_limit_middleware<MockMiddlewareSession>(
+              qb::http::RateLimitOptions().max_requests(1000000).window(std::chrono::hours(1)))) {}
+
+    int
+    request(std::string const &client) {
+        auto              session = std::make_shared<MockMiddlewareSession>();
+        qb::http::Request req;
+        req.method() = qb::http::method::GET;
+        req.uri()    = qb::io::uri("/r");
+        req.set_header(std::string("X-Forwarded-For"), client);
+        router.route(session, std::move(req));
+        last = session->_response;
+        return last.status().code();
+    }
+    /// Tracked clients c<from> .. c<to - 1>, each added as a new client's request adds it (through the door).
+    void
+    fill(std::size_t from, std::size_t to) {
+        for (std::size_t i = from; i < to; ++i)
+            Peer::track(*limiter, "c" + std::to_string(i));
+    }
+    /// The entries one request of @p client read.
+    std::size_t
+    examined_by(std::string const &client, int *status = nullptr) {
+        const auto before = Peer::examined(*limiter);
+        const int  code   = request(client);
+        if (status)
+            *status = code;
+        return Peer::examined(*limiter) - before;
+    }
+};
+
+} // namespace rate_limit_order_test
+
+// One request reads at most a constant number of entries whatever the number tracked: below the 90 % mark, at it, and
+// at the cap -- where a new client is refused after as few. It read every tracked entry from the mark on (Huly QB-1288).
+TEST(RateLimitOrder, OneRequestReadsAtMostAConstantNumberOfEntriesWhateverTheNumberTracked) {
+    using namespace rate_limit_order_test;
+    Table       table;
+    std::size_t tracked = 0;
+    for (std::size_t n : {kCap * 89 / 100, kCap * 9 / 10, kCap}) {
+        table.fill(tracked, n);
+        tracked = n;
+        ASSERT_EQ(table.limiter->tracked_client_count(), n);
+        int        status   = 0;
+        const auto examined = table.examined_by("c0", &status);
+        EXPECT_EQ(status, 200) << n;
+        EXPECT_LE(examined, 2u) << n << " tracked: one request of a tracked client read " << examined << " entries";
+    }
+    int        status   = 0;
+    const auto examined = table.examined_by("newcomer", &status);
+    EXPECT_EQ(status, 503) << "a new client at the cap, no window elapsed";
+    EXPECT_LE(examined, 2u) << "the refusal read " << examined << " entries";
+}
+
+// The capacity guarantee: at the cap a new client is refused only when no tracked entry's window has elapsed. With
+// none elapsed it is refused; with the oldest window elapsed -- wherever the table's own iteration puts that entry -- it
+// is admitted; and after a window restarted, the oldest is the one that did not restart.
+TEST(RateLimitOrder, AtTheCapANewClientIsRefusedOnlyWhenNoTrackedEntrysWindowHasElapsed) {
+    using namespace rate_limit_order_test;
+    {
+        Table table;
+        table.request("oldest"); // the first window: the oldest
+        table.fill(0, kCap - 1);
+        ASSERT_EQ(table.limiter->tracked_client_count(), kCap);
+        EXPECT_EQ(table.request("newcomer"), 503) << "no window elapsed";
+        EXPECT_EQ(Peer::stale(*table.limiter), 0u);
+        EXPECT_NE(table.limiter->tracked_client_count(), 0u);
+        Peer::age(*table.limiter, "oldest", std::chrono::hours(2)); // its window, and only its, has elapsed
+        ASSERT_EQ(Peer::stale(*table.limiter), 1u);
+        EXPECT_EQ(table.request("newcomer"), 200) << "an entry's window had elapsed: the new client is admitted";
+        EXPECT_EQ(Peer::stale(*table.limiter), 0u);
+    }
+    {
+        // a and b start their windows; both elapse; a restarts its own. b is now the oldest, behind which every other
+        // entry is fresh: at the cap a new client is admitted -- b's place given -- and never refused with b still
+        // tracked and stale.
+        Table table;
+        table.request("a");
+        table.request("b");
+        Peer::age_all(*table.limiter, std::chrono::hours(2));
+        ASSERT_EQ(table.request("a"), 200);
+        table.fill(0, kCap - 2);
+        ASSERT_EQ(table.limiter->tracked_client_count(), kCap);
+        ASSERT_EQ(Peer::stale(*table.limiter), 1u);
+        const int status = table.request("newcomer");
+        if (status == 503)
+            ADD_FAILURE() << "refused at the cap while " << Peer::stale(*table.limiter) << " tracked entry's window had elapsed";
+        EXPECT_EQ(status, 200);
+        EXPECT_EQ(Peer::stale(*table.limiter), 0u);
+    }
+}
+
+// A window that restarts moves its entry to the newest end: the oldest windows are the stale ones, and the explicit
+// sweep removes exactly them.
+TEST(RateLimitOrder, ARestartedWindowMovesItsEntryToTheNewestEnd) {
+    using namespace rate_limit_order_test;
+    Table table;
+    for (int i = 0; i < 10; ++i)
+        table.request("k" + std::to_string(i));
+    Peer::age_all(*table.limiter, std::chrono::hours(2));
+    for (int i = 0; i < 9; ++i)
+        ASSERT_EQ(table.request("k" + std::to_string(i)), 200); // windows restart: k9 alone stays elapsed
+    EXPECT_EQ(table.limiter->evict_stale_entries_now(), 1u);
+    EXPECT_EQ(table.limiter->tracked_client_count(), 9u);
+    EXPECT_EQ(Peer::stale(*table.limiter), 0u);
+}
+
+// A sweep that could not finish in its bound goes on at the next request, below the 90 % mark too: 100 000 tracked, all
+// elapsed, then request after request -- the table loses the bound at each, and no request reads more.
+TEST(RateLimitOrder, ASweepThatCouldNotFinishGoesOnAtTheNextRequest) {
+    using namespace rate_limit_order_test;
+    Table table;
+    table.fill(0, kCap);
+    Peer::age_all(*table.limiter, std::chrono::hours(2));
+    ASSERT_EQ(Peer::stale(*table.limiter), kCap);
+    std::size_t before = table.limiter->tracked_client_count();
+    // the first request: its client is new, and admitted once the sweep made room
+    EXPECT_LE(table.examined_by("fresh"), 2u);
+    EXPECT_EQ(table.limiter->tracked_client_count(), before - 2 + 1);
+    before                           = table.limiter->tracked_client_count();
+    const std::size_t mark           = kCap * 9 / 10;
+    std::size_t       below_the_mark = 0;
+    for (int k = 0; k < 5100; ++k) {
+        const auto examined = table.examined_by("fresh");
+        ASSERT_LE(examined, 2u) << "request " << k;
+        const auto now_tracked = table.limiter->tracked_client_count();
+        ASSERT_EQ(now_tracked, before - 2) << "request " << k << ": the sweep removes its bound";
+        before = now_tracked;
+        below_the_mark += now_tracked < mark ? 1 : 0;
+    }
+    EXPECT_GT(below_the_mark, 50u) << "the sweep went on under the mark";
+    EXPECT_EQ(table.limiter->evict_stale_entries_now(), before - 1) << "the explicit sweep removes every elapsed entry left";
+    EXPECT_EQ(table.limiter->tracked_client_count(), 1u);
+}
+
+// A copy is a limiter of its own: the same tracked entries, an order of its own -- its sweep reads its own entries,
+// never the source's -- and it outlives its source.
+TEST(RateLimitOrder, ACopyIsALimiterOfItsOwn) {
+    using namespace rate_limit_order_test;
+    Table source;
+    for (const auto *c : {"a", "b", "c"})
+        source.request(c);
+    Peer::age_all(*source.limiter, std::chrono::hours(2));
+    source.request("a"); // a restarts: b is the oldest
+    auto copy = std::make_shared<qb::http::RateLimitMiddleware<MockMiddlewareSession>>(*source.limiter);
+    EXPECT_EQ(copy->tracked_client_count(), 3u);
+    Peer::age_all(*copy, std::chrono::hours(4)); // the copy's entries alone
+    EXPECT_EQ(copy->evict_stale_entries_now(), 3u) << "the copy's sweep read its own entries";
+    EXPECT_EQ(source.limiter->tracked_client_count(), 3u);
+    EXPECT_EQ(source.limiter->evict_stale_entries_now(), 2u) << "the source's order is its own: b and c";
+    for (const auto *c : {"x", "y"})
+        Table(copy).request(c);
+    const auto kept = std::make_shared<qb::http::RateLimitMiddleware<MockMiddlewareSession>>(*copy);
+    copy.reset(); // the source of the second copy is gone
+    Table second(kept);
+    EXPECT_EQ(second.request("z"), 200);
+    Peer::age_all(*kept, std::chrono::hours(2));
+    EXPECT_EQ(kept->evict_stale_entries_now(), 3u);
+    EXPECT_EQ(kept->tracked_client_count(), 0u);
+}
+
+// A moved-from limiter is empty and usable; the one moved to keeps the entries and their order.
+TEST(RateLimitOrder, AMovedFromLimiterIsEmptyAndUsable) {
+    using namespace rate_limit_order_test;
+    Table source;
+    for (const auto *c : {"a", "b", "c"})
+        source.request(c);
+    auto moved = std::make_shared<qb::http::RateLimitMiddleware<MockMiddlewareSession>>(std::move(*source.limiter));
+    EXPECT_EQ(source.limiter->tracked_client_count(), 0u);
+    EXPECT_EQ(source.request("d"), 200) << "the moved-from limiter serves a request";
+    EXPECT_EQ(source.limiter->tracked_client_count(), 1u);
+    EXPECT_EQ(moved->tracked_client_count(), 3u);
+    Peer::age_all(*moved, std::chrono::hours(2));
+    EXPECT_EQ(moved->evict_stale_entries_now(), 3u);
+    auto assigned = std::make_shared<qb::http::RateLimitMiddleware<MockMiddlewareSession>>();
+    Table(assigned).request("e");
+    *assigned = std::move(*source.limiter);
+    EXPECT_EQ(assigned->tracked_client_count(), 1u) << "d alone: what the limiter held is released";
+    EXPECT_EQ(source.limiter->tracked_client_count(), 0u);
+    EXPECT_EQ(source.request("f"), 200);
+}
+
+// Assigning a copy over a limiter that held entries releases them; the copy's order is its own.
+TEST(RateLimitOrder, AssigningOverALimiterReleasesWhatItHeld) {
+    using namespace rate_limit_order_test;
+    Table source;
+    for (const auto *c : {"a", "b"})
+        source.request(c);
+    auto target = std::make_shared<qb::http::RateLimitMiddleware<MockMiddlewareSession>>();
+    for (const auto *c : {"x", "y", "z"})
+        Table(target).request(c);
+    *target = *source.limiter;
+    EXPECT_EQ(target->tracked_client_count(), 2u);
+    Peer::age_all(*target, std::chrono::hours(2));
+    EXPECT_EQ(target->evict_stale_entries_now(), 2u) << "the assigned copy's sweep reads its own entries";
+    EXPECT_EQ(source.limiter->tracked_client_count(), 2u);
+    EXPECT_EQ(source.limiter->evict_stale_entries_now(), 0u);
+    Table again(target);
+    EXPECT_EQ(again.request("x"), 200);
+    EXPECT_EQ(std::string(again.last.header("X-RateLimit-Remaining")), std::to_string(1000000 - 1)) << "x was released: a new window";
+}
+
+// The order's invariant, after EACH of a few thousand operations drawn from a fixed seed over a small set of clients,
+// under a window short enough that real time makes entries stale during the run: requests of new and tracked clients,
+// reset_client, reset_all_clients, evict_stale_entries_now, a copy that replaces the limiter under test, a move, a copy
+// assignment and a move assignment -- read on the limiter under test and on the one a copy, a move or an assignment
+// left. The verdict is the invariant alone, never a count the timing decides (Huly QB-1288).
+TEST(RateLimitOrder, TheOrderHoldsItsInvariantAfterEachOperation) {
+    using namespace rate_limit_order_test;
+    using Limiter                      = qb::http::RateLimitMiddleware<MockMiddlewareSession>;
+    constexpr std::uint32_t kSeed      = 20261215;
+    constexpr int           kOps       = 4000;
+    constexpr int           kClients   = 24;
+    const auto              options    = qb::http::RateLimitOptions().max_requests(3).window(std::chrono::microseconds(500));
+    auto                    under_test = std::make_shared<Limiter>(options);
+    auto                    other      = std::make_shared<Limiter>(options);
+    auto                    table      = std::make_unique<Table>(under_test);
+    std::mt19937            rng(kSeed);
+    const auto              client = [&rng] {
+        return "k" + std::to_string(std::uniform_int_distribution<int>(0, kClients - 1)(rng));
+    };
+    const auto feed_other = [&] {
+        Table side(other);
+        for (int n = std::uniform_int_distribution<int>(0, 3)(rng); n > 0; --n)
+            (void) side.request(client());
+    };
+    const auto check = [](Limiter const &limiter, int op, char const *what, char const *which) {
+        const auto broken = Peer::invariant(limiter);
+        EXPECT_EQ(broken, "") << "after operation " << op << " (" << what << "), on " << which;
+        return broken.empty();
+    };
+    std::size_t done[9] = {}, evicted = 0; // evicted: printed only, real time decides it
+    for (int op = 0; op < kOps; ++op) {
+        const int pick = std::uniform_int_distribution<int>(0, 99)(rng);
+        bool      ok   = true;
+        if (pick < 50) {
+            (void) table->request(client()); // a new client's request, or a tracked one's
+            ok = check(*under_test, op, "request", "the limiter under test");
+            ++done[0];
+        } else if (pick < 60) {
+            under_test->reset_client(client());
+            ok = check(*under_test, op, "reset_client", "the limiter under test");
+            ++done[1];
+        } else if (pick < 62) {
+            under_test->reset_all_clients();
+            ok = check(*under_test, op, "reset_all_clients", "the limiter under test");
+            ++done[2];
+        } else if (pick < 70) {
+            evicted += under_test->evict_stale_entries_now();
+            ok = check(*under_test, op, "evict_stale_entries_now", "the limiter under test");
+            ++done[3];
+        } else if (pick < 78) {
+            auto copy  = std::make_shared<Limiter>(*under_test);
+            ok         = check(*copy, op, "copy", "the copy") && check(*under_test, op, "copy", "its source");
+            under_test = std::move(copy); // the copy replaces the limiter under test; its source goes
+            table      = std::make_unique<Table>(under_test);
+            ++done[4];
+        } else if (pick < 85) {
+            auto moved = std::make_shared<Limiter>(std::move(*under_test));
+            ok         = check(*moved, op, "move", "the limiter moved to") && check(*under_test, op, "move", "the moved-from limiter");
+            under_test = std::move(moved);
+            table      = std::make_unique<Table>(under_test);
+            ++done[5];
+        } else if (pick < 93) {
+            feed_other();
+            *other = *under_test;
+            ok     = check(*other, op, "copy assignment", "the limiter assigned to") && check(*under_test, op, "copy assignment", "its source");
+            std::swap(under_test, other);
+            table = std::make_unique<Table>(under_test);
+            ++done[6];
+        } else {
+            feed_other();
+            *other = std::move(*under_test);
+            ok     = check(*other, op, "move assignment", "the limiter assigned to")
+                     && check(*under_test, op, "move assignment", "the moved-from limiter");
+            std::swap(under_test, other);
+            table = std::make_unique<Table>(under_test);
+            ++done[7];
+        }
+        if (!ok)
+            return; // the first break is the verdict: what follows would read through it
+        ++done[8];
+    }
+    EXPECT_EQ(done[8], static_cast<std::size_t>(kOps));
+    std::printf("[order] seed %u, %d operations: %zu requests, %zu reset_client, %zu reset_all_clients, %zu evict_stale_entries_now, "
+                "%zu copies, %zu moves, %zu copy assignments, %zu move assignments; %zu stale entries evicted\n",
+                kSeed, kOps, done[0], done[1], done[2], done[3], done[4], done[5], done[6], done[7], evicted);
 }

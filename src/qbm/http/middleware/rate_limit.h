@@ -26,6 +26,7 @@
 
 #include <chrono>     // For std::chrono::duration, minutes, milliseconds, steady_clock
 #include <functional> // For std::function
+#include <limits>     // For std::numeric_limits (the explicit sweep's bound)
 #include <memory>     // For std::shared_ptr, std::make_shared
 #include <string>     // For std::string, std::to_string
 #include <typeindex>  // For std::type_index (type-safe client-id extractor)
@@ -54,6 +55,8 @@ constexpr qb::duration STALE_ENTRY_CLEANUP_INTERVAL = std::chrono::minutes{1};
  *         emergency sweep is triggered on every incoming request. */
 constexpr std::size_t MEMORY_PRESSURE_NUMERATOR   = 9;
 constexpr std::size_t MEMORY_PRESSURE_DENOMINATOR = 10;
+// The sweep is due at the cap: it is what removes an entry whose window has elapsed before a new client is refused there.
+static_assert(MEMORY_PRESSURE_NUMERATOR <= MEMORY_PRESSURE_DENOMINATOR, "the memory-pressure mark must not be above the cap");
 } // namespace qb::http::rate_limit_security
 
 namespace qb::http {
@@ -328,6 +331,10 @@ private:
     bool _trust_forwarded_headers = false; // Opt-in: key on proxy forwarding headers instead of the socket peer IP
 };
 
+/// The tests' door to a rate limiter's table: declared and befriended here, defined by no shipped file.
+template <typename Middleware>
+struct RateLimitTestPeer;
+
 /**
  * @brief Middleware to limit the rate of HTTP requests from clients based on a configured policy.
  *
@@ -346,6 +353,9 @@ private:
  */
 template <typename SessionType>
 class RateLimitMiddleware final : public IMiddleware<SessionType> {
+    template <typename>
+    friend struct RateLimitTestPeer;
+
 public:
     using ContextPtr = std::shared_ptr<Context<SessionType>>;
 
@@ -368,6 +378,60 @@ public:
         std::string      name = "RateLimitMiddleware") noexcept // Assuming make_shared and RateLimitOptions move ctor are noexcept
         : _options(std::make_shared<RateLimitOptions>(std::move(options)))
         , _name(std::move(name)) {}
+
+    /**
+     * @brief A limiter of its own: the same options and tracked entries, in the same order, linked within its own table.
+     */
+    RateLimitMiddleware(RateLimitMiddleware const &other)
+        : IMiddleware<SessionType>(other)
+        , _options(other._options)
+        , _name(other._name)
+        , _client_data(other._client_data)
+        , _next_cleanup_time(other._next_cleanup_time)
+        , _sweep_in_progress(other._sweep_in_progress) {
+        copy_order(other);
+    }
+
+    /**
+     * @brief Takes @p other's entries and their order; @p other is left empty and usable, with the same options.
+     */
+    RateLimitMiddleware(RateLimitMiddleware &&other) noexcept
+        : IMiddleware<SessionType>(std::move(other))
+        , _options(other._options) // shared, not taken: the moved-from limiter serves requests
+        , _name(std::move(other._name))
+        , _client_data(std::move(other._client_data))
+        , _oldest(std::exchange(other._oldest, nullptr))
+        , _newest(std::exchange(other._newest, nullptr))
+        , _next_cleanup_time(other._next_cleanup_time)
+        , _sweep_in_progress(std::exchange(other._sweep_in_progress, false)) {
+        other._client_data.clear();
+    }
+
+    /// Releases what this limiter held and becomes a copy of @p other (unchanged if the copy fails).
+    RateLimitMiddleware &
+    operator=(RateLimitMiddleware const &other) {
+        if (this != &other)
+            *this = RateLimitMiddleware(other);
+        return *this;
+    }
+
+    /// Releases what this limiter held and takes @p other's entries; @p other is left empty and usable.
+    RateLimitMiddleware &
+    operator=(RateLimitMiddleware &&other) noexcept {
+        if (this == &other)
+            return *this;
+        _options     = other._options;
+        _name        = std::move(other._name);
+        _client_data = std::move(other._client_data);
+        other._client_data.clear();
+        _oldest            = std::exchange(other._oldest, nullptr);
+        _newest            = std::exchange(other._newest, nullptr);
+        _next_cleanup_time = other._next_cleanup_time;
+        _sweep_in_progress = std::exchange(other._sweep_in_progress, false);
+        return *this;
+    }
+
+    ~RateLimitMiddleware() override = default;
 
     /**
      * @brief Processes the incoming request, applying rate limiting logic.
@@ -397,27 +461,30 @@ public:
 
         // Opportunistic housekeeping.
         //
-        // The `_client_data` map is append-only in the happy path: every
-        // unseen client adds an entry that never gets removed unless the
-        // admin calls `reset_client`/`reset_all_clients`. On a long-running
-        // server facing a scan, this grows until it hits
-        // `MAX_TRACKED_CLIENTS`, at which point genuine new clients get
-        // shut out with 503. To prevent that, we evict entries whose
-        // window has elapsed (i.e. the client has been silent for at
-        // least one full window) either:
+        // Every unseen client adds an entry; without removals the table would
+        // grow until `MAX_TRACKED_CLIENTS`, where new clients get 503. An
+        // entry whose window has elapsed (its client silent for at least one
+        // full window) is removed by a sweep, due either:
         //
-        //   * periodically, throttled by STALE_ENTRY_CLEANUP_INTERVAL, so
-        //     the O(N) sweep is at most once per minute by default;
-        //   * eagerly, whenever the map crosses the memory-pressure
-        //     threshold (90 % of the cap by default), regardless of the
-        //     throttle &mdash; this is what actually recovers capacity
-        //     before the hard cap starts refusing clients.
+        //   * periodically, throttled by STALE_ENTRY_CLEANUP_INTERVAL;
+        //   * whenever the table is past the memory-pressure mark (90 % of
+        //     the cap by default), regardless of the throttle -- what
+        //     recovers capacity before the cap refuses clients.
+        //
+        // The entries are held in the order of their window's start, so the
+        // stale ones are the oldest: a sweep removes the oldest entry while it
+        // is stale, at most STALE_REMOVALS_PER_REQUEST a request, and one that
+        // could not finish goes on at the next request (`_sweep_in_progress`)
+        // until the oldest entry is not stale; the next periodic sweep is then
+        // scheduled. A request reads at most that many entries, whatever the
+        // number tracked (Huly QB-1288).
         const bool periodic_due    = (now >= _next_cleanup_time);
         const bool memory_pressure = _client_data.size() * rate_limit_security::MEMORY_PRESSURE_DENOMINATOR
                                      >= rate_limit_security::MAX_TRACKED_CLIENTS * rate_limit_security::MEMORY_PRESSURE_NUMERATOR;
-        if (periodic_due || memory_pressure) {
-            evict_stale_entries_internal(now);
-            _next_cleanup_time = now + rate_limit_security::STALE_ENTRY_CLEANUP_INTERVAL;
+        if (_sweep_in_progress || periodic_due || memory_pressure) {
+            _sweep_in_progress = remove_oldest_while_stale(now, STALE_REMOVALS_PER_REQUEST);
+            if (!_sweep_in_progress)
+                _next_cleanup_time = now + rate_limit_security::STALE_ENTRY_CLEANUP_INTERVAL;
         }
 
         bool       rate_limited_flag    = false;
@@ -427,10 +494,22 @@ public:
         // qb sessions on a given listener are mono-thread, so no locking
         // is required to access `_client_data`. See the note on the
         // class doc for multi-listener topologies.
-        if (_client_data.size() >= rate_limit_security::MAX_TRACKED_CLIENTS && _client_data.find(client_id) == _client_data.end()) {
+        //
+        // A new client is refused at the cap only when no tracked entry's
+        // window has elapsed: the sweep above is due there (past the mark)
+        // and removes the oldest entry first when it is stale -- and when the
+        // oldest is not stale, none is.
+        auto       found  = _client_data.find(client_id);
+        const bool is_new = found == _client_data.end();
+        if (is_new && _client_data.size() >= rate_limit_security::MAX_TRACKED_CLIENTS) {
             memory_limit_reached = true;
         } else {
-            ClientData &current_client_record = _client_data[client_id]; // Creates if not exist
+            if (is_new) {
+                found            = _client_data.emplace(client_id, ClientData{}).first;
+                found->second.id = &found->first;
+                link_newest(found->second); // its window starts now: the newest
+            }
+            ClientData &current_client_record = found->second;
 
             // Check if the window has reset for this client. Compared in the clock's own units: a
             // cast to whole milliseconds first read every elapsed time under 1 ms as 0 and kept a
@@ -438,6 +517,8 @@ public:
             if (now - current_client_record.last_reset_time >= _options->get_window()) {
                 current_client_record.request_count   = 0;
                 current_client_record.last_reset_time = now;
+                unlink(current_client_record); // its window restarts: it moves to the newest end
+                link_newest(current_client_record);
             }
 
             if (current_client_record.request_count >= _options->get_max_requests()) {
@@ -490,6 +571,8 @@ public:
     RateLimitMiddleware &
     reset_all_clients() noexcept {
         _client_data.clear();
+        _oldest = _newest  = nullptr;
+        _sweep_in_progress = false;
         return *this;
     }
 
@@ -500,7 +583,10 @@ public:
      */
     RateLimitMiddleware &
     reset_client(const std::string &client_id) {
-        _client_data.erase(client_id);
+        if (const auto it = _client_data.find(client_id); it != _client_data.end()) {
+            unlink(it->second);
+            _client_data.erase(it);
+        }
         return *this;
     }
 
@@ -513,10 +599,11 @@ public:
     /**
      * @brief Returns the number of clients currently tracked.
      *
-     * Primarily useful for tests, telemetry, and diagnostics: it
-     * reflects how many entries survived the last opportunistic
-     * eviction pass. In production code, prefer driving behaviour from
-     * the rate-limit response headers instead of this figure.
+     * Primarily useful for tests, telemetry, and diagnostics: the
+     * entries tracked now -- a due sweep removes stale ones a few a
+     * request, so some may wait for the next requests (or for
+     * `evict_stale_entries_now()`). In production code, prefer driving
+     * behaviour from the rate-limit response headers instead of this figure.
      */
     [[nodiscard]] std::size_t
     tracked_client_count() const noexcept {
@@ -528,10 +615,11 @@ public:
      *
      * Entries whose window has elapsed (i.e. the corresponding client
      * has been silent for at least one full window duration) are
-     * removed. This is the same sweep that `process()` runs
-     * opportunistically; exposing it here lets callers reclaim memory
-     * proactively without waiting for the next periodic tick or for
-     * the memory-pressure threshold to trip.
+     * removed, all of them in this one call: the oldest entry while it
+     * is stale, reading the stale entries and one more. `process()` runs
+     * the same sweep opportunistically, a few entries a request;
+     * exposing it here lets callers reclaim memory proactively without
+     * waiting for the next requests.
      *
      * @return Number of entries evicted.
      */
@@ -548,40 +636,96 @@ private:
         size_t                                request_count   = 0; ///< Number of requests made in the current window.
         std::chrono::steady_clock::time_point last_reset_time = std::chrono::steady_clock::now();
         ///< Time when the window was last reset.
+        /// The entries in the order of their window's start, the oldest first: this one's neighbours, within this
+        /// limiter's own table (a copy links its own: copy_order()).
+        ClientData        *older = nullptr;
+        ClientData        *newer = nullptr;
+        std::string const *id    = nullptr; ///< its key in the table, by which the removal of the oldest erases it
     };
 
+    /// The stale entries one request's sweep removes at most (Huly QB-1288).
+    static constexpr std::size_t STALE_REMOVALS_PER_REQUEST = 2;
+
+    void
+    link_newest(ClientData &entry) noexcept {
+        entry.older                                     = _newest;
+        entry.newer                                     = nullptr;
+        (_newest != nullptr ? _newest->newer : _oldest) = &entry;
+        _newest                                         = &entry;
+    }
+
+    void
+    unlink(ClientData &entry) noexcept {
+        (entry.older != nullptr ? entry.older->newer : _oldest) = entry.newer;
+        (entry.newer != nullptr ? entry.newer->older : _newest) = entry.older;
+        entry.older = entry.newer = nullptr;
+    }
+
+    /// The order of @p other's entries, linked within this limiter's own table (which holds the same keys).
+    void
+    copy_order(RateLimitMiddleware const &other) noexcept {
+        _oldest = _newest = nullptr;
+        for (ClientData const *entry = other._oldest; entry != nullptr; entry = entry->newer) {
+            const auto it = _client_data.find(*entry->id);
+            it->second.id = &it->first;
+            link_newest(it->second);
+        }
+    }
+
     /**
-     * @brief (Private) Evicts entries whose rate-limit window has already elapsed.
+     * @brief (Private) Removes the oldest entry while its window has elapsed, @p budget entries at most.
+     *
+     * The order of the windows' starts is the order of staleness: one window for every entry (the options are the
+     * limiter's own, fixed at construction), an entry enters the table at the newest end, and an entry whose window
+     * restarts moves there (`process()`); the steady clock does not go back. So when the oldest entry is not stale,
+     * none is. "Stale" is the condition `process()` resets a counter by, compared in the clock's own units.
+     * @return True when the budget ran out first: the sweep is not finished.
+     */
+    bool
+    remove_oldest_while_stale(std::chrono::steady_clock::time_point now, std::size_t budget) noexcept {
+        const auto window = _options->get_window();
+        for (; _oldest != nullptr; --budget) {
+            if (budget == 0)
+                return true;
+            ++_entries_examined;
+            if (now - _oldest->last_reset_time < window)
+                return false;
+            ClientData &entry = *_oldest;
+            const auto  it    = _client_data.find(*entry.id);
+            unlink(entry);
+            _client_data.erase(it);
+        }
+        return false;
+    }
+
+    /**
+     * @brief (Private) Evicts every entry whose rate-limit window has already elapsed, in one call.
      *
      * "Stale" is defined as `now - entry.last_reset_time >= window`,
      * which is the exact condition that `process()` uses to reset a
      * client's counter: any entry matching it would, on its next
      * request, be reset to a fresh window anyway &mdash; so holding on
-     * to it only burns memory. The sweep is O(N); it is gated by the
-     * opportunistic schedule in `process()` so that the hot path stays
-     * O(1) amortised.
+     * to it only burns memory. It reads the stale entries and one more.
      */
     void
     evict_stale_entries_internal(std::chrono::steady_clock::time_point now) noexcept {
-        const auto window = _options->get_window();
-        for (auto it = _client_data.begin(); it != _client_data.end();) {
-            if (now - it->second.last_reset_time >= window) {
-                it = _client_data.erase(it);
-            } else {
-                ++it;
-            }
-        }
+        (void) remove_oldest_while_stale(now, std::numeric_limits<std::size_t>::max());
     }
 
     std::shared_ptr<RateLimitOptions>          _options;     ///< Shared pointer to the rate limiting configuration.
     std::string                                _name;        ///< Name of this middleware instance.
     qb::unordered_map<std::string, ClientData> _client_data; ///< Stores request counts per client ID. Accessed from the owning listener only.
+    std::size_t                                _entries_examined = 0; ///< every entry a sweep has read, for the tests' door (RateLimitTestPeer)
+    ClientData                                *_oldest           = nullptr; ///< the entry whose window started first
+    ClientData                                *_newest           = nullptr; ///< the entry whose window started last
     /// Time point of the next scheduled periodic stale-entry sweep.
     /// Initialised lazily on the first call to `process()`; reset every
     /// time a sweep runs.
     std::chrono::steady_clock::time_point _next_cleanup_time{
         std::chrono::steady_clock::now() + rate_limit_security::STALE_ENTRY_CLEANUP_INTERVAL
     };
+    /// A due sweep could not finish within its bound: the next request goes on with it, due or not.
+    bool _sweep_in_progress = false;
 
     /**
      * @brief (Private) Adds standard `X-RateLimit-*` headers to the HTTP response.
