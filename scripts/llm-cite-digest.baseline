@@ -516,7 +516,7 @@ llm/qbm-http.llm.md	2/http2.h:1409-1411	144eaff4112b	set_request_limits(qb::http
 llm/qbm-http.llm.md	2/http2.h:1551-1551	83353ce82899	drain(qb::duration deadline, std::function<void(qb::http::drain_outco...
 llm/qbm-http.llm.md	3/dual_stack.h:322-322	83353ce82899	drain(qb::duration deadline, std::function<void(qb::http::drain_outco...
 llm/qbm-http.llm.md	3/http3.h:1465-1467	144eaff4112b	set_request_limits(qb::http::request_limits const &limits) noexcept {
-llm/qbm-http.llm.md	3/http3.h:1565-1649	76421e00c13e	graceful_shutdown() {
+llm/qbm-http.llm.md	3/http3.h:1565-1649	12b885469477	graceful_shutdown() {
 llm/qbm-http.llm.md	3/http3.h:879-991	43572adb9b91	shutdown_notice_wait(std::uint64_t connection_id) const noexcept {
 llm/qbm-http.llm.md	qbm/http/tests/system/http3/http3-loopback.cpp:1394-1456	5c788c83bf47	TEST_F(Http3LoopbackTest, SequentialRequestsReuseOneConnection) {
 llm/qbm-http.llm.md	src/qbm/http/1.1/client.cpp:1065-1146	94c9a8b4411a	Client::reset_deferred_connection_if_ready() noexcept {

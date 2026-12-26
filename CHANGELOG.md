@@ -1321,7 +1321,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
 - **`drain()` begins whole or not at all, and HTTP/3's always ends (Huly QB-1284).** A `drain()` refused the memory of its
   deadline had already closed the listener and marked itself begun: it could be neither restarted nor reported. What it
   needs is now made first: it throws with nothing begun, and can be called again; `dual_stack_server::drain()` begins for
-  both of its servers or for neither. The HTTP/3 server's final GOAWAYs and its deadline listed their connections in
+  both of its servers or for neither. Once begun it throws nothing, and neither does the HTTP/3 server's
+  `graceful_shutdown()`: what a handler throws under a notice's send is logged. The HTTP/3 server's final GOAWAYs and its deadline listed their connections in
   memory they asked for from a `noexcept` timer, which ended the program: they ask for none. A connection it has no memory
   to shut down, to begin, or to read is closed `H3_INTERNAL_ERROR` instead of being left open until the deadline.
 - **Every length an HTTP/1.1 message declares meets the body's bound, 2^64-1 included (Huly QB-1280).** The parser
@@ -2021,7 +2022,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   drain's report. `drain()` and `graceful_shutdown()`, called by the program, are each one call of the server's
   endpoint: the HTTP/3 connection's own scope -- outermost there -- let what a handler threw under a notice's send go
   on from the middle of the notices, the later connections never noticed, the notice timer and the deadline never
-  armed, and the drain, begun, never reported; it goes on now once every notice is out and the deadline armed. A
+  armed, and the drain, begun, never reported; it is logged now, once every notice is out and the deadline armed. A
   streamed response's end and a HEAD's head likewise go on after their own work -- the ending flag lowered on every
   way out, `ResponseStream::end()` completing its context before the exception goes on (no test tells those two apart:
   the close that carries such a throw cancels the context too). The head of a streamed response is one call too:
@@ -2041,8 +2042,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
   an instruction of the encoder's stream read twice), and tells the owner each stream whose FIN left earlier
   in that drain -- told nothing, then or later, nghttp3 offering no FIN twice, such a response never ran its
   `POST_RESPONSE_SEND` hook (3.3.0 has the same lines, read). `drain(0)` runs the deadline's
-  own steps at once, what a handler under them throws logged there as from the deadline's timer; with a later
-  deadline, what a handler under a notice's send throws goes on from `drain()`. A `static_assert` holds both owners --
+  own steps at once, what a handler under them throws logged there as from the deadline's timer. A `static_assert` holds
+  both owners --
   the client and the server -- to the endpoint's `call_scope`, so the drain cannot fall back to no scope unnoticed.
   Witnesses in `qbm-http-test-system-http3-connection-direct`
   (`WhatAHandlerUnderASendThrowsGoesOnOnceTheBytesAreCounted`, red when `drain()` opens no scope: the exception left

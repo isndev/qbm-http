@@ -1557,20 +1557,20 @@ public:
      * -- after the handler has answered AND the peer has acknowledged the response -- and the peer has
      * acknowledged the GOAWAY. The call returns at once: keep the loop running until they are gone.
      *
-     * Unlike drain(), a connection that arrives afterwards is served, and nothing reports the end. Until 3.3 the
-     * two GOAWAYs went back to back, which left no round trip for the requests already on their way, and the
-     * close carried 0, which is no HTTP/3 code.
+     * Unlike drain(), a connection that arrives afterwards is served, and nothing reports the end. Refused the
+     * memory it asks for, it throws std::bad_alloc with nothing begun. Until 3.3 the two GOAWAYs went back to back,
+     * no round trip left for the requests on their way, and the close carried 0, which is no HTTP/3 code.
      */
     void
     graceful_shutdown() {
-        // One call of the endpoint (Huly QB-1283): what a handler under a notice's send throws goes on
-        // once every connection has its notice and the notice timer is armed -- not from the middle of the loop.
-        call_scope                 call{*this};
+        // What asks for memory comes first: refused, it throws with nothing begun. Then one call of the endpoint, never
+        // finished, as begin_drain()'s (Huly QB-1284): what a handler under a notice's send throws is logged once every
+        // connection has its notice and the notice timer is armed.
         std::vector<std::uint64_t> unnoticed;
         list_unnoticed(unnoticed);
         make_notice_timer();
+        const call_scope call{*this};
         begin_shutdown_notices(unnoticed, qb::duration::max());
-        call.finish();
     }
 
     /**
@@ -1589,8 +1589,8 @@ public:
      *   or with `drain_outcome::deadline` when @p deadline came first -- then each connection still open is sent
      *   its final GOAWAY, unless it was, and closed, H3_NO_ERROR, abandoning its requests. With no connection
      *   open the report comes before drain() returns; a deadline of zero or less ends the drain at once -- the
-     *   deadline's own steps, run now, what a handler under them throws logged there as from the deadline's timer
-     *   (Huly QB-1283); with a later deadline, what a handler under a notice's send throws goes on from drain(). Do
+     *   deadline's own steps, run now. What a handler under a drain's sends and closes throws is logged, from drain()
+     *   as from its timers: a drain that has begun throws nothing, one that throws has not begun (Huly QB-1284). Do
      *   not destroy the server from @p on_drained: one instance of the class's contract (`Server`).
      *
      * Same contract as the HTTP/1.1 and HTTP/2 servers' drain().
@@ -1637,14 +1637,14 @@ private:
             drain_deadline_reached();
             return true;
         }
-        // One call of the endpoint (Huly QB-1283): what a handler under a notice's send throws -- the
-        // documented on(connection_closed), for a close that send delivered -- goes on once every connection has its
-        // notice and the deadline is armed. From the middle of the notices, it left the later connections un-noticed,
-        // no timer and no deadline armed, and a drain begun that no later drain() could restart.
-        call_scope call{*this};
+        // One call of the endpoint, never finished: the drain has begun, and nothing is thrown from here (Huly QB-1284).
+        // What a dispatch under a notice's send threw -- the documented on(connection_closed), for a close that send
+        // delivered; the memory of the transport's own queue, whose packets it keeps -- is logged as the scope ends, every
+        // connection noticed and the timers armed. It went on from drain(), whose caller read a drain that had not begun
+        // and could not begin it again.
+        const call_scope call{*this};
         list_unnoticed(made.unnoticed);
         begin_shutdown_notices(made.unnoticed, deadline);
-        call.finish();
         return true;
     }
 

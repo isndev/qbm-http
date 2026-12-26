@@ -10502,8 +10502,8 @@ TEST_F(Http3LoopbackTest, AFinalGoawayWhoseSendDeliversAThrowingCloseHookLeavesT
  *        the documented on(connection_closed), for a close that send delivers -- went on from the middle of the
  *        notices. The connections after it were never noticed, the notice timer and the deadline never armed, and the
  *        drain, begun, never reported; no later drain() could restart it. drain() is one call of the server's endpoint
- *        now: the exception goes on once every notice is out and the deadline armed. Two connections, each holding a
- *        request, so that only the deadline ends the drain. Run in a child process.
+ *        now, and what it held is logged once every notice is out and the deadline armed: a drain that has begun throws
+ *        nothing (Huly QB-1284). Two connections, each holding a request: only the deadline ends the drain. In a child.
  */
 TEST_F(Http3LoopbackTest, ADrainWhoseNoticeDeliversAThrowingCloseHookStillNoticesEveryConnectionAndReports) {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
@@ -10547,7 +10547,7 @@ TEST_F(Http3LoopbackTest, ADrainWhoseNoticeDeliversAThrowingCloseHookStillNotice
         std::fflush(stderr);
         std::_Exit(0); // nothing torn down: the verdict is the line above
     };
-    EXPECT_EXIT(in_the_child(), ::testing::ExitedWithCode(0), "threw=1 injected=1 reported=1 deadline=1");
+    EXPECT_EXIT(in_the_child(), ::testing::ExitedWithCode(0), "threw=0 injected=1 reported=1 deadline=1");
 }
 
 /**
@@ -10606,7 +10606,7 @@ TEST_F(Http3LoopbackTest, ADrainDeadlineWhoseGoawayDeliversANonStdThrowLeavesThe
  *        connection was the endpoint's outermost call, and what the documented on(connection_closed) threw under its
  *        send went on from the middle of the notices -- the next connection never noticed, the notice timer never
  *        armed: it was never sent its final GOAWAY, and never closed. graceful_shutdown() is one call of the server's
- *        endpoint now. Two idle connections; the first notice's send delivers a close (CloseInjectingBackend); the
+ *        endpoint now, which logs what it held. Two idle connections; the first notice's send delivers a close (CloseInjectingBackend); the
  *        other must close once its final GOAWAY is acknowledged. Run in a child process.
  */
 TEST_F(Http3LoopbackTest, AGracefulShutdownWhoseNoticeDeliversAThrowingCloseHookStillNoticesEveryConnection) {
@@ -10653,7 +10653,7 @@ TEST_F(Http3LoopbackTest, AGracefulShutdownWhoseNoticeDeliversAThrowingCloseHook
         std::fflush(stderr);
         std::_Exit(0); // nothing torn down: the verdict is the line above
     };
-    EXPECT_EXIT(in_the_child(), ::testing::ExitedWithCode(0), "threw=1 injected=1 closed=1");
+    EXPECT_EXIT(in_the_child(), ::testing::ExitedWithCode(0), "threw=0 injected=1 closed=1");
 }
 
 // ------------------------------------------------------------------------------------------------ a hook's lifetime
