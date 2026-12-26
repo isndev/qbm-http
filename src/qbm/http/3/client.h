@@ -665,6 +665,8 @@ public:
     void extend_http3_stream_credit(std::uint64_t connection_id, std::uint64_t stream_id, std::uint64_t bytes);
     /// Reset (abort sending on) @p stream_id with @p app_error_code.
     void reset_http3_stream(std::uint64_t connection_id, std::uint64_t stream_id, std::uint64_t app_error_code);
+    /// Gives up the stream of a request that ended here: nothing more of it leaves, its reset asked until it does.
+    void give_up_stream(std::uint64_t stream_id) noexcept;
     /// Request the peer stop sending on @p stream_id with @p app_error_code.
     void stop_http3_stream(std::uint64_t connection_id, std::uint64_t stream_id, std::uint64_t app_error_code);
     /// Close the QUIC connection with @p app_error_code and @p reason.

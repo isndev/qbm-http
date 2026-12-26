@@ -1180,6 +1180,7 @@ private:
     std::uint64_t _control_stream_id   = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t _control_bytes_sent  = 0;
     std::uint64_t _control_bytes_acked = 0;
+    bool          _control_owed        = false; ///< nghttp3 took a GOAWAY that QUIC does not have yet
     /// This side's QPACK encoder and decoder streams, bound with the control stream (Huly QB-1287): the three critical
     /// streams a peer's STOP_SENDING may not name (own_critical_stream_stopped()).
     std::uint64_t _qpack_encoder_stream_id = std::numeric_limits<std::uint64_t>::max();
@@ -2315,6 +2316,7 @@ public:
         , _control_stream_id(rhs._control_stream_id)
         , _control_bytes_sent(rhs._control_bytes_sent)
         , _control_bytes_acked(rhs._control_bytes_acked)
+        , _control_owed(rhs._control_owed)
         , _qpack_encoder_stream_id(rhs._qpack_encoder_stream_id)
         , _qpack_decoder_stream_id(rhs._qpack_decoder_stream_id)
         , _critical_close_told(rhs._critical_close_told)
@@ -2543,8 +2545,8 @@ public:
     }
 
     /**
-     * @brief Whether the peer has acknowledged every byte of the control stream handed to QUIC -- among them the
-     *        GOAWAYs (Huly QB-91).
+     * @brief Whether the peer has acknowledged every byte of the control stream -- among them the GOAWAYs (Huly QB-91),
+     *        one the transport refused, or that a drain under way has yet to write, included (Huly QB-1284).
      *
      * A connection that closes with a GOAWAY just sent waits for this: CONNECTION_CLOSE overtakes the stream
      * data QUIC still holds and is never retransmitted, so closing earlier can leave the client without the
@@ -2553,7 +2555,7 @@ public:
      */
     [[nodiscard]] bool
     control_stream_acknowledged() const noexcept {
-        return _control_bytes_acked >= _control_bytes_sent;
+        return !_control_owed && _control_bytes_acked >= _control_bytes_sent;
     }
 
     /// The peer acknowledged bytes of the control stream or of a QPACK stream: out of line, the ACK of a request stream does
@@ -2678,6 +2680,7 @@ public:
                 throw std::bad_alloc();
             return false;
         }
+        _control_owed = true;
         drain_submitted();
         return true;
     }
@@ -2703,6 +2706,7 @@ public:
                 throw std::bad_alloc();
             return false;
         }
+        _control_owed = true;
         drain_submitted();
         return true;
     }
@@ -3124,8 +3128,8 @@ public:
     }
 
     /**
-     * @brief Give up our half of a request stream (server role), whatever its response reached: nghttp3 writes nothing more
-     *        of it, and the transport resets it, H3_REQUEST_CANCELLED.
+     * @brief Give up our half of a request stream, whatever the response -- the request, for a client -- reached: nghttp3
+     *        writes nothing more of it, and the transport resets it, H3_REQUEST_CANCELLED.
      * @return Whether the reset left. One the transport refuses is owed (owes_transport()): the peer has no other word of
      *         its request's end.
      */
@@ -3334,9 +3338,11 @@ private:
         std::uint64_t offered   = 0;
         for (nghttp3_ssize i = 0; i < nvec; ++i)
             offered += vec[i].len;
-        const auto    allowed = std::min(offered, room.bytes);
-        std::uint64_t sent    = 0;
-        bool          gone    = false;
+        const auto allowed = std::min(offered, room.bytes);
+        if (stream_id == _control_stream_id) [[unlikely]]
+            _control_owed = false; // at the offer: an ACK told under the send finds it so, a GOAWAY asked there sets it again
+        std::uint64_t sent = 0;
+        bool          gone = false;
         // One chunk: false when there is no room for it, or nothing more to do here -- a handler under a send may have given
         // the stream up, and reset it.
         const auto send = [&](char const *data, std::size_t size) {
@@ -3357,6 +3363,8 @@ private:
                     if (fin && st)
                         st->end_handed = false;
                     _output_refused = true;
+                    if (stream_id == _control_stream_id)
+                        _control_owed = true;
                     transport_refused();
                     add_ack_offset(stream_id, std::exchange(_acked_under_send, 0)); // told of what went before it
                 }
@@ -3415,9 +3423,11 @@ private:
             return batch::over;
         if (st && st->given_up) [[unlikely]] // under one of these sends: told what of them went, nghttp3 would offer the rest
             nghttp3_conn_shutdown_stream_write(_conn, named);
-        else if (sent != offered || (ends != 0 && st && !st->output_drained))
+        else if (sent != offered || (ends != 0 && st && !st->output_drained)) {
+            if (stream_id == _control_stream_id) [[unlikely]]
+                _control_owed = true;
             hold_back(stream_id, st);
-        else if (st && std::exchange(st->short_of_room, false)) {
+        } else if (st && std::exchange(st->short_of_room, false)) {
             // Its producer waits for this, not for an acknowledgement alone: a head tells none.
             if constexpr (requires(Owner &owner, std::uint64_t id) { owner.on_http3_stream_has_room(id, id); })
                 _owner.on_http3_stream_has_room(_connection_id, stream_id);

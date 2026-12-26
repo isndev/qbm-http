@@ -1047,19 +1047,14 @@ Client::cancel_request(request_id id, std::string const &reason) {
     // unreset, its state kept by the client, and a request that waited for it queued until the next push (Huly
     // QB-1246).
     std::exception_ptr thrown;
+    const auto         epoch = _connect_epoch;
     try {
         fail_request(stream_id, reason, qb::http::status::CLIENT_CLOSED_REQUEST, qb::http::client_errc::cancelled, from::the_client);
     } catch (...) {
         thrown = std::current_exception();
     }
-    try {
-        reset_stream(0, stream_id, NGHTTP3_H3_REQUEST_CANCELLED);
-    } catch (...) {
-        // the reset could not be written: the stream ends with its connection. Thrown on, it left the pass below unrun:
-        // a request that waited for this stream stayed queued until the next push (Huly QB-1246). Logged, never lost
-        // without a word: it may be what a handler under the reset threw (Huly QB-1283)
-        qb::http::detail::contained("HTTP/3", [] { throw; }, "request stream's reset");
-    }
+    if (_connect_epoch == epoch) // the callback may have connected again: a stream id belongs to one connection
+        give_up_stream(stream_id);
     try {
         process_pending_requests(from::the_client);
     } catch (...) {
@@ -1324,12 +1319,7 @@ Client::take_back(taken_back &taken, std::uint64_t request_id, std::uint64_t bat
         if (context->batch_id == RequestContext::TAKEN_BACK) {
             taken.request = std::move(context);
         }
-        try {
-            reset_stream(0, stream, NGHTTP3_H3_REQUEST_CANCELLED);
-        } catch (...) {
-            // the reset could not be written: the stream ends with its connection -- logged (Huly QB-1283)
-            qb::http::detail::contained("HTTP/3", [] { throw; }, "request stream's reset");
-        }
+        give_up_stream(stream);
     }
     // An answer is owed only to what was answered: a request found waiting or in flight was not, and a batch still
     // registered was not told. The answers owed are read for a request found nowhere, or a batch that was told.
@@ -1631,13 +1621,7 @@ Client::submit_pending(from who, std::uint64_t own_request, std::uint64_t own_ba
             // under a read, the read's own, once the read has returned --, so only an allocation inside the submission
             // reaches it.
             if (opened && _h3 && is_connected() && !_deferred_close) {
-                _h3->shutdown_stream_write(stream_id); // nothing more of it handed out
-                try {
-                    reset_stream(0, stream_id, NGHTTP3_H3_REQUEST_CANCELLED);
-                } catch (...) {
-                    // the reset could not be written: the stream ends with its connection -- logged (Huly QB-1283)
-                    qb::http::detail::contained("HTTP/3", [] { throw; }, "request stream's reset");
-                }
+                give_up_stream(stream_id);
             }
             std::exception_ptr heard_error; // what the callback of the refusal throws reaches the caller of the push, as before
             try {
@@ -1981,13 +1965,7 @@ Client::request_timed_out(std::uint64_t request_id) noexcept {
             if (_connect_epoch != epoch)
                 return;
             // Timeout aborts the in-flight request stream (RFC 9114 §4.1).
-            try {
-                reset_stream(0, stream_id, NGHTTP3_H3_REQUEST_CANCELLED);
-            } catch (...) {
-                // the reset could not be written: the stream ends with its connection, and the pass below still runs --
-                // logged (Huly QB-1283)
-                qb::http::detail::contained("HTTP/3", [] { throw; }, "request stream's reset");
-            }
+            give_up_stream(stream_id);
             process_pending_requests();
         },
         "timeout of a request");
@@ -2029,6 +2007,14 @@ Client::settle_refusals() noexcept {
 void
 Client::extend_http3_stream_credit(std::uint64_t connection_id, std::uint64_t stream_id, std::uint64_t bytes) {
     extend_stream_credit(connection_id, stream_id, bytes);
+}
+
+// The engine's: nothing more of the request is written, and a reset the transport refuses is owed and asked again. Asked of
+// the endpoint alone, a refused one left the rest of a request the caller was told had ended to go out (Huly QB-1284).
+void
+Client::give_up_stream(std::uint64_t stream_id) noexcept {
+    if (_h3)
+        (void) _h3->cancel_response(stream_id);
 }
 
 void
@@ -2116,7 +2102,7 @@ Client::on_http3_shutdown(std::uint64_t, std::uint64_t last_stream_id) {
             },
             "request a GOAWAY failed");
         if (_h3 && is_connected()) {
-            qb::http::detail::contained("HTTP/3", [&] { reset_stream(0, stream_id, NGHTTP3_H3_REQUEST_CANCELLED); }, "request stream's reset");
+            give_up_stream(stream_id);
         }
     }
     // Every request that waited hears this refusal, whatever a callback throws: the loop brings it, and give() contains

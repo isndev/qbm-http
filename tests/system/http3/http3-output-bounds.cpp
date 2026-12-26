@@ -1609,6 +1609,64 @@ TEST_F(Http3OutputBoundsLoopback, AServerWhoseGoawayIsRefusedDrainsAllTheSame) {
     other->disconnect();
 }
 
+// The final GOAWAY says which requests were never processed: the close waits until the peer has it. Refused by the
+// transport, its bytes were counted nowhere, and the connection closed as if they had arrived.
+TEST_F(Http3OutputBoundsLoopback, AFinalGoawayTheTransportRefusesLeavesBeforeTheClose) {
+    server->router().get("/", [](std::shared_ptr<Context> ctx) { ctx->text("here"); });
+    auto  watched = std::make_unique<qb::http::test::HeldQuicBackend>();
+    auto *probe   = watched.get();
+    server->set_backend(std::move(watched));
+    listen({});
+    ask(1, "/");
+    EXPECT_EQ(body_of(1), "here");
+    int asked          = 0; // the sends of the server's control stream since the drain: the notice, then the final GOAWAY
+    probe->refuse_send = [&](std::uint64_t, std::uint64_t stream_id) {
+        return stream_id == 3 && ++asked == 2;
+    };
+    std::optional<qb::http::drain_outcome> outcome;
+    ASSERT_TRUE(server->drain(5s, [&](qb::http::drain_outcome how) { outcome = how; }));
+    EXPECT_TRUE(pump([&] { return outcome.has_value(); }, 10s));
+    EXPECT_EQ(outcome, qb::http::drain_outcome::drained);
+    EXPECT_EQ(asked, 3) << "the notice, the GOAWAY refused, the GOAWAY asked again";
+}
+
+// A request the program cancels while the transport refuses it memory: the caller is told it ended, so nothing of it leaves
+// after that, and its reset is asked until it does. The rest of it went out: a server did what the caller had cancelled.
+TEST_F(Http3OutputBoundsLoopback, NothingOfACancelledRequestLeavesThoughItsResetIsRefused) {
+    int updates = 0;
+    server->router().post("/update", [&](std::shared_ptr<Context> ctx) {
+        ++updates;
+        ctx->text("done");
+    });
+    server->router().get("/", [](std::shared_ptr<Context> ctx) { ctx->text("here"); });
+    listen({});
+    auto  watched = std::make_unique<qb::http::test::HeldQuicBackend>();
+    auto *probe   = watched.get();
+    client->set_backend(std::move(watched));
+    ask(1, "/");
+    EXPECT_EQ(body_of(1), "here");
+    int sends = 0, resets = 0; // of the request to cancel, the client's second
+    probe->refuse_send = [&](std::uint64_t, std::uint64_t stream_id) {
+        return stream_id == 4 && ++sends == 1;
+    };
+    probe->refuse_reset = [&](std::uint64_t, std::uint64_t stream_id) {
+        return stream_id == 4 && ++resets == 1;
+    };
+    qb::http::Request update{qb::http::method::POST, qb::io::uri(origin() + "/update")};
+    update.body()     = std::string("an update");
+    int        status = 0;
+    const auto id     = client->push_request_with_id(update, [&](qb::http::Response r) { status = static_cast<int>(r.status()); });
+    ASSERT_NE(id, 0u);
+    ASSERT_EQ(sends, 1) << "the case proves nothing";
+    ASSERT_TRUE(client->cancel_request(id, "no longer wanted"));
+    EXPECT_EQ(status, 499);
+    EXPECT_TRUE(pump([&] { return resets >= 2; }, 5s)) << "the reset is not asked again";
+    ask(2, "/");
+    EXPECT_EQ(body_of(2), "here");
+    EXPECT_EQ(sends, 1) << "bytes of a cancelled request were sent";
+    EXPECT_EQ(updates, 0) << "the server did what the caller had cancelled";
+}
+
 // A backend replaced, and started again, while the loop owes a turn to a connection of the former one: that turn writes
 // nothing, for the connection's id is another peer's by then.
 TEST_F(Http3OutputBoundsLoopback, TheTurnOfAReplacedBackendsConnectionWritesNothing) {
