@@ -587,7 +587,7 @@ private:
         if constexpr (qb::has_on<Derived, event::disconnected>) {
             static_cast<Derived &>(*this).on(detail::forwarded_disconnection(e));
         } else {
-            static const auto reason = [](auto why) {
+            [[maybe_unused]] static const auto reason = [](auto why) {
                 switch (why) {
                     case DisconnectedReason::ByUser:
                         return "by user, or by the peer";

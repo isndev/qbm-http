@@ -1555,8 +1555,8 @@ private:
         stream_obj.state                  = Http2StreamConcreteState::IDLE;
 
         std::vector<hpack::HeaderField> hf_vector;
-        // Pass by const ref to prepare_request_headers as http_request will be moved later if needed.
-        if (const char *refused = prepare_bounded_request_headers(http_request, hf_vector, stream_obj, field_refusal)) [[unlikely]] {
+        char const *const               refused = prepare_bounded_request_headers(http_request, hf_vector, stream_obj, field_refusal);
+        if (refused) [[unlikely]] {
             release_unsent_stream_id(stream_id, initiated_before); // nothing sent (QB-1073 trailers, QB-1274 bound)
             LOG_HTTP_WARN_PA(stream_id, "Client: Request refused: " << refused);
             _client_streams.forget(iter);
