@@ -375,8 +375,7 @@ Client::escaped(from who) {
     if (who == from::the_client) {
         throw; // under a call of the program: what its callback throws reaches that call
     }
-    // The loop brought this callback -- a response, a failure, a timeout, a close --: no caller of the program is there
-    // to hear what it throws. It is logged and goes no further, as qb-io's loop does at its own boundaries, and what
+    // The loop or disconnect() delivered this callback. It is logged and goes no further, as qb-io's loop does at its own boundaries, and what
     // the call was part of goes on: the rest of a close, the reconnection, the next request sent. It went on to
     // whatever frame was above: taken by qb-io's read dispatch, or swallowed by the protocol with the request behind
     // left unsent, or, under a handler that is noexcept -- the handshake's event, the timer's pass, a GOAWAY or a
@@ -585,7 +584,7 @@ Client::disconnect() {
     // What this close ends is answered by the client itself, as a cancellation is: the program asked for it. Inside the
     // call only with no callback of this client on the stack and nothing owed; on the client's turn otherwise (Huly
     // QB-1246). A close the connection brings -- a GOAWAY, an error, its end -- is the loop's.
-    close_connection("Connection closed", from::the_client, qb::http::client_errc::connection_closed);
+    close_connection("Connection closed", from::disconnect, qb::http::client_errc::connection_closed);
 }
 
 void
@@ -627,10 +626,7 @@ Client::close_connection(std::string_view error_message, from who, std::error_co
     // once, and the next attempt starts only after the transport that dropped has been disposed. After an EXPLICIT
     // disconnect no run follows, so a push made from one of these callbacks connects on its own, as it would on the
     // HTTP/1.1 client: it is not a failure pass then.
-    // What a callback throws under disconnect() -- a call of the program: under the loop it is contained where the
-    // callback is called -- does not stop the close: every other callback is still called, and the transport below is
-    // still ended; the first exception goes on to that call once that is done. Thrown on at once, it left the transport
-    // marked as closing and never closed: every later connect() waited for an end that never came (Huly QB-1246).
+    // Callback exceptions are contained at delivery. Finish closing the transport even if our own work throws.
     std::exception_ptr thrown;
     const auto         keep = [&thrown] {
         if (!thrown) {
@@ -1565,8 +1561,7 @@ Client::fail_detached(DetachedRequests detached, std::string_view error_message,
     auto &active_requests_to_fail  = detached.active;
     auto &pending_requests_to_fail = detached.pending;
     auto &active_batches_to_fail   = detached.batches;
-    // Every one of them hears, whatever a callback throws. Under the loop give() contains it; under disconnect(), a call
-    // of the program, the first exception is kept and goes on to that call once the last has been called, as on HTTP/3.
+    // Both loop delivery and disconnect() contain each callback exception at give() or tell_batch().
     // Thrown on at once, it left the requests behind it destroyed unheard (Huly QB-1246). A member of a batch is
     // answered with its batch, below: it has no callback of its own. Each answer is made inside the call of its
     // callback, so what it fails to allocate is contained with it.

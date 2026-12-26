@@ -226,12 +226,13 @@ private:
         std::uint64_t         batch   = 0;
     };
     std::deque<Owed> _owed;
-    std::uint64_t    _owed_heard     = 0;            ///< How many of them were heard: a turn hears those owed as it starts
-    bool             _turn_asked     = false;        ///< The client's turn is in the loop's queue
-    int              _callback_depth = 0;            ///< Callbacks of this client on the stack
-    struct CallbackScope;                            ///< Counts one callback while it runs
-    struct EndsInsideACall;                          ///< Ends what a push moved from as a scope of this client is left
-    enum class from : bool { the_client, the_loop }; ///< Who gives an answer: the client by itself, or the loop that brings it
+    std::uint64_t    _owed_heard     = 0;     ///< How many of them were heard: a turn hears those owed as it starts
+    bool             _turn_asked     = false; ///< The client's turn is in the loop's queue
+    int              _callback_depth = 0;     ///< Callbacks of this client on the stack
+    struct CallbackScope;                     ///< Counts one callback while it runs
+    struct EndsInsideACall;                   ///< Ends what a push moved from as a scope of this client is left
+    // An explicit close follows the client's delivery order and the loop's exception handling.
+    enum class from : unsigned char { the_client, the_loop, disconnect };
     /// Pushes the destructor's callbacks made, being answered inside themselves, and the callbacks refused meanwhile.
     qb::http::detail::destruction_answers _destroy_answers;
 
@@ -487,6 +488,7 @@ public:
      */
     [[nodiscard]] qb::http::async::awaiter<ConnectResult> connect();
     /// Fail all outstanding requests and close the QUIC connection.
+    /// Exceptions from callbacks are logged and contained. The remaining callbacks still run.
     void disconnect();
 
     /// @return @c true once the QUIC connection is up and HTTP/3 is ready.
@@ -778,8 +780,7 @@ private:
     /// way, so that the push returns with no copy of its closure left to end under it.
     template <typename Callback, typename Answer>
     void answer_by_itself(Callback &callback, Answer answer);
-    /// In the handler of a `try` around a callback given at once: rethrows under a call of the program (@p who is the
-    /// client), logs and stops what the loop's callback threw otherwise.
+    /// Log and contain exceptions from callbacks during a disconnect or loop delivery. Rethrow for other direct calls.
     void escaped(from who);
     /// The outcome of a connect(), told to @p callback, which ends with that call: now, or kept.
     void tell_connect(ConnectionCallback &callback, bool ok, std::string const &error, from who);

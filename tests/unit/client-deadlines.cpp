@@ -124,6 +124,24 @@ TEST(Http1Deadlines, DisablingTheTimeoutProtectsQueuedAndActiveRequestsAtAnOldWa
 namespace qb::http2 {
 struct ClientTestPeer {
     static void
+    closing(Client &client) {
+        client._is_connecting = true;
+        int called            = 0;
+        client._connection_callbacks.push_back([&](bool, auto const &) {
+            ++called;
+            throw 1;
+        });
+        auto request      = std::make_unique<RequestContext>();
+        request->callback = [&](auto) {
+            ++called;
+            throw 2;
+        };
+        client._pending_requests.push_back(std::move(request));
+        EXPECT_NO_THROW(client.disconnect());
+        EXPECT_EQ(called, 2);
+    }
+
+    static void
     attempt(Client &client, qb::duration policy_limit, bool retry) {
         qb::http::RetryPolicy policy;
         policy.connect_timeout = policy_limit;
@@ -174,6 +192,10 @@ TEST(Http2Deadlines, APositivePolicyLimitBoundsOnlyTheRetryThroughReadiness) {
             ClientTestPeer::attempt(*make_client("https://127.0.0.1:9"), limit, retry);
     }
 }
+TEST(Http2ClientClose, DisconnectContainsBothConnectAndRequestExceptions) {
+    qb::io::async::init();
+    ClientTestPeer::closing(*make_client("https://127.0.0.1:9"));
+}
 TEST(Http2Deadlines, DisablingTheTimeoutRemovesTheRequestDeadline) {
     qb::io::async::init();
     for (const auto limit : {0s, -1s})
@@ -184,6 +206,24 @@ TEST(Http2Deadlines, DisablingTheTimeoutRemovesTheRequestDeadline) {
 #if defined(QBM_HTTP_HAS_HTTP3)
 namespace qb::http3 {
 struct ClientTestPeer {
+    static void
+    closing(Client &client) {
+        client._is_connecting = true;
+        int called            = 0;
+        client._connection_callbacks.push_back([&](bool, auto const &) {
+            ++called;
+            throw 1;
+        });
+        auto request      = std::make_unique<RequestContext>();
+        request->callback = [&](auto) {
+            ++called;
+            throw 2;
+        };
+        client._pending_requests.push_back(std::move(request));
+        EXPECT_NO_THROW(client.disconnect());
+        EXPECT_EQ(called, 2);
+    }
+
     static void
     disable(Client &client, qb::duration limit) {
         auto request        = std::make_unique<RequestContext>();
@@ -200,6 +240,10 @@ struct ClientTestPeer {
         EXPECT_FALSE(client._pending_requests.empty());
     }
 };
+TEST(Http3ClientClose, DisconnectContainsBothConnectAndRequestExceptions) {
+    qb::io::async::init();
+    ClientTestPeer::closing(*make_client("https://127.0.0.1:9"));
+}
 TEST(Http3Deadlines, DisablingTheTimeoutProtectsARequestAtAnOldWake) {
     qb::io::async::init();
     for (const auto limit : {0s, -1s})

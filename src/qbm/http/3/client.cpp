@@ -280,8 +280,7 @@ Client::escaped(from who) {
     if (who == from::the_client) {
         throw; // an answer the client gives by itself, inside a call of the program: what its callback throws reaches that call
     }
-    // The loop brought this callback -- a response, a failure, a timeout, a close --: no caller of the program is there
-    // to hear what it throws. It is logged and goes no further, as qb-io's loop does at its own boundaries, and what
+    // The loop or disconnect() delivered this callback. It is logged and goes no further, as qb-io's loop does at its own boundaries, and what
     // the call was part of goes on. Under a response it went on into the engine's callback, which reports a failure:
     // the connection ended, and the requests behind failed with it (Huly QB-1246).
     qb::http::detail::escaped("HTTP/3");
@@ -683,7 +682,7 @@ Client::disconnect() {
     // What this close ends is answered by the client itself, as a cancellation is: the program asked for it. Inside the
     // call only with no callback of this client on the stack and nothing owed; on the client's turn otherwise (Huly
     // QB-1246). A close completed at the end of a read is the loop's.
-    complete_disconnect(from::the_client);
+    complete_disconnect(from::disconnect);
 }
 
 void
@@ -1533,7 +1532,8 @@ Client::submit_pending(from who, std::uint64_t own_request, std::uint64_t own_ba
                 // the client's own answers, kept for its turn when a callback of this client is on the stack. Given as
                 // the loop's, a push made from a callback heard the other requests' failures inside it (Huly QB-1246).
                 if (reason.empty()) {
-                    complete_disconnect(who); // the disconnect() deferred to the end of this submission
+                    complete_disconnect(who == from::the_loop ? who
+                                                              : from::disconnect); // the disconnect() deferred to the end of this submission
                 } else {
                     close_failed_transport("HTTP/3 connection closed");
                     handle_connection_failure(reason, ended_in_flight(), who);

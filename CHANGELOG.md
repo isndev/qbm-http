@@ -391,6 +391,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Changed
 
+- On all three clients, `disconnect()` logs callback exceptions and continues delivering the remaining answers.
+
 - An HTTP/1.1 request now has one timeout from admission through the final response. A request that waited in the queue has that much less time for its answer. Expiry returns 408 while queued and 504 once sent.
 
 - A stream accepts one drain waiter across both forms. `on_drain(fn)` returns `false` for an empty callback or a second waiter. A second coroutine receives `false` too. The first waiter stays registered.
@@ -2377,8 +2379,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
   Changed, says where it goes); a build with neither contains the exception and says nothing. What the call was part
   of goes on: every other request is answered, once; the close runs to its end and ends its transport; the
   reconnection is asked; the next request is sent. It ends neither the process nor the connection.
-  **Under a call of the program it still reaches that call.** `disconnect()` answers every request and every
-  `connect()` it ends, ends its transport, then rethrows the first exception: it left at the first callback that threw
+  `disconnect()` contains callback exceptions too. It answers every request and every
+  `connect()` it ends and closes the transport. It used to stop at the first callback that threw
   -- with TLS up and no SETTINGS and three requests waiting, one callback heard, two never, and the next `connect()`
   unanswered after six seconds for a connect timeout of one, waiting for an end of transport that never came. A push
   that an exception leaves -- thrown by the callback of a request its pass refuses on the way -- takes back what it
@@ -2388,7 +2390,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   the pass, the request was looked up in a client that a callback under the pass had just destroyed -- one that drops
   the last reference and throws, or, on HTTP/3, the failure callback of another request when a submission cut short
   ends the connection: a heap-use-after-free.
-  **And it reaches that call once it has finished for the others**, as under `disconnect()`. The pass of a push stopped
+  A push still reports the first exception after serving the others. The pass of a push stopped
   at the callback that threw: a request that waited behind the refused one was not sent -- three seconds later it
   still waited --, and went out with the next push. The pass now runs again, to its end, once what the push itself
   pushed has been taken back, so that it is not sent; what one more callback throws under it is dropped, and the first
@@ -2423,7 +2425,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   asks --; a connection lost before it is up, whose `connect()` callback throws; a GOAWAY that names no stream,
   delivered by hand -- both requests heard, the connection closed --; the end of a graceful GOAWAY's drain. Under a
   call of the program: that `disconnect()`, its thrower the callback of a request and the callback of a `connect()`
-  that waits -- three answers, the exception out of the call, the transport ended --; a request and a batch pushed
+  that waits -- three answers, the exception logged, the transport ended --; a request and a batch pushed
   while the callback of a refused one throws -- the exception out of the push, nothing heard for it, then or after the
   next push --, and the same with a client owned apart from its control block whose callback drops the last reference
   first. In `qbm-http-test-system-http3-loopback`: a response whose callback throws, a request's and a batch's -- the
@@ -2605,7 +2607,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   pushed while the callback of a refused one throws: the exception out of the push, nothing heard for it, the next
   request served. A cancellation and a timeout whose reset throws: what waited for the stream is submitted by that
   call. A refusal whose reset throws: answered once, no exception out of the push. And a `disconnect()` whose first
-  callback throws, pinned: the two others hear, the exception leaves the call, the client connects again. No request
+  callback throws, pinned: the two others hear, the exception is logged, the client connects again. No request
   was heard on the cut-short paths before, and the client served nothing more. Mutants, the whole binary each, the
   unmutated tree first and the restored tree last: 16 planted, 15 caught. The survivor resets the stream of a
   request cut short under a read on a connection that is going as well: equivalent, the end of that read closes the
