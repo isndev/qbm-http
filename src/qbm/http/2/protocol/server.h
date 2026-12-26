@@ -1979,6 +1979,8 @@ public:
      * GOAWAY(ENHANCE_YOUR_CALM). The reset's observer may retire this protocol -- the sweep stops there --, so the
      * caller holds its io's `protocol_pass()` unless it runs inside the read dispatch (Huly QB-1248).
      *
+     * If allocation fails, the sweep returns the resets already sent. The next tick retries the rest.
+     *
      * @param now The time of this sweep, on the clock of the streams' `created_at` (the steady clock)
      * @param max_idle Longest time without progress of a response its peer has not taken
      * @param max_incomplete Longest time without progress of a request not yet complete
@@ -2024,6 +2026,7 @@ public:
         // does: two pushed streams reset by one sweep let two responses out, and the first, sent as far as the windows
         // went, took the whole of the connection's window.
         std::optional<HeldForAScope<bool>> serving(std::in_place, _serving_turns, true);
+        bool                               refused = false;
         for (const uint32_t stream_id : stream_ids) {
             const auto it = _server_streams.find(stream_id);
             // Skip already closed streams
@@ -2039,6 +2042,9 @@ public:
                 stream.last_activity               = now;
             }
 
+            // Finish accounting for the drain even when a reset failed. The next tick cannot see it again.
+            if (refused)
+                continue;
             // Whose turn it is: the client's (its request is not complete), the peer's (it has not taken what the
             // response has for it), or the handler's.
             const bool is_incomplete = !stream.request_dispatched
@@ -2056,7 +2062,13 @@ public:
 
             // send_rst_stream() (close_context defaults to true) closes and ERASES this
             // stream's context: `stream` dangles past it.
-            this->send_rst_stream(stream_id, ErrorCode::CANCEL, "Stream idle timeout (" + std::to_string(idle_time_seconds) + "s)");
+            try {
+                this->send_rst_stream(stream_id, ErrorCode::CANCEL, "Stream idle timeout (" + std::to_string(idle_time_seconds) + "s)");
+            } catch (std::bad_alloc const &) {
+                // Both the reason and the frame can allocate. A failed frame leaves no bytes in the output.
+                refused = true;
+                continue;
+            }
             _server_streams.erase(stream_id); // idempotent safety net (reclaims if send_rst_stream didn't, e.g. !ok())
             cleaned_count++;
             // The reset's observer cancelled a context: a hook of it may have cleared the io's protocols. This one is
@@ -2066,25 +2078,37 @@ public:
         }
         serving.reset();
 
-        // A refused header block left open -- refused at its HEADERS, or the rest of a block whose stream was reset
-        // while it arrived, by this sweep too -- is its client's to end, and has that client's bound from the sweep
-        // that first sees it; its CONTINUATION frames move nothing. No stream is left to bound it by, and the session's
-        // timeout, which the server's own writes on another stream restart, bounded neither the block nor what it
-        // holds -- up to MAX_HEADER_BLOCK_SIZE, on a connection that may send nothing else while the block is open
-        // (RFC 9113 section 6.10) -- for as long as an event stream the client had opened first kept writing.
-        if (_discarding_header_block) [[unlikely]] {
-            if (!std::exchange(_progress.refused_block_seen, true)) {
-                _progress.refused_block_since = now;
-            } else if (now - _progress.refused_block_since > std::min(max_incomplete, max_idle)) {
-                this->send_goaway_and_close(ErrorCode::ENHANCE_YOUR_CALM, "Refused header block left open past its bound");
+        if (cleaned_count)
+            _progress.turns_due = true;
+        if (refused)
+            return cleaned_count;
+
+        try {
+            // A refused header block left open -- refused at its HEADERS, or the rest of a block whose stream was reset
+            // while it arrived, by this sweep too -- is its client's to end, and has that client's bound from the sweep
+            // that first sees it; its CONTINUATION frames move nothing. No stream is left to bound it by, and the session's
+            // timeout, which the server's own writes on another stream restart, bounded neither the block nor what it
+            // holds -- up to MAX_HEADER_BLOCK_SIZE, on a connection that may send nothing else while the block is open
+            // (RFC 9113 section 6.10) -- for as long as an event stream the client had opened first kept writing.
+            if (_discarding_header_block) [[unlikely]] {
+                if (!std::exchange(_progress.refused_block_seen, true)) {
+                    _progress.refused_block_since = now;
+                } else if (now - _progress.refused_block_since > std::min(max_incomplete, max_idle)) {
+                    this->send_goaway_and_close(ErrorCode::ENHANCE_YOUR_CALM, "Refused header block left open past its bound");
+                }
             }
-        }
 
-        if (cleaned_count > 0) {
-            LOG_HTTP_INFO("ServerHttp2Protocol: Cleaned up " << cleaned_count << " idle/incomplete streams");
-            resume_waiting_streams(); // what the resets let out, in turns: nothing on a connection that ended above
+            if (cleaned_count > 0) {
+                LOG_HTTP_INFO("ServerHttp2Protocol: Cleaned up " << cleaned_count << " idle/incomplete streams");
+            }
+            if (_progress.turns_due) {
+                _progress.turns_due = false;
+                resume_waiting_streams();
+            }
+        } catch (std::bad_alloc const &) {
+            // Retry the list of waiting streams even if the next sweep has no resets of its own.
+            _progress.turns_due = true;
         }
-
         return cleaned_count;
     }
 
@@ -4013,6 +4037,7 @@ private:
         /// by more. What the responses that wait on the connection progress with (waits_on_the_connection()).
         std::uint64_t data_mark = 0, data_queued_from = 0;
         bool          data_flowed = false;
+        bool          turns_due   = false;
         /// The response frames written, ever (response_frame_written(); it wraps): whether a turn sent one.
         std::uint32_t frames_written = 0;
         /// The places taken in the order of the turns, ever: a stream's `turn` is this count when it was last served,

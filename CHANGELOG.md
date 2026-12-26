@@ -1271,6 +1271,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Fixed
 
+- An HTTP/2 sweep that runs out of memory while preparing a reset keeps the connection open. It returns the number of resets sent and retries unfinished work on the next tick.
+
 - **A coroutine type of the program may be destroyed at any moment of a request or of a `drain()`, its wake queued too (Huly
   QB-1292).** The module wakes the coroutine that waits by queuing it, and the loop resumes it later. Destroyed in between,
   a `qb::io::async::task` leaves the queue; a coroutine of another type stayed there and the loop resumed freed memory; in

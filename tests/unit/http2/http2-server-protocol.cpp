@@ -30,6 +30,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -9977,6 +9978,7 @@ using namespace std::chrono_literals;
 /// runs: the reset's observer lowers it when `observer_clears`, as a hook that clears the protocols would, then does
 /// what `observer` says, as an application's hook may act on the protocol that notifies it.
 struct CountingIO : Http2FakeIO {
+    unsigned                                               refuse_write    = 0;
     std::uint64_t                                          appended        = 0;
     const void                                            *running         = nullptr;
     bool                                                   observer_clears = false;
@@ -9985,6 +9987,8 @@ struct CountingIO : Http2FakeIO {
     template <typename Frame>
     CountingIO &
     operator<<(const Frame &frame) {
+        if (refuse_write && --refuse_write == 0)
+            throw std::bad_alloc{};
         const auto before = output.size();
         output.put(frame);
         appended += output.size() - before;
@@ -10077,6 +10081,20 @@ struct Connection {
         return protocol.send_response(id, response);
     }
 };
+
+TEST(HTTP2ServerProtocol, AnIdleResetRefusedMemoryCanFinishAtTheNextSweep) {
+    Connection c;
+    c.get(1, "/one");
+    c.get(3, "/two");
+    ASSERT_EQ(c.sweep(0s), 0u);
+    c.io.refuse_write = 2;
+    EXPECT_EQ(c.sweep(61s), 1u);
+    EXPECT_EQ(c.io.stream_error_count, 1);
+    EXPECT_TRUE(c.protocol.ok());
+    EXPECT_EQ(c.sweep(62s), 1u);
+    EXPECT_EQ(c.io.stream_error_count, 2);
+    EXPECT_FALSE(c.protocol.has_streams());
+}
 
 // One connection, three streams, each at a different turn: every one is reset at its own bound, and at no other.
 TEST(HTTP2ServerProtocol, TheIdleSweepBoundsAStreamByWhoseTurnItIs) {
