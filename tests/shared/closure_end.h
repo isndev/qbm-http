@@ -216,7 +216,7 @@ settled(Does const does, Plan &plan, Seen &seen, std::shared_ptr<Client> &client
         EXPECT_TRUE(pump([&] { return seen.connects == plan.acted; })) << seen.connects << " answers to " << plan.acted << " connect()s";
     }
     if (does == Does::drops_the_last_reference) {
-        EXPECT_EQ(client, nullptr);
+        EXPECT_EQ(client == nullptr, plan.acted != 0) << "the client is gone when an end dropped it, and then only";
     }
     turns();
     std::cout << "[closure held by value] ends that acted " << plan.acted << ", before the call " << plan.before << ", kept answers heard "
@@ -682,6 +682,9 @@ taken(Taken const where, Does const does, Acting const when, bool const another_
     plan.armed = true;
     EXPECT_TRUE(pump([&] { return seen.answered == 1 && seen.first == (where == Taken::by_a_connect ? 0 : 1); }))
         << "the callback told " << seen.answered << ", the one before it " << seen.first << ", ends " << plan.acted;
+    if (when == Acting::as_it_ends) {
+        EXPECT_GE(plan.acted, 1) << "the case proves nothing: the closure told its answer never ended";
+    }
     settled(does, plan, seen, client, kit);
 }
 
