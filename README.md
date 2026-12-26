@@ -162,7 +162,7 @@ For opt-in HTTP/HTTPS redirects, include `<qbm/http/redirect.h>` and pass `Redir
 
 **Outside an actor** — a `main()`, a test, a CLI, a setup step before `qb::Main::start()` — the thread is yours to block, and `qb::http::run_sync` is the right answer:
 
-<!-- src: qbm/http/tests/system/coro/coro-client-http1.cpp:250-255 -->
+<!-- src: qbm/http/tests/system/coro/coro-client-http1.cpp:251-256 -->
 
 ```cpp
 #include <qbm/http/http.h>

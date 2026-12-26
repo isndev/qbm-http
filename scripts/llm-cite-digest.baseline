@@ -257,7 +257,7 @@ llm/qbm-http.llm.api.md	protocol/connection.h:3291-3291	d4b5f1fc93f3	cleanup_idl
 llm/qbm-http.llm.api.md	protocol/connection.h:74-74	5474e3606099	constexpr qb::duration STREAM_IDLE_TIMEOUT = std::chrono::seconds(30);
 llm/qbm-http.llm.api.md	protocol/connection.h:77-77	eecf2a6bdf95	constexpr qb::duration STREAM_INCOMPLETE_TIMEOUT = std::chrono::secon...
 llm/qbm-http.llm.api.md	protocol/connection.h:97-97	f34c4add2bb2	inline constexpr std::uint64_t max_field_section_size = 1024 * 1024;
-llm/qbm-http.llm.api.md	qbm/http/tests/system/http3/http3-loopback.cpp:1394-1456	5c788c83bf47	TEST_F(Http3LoopbackTest, SequentialRequestsReuseOneConnection) {
+llm/qbm-http.llm.api.md	qbm/http/tests/system/http3/http3-loopback.cpp:1439-1501	b2f3df68dddd	TEST_F(Http3LoopbackTest, SequentialRequestsReuseOneConnection) {
 llm/qbm-http.llm.api.md	rate_limit.h:145-145	cc4621c8922c	client_id_extractor(std::function<std::string(const Context<SessionTy...
 llm/qbm-http.llm.api.md	rate_limit.h:170-170	d1f5abc327d8	trust_forwarded_headers(bool enabled = true) noexcept {
 llm/qbm-http.llm.api.md	rate_limit.h:357-357	40568f99af7c	class RateLimitMiddleware final : public IMiddleware<SessionType> {
@@ -522,7 +522,7 @@ llm/qbm-http.llm.md	3/dual_stack.h:322-322	83353ce82899	drain(qb::duration deadl
 llm/qbm-http.llm.md	3/http3.h:1476-1478	144eaff4112b	set_request_limits(qb::http::request_limits const &limits) noexcept {
 llm/qbm-http.llm.md	3/http3.h:1611-1695	12b885469477	graceful_shutdown() {
 llm/qbm-http.llm.md	3/http3.h:902-1014	43572adb9b91	shutdown_notice_wait(std::uint64_t connection_id) const noexcept {
-llm/qbm-http.llm.md	qbm/http/tests/system/http3/http3-loopback.cpp:1394-1456	5c788c83bf47	TEST_F(Http3LoopbackTest, SequentialRequestsReuseOneConnection) {
+llm/qbm-http.llm.md	qbm/http/tests/system/http3/http3-loopback.cpp:1439-1501	b2f3df68dddd	TEST_F(Http3LoopbackTest, SequentialRequestsReuseOneConnection) {
 llm/qbm-http.llm.md	src/qbm/http/1.1/client.cpp:1183-1266	64cee3fd6d61	Client::reset_deferred_connection_if_ready() noexcept {
 llm/qbm-http.llm.md	src/qbm/http/1.1/client.cpp:1363-1459	670e73d6ae0e	Client::handle_connection_failure(std::string_view error, std::error_...
 llm/qbm-http.llm.md	src/qbm/http/1.1/client.cpp:368-387	604a36f12a0a	Client::~Client() {

@@ -202,7 +202,7 @@ namespace qb::http {
 
 From inside a coroutine, the call reads top to bottom — request out, response back, error handling is a plain `if`:
 
-<!-- src: qbm/http/tests/system/coro/coro-client-http1.cpp:330-348 -->
+<!-- src: qbm/http/tests/system/coro/coro-client-http1.cpp:331-349 -->
 ```cpp
 #include <qbm/http/http.h>
 #include <qb/io/async/coroutine.h>
@@ -383,7 +383,7 @@ namespace qb::http1 {
 
 A typical coroutine flow — connect once, then fire requests against the same connection:
 
-<!-- src: qbm/http/tests/system/http1/http1-client.cpp:792-803 -->
+<!-- src: qbm/http/tests/system/http1/http1-client.cpp:799-810 -->
 ```cpp
 #include <qbm/http/http.h>
 
@@ -483,7 +483,7 @@ Two cautions unique to the HTTP/2 client:
 
 - **`connect(nullptr)` for fire-and-forget.** The callback `connect` has no default-argument overload, so the coroutine `connect()` stays unambiguous. Call `connect(nullptr)` when you do not need a connection callback.
 
-  <!-- src: qbm/http/tests/system/http2/http2-client.cpp:525-529 -->
+  <!-- src: qbm/http/tests/system/http2/http2-client.cpp:551-555 -->
   ```cpp
   http2_client->connect(nullptr);  // queue requests now, flush on handshake
   ```
@@ -549,7 +549,7 @@ namespace qb::http3 {
 
 The callback form, run-to-completion driven by the event loop:
 
-<!-- src: qbm/http/tests/system/http3/http3-loopback.cpp:210-231 -->
+<!-- src: qbm/http/tests/system/http3/http3-loopback.cpp:220-241 -->
 ```cpp
 #ifdef QBM_HTTP_HAS_HTTP3
 auto client = qb::http3::make_client("https://127.0.0.1:31943");
@@ -566,7 +566,7 @@ client->disconnect();
 
 And the coroutine form with lazy connect:
 
-<!-- src: qbm/http/tests/system/http3/http3-loopback.cpp:319-330 -->
+<!-- src: qbm/http/tests/system/http3/http3-loopback.cpp:329-340 -->
 ```cpp
 auto client = qb::http3::make_client("https://127.0.0.1:31992");
 client->set_verify_peer(false);  // self-signed local endpoint; default is true

@@ -72,7 +72,7 @@ struct IncomingFrame {
 `connect(uri, timeout)` performs both the TCP/TLS connection and the HTTP `Upgrade` handshake. The timeout is one deadline across both phases, as a `qb::duration` (default `qb::duration::zero()`, meaning no client-side deadline). A server that withholds its upgrade response makes the awaiter resume once with `ConnectResult::ok == false` when that deadline expires. `ConnectResult::ok` is `true` only when both phases succeed; on failure the result stays intentionally small — bind a `sending_http_request` callback or inspect the transport log before `connect()` if you need wire-level detail. <!-- src: src/qbm/http/ws/ws.h:1737-1792, src/qbm/http/ws/coro.h:447-475 -->
 
 ```cpp
-// <!-- src: qbm/http/tests/system/ws/ws-coro-client.cpp:377-399 -->
+// <!-- src: qbm/http/tests/system/ws/ws-coro-client.cpp:379-401 -->
 #include <qbm/http/http.h>
 #include <qbm/http/ws.h>
 
@@ -131,7 +131,7 @@ auto res = co_await ws.close_async(qb::http::ws::CloseStatus::Normal, "done");
 (void) res.ok;
 ```
 
-A reserved or out-of-range close code is fail-fast: `close_async` re-dispatches through the `MessageClose` constructor, which throws `std::invalid_argument` for codes `1004/1005/1006/1015` or anything outside `1000..4999`. The throw surfaces inside your coroutine, so guard it if you forge codes. <!-- src: qbm/http/tests/system/ws/ws-coro-handshake-negative.cpp:113-126 -->
+A reserved or out-of-range close code is fail-fast: `close_async` re-dispatches through the `MessageClose` constructor, which throws `std::invalid_argument` for codes `1004/1005/1006/1015` or anything outside `1000..4999`. The throw surfaces inside your coroutine, so guard it if you forge codes. <!-- src: qbm/http/tests/system/ws/ws-coro-handshake-negative.cpp:119-132 -->
 
 The Close frame is validated before the coroutine publishes its waiter or close-sent state. A rejected code or invalid UTF-8 reason therefore leaves the operation ready for a valid later close or peer-close echo. This validation guarantee does not promise atomic rollback of queued bytes or all base-class close flags if serialization or allocation fails.
 <!-- src: qbm/http/src/qbm/http/ws/coro.h:522-545,1022-1050; qbm/http/src/qbm/http/ws/ws.cpp:210-230 -->
