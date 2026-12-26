@@ -49,6 +49,7 @@
 #include <limits>
 #include <optional>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -61,6 +62,7 @@
 #include <qbm/http/http.h>
 
 #include "../../shared/allocation_counter.h" // AllocScope::count(), allocation_counter_is_live(): the replaced operator new
+#include "../../shared/log_of.h"             // log_of(): what the process logs while a body runs
 
 using namespace qb::http;
 
@@ -3863,4 +3865,57 @@ TEST(Http1ProtocolFraming, AMessageBegunIsToldWhateverTheInputHolds) {
     EXPECT_GT(step(proto, io), 0u);
     ASSERT_EQ(io.request_count, 1);
     EXPECT_FALSE(proto.message_begun()) << "between two messages";
+}
+
+// ===========================================================================
+// A handler that throws
+// ===========================================================================
+
+/// An io whose handler throws what the case gives it: a std::exception with a text, or an object that has none.
+struct ThrowingFakeIO : ServerFakeIO {
+    using base_io_t = ThrowingFakeIO;
+
+    bool with_text = true;
+
+    template <typename Message>
+    void
+    on(Message &&) {
+        if (with_text)
+            throw std::runtime_error("no such table");
+        throw 42;
+    }
+};
+
+// What the handler of an HTTP/1.1 message throws ends its connection. The program is told by nothing else, so the log names
+// what was thrown, once (Huly QB-1284): the connection closed in silence.
+template <typename Protocol>
+void
+a_throwing_handler_ends_the_connection_and_is_logged(std::string_view const message) {
+    for (bool const with_text : {true, false}) {
+        SCOPED_TRACE(with_text ? "a std::exception" : "an int");
+        const auto run = [&] {
+            ThrowingFakeIO io;
+            io.with_text = with_text;
+            Protocol proto(io);
+            feed(io, message);
+            EXPECT_EQ(step(proto, io), message.size());
+            EXPECT_FALSE(proto.ok()) << "what the io asks before it reads more, and ends the connection on";
+        };
+#ifdef QB_WITH_LOGGING
+        const auto log = log_of_test::log_of(run);
+        EXPECT_EQ(log_of_test::occurrences(log, "HTTP/1.1 connection ended: the handler of its message threw"), 1u) << log;
+        EXPECT_EQ(log_of_test::occurrences(log, with_text ? "threw: no such table" : "threw an unknown exception"), 1u) << log;
+#else
+        run();
+#endif
+    }
+}
+
+TEST(Http1ProtocolFraming, AServersHandlerThatThrowsEndsItsConnectionAndIsLogged) {
+    a_throwing_handler_ends_the_connection_and_is_logged<qb::protocol::http::server<ThrowingFakeIO>>("GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+}
+
+TEST(Http1ProtocolFraming, AClientsHandlerThatThrowsEndsItsConnectionAndIsLogged) {
+    a_throwing_handler_ends_the_connection_and_is_logged<qb::protocol::http::client<ThrowingFakeIO>>(
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
 }

@@ -1706,6 +1706,9 @@ All notable changes to the qbm-http module are documented here. The format is ba
   `qbm-http-test-system-http1-client` holds it at the five ends (`OneShotContainsACallbackThatThrowsAt...`), and for
   a callback that starts another one-shot, with a throw after it and without: four of the seven cases fail on the
   session as it was, two by the end of the process.
+- **What an io of the program's own throws from the handler of an HTTP/1.1 message ends its connection, not the program
+  (Huly QB-1284).** The protocol calls that handler from a `noexcept` function: in 3.3.0 the exception ended the process.
+  The connection is refused now, and one line of the log names what was thrown.
 
 - **The HTTP/3 server's steps run once a connection read that connection's own entries (Huly QB-1284).** The sessions
   are held by connection, and a connection's close reads its own alone. Whether a connection is already closing -- asked

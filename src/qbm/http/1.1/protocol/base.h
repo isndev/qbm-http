@@ -29,6 +29,7 @@
 #include <climits>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <new>
 #include <string>
@@ -174,6 +175,7 @@ struct request_limits {
 #include <qb/system/allocator/pipe.h>
 #include <qb/utility/branch_hints.h> // QB_MSVC_FORCEINLINE (the Host check's helpers, Huly QB-1186), QB_NOINLINE (QB-1248)
 #include "../../headers.h"           // detail::is_forbidden_trailer_field (trailer sections, Huly QB-1067)
+#include "../../logger.h"            // LOG_HTTP_ERROR (what ends a connection, refuse_both())
 #include "../../message_base.h"      // detail::store_received_trailer (trailers(), Huly QB-1073)
 #include "../../origin.h"            // origin::request_target_uri (Huly QB-1177), is_request_authority (QB-1186)
 #include "../../types.h"
@@ -1170,11 +1172,19 @@ struct header_section {
     }
 };
 
-/// What a handler of @p io's threw ends its connection. The protocol that called the handler refuses more, and so does the one
-/// the io reads with now, another when the handler switched protocols before it threw: the connection is that one's.
+/// What a handler of @p io's threw, the exception being handled, is logged and ends its connection. The protocol that called
+/// the handler refuses more, and so does the one the io reads with now, another when the handler switched protocols before it
+/// threw: the connection is that one's.
 template <typename Protocol, typename IO>
 void
 refuse_both(Protocol &caller, IO &io) noexcept {
+    try {
+        throw;
+    } catch ([[maybe_unused]] std::exception const &e) {
+        LOG_HTTP_ERROR("HTTP/1.1 connection ended: the handler of its message threw: " << e.what());
+    } catch (...) {
+        LOG_HTTP_ERROR("HTTP/1.1 connection ended: the handler of its message threw an unknown exception");
+    }
     caller.not_ok();
     if constexpr (requires { io.protocol()->not_ok(); })
         io.protocol()->not_ok();
