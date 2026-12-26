@@ -999,11 +999,12 @@ public:
      * judged under the new limits, one half read keeps the ones it began with. A request over a limit is
      * answered with `Connection: close`, after every request the client sent before it, and the connection
      * closes after that answer: `414 URI Too Long` for its target, `431 Request Header Fields Too Large` for a
-     * field name, a field value or the number of fields (trailer fields included), `413 Content Too Large` for
-     * its body -- a declared `Content-Length` before a body byte is read, a chunked body when it passes the
-     * limit -- or one chunk. Until 3.3 each closed the connection with no answer, against constants. The
-     * defaults are `qb::http::protocol_limits`' constants. With a body limit of 0 the transport's input-buffer
-     * cap (`QB_MAX_READ_BUFFER_SIZE`) is the only bound left on a body.
+     * field name, a field value, the number of fields (trailer fields included) or a header or trailer section
+     * longer than those limits allow, `413 Content Too Large` for its body -- a declared `Content-Length` before a
+     * body byte is read, a chunked body when it passes the limit -- or one chunk. Until 3.3 each closed the
+     * connection with no answer, against constants. The defaults are `qb::http::protocol_limits`' constants. With a
+     * body limit of 0 the session's read cap (`max_read_buffer_size()`, `QB_MAX_READ_BUFFER_SIZE` unless the session
+     * sets its own) is the only bound left on a body: `413` past it.
      * @param limits The limits.
      */
     void

@@ -6077,3 +6077,34 @@ TEST(Http1ClientTest, UnderABodyLimitOfNoneADeclaredLengthPastTheReadCapIsAnswer
     EXPECT_EQ(served.rfind("HTTP/1.1 201", 0), 0u) << served;
     EXPECT_EQ(server.srv->request_count.load(), 1);
 }
+
+// A section is held to the raw octets its field limits allow (Huly QB-1280), on the wire: whitespace before a field
+// value, which no field limit counts, is answered 431 once it passes them, and the connection closed -- in a header
+// section and in a chunked request's trailer section. Under the default limits a header section may take 930258 octets
+// and a trailer section 922002: each is sent 64 octets more. The control: the same requests, their fields in order,
+// served.
+TEST(Http1ClientTest, ASectionPaddedPastTheRawOctetsItsLimitsAllowIsAnswered431ThenClosed) {
+    using namespace http1_qb1280_test;
+    constexpr std::size_t kFields = 100 * (1024 + 8192 + 4) + 2, kHeader = 8192 + 64 + kFields;
+    CappedServer          server(1024 * 1024);
+    const std::string     head    = "POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+    const std::string     chunked = head + "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n";
+    for (std::string const &wire :
+         {head + "X-Pad:" + std::string(kHeader + 64 - head.size() - 6, ' '), chunked + "X-Pad:" + std::string(kFields + 64 - 6, ' ')}) {
+        raw_socket socket{server.port};
+        socket.send_all(wire);
+        const auto answer = socket.read_until("\r\n\r\n");
+        EXPECT_EQ(answer.rfind("HTTP/1.1 431", 0), 0u)
+            << "a section past the raw octets its limits allow was read on: " << answer.substr(0, 64);
+        EXPECT_TRUE(socket.closes_within(std::chrono::seconds(3)));
+    }
+    EXPECT_EQ(server.srv->request_count.load(), 0);
+    int served = 0;
+    for (std::string const &wire : {head + "X-Pad:    v\r\nContent-Length: 5\r\n\r\nhello", chunked + "X-Pad:    v\r\n\r\n"}) {
+        raw_socket control{server.port};
+        control.send_all(wire);
+        const auto answer = control.read_until("hello");
+        EXPECT_EQ(answer.rfind("HTTP/1.1 201", 0), 0u) << answer;
+        EXPECT_EQ(server.srv->request_count.load(), ++served);
+    }
+}

@@ -48,6 +48,7 @@
 #include <gtest/gtest.h>
 #include <limits>
 #include <optional>
+#include <random>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -2774,9 +2775,772 @@ TEST(Http1ProtocolFraming, WithTheBodyLimitDisabledALengthEndingAtSizeMaxWaitsFo
 // the body it decoded: a message holds its body, under the body's bound, and what one read brought. Each test feeds what a
 // server reads, 64 KiB at a time, and reads the input's size after each step.
 namespace http1_qb1280_chunk_framing_test {
+constexpr std::size_t kRead = 64 * 1024;
+
+/// Feeds @p wire in reads of 64 KiB, a framing step after each; the largest input the protocol held after a step.
+template <typename Protocol, typename FakeIO>
+std::size_t
+held_after_each_read(Protocol &proto, FakeIO &io, std::string_view wire) {
+    std::size_t peak = 0;
+    for (std::size_t at = 0; at < wire.size(); at += kRead) {
+        feed(io, wire.substr(at, kRead));
+        while (step(proto, io) > 0) {
+        }
+        peak = std::max(peak, io.input.size());
+    }
+    return peak;
+}
+
 const std::string head = "POST /up HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n";
 
+/// 500 chunks of 2000 octets, each behind a size line of 4000 -- its credit is 4016, so the debt stays at 0: 2 MB of
+/// framing, every octet of it inside the rules, for a body of 1 MB.
+[[nodiscard]] std::string
+framed_two_to_one() {
+    const std::string chunk = "7d0;a=" + std::string(4000 - 8, 'e') + "\r\n" + std::string(2000, 'b') + "\r\n";
+    std::string       body;
+    for (int i = 0; i < 500; ++i)
+        body += chunk;
+    return body + "0\r\n\r\n";
+}
 } // namespace http1_qb1280_chunk_framing_test
+
+// A body that is SERVED, with megabytes of framing the rules allow: the input never holds more than a read brought,
+// so the message holds a read and its body -- 64 KiB and the body's bound -- whatever its framing weighs.
+TEST(Http1ProtocolFraming, TheFramingOfABodyThatIsServedIsNotHeld) {
+    using namespace http1_qb1280_chunk_framing_test;
+    RefusingServerFakeIO                             io;
+    qb::protocol::http::server<RefusingServerFakeIO> proto(io);
+    io.limits.max_body_size = 1024 * 1024;
+    const auto peak         = held_after_each_read(proto, io, head + framed_two_to_one());
+    ASSERT_EQ(io.request_count, 1) << "a body inside every rule was refused";
+    EXPECT_TRUE(io.refusals.empty());
+    EXPECT_EQ(io.last_request->body().size(), 500u * 2000);
+    EXPECT_LE(peak, kRead) << "the input held " << peak << " octets of a message whose body is 1 MB under a limit of 1 MiB";
+}
+
+TEST(Http1ProtocolFraming, TheFramingOfAResponseThatIsDeliveredIsNotHeld) {
+    using namespace http1_qb1280_chunk_framing_test;
+    ClientFakeIO                             io;
+    qb::protocol::http::client<ClientFakeIO> proto(io);
+    const auto peak = held_after_each_read(proto, io, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + framed_two_to_one());
+    ASSERT_EQ(io.response_count, 1);
+    EXPECT_EQ(io.last_response->body().size(), 500u * 2000);
+    EXPECT_LE(peak, kRead) << "the input held " << peak << " octets of a response of 1 MB";
+}
+
+// The control: what follows the last chunk is the next request's, and stays to be framed; a refusal of a later chunk
+// still answers; a response's chunked framing is dropped the same way on the client.
+TEST(Http1ProtocolFraming, WhatFollowsTheLastChunkIsStillFramed) {
+    using namespace http1_qb1280_chunk_framing_test;
+    RefusingServerFakeIO                             io;
+    qb::protocol::http::server<RefusingServerFakeIO> proto(io);
+    feed(io, head + "3\r\nabc\r\n");
+    EXPECT_EQ(step(proto, io), 0u);
+    EXPECT_EQ(io.input.size(), 0u) << "the bytes llhttp read were kept";
+    feed(io, "2\r\nde\r\n0\r\n\r\nGET /next HTTP/1.1\r\nHost: h\r\n\r\n");
+    EXPECT_GT(step(proto, io), 0u);
+    ASSERT_EQ(io.request_count, 1);
+    EXPECT_EQ(io.last_request->body().as<std::string>(), "abcde");
+    EXPECT_GT(step(proto, io), 0u);
+    ASSERT_EQ(io.request_count, 2) << "the request after the chunked one was lost";
+    EXPECT_EQ(io.last_request->uri().path(), "/next");
+
+    RefusingServerFakeIO                             limited;
+    qb::protocol::http::server<RefusingServerFakeIO> refusing(limited);
+    limited.limits.max_body_size = 4;
+    feed(limited, head + "3\r\nabc\r\n");
+    EXPECT_EQ(step(refusing, limited), 0u);
+    feed(limited, "3\r\ndef\r\n");
+    EXPECT_EQ(step(refusing, limited), 0u);
+    EXPECT_EQ(limited.refusals, std::vector<int>{413}) << "the body limit across reads";
+
+    ClientFakeIO                             client_io;
+    qb::protocol::http::client<ClientFakeIO> client(client_io);
+    feed(client_io,
+         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;a=" + std::string(4000, 'e')); // a size line in progress, under its limit
+    EXPECT_EQ(step(client, client_io), 0u);
+    EXPECT_EQ(client_io.input.size(), 0u) << "a response's chunk-size line was held";
+    feed(client_io, "\r\nabc\r\n0\r\n\r\n");
+    EXPECT_GT(step(client, client_io), 0u);
+    ASSERT_EQ(client_io.response_count, 1);
+    EXPECT_EQ(client_io.last_response->body().as<std::string>(), "abc");
+}
+
+// A chunked body's framing is held to Go's rules (Huly QB-1280; net/http/internal/chunked.go). A
+// chunk's size line -- its size, its extensions, its CRLF -- is 4096 octets at most, counted while it is in progress, so
+// an endless one is cut where no end can keep it under them; its size has 16 hex digits at most, leading zeros
+// included. And each line's octets join a debt that its chunk's credit -- 16 octets and twice the chunk's size -- pays
+// down to 0 and no further (no credit is banked): past 16 KiB the body is refused. All stop at the last chunk's line:
+// the trailer section is held by the field limits and by the raw octets they allow (below). A request refused is
+// answered 400 and a response fails. Releasing the framing (above) bounds what a message holds; this bounds the octets a
+// body may take to read.
+namespace http1_qb1280_framing_budget_test {
+using http1_qb1280_chunk_framing_test::head;
+using http1_qb1280_chunk_framing_test::held_after_each_read;
+constexpr std::size_t kBudget = 16 * 1024;
+
+struct Outcome {
+    int              dispatched = 0;
+    std::vector<int> refusals;
+    std::size_t      body = 0;
+    std::size_t      peak = 0; ///< the largest input held after a read (0 for a request fed whole)
+};
+
+/// The request @p wire, fed a read of 64 KiB at a time, or whole when @p whole.
+Outcome
+serve(std::string const &wire, bool whole = false, std::size_t body_limit = 0) {
+    RefusingServerFakeIO                             io;
+    qb::protocol::http::server<RefusingServerFakeIO> proto(io);
+    io.limits.max_body_size = body_limit ? body_limit : 100 * 1024 * 1024;
+    std::size_t peak        = 0;
+    if (whole) {
+        feed(io, wire);
+        while (step(proto, io) > 0) {
+        }
+    } else
+        peak = held_after_each_read(proto, io, wire);
+    return {io.request_count, io.refusals, io.last_request ? io.last_request->body().size() : 0, peak};
+}
+} // namespace http1_qb1280_framing_budget_test
+
+TEST(Http1ProtocolFraming, ALineThatNeverEndsIsCutAtItsLimit) {
+    using namespace http1_qb1280_framing_budget_test;
+    for (const char *start : {"1;a=", ""}) { // an extension, then leading zeros (the size's own digits)
+        const char  fill = *start ? 'e' : '0';
+        std::string wire = head + start + std::string(4 * 1024 * 1024, fill); // never a CRLF
+        const auto  got  = serve(wire);
+        EXPECT_EQ(got.dispatched, 0) << start;
+        EXPECT_EQ(got.refusals, std::vector<int>{400}) << '[' << start << "]: a line of 4 MiB with no end was read to its end";
+        EXPECT_EQ(got.peak, 0u) << '[' << start << "]: refused by its first read, which holds nothing";
+    }
+}
+
+TEST(Http1ProtocolFraming, ManyModerateExtensionsPassTheFramingBudget) {
+    using namespace http1_qb1280_framing_budget_test;
+    std::string wire = head;
+    for (int i = 0; i < 64; ++i) // 1 KiB of extension per byte of data: 64 KiB of framing for 64 bytes
+        wire += "1;a=" + std::string(1024, 'e') + "\r\nx\r\n";
+    wire += "0\r\n\r\n";
+    const auto got = serve(wire, true);
+    EXPECT_EQ(got.dispatched, 0);
+    EXPECT_EQ(got.refusals, std::vector<int>{400}) << "64 KiB of extensions for 64 bytes of data";
+}
+
+TEST(Http1ProtocolFraming, TheFramingBudgetIsSixteenKiBPastTheCredit) {
+    using namespace http1_qb1280_framing_budget_test;
+    // Chunks of one byte: the credit of each is 16 + 2, its line `1;a=<n>\r\n` is 6 + n octets. Four lines of 4096, the
+    // longest taken, leave a debt of 4 x 4078 = 16312; a fifth of 90 brings it to 16 KiB exactly, which is taken, and one
+    // octet more is refused.
+    std::string four = head;
+    for (int i = 0; i < 4; ++i)
+        four += "1;a=" + std::string(4096 - 6, 'e') + "\r\nx\r\n";
+    const std::size_t at_budget = kBudget - 4 * (4096 - 18) + 18 - 6;
+    const auto        taken     = serve(four + "1;a=" + std::string(at_budget, 'e') + "\r\nx\r\n0\r\n\r\n", true);
+    EXPECT_EQ(taken.dispatched, 1) << "a debt of 16 KiB exactly was refused";
+    EXPECT_TRUE(taken.refusals.empty());
+    const auto refused = serve(four + "1;a=" + std::string(at_budget + 1, 'e') + "\r\nx\r\n0\r\n\r\n", true);
+    EXPECT_EQ(refused.dispatched, 0);
+    EXPECT_EQ(refused.refusals, std::vector<int>{400});
+}
+
+TEST(Http1ProtocolFraming, CreditIsNotBanked) {
+    using namespace http1_qb1280_framing_budget_test;
+    // A chunk of 64 KiB earns 128 KiB of credit, spent on its own line: what follows starts from a debt of 0.
+    std::string wire = head + "10000\r\n" + std::string(64 * 1024, 'd') + "\r\n";
+    for (int i = 0; i < 32; ++i) // 32 KiB of extensions on chunks of one byte after it
+        wire += "1;a=" + std::string(1024, 'e') + "\r\nx\r\n";
+    wire += "0\r\n\r\n";
+    const auto got = serve(wire, true);
+    EXPECT_EQ(got.dispatched, 0) << "the first chunk's credit paid for the extensions after it";
+    EXPECT_EQ(got.refusals, std::vector<int>{400});
+}
+
+// The controls: what a client streams or sends with care stays inside the budget.
+TEST(Http1ProtocolFraming, LegitimateChunkingStaysInsideTheFramingBudget) {
+    using namespace http1_qb1280_framing_budget_test;
+    std::string bytes = head; // a byte at a time over 64 KiB: 5 bytes of framing for each
+    for (int i = 0; i < 64 * 1024; ++i)
+        bytes += "1\r\nx\r\n";
+    bytes += "0\r\n\r\n";
+    const auto one = serve(bytes);
+    EXPECT_EQ(one.dispatched, 1) << "a body streamed a byte at a time was refused";
+    EXPECT_EQ(one.body, 64u * 1024);
+    EXPECT_LE(one.peak, http1_qb1280_chunk_framing_test::kRead) << "its framing, five octets for each of its own, was held";
+
+    std::string named = head; // short extensions on every chunk
+    for (int i = 0; i < 4096; ++i)
+        named += "5;name=value\r\nhello\r\n";
+    named += "0\r\n\r\n";
+    const auto ext = serve(named);
+    EXPECT_EQ(ext.dispatched, 1) << "short extensions were refused";
+    EXPECT_EQ(ext.body, 4096u * 5);
+
+    { // lines that straddle the reads: each read of 997 bytes ends inside a line, whose bytes count once
+        std::string wire = head;
+        for (int i = 0; i < 4096; ++i)
+            wire += "10;name=0123456789abcdef\r\n" + std::string(16, 'q') + "\r\n";
+        wire += "0\r\n\r\n";
+        RefusingServerFakeIO                             io;
+        qb::protocol::http::server<RefusingServerFakeIO> proto(io);
+        for (std::size_t at = 0; at < wire.size(); at += 997) {
+            feed(io, std::string_view(wire).substr(at, 997));
+            while (step(proto, io) > 0) {
+            }
+        }
+        EXPECT_EQ(io.request_count, 1) << "lines read across reads were counted twice";
+        EXPECT_TRUE(io.refusals.empty());
+    }
+
+    std::string zeros = head + "0000000000000004\r\nabcd\r\n0\r\n\r\n"; // a size padded with zeros to 16 digits, the most a size has
+    EXPECT_EQ(serve(zeros, true).dispatched, 1);
+
+    std::string big = head + "100000\r\n" + std::string(1024 * 1024, 'b') + "\r\n0\r\n\r\n"; // plain chunked, one chunk of 1 MiB
+    EXPECT_EQ(serve(big).dispatched, 1);
+
+    std::string trailed = head + "3\r\nabc\r\n0\r\n"; // a trailer section near its own limits is not framing
+    for (int i = 0; i < 90; ++i)
+        trailed += "X-T" + std::to_string(i) + ": " + std::string(8000, 't') + "\r\n";
+    trailed += "\r\n";
+    const auto trailers = serve(trailed);
+    EXPECT_EQ(trailers.dispatched, 1) << "a trailer section of 720 KB, inside its field limits, was refused";
+    EXPECT_TRUE(trailers.refusals.empty());
+}
+
+// The count starts at the end of the header section (Huly QB-1280): llhttp marks a body chunked as soon as it reads the
+// `Transfer-Encoding` field, and the fields after it -- 40 KiB of them here, fed in reads of 997 bytes, each read ending inside
+// a field -- are the header section's, held by the field limits, not the body's framing.
+TEST(Http1ProtocolFraming, AChunkedRequestsHeaderSectionIsNoFraming) {
+    std::string wire = "POST /upload HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n";
+    for (int i = 0; i < 40; ++i)
+        wire += "X-F" + std::to_string(i) + ": " + std::string(1024, 'h') + "\r\n";
+    wire += "\r\n5\r\nhello\r\n0\r\n\r\n";
+    RefusingServerFakeIO                             io;
+    qb::protocol::http::server<RefusingServerFakeIO> proto(io);
+    for (std::size_t at = 0; at < wire.size(); at += 997) {
+        feed(io, std::string_view(wire).substr(at, 997));
+        while (step(proto, io) > 0) {
+        }
+    }
+    EXPECT_EQ(io.request_count, 1) << "a chunked request's header section was counted as framing";
+    EXPECT_TRUE(io.refusals.empty());
+    ASSERT_TRUE(io.last_request.has_value());
+    EXPECT_EQ(io.last_request->body().as<std::string>(), "hello");
+}
+
+TEST(Http1ProtocolFraming, AResponsePastTheFramingBudgetFails) {
+    ClientFakeIO                             io;
+    qb::protocol::http::client<ClientFakeIO> proto(io);
+    std::string                              wire = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    for (int i = 0; i < 64; ++i) // each line under its limit, 64 KiB of them for 64 bytes
+        wire += "1;a=" + std::string(1024, 'e') + "\r\nx\r\n";
+    feed(io, wire + "0\r\n\r\n");
+    EXPECT_EQ(step(proto, io), 0u);
+    EXPECT_FALSE(proto.ok()) << "a response's framing past the budget was read";
+    EXPECT_EQ(io.response_count, 0);
+
+    ClientFakeIO                             long_line_io;
+    qb::protocol::http::client<ClientFakeIO> long_line(long_line_io);
+    feed(long_line_io, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;a=" + std::string(4096, 'e') + "\r\nx\r\n0\r\n\r\n");
+    EXPECT_EQ(step(long_line, long_line_io), 0u);
+    EXPECT_FALSE(long_line.ok()) << "a response's size line past its limit was read";
+    EXPECT_EQ(long_line_io.response_count, 0);
+}
+
+// ===========================================================================
+// Every rule is a function of the message's octets (Huly QB-1280): what a message is answered -- served or refused, with
+// which status, with which body and trailer section -- does not depend on where the reads cut it, and the answer falls
+// with the read that brings the octet that decides it. A size line is held to its own limits while it is read and
+// settled where it ends, the last chunk's included; a chunk's credit is spent once, however its data arrives; a line's
+// own verdict, 400, comes before any bound on its chunk -- the chunk limit, the body's bound: 413 -- wherever the reads
+// cut; and a section is handed to the parser up to the raw octets its limits allow, no further.
+// ===========================================================================
+namespace http1_qb1280_framing_rules_test {
+using http1_qb1280_chunk_framing_test::head;
+constexpr std::size_t kLine   = 4096;             // the longest size line taken: its size, its extensions, its CRLF
+constexpr std::size_t kBudget = 16 * 1024;        // the debt past the credits
+constexpr std::size_t kNear   = 4 * (kLine - 18); // 16312: the debt of four chunks of one octet, each line at its longest
+constexpr std::size_t kAfter  = kNear + 4 - 144;  // 16172: with a chunk of 64 octets behind them (its line brings 4, its credit pays 144)
+
+/// A chunk of one octet whose size line is @p line octets, its CRLF included: a credit of 18.
+[[nodiscard]] std::string
+chunk_of_one(std::size_t line) {
+    return "1;a=" + std::string(line - 6, 'e') + "\r\nx\r\n";
+}
+
+/// The last chunk, its size line of @p line octets, and the end of the body: a credit of 16.
+[[nodiscard]] std::string
+last_chunk(std::size_t line) {
+    return "0;a=" + std::string(line - 6, 'e') + "\r\n\r\n";
+}
+
+/// Four chunks of one octet, each line at its longest: a debt of 16312, 72 under the budget.
+[[nodiscard]] std::string
+near_the_budget() {
+    std::string wire = head;
+    for (int i = 0; i < 4; ++i)
+        wire += chunk_of_one(kLine);
+    return wire;
+}
+
+/// Limits small enough to write a section at its bound by hand: a target of 64 octets, a field name and a field value
+/// of 32 each, 4 fields. A header section may take 64 + 64 + 4 x 68 + 2 = 402 raw octets, a trailer section 274.
+[[nodiscard]] qb::http::request_limits
+small_sections() {
+    qb::http::request_limits limits;
+    limits.max_url_length          = 64;
+    limits.max_header_name_length  = 32;
+    limits.max_header_value_length = 32;
+    limits.max_headers_count       = 4;
+    return limits;
+}
+constexpr std::size_t kHeaderBound = 64 + 64 + 4 * (32 + 32 + 4) + 2, kTrailerBound = 4 * (32 + 32 + 4) + 2;
+
+struct Verdict {
+    int              dispatched = 0;
+    std::vector<int> refusals;
+    std::string      body;     ///< the body the request was served with
+    std::string      trailers; ///< its trailer section: `name=value;` for each field, sorted
+    std::size_t      fed = 0;  ///< the octets fed when the answer fell
+};
+
+/// The request @p wire under @p limits, fed in the pieces that end at @p cuts (ascending) and then its rest, a framing
+/// step after each.
+[[nodiscard]] Verdict
+serve_cut(std::string const &wire, std::vector<std::size_t> const &cuts, qb::http::request_limits const &limits = {}) {
+    RefusingServerFakeIO                             io;
+    qb::protocol::http::server<RefusingServerFakeIO> proto(io);
+    io.limits = limits;
+    Verdict     verdict;
+    std::size_t from  = 0;
+    const auto  piece = [&](std::size_t to) {
+        if (to <= from || to > wire.size())
+            return;
+        feed(io, std::string_view(wire).substr(from, to - from));
+        from = to;
+        while (step(proto, io) > 0) {
+        }
+        if (verdict.fed == 0 && (io.request_count != 0 || !io.refusals.empty()))
+            verdict.fed = to;
+    };
+    for (const auto cut : cuts)
+        piece(cut);
+    piece(wire.size());
+    verdict.dispatched = io.request_count;
+    verdict.refusals   = io.refusals;
+    if (io.last_request) {
+        verdict.body = io.last_request->body().as<std::string>();
+        std::vector<std::string> fields;
+        if (io.last_request->has_trailers())
+            for (auto const &[name, values] : io.last_request->trailers().headers())
+                for (auto const &value : values)
+                    fields.push_back(name + "=" + value + ";");
+        std::sort(fields.begin(), fields.end());
+        for (auto const &field : fields)
+            verdict.trailers += field;
+    }
+    return verdict;
+}
+
+/// The cuts of a piece every @p stride octets.
+[[nodiscard]] std::vector<std::size_t>
+every(std::string const &wire, std::size_t stride) {
+    std::vector<std::size_t> cuts;
+    for (std::size_t at = stride; at < wire.size(); at += stride)
+        cuts.push_back(at);
+    return cuts;
+}
+
+struct Case {
+    const char              *what;
+    std::string              wire;
+    int                      status; ///< 0: served
+    qb::http::request_limits limits = {};
+};
+
+/// The messages at each rule's boundary.
+[[nodiscard]] std::vector<Case>
+boundary_cases() {
+    const std::string one = head + "1\r\nx\r\n";
+    // A chunk of 64 octets after the four lines: its line `40\r\n` brings 4, its credit pays 144: a debt of 16172.
+    const std::string after_a_chunk = near_the_budget() + "40\r\n" + std::string(64, 'd') + "\r\n";
+    std::vector<Case> cases{
+        {"a plain body", head + "5\r\nhello\r\n3\r\nabc\r\n0\r\n\r\n", 0},
+        {"a trailer section", head + "3\r\nabc\r\n0\r\nX-T: v\r\nX-U: w\r\n\r\n", 0},
+        // a size line is 4096 octets at most: on the first chunk, on a later one, on the last
+        {"a first line of 4096", head + chunk_of_one(kLine) + "0\r\n\r\n", 0},
+        {"a first line of 4097", head + chunk_of_one(kLine + 1) + "0\r\n\r\n", 400},
+        {"a later line of 4096", one + chunk_of_one(kLine) + "0\r\n\r\n", 0},
+        {"a later line of 4097", one + chunk_of_one(kLine + 1) + "0\r\n\r\n", 400},
+        {"a last line of 4096", one + last_chunk(kLine), 0},
+        {"a last line of 4097", one + last_chunk(kLine + 1), 400},
+        // a size has 16 hex digits at most, its leading zeros included
+        {"a size of 16 digits", head + "0000000000000004\r\nabcd\r\n0\r\n\r\n", 0},
+        {"a size of 17 digits", head + "00000000000000004\r\nabcd\r\n0\r\n\r\n", 400},
+        {"a size of 16 digits and an extension", head + "000000000000000a;a=b\r\n0123456789\r\n0\r\n\r\n", 0},
+        {"a size of 17 digits and an extension", head + "0000000000000000A;a=b\r\n0123456789\r\n0\r\n\r\n", 400},
+        {"a later size of 16 digits", one + "0000000000000001\r\ny\r\n0\r\n\r\n", 0},
+        {"a later size of 17 digits", one + "00000000000000001\r\ny\r\n0\r\n\r\n", 400},
+        {"a last size of 16 digits", one + "0000000000000000\r\n\r\n", 0},
+        {"a last size of 17 digits", one + "00000000000000000\r\n\r\n", 400},
+        // the debt is 16 KiB at most: at a chunk, at the last one, behind a chunk whose credit paid some of it
+        {"a debt of 16 KiB at a chunk", near_the_budget() + chunk_of_one(kBudget - kNear + 18) + "0\r\n\r\n", 0},
+        {"a debt of 16 KiB and one at a chunk", near_the_budget() + chunk_of_one(kBudget - kNear + 19) + "0\r\n\r\n", 400},
+        {"a debt of 16 KiB at the last chunk", near_the_budget() + last_chunk(kBudget - kNear + 16), 0},
+        {"a debt of 16 KiB and one at the last chunk", near_the_budget() + last_chunk(kBudget - kNear + 17), 400},
+        // a short line is judged by its debt too: the last chunk's, of 18 octets against a credit of 16, over a debt of 16 KiB
+        {"a last line of 16 octets over a debt of 16 KiB", near_the_budget() + chunk_of_one(kBudget - kNear + 18) + last_chunk(16), 0},
+        {"a last line of 18 octets over a debt of 16 KiB", near_the_budget() + chunk_of_one(kBudget - kNear + 18) + last_chunk(18), 400},
+        {"a debt of 16 KiB behind a chunk of 64", after_a_chunk + chunk_of_one(kBudget - kAfter + 18) + "0\r\n\r\n", 0},
+        {"a debt of 16 KiB and one behind a chunk of 64", after_a_chunk + chunk_of_one(kBudget - kAfter + 19) + "0\r\n\r\n", 400},
+        // a chunk of 2^64-1 octets earns a credit no line can pass -- twice its size is held under 2^64 -- so its line is
+        // sound and the chunk limit answers: counted modulo 2^64 the credit was 14, and this line passed the budget
+        {"a size of 2^64-1 behind a debt", near_the_budget() + "ffffffffffffffff;a=" + std::string(200, 'e') + "\r\n", 413},
+    };
+    { // a line's own verdict comes before the chunk limit's
+        qb::http::request_limits limits;
+        limits.max_chunk_size  = 16;
+        const std::string data = std::string(32, 'd') + "\r\n0\r\n\r\n"; // a chunk of 0x20 octets: past the limit, a credit of 80
+        cases.push_back({"a chunk past the chunk limit", head + "20\r\n" + data, 413, limits});
+        cases.push_back(
+            {"a line of 4096 for a chunk past the chunk limit", head + "20;a=" + std::string(kLine - 7, 'e') + "\r\n" + data, 413, limits});
+        cases.push_back(
+            {"a line of 4097 for a chunk past the chunk limit", head + "20;a=" + std::string(kLine - 6, 'e') + "\r\n" + data, 400, limits});
+        cases.push_back({"a size of 17 digits for a chunk past the chunk limit", head + "00000000000000020\r\n" + data, 400, limits});
+        cases.push_back(
+            {"a debt of 16 KiB at a chunk past the chunk limit",
+             near_the_budget() + "20;a=" + std::string(kBudget - kNear + 80 - 7, 'e') + "\r\n" + data, 413, limits});
+        cases.push_back(
+            {"a debt of 16 KiB and one at a chunk past the chunk limit",
+             near_the_budget() + "20;a=" + std::string(kBudget - kNear + 81 - 7, 'e') + "\r\n" + data, 400, limits});
+    }
+    { // and before the body's bound
+        qb::http::request_limits limits;
+        limits.max_body_size = 8;
+        cases.push_back({"a body past its limit", head + "5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n", 413, limits});
+        cases.push_back(
+            {"a line of 4097 for a chunk that passes the body limit",
+             head + "5\r\nhello\r\n5;a=" + std::string(kLine - 5, 'e') + "\r\nworld\r\n0\r\n\r\n", 400, limits});
+        cases.push_back(
+            {"a size of 17 digits for a chunk that passes the body limit", head + "5\r\nhello\r\n00000000000000005\r\nworld\r\n0\r\n\r\n", 400,
+             limits});
+        limits.max_body_size = 4; // near_the_budget() brought 4 octets of body: one more passes it
+        cases.push_back(
+            {"a debt of 16 KiB at a chunk that passes the body limit", near_the_budget() + chunk_of_one(kBudget - kNear + 18) + "0\r\n\r\n",
+             413, limits});
+        cases.push_back(
+            {"a debt of 16 KiB and one at a chunk that passes the body limit",
+             near_the_budget() + chunk_of_one(kBudget - kNear + 19) + "0\r\n\r\n", 400, limits});
+    }
+    { // a header section is read up to the raw octets its limits allow: 402 here
+        const auto        limits = small_sections();
+        const std::string line   = "GET /" + std::string(63, 'p') + " HTTP/1.1\r\n"; // a target at its limit: 79 octets
+        const std::string host   = "Host: h\r\n";
+        const std::string field  = std::string(32, 'N') + ": " + std::string(32, 'v') + "\r\n"; // a field at its limits: 68 octets
+        const auto        padded = [&](std::size_t section) { // the section brought to @p section octets by whitespace before a value
+            return line + host + "X-A:" + std::string(section - line.size() - host.size() - 9, ' ') + "v\r\n\r\n";
+        };
+        cases.push_back({"a header section at its field limits", line + host + field + field + field + "\r\n", 0, limits});
+        cases.push_back({"a header section of its raw bound", padded(kHeaderBound), 0, limits});
+        cases.push_back({"a header section of its raw bound and one", padded(kHeaderBound + 1), 431, limits});
+        cases.push_back({"whitespace with no end before a field value", line + host + "X-A:" + std::string(4096, ' '), 431, limits});
+        cases.push_back({"empty lines with no end before the request line", std::string(4096, '\n') + line + host + "\r\n", 431, limits});
+        cases.push_back({"a target past its limit", "GET /" + std::string(200, 'p') + " HTTP/1.1\r\n" + host + "\r\n", 414, limits});
+        cases.push_back(
+            {"a header section past its raw bound, malformed further on",
+             line + host + "X-A:" + std::string(400, ' ') + "v\r\n\x01: bad\r\n\r\n", 431, limits});
+        cases.push_back({"a malformed field inside the raw bound", line + host + "\x01: bad\r\n\r\n", 400, limits});
+    }
+    { // a trailer section is held to the raw octets its limits allow, from the end of the last chunk's line: 274 here
+        const auto        limits = small_sections();
+        const std::string body   = head + "1\r\nx\r\n0\r\n";
+        const std::string field  = std::string(32, 'N') + ": " + std::string(32, 'v') + "\r\n";
+        const auto        padded = [&](std::size_t section) {
+            return body + "X-A:" + std::string(section - 9, ' ') + "v\r\n\r\n";
+        };
+        cases.push_back({"a trailer section at its field limits", body + field + field + field + field + "\r\n", 0, limits});
+        cases.push_back({"a trailer section of its raw bound", padded(kTrailerBound), 0, limits});
+        cases.push_back({"a trailer section of its raw bound and one", padded(kTrailerBound + 1), 431, limits});
+        cases.push_back({"whitespace with no end before a trailer value", body + "X-A:" + std::string(4096, ' '), 431, limits});
+        cases.push_back({"a field a trailer section must not carry", body + "Content-Length: 5\r\n\r\n", 400, limits});
+        cases.push_back(
+            {"a trailer section past its raw bound, with such a field further on",
+             body + "X-A:" + std::string(300, ' ') + "v\r\nContent-Length: 5\r\n\r\n", 431, limits});
+    }
+    return cases;
+}
+} // namespace http1_qb1280_framing_rules_test
+
+// Each rule at its boundary, the message whole in one read: what the bound allows is served, one octet or one digit
+// more is refused, with the status of the rule that stands first in the message's octets.
+TEST(Http1ProtocolFraming, EveryFramingRuleAnswersAtItsBoundary) {
+    using namespace http1_qb1280_framing_rules_test;
+    for (auto const &c : boundary_cases()) {
+        const auto got = serve_cut(c.wire, {}, c.limits);
+        EXPECT_EQ(got.dispatched, c.status == 0 ? 1 : 0) << c.what;
+        EXPECT_EQ(got.refusals, c.status == 0 ? std::vector<int>{} : std::vector<int>{c.status}) << c.what;
+    }
+}
+
+// The same octets, the same answer, wherever the reads cut them: an octet a read, every stride up to a line a read, and
+// 64 random splits of each message (a fixed seed). The status, the body and the trailer section are the whole
+// message's; and the answer falls with the read that brings the octet that decides it -- the one an octet a read finds
+// -- never a read sooner, never one later.
+TEST(Http1ProtocolFraming, AMessagesAnswerDoesNotDependOnWhereTheReadsCutIt) {
+    using namespace http1_qb1280_framing_rules_test;
+    std::mt19937 random(1280);
+    for (auto const &c : boundary_cases()) {
+        const auto whole = serve_cut(c.wire, {}, c.limits);
+        ASSERT_EQ(whole.refusals, c.status == 0 ? std::vector<int>{} : std::vector<int>{c.status}) << c.what;
+        ASSERT_EQ(whole.fed, c.wire.size()) << c.what;
+        const auto decided = serve_cut(c.wire, every(c.wire, 1), c.limits).fed; // the octet that decides the answer
+        ASSERT_NE(decided, 0u) << c.what;
+        const auto same = [&](std::vector<std::size_t> const &cuts, std::string const &how) {
+            const auto got = serve_cut(c.wire, cuts, c.limits);
+            EXPECT_EQ(got.dispatched, whole.dispatched) << c.what << ", " << how;
+            EXPECT_EQ(got.refusals, whole.refusals) << c.what << ", " << how;
+            EXPECT_EQ(got.body, whole.body) << c.what << ", " << how;
+            EXPECT_EQ(got.trailers, whole.trailers) << c.what << ", " << how;
+            const auto due = std::lower_bound(cuts.begin(), cuts.end(), decided);
+            EXPECT_EQ(got.fed, due == cuts.end() ? c.wire.size() : *due) << c.what << ", " << how << ": decided at octet " << decided;
+        };
+        for (const std::size_t stride : {1u, 2u, 7u, 997u, 4094u, 4095u, 4096u})
+            same(every(c.wire, stride), "a read every " + std::to_string(stride));
+        for (int round = 0; round < 64; ++round) {
+            std::vector<std::size_t> cuts(1 + random() % 12);
+            for (auto &cut : cuts)
+                cut = 1 + random() % (c.wire.size() - 1);
+            std::sort(cuts.begin(), cuts.end());
+            same(cuts, "round " + std::to_string(round));
+        }
+    }
+}
+
+// A chunk's credit is spent once. A debt of 16312, then a chunk of 64 octets sent an octet a read: its line brings 4 and
+// its credit pays 144 at its first octet -- 16172 -- and its 63 other pieces pay nothing. A line of 231 behind it passes
+// the budget (16172 + 231 - 18 = 16385). Paid at each piece, the credit would bring the debt to 7100, and the line
+// would be taken.
+TEST(Http1ProtocolFraming, AChunksCreditIsSpentOnceHoweverItsDataArrives) {
+    using namespace http1_qb1280_framing_rules_test;
+    const std::string        before = near_the_budget() + "40\r\n";
+    const std::string        wire   = before + std::string(64, 'd') + "\r\n" + chunk_of_one(kBudget - kAfter + 19) + "0\r\n\r\n";
+    std::vector<std::size_t> cuts{before.size()};
+    for (std::size_t octet = 1; octet <= 64; ++octet)
+        cuts.push_back(before.size() + octet);
+    const auto got = serve_cut(wire, cuts);
+    EXPECT_EQ(got.dispatched, 0) << "a chunk sent an octet a read paid its credit at every octet";
+    EXPECT_EQ(got.refusals, std::vector<int>{400});
+    // The control: the line that brings the debt to 16 KiB exactly is taken, the chunk sent the same way.
+    const std::string taken = before + std::string(64, 'd') + "\r\n" + chunk_of_one(kBudget - kAfter + 18) + "0\r\n\r\n";
+    const auto        ok    = serve_cut(taken, cuts);
+    EXPECT_EQ(ok.dispatched, 1);
+    EXPECT_TRUE(ok.refusals.empty());
+}
+
+// A message's counts are its own: the debt, a size line's octets and the trailer section's raw octets start at 0 with
+// each message of a connection. Two requests whose debts, or whose trailer sections, pass a bound only together are
+// both served, and the second request's first size line is counted from its own first octet.
+TEST(Http1ProtocolFraming, AMessagesCountsStartWithIt) {
+    using namespace http1_qb1280_framing_rules_test;
+    const auto served = [](std::string const &wire, qb::http::request_limits const &limits) {
+        RefusingServerFakeIO                             io;
+        qb::protocol::http::server<RefusingServerFakeIO> proto(io);
+        io.limits = limits;
+        feed(io, wire);
+        while (step(proto, io) > 0) {
+        }
+        return std::pair<int, std::vector<int>>{io.request_count, io.refusals};
+    };
+    using Served = std::pair<int, std::vector<int>>;
+    // Each request leaves a debt of 16312: carried over, the second would pass 16 KiB at its first chunk.
+    const std::string indebted = near_the_budget() + "0\r\n\r\n";
+    EXPECT_EQ(served(indebted + indebted, {}), (Served{2, {}})) << "a request's debt was carried to the next";
+    // Each trailer section takes 200 of the 274 raw octets its limits allow.
+    const std::string trailed = head + "1\r\nx\r\n0\r\nX-A:" + std::string(200 - 9, ' ') + "v\r\n\r\n";
+    EXPECT_EQ(served(trailed + trailed, small_sections()), (Served{2, {}})) << "a trailer section's octets were carried to the next message";
+    // A request ends with the CRLF behind its last chunk still to come for its line's count: the next one's first line is
+    // counted from 0, so one of 4097 octets is refused and one of 4096 served.
+    const std::string plain = head + "1\r\nx\r\n0\r\n\r\n";
+    EXPECT_EQ(served(plain + head + chunk_of_one(kLine + 1) + "0\r\n\r\n", {}), (Served{1, {400}})) << "the first line of a second request";
+    EXPECT_EQ(served(plain + head + chunk_of_one(kLine) + "0\r\n\r\n", {}), (Served{2, {}}));
+}
+
+// A size line with no end is refused by the read that brings its 4096th octet -- its end would be the 4097th at least --
+// whatever the reads: in reads of 997 the fifth (4985 octets of it), in reads of 4094 and 4095 the second, in reads of
+// 4096 and more the first. A size of zeros with no end is refused by the read that brings its 17th digit. A line's octets are
+// added from read to read: counted read by read, one of 997 never reaches the limit.
+TEST(Http1ProtocolFraming, ALineWithNoEndIsRefusedByTheReadThatBringsTheOctetThatDecides) {
+    using namespace http1_qb1280_framing_rules_test;
+    for (const char *start : {"1;a=", ""}) { // an extension, then leading zeros
+        const std::string line    = start + std::string(64 * 1024, *start ? 'e' : '0');
+        const std::size_t decides = *start ? kLine : 17;
+        for (const std::size_t read : {5u, 997u, 4094u, 4095u, 4096u, 65536u}) {
+            RefusingServerFakeIO                             io;
+            qb::protocol::http::server<RefusingServerFakeIO> proto(io);
+            feed(io, head);
+            ASSERT_EQ(step(proto, io), 0u);
+            std::size_t fed = 0;
+            while (io.refusals.empty() && fed < line.size()) {
+                feed(io, std::string_view(line).substr(fed, read));
+                fed += std::min(read, line.size() - fed);
+                ASSERT_EQ(step(proto, io), 0u);
+            }
+            EXPECT_EQ(io.refusals, std::vector<int>{400}) << '[' << start << "], reads of " << read;
+            EXPECT_EQ(fed, (decides + read - 1) / read * read)
+                << '[' << start << "], reads of " << read << ": refused by another read than the one that brought octet " << decides;
+            EXPECT_EQ(io.request_count, 0);
+        }
+    }
+}
+
+// No octet of a trailer section is held in the input, nor of the header section before it (Huly QB-1280): llhttp keeps
+// no pointer into what it read, and the parser holds the fields it stores. The read that ends a header section of 512 KB
+// brings the last chunk and the start of the trailer section with it. The input holds what one read brought; the field
+// limits and the section's raw bound (below) hold the trailer section. It is still read whole, and what follows the
+// message is the next one.
+TEST(Http1ProtocolFraming, NoOctetOfATrailerSectionNorOfTheHeaderSectionBeforeItIsHeld) {
+    std::string head = "POST /up HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n";
+    for (int field = 0; field < 64; ++field) // 64 fields of 8000 octets, inside the default limits
+        head += "X-F" + std::to_string(field) + ": " + std::string(8000, 'v') + "\r\n";
+    for (std::string const first : {"\r\n0\r\nX-Pad:", "\r\n3\r\nabc\r\n0\r\nX-Pad:"}) {
+        RefusingServerFakeIO                             io;
+        qb::protocol::http::server<RefusingServerFakeIO> proto(io);
+        feed(io, head + first); // the header section, the last chunk and the start of the trailer section in one read
+        ASSERT_EQ(step(proto, io), 0u);
+        EXPECT_EQ(io.input.size(), 0u) << "the header section was held while the trailer section is read";
+        for (int read = 0; read < 8; ++read) { // 512 KiB of whitespace before the value: under the 922002 octets the limits allow
+            feed(io, std::string(64 * 1024, ' '));
+            ASSERT_EQ(step(proto, io), 0u);
+            EXPECT_EQ(io.input.size(), 0u) << "the trailer section was held";
+        }
+        EXPECT_TRUE(io.refusals.empty());
+        feed(io, "v\r\n\r\nGET /next HTTP/1.1\r\nHost: h\r\n\r\n");
+        EXPECT_GT(step(proto, io), 0u);
+        ASSERT_EQ(io.request_count, 1);
+        EXPECT_EQ(io.last_request->body().as<std::string>(), first.size() > 13 ? "abc" : "");
+        EXPECT_EQ(io.last_request->header("X-Pad"), "v");
+        EXPECT_EQ(io.last_request->header("X-F63"), std::string(8000, 'v'));
+        EXPECT_GT(step(proto, io), 0u);
+        ASSERT_EQ(io.request_count, 2) << "the request after the chunked one was lost";
+        EXPECT_EQ(io.last_request->uri().path(), "/next");
+    }
+}
+
+// A section is held to the raw octets its limits allow (Huly QB-1280): for each field its name, its value and four
+// octets, the CRLF that ends the section and, for a header section, its start line. llhttp skips the whitespace before
+// a field value without a callback: no field limit counts it, this bound does. Under the
+// default limits a header section may take 930258 octets and a trailer section 922002. Fed 2 MiB of whitespace, in
+// reads of 64 KiB and an octet a read, each is refused 431 by the read that brings the first octet past its bound, and
+// the input never holds more than the bound and that read. A section at the limit of every field is served.
+TEST(Http1ProtocolFraming, ASectionIsHeldToTheRawOctetsItsLimitsAllow) {
+    using namespace http1_qb1280_chunk_framing_test;
+    constexpr std::size_t kFields = 100 * (1024 + 8192 + 4) + 2, kHeader = 8192 + 64 + kFields; // 922002 and 930258
+    const std::string     pad(2 * 1024 * 1024, ' ');
+    const std::string     trailed = head + "3\r\nabc\r\n0\r\n";
+    struct Padded {
+        const char *what;
+        std::string before; ///< the octets before the section the whitespace is in
+        std::string wire;
+        std::size_t bound;
+        std::size_t held; ///< the most the input holds: a header section is kept there until it ends, a trailer section is not
+    };
+    for (auto const &c :
+         {Padded{"a header section", "", "GET / HTTP/1.1\r\nHost: h\r\nX-Pad:" + pad, kHeader, kHeader + kRead},
+          Padded{"a trailer section", trailed, trailed + "X-Pad:" + pad, kFields, kRead}}) {
+        const std::size_t decides = c.before.size() + c.bound + 1; // the first octet past the bound
+        {
+            RefusingServerFakeIO                             io;
+            qb::protocol::http::server<RefusingServerFakeIO> proto(io);
+            std::size_t                                      fed = 0, peak = 0;
+            while (io.refusals.empty() && fed < c.wire.size()) {
+                feed(io, std::string_view(c.wire).substr(fed, kRead));
+                fed += std::min(kRead, c.wire.size() - fed);
+                peak = std::max(peak, io.input.size());
+                ASSERT_EQ(step(proto, io), 0u) << c.what;
+            }
+            EXPECT_EQ(io.refusals, std::vector<int>{431}) << c.what << ": 2 MiB of whitespace before a field value were read";
+            EXPECT_EQ(fed, (decides + kRead - 1) / kRead * kRead) << c.what << ": refused by another read than the one that passed its bound";
+            EXPECT_LE(peak, c.held) << c.what;
+            EXPECT_EQ(io.request_count, 0);
+        }
+        { // an octet a read from a little before the bound: refused at the first octet past it, not one sooner
+            RefusingServerFakeIO                             io;
+            qb::protocol::http::server<RefusingServerFakeIO> proto(io);
+            std::size_t                                      fed = decides - 64;
+            feed(io, std::string_view(c.wire).substr(0, fed));
+            ASSERT_EQ(step(proto, io), 0u) << c.what;
+            for (; io.refusals.empty() && fed < c.wire.size(); ++fed) {
+                feed(io, std::string_view(c.wire).substr(fed, 1));
+                ASSERT_EQ(step(proto, io), 0u) << c.what;
+            }
+            EXPECT_EQ(io.refusals, std::vector<int>{431}) << c.what << ", an octet a read";
+            EXPECT_EQ(fed, decides) << c.what << ", an octet a read";
+        }
+    }
+    // The controls: a section at the limit of every field, 99 header fields beside Host and 100 trailer fields, is served.
+    const std::string field = std::string(1024, 'N') + ": " + std::string(8192, 'v') + "\r\n";
+    std::string       fields;
+    for (int i = 0; i < 99; ++i)
+        fields += field;
+    for (std::string const &wire :
+         {"GET /" + std::string(8191, 'p') + " HTTP/1.1\r\nHost: h\r\n" + fields + "\r\n", trailed + fields + field + "\r\n"}) {
+        RefusingServerFakeIO                             io;
+        qb::protocol::http::server<RefusingServerFakeIO> proto(io);
+        static_cast<void>(held_after_each_read(proto, io, wire));
+        EXPECT_EQ(io.request_count, 1) << "a section at the limit of every field was refused";
+        EXPECT_TRUE(io.refusals.empty());
+    }
+    // With a field limit of none the fields bound nothing, and no raw bound is derived: the read cap is what is left.
+    RefusingServerFakeIO                             io;
+    qb::protocol::http::server<RefusingServerFakeIO> proto(io);
+    io.limits.max_header_value_length = 0;
+    static_cast<void>(held_after_each_read(proto, io, "GET / HTTP/1.1\r\nHost: h\r\nX-Pad:" + pad + "v\r\n\r\n"));
+    EXPECT_EQ(io.request_count, 1) << "under a value limit of none a section was refused for its raw octets";
+    // And a response's sections are held the same way: its connection fails, and a client's error names the section's bound.
+    for (auto const &[wire, cut] :
+         {std::pair{"HTTP/1.1 200 OK\r\nX-Pad:" + pad, "HTTP/1.1 response header section exceeds the 930258 octets its field limits allow"},
+          std::pair{
+              "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Pad:" + pad,
+              "HTTP/1.1 response trailer section exceeds the 922002 octets its field limits allow"
+          }}) {
+        ClientFakeIO                             client_io;
+        qb::protocol::http::client<ClientFakeIO> client(client_io);
+        std::size_t                              peak = 0;
+        for (std::size_t at = 0; at < wire.size() && client.ok(); at += kRead) {
+            feed(client_io, std::string_view(wire).substr(at, kRead));
+            peak = std::max(peak, client_io.input.size());
+            static_cast<void>(step(client, client_io));
+        }
+        EXPECT_FALSE(client.ok()) << "2 MiB of whitespace before a response's field value were read";
+        EXPECT_LE(peak, kHeader + kRead);
+        EXPECT_EQ(client_io.response_count, 0);
+        EXPECT_EQ(client.cut_by({}), cut);
+    }
+}
+
+// The trailer section has the inactivity timeout once, from its last chunk, as the header section has it from its first
+// byte (Huly QB-1280): a read of the body restarts the timeout, the read that brings the last chunk included; a read
+// of the trailer section does not, so that a trailer section sent an octet at a time has the timeout as a whole.
+TEST(Http1ProtocolFraming, ATrailerSectionHasTheInactivityTimeoutOnceFromItsLastChunk) {
+    using http1_qb1280_chunk_framing_test::head;
+    ProgressServerFakeIO                             io;
+    qb::protocol::http::server<ProgressServerFakeIO> proto(io);
+    feed(io, head + "3\r\nabc\r\n");
+    ASSERT_EQ(step(proto, io), 0u);
+    EXPECT_EQ(io.progress, 2) << "the request's first byte, then a read of its body";
+    feed(io, "3\r\ndef\r\n0\r\nX-A:");
+    ASSERT_EQ(step(proto, io), 0u);
+    EXPECT_EQ(io.progress, 3) << "the read that brings the last chunk is a read of the body";
+    for (int octet = 0; octet < 32; ++octet) {
+        feed(io, " ");
+        ASSERT_EQ(step(proto, io), 0u);
+    }
+    EXPECT_EQ(io.progress, 3) << "a read of the trailer section restarted the timeout";
+    feed(io, "v\r\n\r\n");
+    EXPECT_GT(step(proto, io), 0u);
+    EXPECT_EQ(io.request_count, 1);
+    EXPECT_EQ(io.progress, 3);
+}
 
 // ===========================================================================
 // The body's bound is the body limit or, lower, the io's read cap (Huly QB-1280). A message of declared length is held

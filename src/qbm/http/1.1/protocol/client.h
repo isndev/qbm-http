@@ -143,9 +143,10 @@ public:
     /// a field, a chunk, the body --: that, the failure `std::errc::not_enough_memory`. qb-io's read cap, with the value the io
     /// has, when the body met it -- a limit of none, or one raised past the cap: a declared length the cap cannot hold behind
     /// its header section, a chunked body's octets -- or when the connection ended for a full input buffer (`buffer_overflow`,
-    /// @p event's reason) once the header section was read (Huly QB-1280). A limit of none is never named. Once the header
-    /// section was read, the error the peer's end came with, whatever frames the body -- a reset, a TLS failure, the loop's
-    /// kill, or over TLS the close_notify that never came
+    /// @p event's reason) once the header section was read. A header or a trailer section longer than its field limits allow,
+    /// with that bound (Huly QB-1280). A limit of none is never named. Once the header section was read, the error the peer's
+    /// end came with, whatever frames the body -- a reset, a TLS failure, the loop's kill, or over TLS the close_notify that
+    /// never came
     /// (`stream_truncated`), unless @p ignore_tls_truncation and the body is the one the close delimits --, the failure
     /// that error. Nothing named otherwise: the error the connection ended with, or `client_errc::protocol` for a
     /// response the protocol refused -- qb-io's `protocol_error`, or the parser's refusal alone when qb-io ended the
@@ -185,6 +186,12 @@ public:
         if (this->_http_obj.refusal_status() == HTTP_STATUS_SERVICE_UNAVAILABLE)
             return {
                 reason_text("HTTP/1.1 response refused: there is no memory to keep it"), std::make_error_code(std::errc::not_enough_memory)
+            };
+        if (const auto section = this->_http_obj.section_cut(); section != 0)
+            return {
+                reason_text("HTTP/1.1 response ", this->_http_obj.headers_completed() ? "trailer" : "header", " section exceeds the ",
+                            digits(section), " octets its field limits allow"),
+                make_error_code(qb::http::client_errc::protocol)
             };
         if (this->_http_obj.refusal_status() == HTTP_STATUS_INTERNAL_SERVER_ERROR || !this->_http_obj.headers_completed())
             return nothing(); // the io's handler threw; or no response was read whole enough for its body to be cut

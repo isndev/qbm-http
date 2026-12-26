@@ -733,13 +733,12 @@ private:
         return refuse_for_exception(parser);
     }
 
-    /// llhttp's on_chunk_header: a request's chunk declared past the chunk limit, 413 before a byte is read; a response has none (QB-1248)
+    /// llhttp's on_chunk_header, where a chunk's size line ends: the chunk's framing credit (Huly QB-1280). A request's chunk past
+    /// the chunk limit is refused 413 before a byte of it is read (QB-1248), once its size line's own verdict is settled -- a framing
+    /// refused is 400 wherever a bound stands: credit_chunk() pauses llhttp for it, as at the last chunk, and finish_parse() answers.
     static int
-    on_chunk_header([[maybe_unused]] http_t *parser) noexcept {
-        if constexpr (MessageType::type == HTTP_REQUEST)
-            if (parser->content_length > self_of(parser)->_limits.max_chunk_size) [[unlikely]]
-                return refuse_with_status(parser, "HTTP chunk exceeds configured chunk size limit", HTTP_STATUS_PAYLOAD_TOO_LARGE);
-        return 0;
+    on_chunk_header(http_t *parser) noexcept {
+        return self_of(parser)->credit_chunk(parser->content_length);
     }
 
     /**
@@ -750,7 +749,10 @@ private:
      */
     static int
     on_body(http_t *parser, const char *at, size_t length) noexcept try {
-        auto      *self       = self_of(parser);
+        auto *self = self_of(parser);
+        if (parser->flags & F_CHUNKED) // the size line before this data, settled before the body's bound is met (Huly QB-1280)
+            if (const int refused = self->settle_framing(at, length); refused != 0) [[unlikely]]
+                return refused;
         const auto next_total = self->_body_bytes_seen + length;
         if (next_total > self->_body_bound) {
             return refuse_with_status(parser, "HTTP body exceeds configured size limit", HTTP_STATUS_PAYLOAD_TOO_LARGE);
@@ -908,15 +910,15 @@ public:
      */
     http_errno_t
     parse(const char *buffer, std::size_t const size) {
+        _framing_from     = buffer; // this read's bytes, where a chunked body's size line is counted from (Huly QB-1280)
+        _framing_end      = buffer + size;
         const auto result = http_execute(static_cast<http_t *>(this), buffer, size);
-        // llhttp writes its own reason over a refusal's after a callback it checks itself (Huly QB-1279): restored out of line
-        return _failure_reason ? restore_failure_reason(result) : result;
+        return (flags & F_CHUNKED) || _failure_reason ? finish_parse(result) : result; // the cold half, out of line (QB-1280, QB-1279)
     }
 
 private:
-    /// parse()'s cold half, out of line: the reason a refusal gave, written back over llhttp's -- @p result passes through, so
-    /// the parse every message takes keeps nothing live across the restore (Huly QB-1248; defined at the file's tail).
-    QB_NOINLINE http_errno_t restore_failure_reason(http_errno_t result) noexcept;
+    /// parse()'s cold half: a chunked body's size line in progress, its last chunk's settled; a refusal's reason restored (the tail)
+    QB_NOINLINE http_errno_t finish_parse(http_errno_t result) noexcept;
 
 public:
     /**
@@ -953,6 +955,8 @@ public:
         _host_malformed    = false;
         _transfer_encoding = false;
         _cookie            = false;
+        _framing_debt = _framing_credit = _trailer_octets = _section_cut = 0;
+        _framing_line = _framing_digits = 0;
     }
 
     /**
@@ -960,14 +964,17 @@ public:
      * @param limits The limits; a 0 in any of them means no limit of that kind.
      *
      * A breach fails the message and records the status that answers it as the refusal_status(): 414 for the request target,
-     * 431 for a field name, a field value or the field count (trailer fields included), 413 for a chunk -- the size its line
-     * declares -- or the body: a declared `Content-Length` above the body limit at the end of the header section, before a body
-     * byte is read; a chunked body when the bytes it delivered pass it. The defaults are `protocol_limits`' constants. A server
-     * installs its own before each request (`set_request_limits`); reset() keeps them.
+     * 431 for a field name, a field value or the field count (trailer fields included) and for a header or a trailer section
+     * whose raw octets pass what those limits allow (section_bound()), 413 for a chunk -- the size its line declares -- or the
+     * body: a declared `Content-Length` above the body limit at the end of the header section, before a body byte is read; a
+     * chunked body when the bytes it delivered pass it. The defaults are `protocol_limits`' constants. A server installs its
+     * own before each request (`set_request_limits`); reset() keeps them.
      */
     void
     set_request_limits(qb::http::request_limits const &limits) noexcept {
-        _body_bound = (_limits = limits.normalized()).max_body_size; // the body's bound is its limit again (set_body_ceiling())
+        _body_bound    = (_limits = limits.normalized()).max_body_size; // the body's bound is its limit again (set_body_ceiling())
+        _header_bound  = section_bound(_limits, true);                  // and the raw octets its sections may take (Huly QB-1280)
+        _trailer_bound = section_bound(_limits, false);
     }
 
     /**
@@ -1005,10 +1012,10 @@ public:
      * @brief The HTTP status a refusal of the current message answers, or 0.
      *
      * Set when the parse failed on a limit the peer can be told about (set_request_limits()): 414,
-     * 431 or 413; on a target origin::request_target_uri() refuses: 400 (on_url_complete()); on a Host field
-     * that names no authority: 400 (check_host_field()); on a major version other than 1: 505; on a framing: 400, 501 for a coding
-     * before a final chunked (on_headers_complete(), store_trailer_field()). 0 for any other failure: the protocol's fail_message()
-     * answers a request llhttp refuses as malformed with 400 (Huly QB-1248). reset() clears it.
+     * 431 -- a section past its raw bound included (section_bound()) -- or 413; on a target origin::request_target_uri() refuses: 400
+     * (on_url_complete()); on a Host field that names no authority: 400 (check_host_field()); on a major version other than 1: 505; on a
+     * framing: 400, 501 for a coding before a final chunked (on_headers_complete(), store_trailer_field()). 0 for any other failure: the
+     * protocol's fail_message() answers a request llhttp refuses as malformed with 400 (Huly QB-1248). reset() clears it.
      */
     [[nodiscard]] int
     refusal_status() const noexcept {
@@ -1028,6 +1035,19 @@ public:
     refuse_declared_length() noexcept {
         error = refuse_with_status(static_cast<http_t *>(this), "HTTP Content-Length exceeds the read cap", HTTP_STATUS_PAYLOAD_TOO_LARGE);
     }
+
+    /// The raw octets the header section may take, from the message's first octet to the CRLF that ends the section: what its
+    /// limits allow (section_bound(), Huly QB-1280). Its reader hands the parser no octet past it, and refuses the section that
+    /// has not ended there (refuse_header_section()): the verdict is the section's, wherever the reads cut it.
+    [[nodiscard]] std::size_t
+    header_section_bound() const noexcept {
+        return _header_bound;
+    }
+
+    /// Refuses the message whose header section did not end within header_section_bound(), 431: it holds octets that no field
+    /// limit counts -- the whitespace before a field value, the empty lines before a start line -- and its reader kept them all.
+    void                      refuse_header_section() noexcept;
+    [[nodiscard]] std::size_t section_cut() const noexcept; ///< The raw bound of the section a 431 refused for its octets, or 0
 
     /**
      * @brief Resume parsing after headers are completed
@@ -1086,7 +1106,50 @@ public:
     }
 
 private:
-    std::size_t _body_bound = _limits.max_body_size; ///< The body limit, or a ceiling under it (set_body_ceiling(), Huly QB-1280)
+    static constexpr std::size_t chunk_framing_budget = 16 * 1024,
+                                 chunk_framing_credit = 16; ///< Go's rule for a chunked body's overhead (settle_framing())
+    /// A chunk's size line -- its size, its extensions, its CRLF -- of more octets than this is refused, as one whose size has more
+    /// hex digits than a 64-bit length: current Go's (its reader's 4096-octet buffer holds the line, parseHexUint(); 400).
+    static constexpr std::ptrdiff_t chunk_line_limit = 4096, chunk_size_digits = 16;
+    static constexpr std::size_t    start_line_slack = 64; ///< A start line's octets beside its target: section_bound()
+    std::size_t    _framing_debt   = 0; ///< The size lines' octets past their chunks' credits, settled where each line ends (QB-1280)
+    std::size_t    _framing_credit = 0; ///< The chunk's whose line just ended, until it is spent: 16 + twice its size (credit_chunk())
+    std::ptrdiff_t _framing_line   = 0; ///< The size line's octets earlier reads brought; -2 while the CRLF behind a chunk's data is to come
+    std::ptrdiff_t _framing_digits = 0; ///< Of them, the size's hex digits -- every octet of the line so far when they are equal
+    const char    *_framing_from = nullptr, *_framing_end = nullptr; ///< In the bytes being parsed: where the size line goes on, where they end
+    std::size_t    _trailer_octets = 0, _section_cut = 0; ///< The trailer section's raw octets so far (finish_parse()); section_cut()
+    std::size_t    _body_bound   = _limits.max_body_size; ///< The body limit, or a ceiling under it (set_body_ceiling(), QB-1280)
+    std::size_t    _header_bound = section_bound(_limits, true), _trailer_bound = section_bound(_limits, false); ///< The sections' raw bounds
+    int            credit_chunk(std::uint64_t size) noexcept;                   ///< on_chunk_header()'s job (the file's tail)
+    int            settle_framing(const char *at, std::size_t length) noexcept; ///< Where a size line ends: its rules (the file's tail)
+    /// settle_framing()'s cold half: the verdict of a line too long to be judged by its length alone (the file's tail).
+    QB_NOINLINE int long_line_verdict(std::ptrdiff_t before, const char *from, const char *at, std::ptrdiff_t line) noexcept;
+
+    /// The hex digits a size line begins with, @p counted of them by earlier reads: those of [@p from, @p end) added, to 17 at most.
+    [[nodiscard]] static std::ptrdiff_t
+    size_digits(std::ptrdiff_t counted, const char *from, const char *end) noexcept {
+        const auto hex = [](unsigned char c) noexcept {
+            return c - '0' < 10u || (c | 0x20u) - 'a' < 6u;
+        };
+        for (; from < end && counted <= chunk_size_digits && hex(static_cast<unsigned char>(*from)); ++from)
+            ++counted;
+        return counted;
+    }
+
+    /// The raw octets a section may take under @p limits (Huly QB-1280): for each field its name, its value, a colon, a space and
+    /// a CRLF, and the CRLF that ends the section; before a header section's fields its start line -- the target's limit, and 64
+    /// octets for a method, a version, a status, their separators and an empty line sent first. A section within its field limits
+    /// fits; what passes this is octets no field limit counts. The largest size -- no bound -- where a limit is none, or so wide
+    /// (2^31 and more) that it bounds nothing: no product overflows.
+    [[nodiscard]] static constexpr std::size_t
+    section_bound(qb::http::request_limits const &limits, bool with_start_line) noexcept {
+        constexpr std::size_t none = std::numeric_limits<std::size_t>::max(), wide = none >> (std::numeric_limits<std::size_t>::digits / 2 + 1);
+        if (limits.max_headers_count > wide || limits.max_header_name_length > wide || limits.max_header_value_length > wide
+            || (with_start_line && limits.max_url_length > wide))
+            return none;
+        const auto fields = limits.max_headers_count * (limits.max_header_name_length + limits.max_header_value_length + 4) + 2;
+        return with_start_line ? fields + limits.max_url_length + start_line_slack : fields;
+    }
 };
 } // namespace qb::http
 
@@ -1140,7 +1203,6 @@ class base : public qb::io::async::AProtocol<IO_Handler> {
     using String            = typename qb::http::Parser<std::remove_const_t<Trait>>::String;
     std::size_t body_offset = 0;                                       ///< Current offset for body parsing
     std::size_t _read_cap   = std::numeric_limits<std::size_t>::max(); ///< The io's read cap as the message began (read_cap())
-
     /// How many bytes of the *current* header block have already been handed to llhttp. The header block is parsed
     /// INCREMENTALLY: each call feeds only the bytes that arrived since the last one. Re-feeding the whole buffer every
     /// time is quadratic in the header size — see getMessageSize().
@@ -1309,8 +1371,13 @@ public:
                     _http_obj._body_forbidden = this->_io.http1_response_body_forbidden();
                 read_progress(); // its first byte: the header section has the whole inactivity timeout from now (Huly QB-1248)
             }
-            const auto ret = _http_obj.parse(buf + header_parsed, total - header_parsed);
+            // The parser is handed the section up to its raw bound and no further (Huly QB-1280): one that has not ended there holds
+            // octets no field limit counts -- whitespace before a field value -- and is refused, 431, wherever the reads cut it.
+            const auto bound = _http_obj.header_section_bound();
+            const auto ret   = _http_obj.parse(buf + header_parsed, std::min(total, bound) - header_parsed);
             if (ret == HPE_OK) {
+                if (total > bound) [[unlikely]]
+                    return refuse_header_section();
                 // Header block still incomplete — remember how far llhttp has consumed so the next arrival feeds only what is new.
                 header_parsed = total;
                 return 0;
@@ -1334,16 +1401,19 @@ public:
         }
 
         if (qb::http::detail::header_section::has_transfer_encoding(_http_obj)) {
+            const bool trailer = _http_obj.flags & F_TRAILING; // the last chunk was read: what comes now is its trailer section
             _http_obj.resume();
             const auto ret = _http_obj.parse(this->_io.in().begin() + body_offset, this->_io.in().size() - body_offset);
-
             if (ret == HPE_CB_MESSAGE_COMPLETE) {
                 body_offset = 0;
                 return _http_obj.error_pos - this->_io.in().begin();
             }
             if (ret == HPE_OK) {
-                body_offset = this->_io.in().size();
-                return read_progress(); // a read of the body: the inactivity timeout restarts (Huly QB-1248)
+                body_offset = 0;        // llhttp read it all and keeps no pointer into it: the parser holds the body, the fields,
+                this->_io.in().reset(); // and no octet of the framing, the header section or the trailer section is kept (QB-1280)
+                // A read of the body restarts the inactivity timeout (Huly QB-1248). One of the trailer section does not: it has
+                // the timeout once, from its last chunk, as the header section from its first byte (Huly QB-1280).
+                return trailer ? 0 : read_progress();
             }
             return fail_message();
         }
@@ -1369,7 +1439,6 @@ public:
                 return 0;
             }
         }
-
         if (_http_obj.content_length > _read_cap - std::min(body_offset, _read_cap)) [[unlikely]]
             return refuse_past_read_cap(); // the read cap cannot hold the declared body behind its header section: 413 (Huly QB-1280)
         const auto full_size = body_offset + static_cast<std::size_t>(_http_obj.content_length);
@@ -1442,6 +1511,13 @@ private:
         return 0;
     }
 
+    /// The header section did not end within the raw octets its limits allow: 431, and the connection ends (Huly QB-1280).
+    std::size_t
+    refuse_header_section() noexcept {
+        _http_obj.refuse_header_section();
+        return fail_message();
+    }
+
     /// A declared length the io's read cap cannot hold behind its header section -- or one no buffer can, when its cap is none:
     /// the sum would wrap. 413, as past the body limit, before a byte of the body is read (Huly QB-1280). The parser's bound is
     /// lowered to what the cap leaves, so that a client's error names the cap, not a limit the length is under (cut_by()).
@@ -1482,12 +1558,123 @@ Parser<MessageType>::restore_body_buffer(std::size_t expected) {
     }
 }
 
-/// parse()'s cold half (Huly QB-1279; out of line for what it cost every parse, QB-1248): llhttp wrote its own reason over the one
-/// a refusal gave, after a callback it checks itself; the refusal's is written back, and @p result returned as it came.
+/// parse()'s cold half, out of line for what it cost every parse (Huly QB-1248): a chunked body's rules where no callback
+/// stands (Huly QB-1280), then the reason a refusal gave, written back over the one llhttp wrote after a callback it checks itself
+/// (Huly QB-1279). credit_chunk() paused llhttp where a size line ended and no data is to settle it -- a pause with a credit
+/// unspent, which the header section's never has. The line is settled where it ends (`error_pos`), as every line is: its own
+/// verdict first, 400, then the chunk limit's for a chunk past it, 413; behind the last chunk's line the parse goes on with the
+/// trailer section. That section's raw octets -- from the end of the last chunk's line, whitespace no field limit counts
+/// included -- are held to the bound its limits give (section_bound()): 431 past it, whatever llhttp said of octets it should
+/// not have been read to. A read that ends inside a size line, or between a line and its chunk's data, adds what it brought of
+/// it, and the line is refused once no end can keep it under its limit, or once its size has a 17th hex digit, wherever the
+/// reads cut it. A refusal made here is written into llhttp's own state (`error`, `error_pos`), which latches it: every later
+/// parse returns it, and reset() is the only way on.
 template <typename MessageType>
 http_errno_t
-Parser<MessageType>::restore_failure_reason(http_errno_t result) noexcept {
-    http_set_error_reason(static_cast<http_t *>(this), _failure_reason);
+Parser<MessageType>::finish_parse(http_errno_t result) noexcept {
+    const char *from = _framing_from; // where the octets this parse read, and no callback settled, begin
+    if (result == HPE_PAUSED && _framing_credit != 0) {
+        from = error_pos;
+        if (settle_framing(from, 0) != 0) {
+            result = static_cast<http_errno_t>(error = HPE_USER);
+        } else if (content_length != 0) { // a chunk past the chunk limit, its size line sound: 413 before a byte of it (QB-1248)
+            refuse_with_status(static_cast<http_t *>(this), "HTTP chunk exceeds configured chunk size limit", HTTP_STATUS_PAYLOAD_TOO_LARGE);
+            result = static_cast<http_errno_t>(error = HPE_CB_CHUNK_HEADER); // what llhttp answers for its callback's refusal
+        } else {
+            http_resume(static_cast<http_t *>(this));
+            result = http_execute(static_cast<http_t *>(this), from, static_cast<std::size_t>(_framing_end - from));
+        }
+    }
+    if (flags & F_TRAILING) {
+        _trailer_octets += static_cast<std::size_t>((result == HPE_OK ? _framing_end : error_pos) - from);
+        if (_trailer_octets > _trailer_bound) [[unlikely]] {
+            error  = refuse_with_status(static_cast<http_t *>(this), "HTTP trailer section exceeds the size its limits allow",
+                                        HTTP_STATUS_REQUEST_HEADER_FIELDS_TOO_LARGE);
+            result = static_cast<http_errno_t>(error);
+        }
+    } else if (result == HPE_OK && _headers_completed) {
+        const auto before = _framing_line, brought = _framing_end - _framing_from;
+        if (before <= 0 || _framing_digits == before) // the size's digits: the line began in this read, or was digits so far
+            _framing_digits = size_digits(before > 0 ? before : 0, _framing_from + std::min(before < 0 ? -before : 0, brought), _framing_end);
+        _framing_line = before + brought;
+        // A line that has ended -- its chunk's credit waits for its data -- is judged whole; one in progress, by what its end adds:
+        // an octet at least. The debt is judged where the line is settled.
+        if (_framing_line > chunk_line_limit - (_framing_credit == 0) || _framing_digits > chunk_size_digits) [[unlikely]] {
+            error_pos = _framing_end;
+            error     = refuse_with_status(static_cast<http_t *>(this), "HTTP chunk size line exceeds its limit", HTTP_STATUS_BAD_REQUEST);
+            result    = static_cast<http_errno_t>(error);
+        }
+    }
+    if (_failure_reason)
+        http_set_error_reason(static_cast<http_t *>(this), _failure_reason);
     return result;
+}
+
+/// on_chunk_header()'s job (Huly QB-1280): the chunk whose size line just ended earns 16 octets of framing and twice its
+/// declared size, spent where the line is settled (settle_framing()): Go's rule for a chunked body's overhead
+/// (net/http/internal/chunked.go). The last chunk has no data to settle its line at, and a request's chunk past the chunk
+/// limit must not reach its data: llhttp is paused, and finish_parse() settles the line where the pause stands.
+template <typename MessageType>
+int
+Parser<MessageType>::credit_chunk(std::uint64_t size) noexcept {
+    _framing_credit = chunk_framing_credit + 2 * static_cast<std::size_t>(std::min<std::uint64_t>(size, SIZE_MAX / 4));
+    if constexpr (MessageType::type == HTTP_REQUEST)
+        if (size > _limits.max_chunk_size) [[unlikely]]
+            return HPE_PAUSED;
+    return size != 0 ? 0 : HPE_PAUSED;
+}
+
+/// Where a chunk's size line ends (Huly QB-1280) -- @p at, its chunk's first data (on_body()) or the pause credit_chunk() asked
+/// for (finish_parse()): Go's rules, each a function of the body's octets alone, whatever reads brought them. The line -- its
+/// size with its leading zeros, its extensions, its CRLF -- is 4096 octets at most, and its size has 16 hex digits at most; and
+/// its octets join a debt that the chunk's credit pays down to 0 and no further (no credit is banked), refused past 16 KiB: 400
+/// each time, a framing malformed, not a content too large. The credit is spent here, once: the later pieces of a chunk's data,
+/// which no line precedes, bring 0 and spend nothing. The data is not framing, nor is the CRLF behind a chunk's last octet,
+/// which the next line's count skips. A line of 18 octets or fewer has 16 digits at most: only a longer one is read again.
+template <typename MessageType>
+int
+Parser<MessageType>::settle_framing(const char *at, std::size_t length) noexcept {
+    const auto        before = _framing_line;
+    const char *const from   = _framing_from;
+    const auto        line   = before + (at - from);
+    _framing_from            = at + length;
+    _framing_line            = content_length != 0 ? 0 : -2;
+    _framing_debt += static_cast<std::size_t>(line);
+    _framing_debt   = _framing_debt > _framing_credit ? _framing_debt - _framing_credit : 0;
+    _framing_credit = 0;
+    if (line > chunk_size_digits + 2 || _framing_debt > chunk_framing_budget) [[unlikely]]
+        return long_line_verdict(before, from, at, line);
+    return 0;
+}
+
+/// settle_framing()'s cold half: the line of @p line octets that ends at @p at, of which earlier reads brought @p before (or,
+/// negative, left the CRLF in front of it to come) and this one the rest, from @p from. Its size's digits are counted -- with
+/// what the earlier reads counted of them, when the line was digits so far -- and the three rules applied.
+template <typename MessageType>
+int
+Parser<MessageType>::long_line_verdict(std::ptrdiff_t before, const char *from, const char *at, std::ptrdiff_t line) noexcept {
+    auto digits = before > 0 ? _framing_digits : 0;
+    if (before <= 0 || digits == before)
+        digits = size_digits(before > 0 ? before : 0, from + (before < 0 ? -before : 0), at);
+    if (line > chunk_line_limit || digits > chunk_size_digits || _framing_debt > chunk_framing_budget)
+        return refuse_with_status(static_cast<http_t *>(this), "HTTP chunked body carries too much framing", HTTP_STATUS_BAD_REQUEST);
+    return 0;
+}
+
+/// The header section did not end within header_section_bound() (Huly QB-1280): 431, its bound kept for section_cut().
+template <typename MessageType>
+void
+Parser<MessageType>::refuse_header_section() noexcept {
+    _section_cut = _header_bound;
+    error        = refuse_with_status(static_cast<http_t *>(this), "HTTP header section exceeds the size its limits allow",
+                                      HTTP_STATUS_REQUEST_HEADER_FIELDS_TOO_LARGE);
+}
+
+/// The raw bound of the section refused 431 for its octets, 0 when none was (Huly QB-1280): the trailer section's, past its bound
+/// in finish_parse(), or the header section's (refuse_header_section()). A client's error names it (cut_by()).
+template <typename MessageType>
+std::size_t
+Parser<MessageType>::section_cut() const noexcept {
+    return _trailer_octets > _trailer_bound ? _trailer_bound : _section_cut;
 }
 } // namespace qb::http

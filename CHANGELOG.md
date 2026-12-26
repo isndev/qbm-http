@@ -1335,6 +1335,26 @@ All notable changes to the qbm-http module are documented here. The format is ba
   `qbm-http-test-unit-http1-parse-limits`, `qbm-http-test-unit-http1-protocol-framing`,
   `qbm-http-test-system-http1-client`.
 
+- **A chunked HTTP/1.1 message holds its body and what one read brought, and its framing is held to fixed rules (Huly
+  QB-1280).** The connection's input keeps no octet the parser has read: not the chunk sizes, not the extensions, not
+  the header section behind them. The rules are those of Go's `net/http`: a chunk's size line, its extensions and its
+  CRLF included, is 4096 octets at most; its size has 16 hexadecimal digits at most; and what the lines take past 16
+  octets and twice the size of each chunk is 16 KiB at most over a body. Past a rule a request is answered `400 Bad
+  Request` and a response fails; a chunk past the chunk limit or a body past its bound is still `413`. The answer
+  depends on the message's octets alone, never on how the reads cut them. A body streamed an octet at a time is inside
+  the rules, which have no setting. A chunked body is held to the same bound as a declared one, the connection's read
+  cap when the body limit is higher or none. Witnesses: `qbm-http-test-unit-http1-protocol-framing`.
+
+- **An HTTP/1.1 header or trailer section is held to the raw octets its field limits allow (Huly QB-1280).** The
+  limits count names, values and fields; whitespace before a value, separators and empty lines before a start line are
+  octets too. A section may take, for each field its limits allow, a name, a value and four octets, then the CRLF that
+  ends it and, for a header section, the target's limit and 64 octets: 930258 octets for a header section under the
+  default limits, 922002 for a trailer section. A section within its field limits fits. Past the bound a request is
+  answered `431 Request Header Fields Too Large` and the connection closes; a client's error names the section and its
+  bound. A field limit of none gives the section no bound of its own: the read cap is what holds it. A trailer section
+  has the inactivity timeout once, from the last chunk, as a header section has it from its first octet. Witnesses:
+  `qbm-http-test-unit-http1-protocol-framing`, `qbm-http-test-system-http1-client`.
+
 - **A cancellation cancels when there is no memory to keep its reason (Huly QB-1284).** `Context::cancel()` is
   `noexcept` and copies its reason, and the sessions composed theirs in functions that are `noexcept` too: an allocation
   refused there ended the process, for a cancellation of the program's, for the abort of a streamed response on HTTP/1.1
