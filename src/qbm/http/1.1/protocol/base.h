@@ -1131,7 +1131,7 @@ private:
     [[nodiscard]] static std::ptrdiff_t
     size_digits(std::ptrdiff_t counted, const char *from, const char *end) noexcept {
         const auto hex = [](unsigned char c) noexcept {
-            return c - '0' < 10u || (c | 0x20u) - 'a' < 6u;
+            return static_cast<unsigned>(c - '0') < 10u || (c | 0x20u) - 'a' < 6u;
         };
         for (; from < end && counted <= chunk_size_digits && hex(static_cast<unsigned char>(*from)); ++from)
             ++counted;

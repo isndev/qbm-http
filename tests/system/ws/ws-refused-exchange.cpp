@@ -360,14 +360,16 @@ protected:
             return std::find(heard.said.begin(), heard.said.end(), what) - heard.said.begin();
         };
         const auto end = std::ptrdiff_t(heard.said.size());
-        if (at("greeting") != end)
+        if (at("greeting") != end) {
             EXPECT_LT(at("connected"), at("greeting"));
+        }
         if (at("message") != end) {
             EXPECT_LT(at("greeting"), at("message"));
             EXPECT_TRUE(heard.text == kText) << "part of a text: " << heard.text.size();
         }
-        if (at("closed") != end)
+        if (at("closed") != end) {
             EXPECT_LT(at("connected"), at("closed"));
+        }
     }
 
     /// One connection of a client with its @p nth allocation refused, and the next one with none; returns whether one was.
@@ -375,8 +377,9 @@ protected:
     bool
     goes_on(std::size_t const nth, bool const replaces = false) {
         auto client = std::make_unique<Client>();
-        if (replaces)
+        if (replaces) {
             EXPECT_EQ(connects(*client, 0, true)->said, (std::vector<std::string>{"connected", "greeting"}));
+        }
         const auto heard = connects(*client, nth);
         const bool fired = t_fired;
         sound(*heard);

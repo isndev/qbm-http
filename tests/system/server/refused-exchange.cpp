@@ -160,7 +160,7 @@ protected:
             heard.threw = true;
         }
         int turns_dry = 0;
-        if (!heard.threw)
+        if (!heard.threw) {
             EXPECT_TRUE(pump(
                 [&] {
                     if (t_dry && t_fired && ++turns_dry > 20)
@@ -169,6 +169,7 @@ protected:
                 },
                 patience))
                 << "nobody told the one who asked";
+        }
         t_dry     = false;
         t_fail_in = 0;
         return kept;
@@ -200,8 +201,9 @@ protected:
             EXPECT_TRUE(heard.body == kBody) << "part of a body: " << heard.body.size();
             EXPECT_EQ(heard.cookie, kCookie) << "an answer without its cookie";
         }
-        if (!heard.answers.empty())
+        if (!heard.answers.empty()) {
             EXPECT_NE(heard.answers.front(), 403) << "the handler was given the request without its cookie";
+        }
         if (dry)
             anew(); // the server goes on; a QUIC connection it has ended lasts at its client until its own deadline
         const auto next = ask(path, 0);

@@ -516,8 +516,9 @@ TEST(Http1ParseAllocFailure, AParsedRequestHoldsNoMoreHeapThanTheServerCountsIt)
             return shape + ": " + std::to_string(weighed.heap) + " octets held, " + std::to_string(weighed.counted) + " counted, for "
                    + std::to_string(wire.size()) + " on the wire";
         };
-        if (short_entries && !kStlAllocatesBesideEachContainer)
+        if (short_entries && !kStlAllocatesBesideEachContainer) {
             EXPECT_LE(weighed.heap, weighed.counted) << said();
+        }
         EXPECT_LE(weighed.heap, 2 * weighed.counted) << said();
         ::testing::Test::RecordProperty(shape, std::to_string(weighed.heap) + "/" + std::to_string(weighed.counted));
         ++shapes;
