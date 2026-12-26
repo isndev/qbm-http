@@ -22,6 +22,11 @@
  * the end having failed under its hand-over: the connection's lookup pays the end, and the connection meets a fresh
  * engine.
  *
+ * And a connection refused at its start -- its ALPN is not HTTP/3's, or there is no memory for its engine -- with no
+ * memory even to record it refused: it is closed, and what the batch still holds of it, and of any connection first met
+ * in that batch, makes no engine; nothing of it is told to the application, its close neither. The next batch's
+ * connection is served.
+ *
  * Platforms: compiled wherever the module builds HTTP/3 (`QBM_HTTP_HAS_HTTP3`: Linux, macOS, Windows), registered
  * `REQUIRES quic ssl live`, and, as the module's other allocation-failure binaries, off clang's sanitizer runtimes that
  * define every new/delete form strong. MSVC's debug STL allocates a container proxy in operations the standard makes
@@ -33,16 +38,16 @@
  * Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
  * @ingroup Http
  */
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <new>
-#include <chrono>
-#include <cstdint>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <string>
 #include <thread>
@@ -324,6 +329,75 @@ public:
     }
 };
 
+/// A backend that tells the server the batch a case scripts, and answers nothing of the network: the streams it opens and
+/// the closes it is asked are written down, each connection's close told once, in the pass after.
+class Scripted final : public Fresh {
+    std::vector<std::uint64_t> _to_tell; ///< the connections whose close is to be told
+
+public:
+    std::vector<qb::io::quic::backend_event>             batch;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> closes; ///< the connection and the code of each close asked
+    int                                                  opened = 0;
+
+    Scripted() {
+        _to_tell.reserve(16); // a close is asked with no memory left
+        closes.reserve(16);
+    }
+    void
+    tell_connected(std::uint64_t const id, char const *const alpn) {
+        auto &told         = batch.emplace_back();
+        told.type          = qb::io::quic::backend_event::kind::connected;
+        told.connection_id = id;
+        told.text          = alpn;
+    }
+    /// The client's control stream: its type, then an empty SETTINGS.
+    void
+    tell_control_stream(std::uint64_t const id) {
+        auto &told         = batch.emplace_back();
+        told.type          = qb::io::quic::backend_event::kind::stream_data;
+        told.connection_id = id;
+        told.stream_id     = 2;
+        told.payload       = {std::byte{0x00}, std::byte{0x04}, std::byte{0x00}};
+    }
+    std::vector<qb::io::quic::backend_event>
+    drain_events() override {
+        auto events = std::exchange(batch, {});
+        for (auto const id : _to_tell) {
+            auto &told         = events.emplace_back();
+            told.type          = qb::io::quic::backend_event::kind::connection_closed;
+            told.connection_id = id;
+        }
+        _to_tell.clear();
+        return events;
+    }
+    void
+    on_udp_datagram(qb::io::quic::packet_view) override {}
+    std::vector<qb::io::quic::packet>
+    drain_packets() override {
+        return {};
+    }
+    std::uint64_t
+    open_stream(std::uint64_t, qb::io::quic::stream_direction) override {
+        return 3 + 4 * static_cast<std::uint64_t>(opened++);
+    }
+    void
+    send_stream_data(std::uint64_t, std::uint64_t, std::span<const std::byte>, bool) override {}
+    void
+    extend_stream_credit(std::uint64_t, std::uint64_t, std::uint64_t) override {}
+    void
+    send_datagram(std::uint64_t, std::span<const std::byte>) override {}
+    void
+    close_connection(std::uint64_t const id, std::uint64_t const code, std::string_view) override {
+        if (std::none_of(closes.begin(), closes.end(), [id](auto const &asked) { return asked.first == id; }))
+            _to_tell.push_back(id);
+        closes.emplace_back(id, code);
+    }
+    std::optional<std::uint64_t>
+    do_local_streams_left(std::uint64_t, qb::io::quic::stream_direction, qb::io::quic::backend_hook) const noexcept override {
+        return 100;
+    }
+};
+
 class GenSession;
 using GenCtx = qb::http::Context<GenSession>;
 /// A server whose application hooks write down, in order, what it is told of its connections; its route `/hold` keeps
@@ -343,6 +417,8 @@ public:
     /// listener's own close --, once; `reached` says it did.
     std::size_t fail_at = 0;
     bool        reached = false;
+    /// The connection whose `connected` the server reads with no memory at all.
+    std::uint64_t starved = 0;
 
     void
     on(qb::io::async::quic::event::connected const &ev) {
@@ -362,6 +438,23 @@ public:
     }
 
 protected:
+    void
+    dispatch(qb::io::async::quic::event::connected const &ev) override {
+        struct no_memory {
+            bool &reached;
+            bool  on;
+            ~no_memory() {
+                if (on)
+                    reached = disarm();
+                t_fail_more = 0;
+            }
+        } const refused{reached, starved != 0 && ev.connection_id == starved};
+        if (refused.on) {
+            t_fail_more = std::numeric_limits<std::size_t>::max();
+            arm(1);
+        }
+        Base::dispatch(ev);
+    }
     void
     dispatch(qb::io::async::quic::event::connection_closed const &ev) override {
         if (drops_peer_closes && ev.connection_id != 0) {
@@ -612,4 +705,52 @@ TEST_F(Http3GenerationAllocFailure, AConnectionToldWithoutAStartAfterAFailedEndM
     peer->disconnect();
     server->close();
     static_cast<void>(pump([] { return false; }, 50ms));
+}
+
+// A connection refused at its start with no memory at all, not even to record the refusal. Over a server that let the
+// refusal's own allocation out, the connection was not closed, and its next event made it an engine.
+TEST_F(Http3GenerationAllocFailure, AConnectionRefusedWithoutTheMemoryToRecordItIsClosedAndMakesNoEngine) {
+    for (char const *const alpn : {"hq-interop", "h3"}) {
+        for (bool const more_of_it : {true, false}) {
+            SCOPED_TRACE(std::string(alpn) + (more_of_it ? ", its control stream in the batch" : ", nothing more of it in the batch"));
+            auto  backend = std::make_unique<http3_generation_alloc_failure_test::Scripted>();
+            auto *probe   = backend.get();
+            auto  server  = http3_generation_alloc_failure_test::server_on(qb::http::test::ephemeral_udp_port(), std::move(backend));
+            ASSERT_TRUE(server);
+            constexpr std::uint64_t refused = 7, beside = 8, next = 9;
+            probe->tell_connected(refused, alpn);
+            if (more_of_it) {
+                probe->tell_control_stream(refused);
+                probe->tell_connected(beside, "h3");
+                probe->tell_control_stream(beside);
+            }
+            server->starved = refused;
+            try {
+                server->send_datagram(refused, std::string_view{"a call of the endpoint: its drain"});
+            } catch (std::bad_alloc const &) { // what the refused allocation let out, from the outermost call
+            }
+            ASSERT_TRUE(server->reached) << "the case proves nothing: no allocation was refused";
+            std::cout << "[refused, unrecorded] " << alpn << ": streams opened " << probe->opened << ", closes asked " << probe->closes.size()
+                      << ", engines " << ServerTestPeer::engines(*server) << ", the application heard " << server->hooks() << std::endl;
+            EXPECT_EQ(probe->opened, 0) << "an engine was made and bound";
+            EXPECT_EQ(ServerTestPeer::engines(*server), 0u);
+            EXPECT_EQ(server->hooks(), "") << "the application heard of a connection that never was";
+            ASSERT_FALSE(probe->closes.empty()) << "the refused connection was not closed";
+            EXPECT_EQ(probe->closes.front(), std::make_pair(refused, std::uint64_t{alpn == std::string_view{"h3"} ? 0x0102u : 0x0101u}));
+            for (auto const id : {refused, beside}) {
+                const bool closed =
+                    std::any_of(probe->closes.begin(), probe->closes.end(), [id](auto const &asked) { return asked.first == id; });
+                EXPECT_EQ(closed, id == refused || more_of_it) << "connection " << id;
+            }
+            const auto asked = probe->closes.size();
+            probe->tell_connected(next, "h3");
+            probe->tell_control_stream(next);
+            server->send_datagram(next, std::string_view{"another"});
+            EXPECT_EQ(server->hooks(), "[connected 9]") << "the next batch's connection is served";
+            EXPECT_EQ(ServerTestPeer::engines(*server), 1u);
+            EXPECT_EQ(probe->opened, 3);
+            EXPECT_EQ(probe->closes.size(), asked);
+            server->close();
+        }
+    }
 }

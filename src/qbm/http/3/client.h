@@ -245,9 +245,10 @@ private:
     int _read_depth        = 0;
     int _submit_depth      = 0;
     int _failure_callbacks = 0; ///< handle_connection_failure() runs its callbacks: the coroutine connect() answers at once
-    /// This client closed its connection for an error of the server's -- an HTTP/3 read or write error nghttp3 found
-    /// (close_http3_connection()): what was in flight fails `protocol`. Cleared at each connect (Huly QB-1284).
-    bool _closed_for_protocol_error = false;
+    /// What was in flight fails with when this client closed its connection itself (close_http3_connection()): `protocol`
+    /// for an error of the server's -- an HTTP/3 read or write error nghttp3 found --, `std::errc::not_enough_memory` when
+    /// there was no memory here to read or write. None otherwise; cleared at each connect (Huly QB-1284).
+    std::error_code _closed_for;
     // Empty value means explicit disconnect; a nonempty value is a transport failure.
     std::optional<std::string> _deferred_close;
     /// The QUIC backend was replaced under the connection this client held, or under its attempt (dispatch(backend_replaced)):
@@ -322,8 +323,8 @@ private:
             return _by_stream.bucket_count();
         }
         /// @p context in flight on @p stream_id, unless a request is held there already. Nothing is held when an
-        /// allocation fails.
-        void hold(std::uint64_t stream_id, std::unique_ptr<RequestContext> context);
+        /// allocation fails, and @p context stays the caller's.
+        void hold(std::uint64_t stream_id, std::unique_ptr<RequestContext> &context);
         /// The request at @p it, out of the registry and of the index; @return it.
         [[nodiscard]] std::unique_ptr<RequestContext> release(iterator it) noexcept;
         /// Every request, out: the map as it was, for what answers them in its order; the index is empty.
@@ -732,14 +733,15 @@ private:
     /// A connection that ended or never came up: what was written on it fails with @p in_flight, what was not
     /// `unavailable` (Huly QB-1284). Where no connection came up -- dial(), next_attempt(), the connect's deadline, an
     /// ALPN refused, own streams refused -- no request is in flight: @p in_flight has no reader, every request fails `unavailable`.
-    void handle_connection_failure(std::string const &error, std::error_code const &in_flight, from who = from::the_loop);
+    void handle_connection_failure(std::string_view error, std::error_code const &in_flight, from who = from::the_loop);
     /// What a request in flight fails with when its connection ends without an error a stream told: `protocol` when
-    /// this client closed it for an error of the server's (`_closed_for_protocol_error`), `connection_closed` otherwise.
+    /// this client closed it for an error of the server's, `std::errc::not_enough_memory` when it did for want of memory
+    /// (`_closed_for`), `connection_closed` otherwise.
     [[nodiscard]] std::error_code ended_in_flight() const noexcept;
     /// Close an unsuccessful QUIC attempt without delivering its own close event twice; @p app_error_code goes on the wire.
     void close_failed_transport(std::string_view reason, std::uint64_t app_error_code = 0) noexcept;
     /// Fail every pending/active request and batch with @p error.
-    [[nodiscard]] std::exception_ptr fail_all_requests(std::string const &error, std::error_code const &in_flight, from who = from::the_loop);
+    [[nodiscard]] std::exception_ptr fail_all_requests(std::string_view error, std::error_code const &in_flight, from who = from::the_loop);
     /// The destructor's last step, after the close: what no pass could answer -- an allocation failed -- out of the
     /// client's tables, then destroyed, unheard, while the client is whole -- and the callbacks it refused meanwhile. With
     /// nothing left, empty tables swapped.
@@ -747,10 +749,10 @@ private:
     void complete_disconnect(
         from who = from::the_loop); ///< The close itself, no read or submission on the stack: starts, at its end, a connect() queued meanwhile
     /// Fail the active request on @p stream_id with @p status and @p error.
-    void fail_request(std::uint64_t stream_id, std::string const &error, qb::http::status status, std::error_code const &failure,
+    void fail_request(std::uint64_t stream_id, std::string_view error, qb::http::status status, std::error_code const &failure,
                       from who = from::the_loop);
     /// Fail the pending request with @p request_id with @p status and @p error.
-    void fail_pending_request(RequestContext &waits, std::string const &error, qb::http::status status, std::error_code const &failure);
+    void fail_pending_request(RequestContext &waits, std::string_view error, qb::http::status status, std::error_code const &failure);
     /// Whether an answer @p who gives is given now, or kept for the client's turn (the rule above `_owed`).
     [[nodiscard]] bool given_now(from who) const noexcept;
     /// Calls @p fn, a callback of the program, now: counted while it runs. The caller holds the client; what @p fn throws
@@ -776,7 +778,7 @@ private:
     void tell_connect(ConnectionCallback &callback, bool ok, std::string const &error, from who);
     /// The outcome of the connect()s that @p waited, taken out of the client: every one hears, whatever another throws or
     /// ends. @return the first exception, for the program's call to throw on; none under the loop, which contains them.
-    std::exception_ptr tell_connects(qb::http::detail::callable_list<ConnectionCallback> waited, bool ok, std::string const &error, from who);
+    std::exception_ptr tell_connects(qb::http::detail::callable_list<ConnectionCallback> waited, bool ok, std::string_view error, from who);
     /// The answer of @p batch, out of the registry, told to its callback, which ends with that call: now, or kept.
     void tell_batch(BatchRequestContext &batch, from who, std::uint64_t batch_id);
     /// The answer of one request -- its response, a failure, a refusal --: its timer is stopped first; a member of a
@@ -785,8 +787,8 @@ private:
     void give(RequestContext &ctx, qb::http::Response &&response, from who = from::the_loop);
     /// One member of a batch has its answer: recorded; the batch's callback is told when it was the last.
     void batch_member_answered(std::uint64_t batch_id, std::size_t index, qb::http::Response &&response, from who);
-    /// Asks the client's turn of the loop, if it is not asked.
-    void ask_turn() noexcept;
+    /// Asks the client's turn of the loop, if it is not asked; false when it cannot be (an allocation).
+    bool ask_turn() noexcept;
     /// The client's turn: what was owed as it starts is heard, in order.
     void run_turn() noexcept;
     /// Arm the one-shot connect-timeout callback, for what is left of the connect timeout.
@@ -822,8 +824,10 @@ private:
     [[nodiscard]] bool has_pending_or_active_work() const noexcept;
     /// Build a text/plain error response with @p status and @p message.
     /// A response the client makes itself, `Response::failure` @p failure: a required argument of every function that
-    /// makes one, so that no site can leave it out (Huly QB-1284).
-    [[nodiscard]] qb::http::Response create_error_response(qb::http::status status, std::string const &message, std::error_code const &failure);
+    /// makes one, so that no site can leave it out (Huly QB-1284). Its text or its fields are left out when there is no memory
+    /// for them, never its status nor its failure.
+    [[nodiscard]] static qb::http::Response create_error_response(qb::http::status status, std::string_view message,
+                                                                  std::error_code const &failure) noexcept;
 };
 
 /// Convenience lowercase alias for Client.

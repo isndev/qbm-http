@@ -514,7 +514,7 @@ struct ClientTestPeer {
             auto context        = std::make_unique<RequestContext>();
             context->request_id = base + i;
             context->stream_id  = base + 4 * i;
-            client._active_requests.hold(base + 4 * i, std::move(context));
+            client._active_requests.hold(base + 4 * i, context);
         }
         for (std::size_t i = 0; i < grown; ++i) {
             const auto held = client._active_requests.find(base + 4 * i);

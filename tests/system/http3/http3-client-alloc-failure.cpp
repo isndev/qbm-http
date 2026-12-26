@@ -625,63 +625,47 @@ TEST_F(Http3ClientAllocFailure, TheDestructionTellsTheRequestInFlight) {
     EXPECT_EQ(planted.in_flight.status, 503) << planted.in_flight.text();
 }
 
-// The destructor answers every request of the client: its pass, then the close's -- each allocates for itself, its
-// reason first. When neither can (the next two allocations fail: the two passes' reasons), no response can be made and
-// nothing is heard; what was left in the client's tables was destroyed with them, after the destructor's body, each
-// callback's destructor -- what it holds may reach the client -- run inside the table it was in, the client's members
-// going. The requests leave the tables first, which stay whole and empty, and are destroyed while the client is whole:
-// at each callback's destruction, the table its request was in -- in flight, queued, the batches -- holds none.
-TEST_F(Http3ClientAllocFailure, ADestructionWhosePassesCannotAllocateDestroysItsRequestsOutOfItsTables) {
+// The destructor answers every request of the client whatever memory there is: the texts it gives are left out when there is
+// none, never an answer. With the next allocation failing, the next two, or every one: the request in flight fails
+// `connection_closed`, the queued one -- the batch's members too -- `unavailable`, each once. And each callback's destructor
+// -- what it holds may reach the client -- runs out of the table its request was in, the client whole.
+TEST_F(Http3ClientAllocFailure, ADestructionWithNoMemoryAnswersEveryRequestOutOfItsTables) {
     using namespace http3_client_alloc_failure_test;
-    ThreeTables tables;
-    ASSERT_TRUE(tables.plant()) << tables.why;
-    arm(2);
-    tables.client.reset();
-    const bool both  = t_fail_in == 0;
-    const bool fired = disarm();
-    std::cout << "[destruction] the two passes' allocations failed " << (both && fired) << "; heard: in flight " << tables.in_flight.count
-              << ", queued " << tables.queued.count << ", batch " << tables.batch_heard << "; destroyed with its table holding: in flight "
-              << tables.in_flight_seen.destroyed << "/" << tables.in_flight_seen.held << ", queued " << tables.queued_seen.destroyed << "/"
-              << tables.queued_seen.held << ", batch " << tables.batch_seen.destroyed << "/" << tables.batch_seen.held << std::endl;
-    ASSERT_TRUE(both && fired) << "the case proves nothing: the destruction did not reach two allocations";
-    ASSERT_EQ(tables.in_flight.count + tables.queued.count + tables.batch_heard, 0)
-        << "the case proves nothing: a pass answered (the allocations that failed were others)";
-    EXPECT_EQ(tables.in_flight_seen.destroyed, 1);
-    EXPECT_EQ(tables.queued_seen.destroyed, 1);
-    EXPECT_EQ(tables.batch_seen.destroyed, 1);
-    EXPECT_EQ(tables.in_flight_seen.held, 0u) << "the request in flight was destroyed inside the client's table of them";
-    EXPECT_EQ(tables.queued_seen.held, 0u) << "the queued request was destroyed inside the client's queue";
-    EXPECT_EQ(tables.batch_seen.held, 0u) << "the batch was destroyed inside the client's table of batches";
+    for (const int failing : {1, 2, 1000}) {
+        SCOPED_TRACE("the next " + std::to_string(failing) + " allocations fail");
+        ThreeTables tables;
+        ASSERT_TRUE(tables.plant()) << tables.why;
+        arm(failing);
+        tables.client.reset();
+        ASSERT_TRUE(disarm()) << "the case proves nothing: the destruction made no allocation";
+        std::cout << "[destruction] " << failing << " allocations failing; heard: in flight " << tables.in_flight.text() << "; queued "
+                  << tables.queued.text() << "; batch " << tables.batch_heard << " (" << tables.batch.size()
+                  << " answers); destroyed with its table holding: in flight " << tables.in_flight_seen.destroyed << "/"
+                  << tables.in_flight_seen.held << ", queued " << tables.queued_seen.destroyed << "/" << tables.queued_seen.held << ", batch "
+                  << tables.batch_seen.destroyed << "/" << tables.batch_seen.held << std::endl;
+        EXPECT_EQ(tables.in_flight.count, 1);
+        EXPECT_EQ(tables.in_flight.status, 503);
+        EXPECT_EQ(tables.in_flight.failure, client_errc::connection_closed) << tables.in_flight.text();
+        EXPECT_EQ(tables.queued.count, 1);
+        EXPECT_EQ(tables.queued.failure, client_errc::unavailable) << tables.queued.text();
+        ASSERT_EQ(tables.batch_heard, 1);
+        ASSERT_EQ(tables.batch.size(), 2u);
+        for (auto const &answer : tables.batch)
+            EXPECT_EQ(answer.failure, client_errc::unavailable);
+        EXPECT_EQ(tables.in_flight_seen.destroyed, 1);
+        EXPECT_EQ(tables.queued_seen.destroyed, 1);
+        EXPECT_EQ(tables.batch_seen.destroyed, 1);
+        EXPECT_EQ(tables.in_flight_seen.held, 0u) << "the request in flight was destroyed inside the client's table of them";
+        EXPECT_EQ(tables.queued_seen.held, 0u) << "the queued request was destroyed inside the client's queue";
+        EXPECT_EQ(tables.batch_seen.held, 0u) << "the batch was destroyed inside the client's table of batches";
+    }
 }
 
-// When the destructor's pass alone cannot allocate (the next allocation fails: its reason), the close's pass answers
-// every request, once: in flight `connection_closed`, queued -- the batch's members too -- `unavailable`. Nothing is
-// destroyed unheard.
-TEST_F(Http3ClientAllocFailure, ADestructionWhoseFirstPassCannotAllocateIsAnsweredByItsClose) {
-    using namespace http3_client_alloc_failure_test;
-    ThreeTables tables;
-    ASSERT_TRUE(tables.plant()) << tables.why;
-    arm(1);
-    tables.client.reset();
-    ASSERT_TRUE(disarm()) << "the case proves nothing: the destruction made no allocation";
-    std::cout << "[destruction] the first pass's allocation failed; heard: in flight " << tables.in_flight.text() << "; queued "
-              << tables.queued.text() << "; batch " << tables.batch_heard << " (" << tables.batch.size() << " answers)" << std::endl;
-    EXPECT_EQ(tables.in_flight.count, 1);
-    EXPECT_EQ(tables.in_flight.failure, client_errc::connection_closed) << tables.in_flight.text();
-    EXPECT_EQ(tables.queued.count, 1);
-    EXPECT_EQ(tables.queued.failure, client_errc::unavailable) << tables.queued.text();
-    ASSERT_EQ(tables.batch_heard, 1);
-    ASSERT_EQ(tables.batch.size(), 2u);
-    for (auto const &answer : tables.batch)
-        EXPECT_EQ(answer.failure, client_errc::unavailable);
-    EXPECT_EQ(tables.in_flight_seen.destroyed + tables.queued_seen.destroyed + tables.batch_seen.destroyed, 3);
-}
-
-// What a request's callback holds is destroyed under that exit, and its destructor asks the client for more -- a request,
+// What a request's callback holds is destroyed under that destruction, and its destructor asks the client for more -- a request,
 // a batch of two, a connect(): a client being destroyed answers each inside its call, 503 `unavailable` -- the batch's
 // two members alike --, and refuses the connect() by its return value, its callback never called; nothing enters the
-// tables the exit has emptied, where it would be destroyed with the client's members.
-TEST_F(Http3ClientAllocFailure, WhatADestructorAsksUnderTheDestructionsExitIsAnsweredInsideItsCallNeverQueued) {
+// tables the destruction has emptied, where it would be destroyed with the client's members.
+TEST_F(Http3ClientAllocFailure, WhatADestructorAsksUnderTheDestructionIsAnsweredInsideItsCallNeverQueued) {
     using namespace http3_client_alloc_failure_test;
     ThreeTables tables;
     ASSERT_TRUE(tables.plant()) << tables.why;
@@ -694,14 +678,13 @@ TEST_F(Http3ClientAllocFailure, WhatADestructorAsksUnderTheDestructionsExitIsAns
     tables.client.reset();
     const bool both  = t_fail_in == 0;
     const bool fired = disarm();
-    std::cout << "[destruction] under the exit: the push returned " << seen.pushed << ", heard " << seen.heard_in_push << " inside it ("
+    std::cout << "[destruction] under it: the push returned " << seen.pushed << ", heard " << seen.heard_in_push << " inside it ("
               << seen.answer.text() << "); the batch returned " << seen.batch_pushed << ", heard " << seen.batch_heard_in_push << " inside it ("
               << seen.batch.size() << " answers); connect() returned " << seen.connected << ", told " << seen.told
               << "; the tables then: queued " << seen.queued << ", in flight " << seen.in_flight << ", batches " << seen.batches << std::endl;
     ASSERT_TRUE(both && fired) << "the case proves nothing: the destruction did not reach two allocations";
-    ASSERT_EQ(tables.in_flight.count + tables.queued.count + tables.batch_heard, 0)
-        << "the case proves nothing: a pass answered (the allocations that failed were others)";
-    ASSERT_EQ(seen.destroyed, 1) << "the case proves nothing: the object was not destroyed under the exit";
+    EXPECT_EQ(tables.in_flight.count + tables.queued.count + tables.batch_heard, 3) << "an answer was lost";
+    ASSERT_EQ(seen.destroyed, 1) << "the case proves nothing: the object was not destroyed under the destruction";
     EXPECT_TRUE(seen.pushed);
     EXPECT_EQ(seen.heard_in_push, 1) << "the request was not answered inside its push";
     EXPECT_EQ(seen.answer.count, 1);
@@ -717,9 +700,9 @@ TEST_F(Http3ClientAllocFailure, WhatADestructorAsksUnderTheDestructionsExitIsAns
     }
     EXPECT_FALSE(seen.connected) << "connect() was accepted from under the destruction";
     EXPECT_EQ(seen.told, 0) << "the callback of a refused connect() was called";
-    EXPECT_EQ(seen.queued, 0u) << "a request asked under the exit entered the client's queue";
+    EXPECT_EQ(seen.queued, 0u) << "a request asked under the destruction entered the client's queue";
     EXPECT_EQ(seen.in_flight, 0u);
-    EXPECT_EQ(seen.batches, 0u) << "a batch asked under the exit entered the client's table of batches";
+    EXPECT_EQ(seen.batches, 0u) << "a batch asked under the destruction entered the client's table of batches";
 }
 
 // The scheduling fails a second time in a row, at a push: the request is answered `unavailable` at once, never queued

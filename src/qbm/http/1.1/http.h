@@ -1198,8 +1198,11 @@ public:
      */
     bool
     drain(qb::duration deadline, std::function<void(qb::http::drain_outcome)> on_drained = {}) {
-        if (!_drain.begin(std::move(on_drained)))
+        if (_drain.started())
             return false;
+        auto made = qb::http::detail::drain_state::prepare(std::move(on_drained), [this]() noexcept { drain_deadline_reached(); });
+        if (!_drain.begin(std::move(made), deadline))
+            return false;          // begun as the callback moved, which is the program's code
         this->stop();              // the accept watcher
         this->transport().close(); // and the listening socket: a new connection is refused
         for (auto const &[id, session] : this->sessions()) {
@@ -1214,11 +1217,8 @@ public:
             _drain.report(qb::http::drain_outcome::drained, "HTTP/1.1");
             return true;
         }
-        if (deadline <= qb::duration::zero()) {
+        if (deadline <= qb::duration::zero())
             drain_deadline_reached();
-            return true;
-        }
-        _drain.arm_deadline(deadline, [this]() noexcept { drain_deadline_reached(); });
         return true;
     }
 

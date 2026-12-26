@@ -13,9 +13,9 @@
  * run makes fewer than n allocations, twice: the task a client asks of the loop allocates only where the loop's queue has no
  * room left, with a standard library that keeps a small closure in place, so the second time that queue is filled first.
  *
- * A client destroyed with no memory left -- the n-th allocation fails, and every one after it -- gives the answers it can and
- * ends the other callbacks unheard: the process goes on here too, whatever the standard library allocates to make an empty
- * container (a std::deque, with libstdc++).
+ * A client destroyed with no memory left -- the n-th allocation fails, and every one after it -- gives every answer all the
+ * same: an answer the client makes itself keeps its status and its failure whatever its text could be given. The process goes
+ * on here too, whatever the standard library allocates to make an empty container (a std::deque, with libstdc++).
  *
  * MSVC's debug STL allocates a container proxy in operations the standard makes noexcept: an injected failure there ends
  * the process inside the library, so the cases skip under _ITERATOR_DEBUG_LEVEL > 0.
@@ -238,14 +238,10 @@ every_allocation(Once &&once, int const owed = 2) {
             const auto which = "allocation " + std::to_string(nth) + (full ? ", the loop's queue full" : "");
             EXPECT_EQ(run.ends, 1) << which;
             EXPECT_EQ(run.before, owed) << which << ": an answer owed before was lost";
-            // An answer whose response cannot be made ends unheard, once the client reads nothing of its own: with nothing owed,
-            // what that end pushes is answered inside its push, as the program's own pushes are, and no deeper.
-            EXPECT_LE(run.again_under_an_end, owed == 0 && run.heard == 0 ? 1 : 0)
-                << which << ": a refusal was heard from inside the end of a closure";
-            if (!run.fired) {
-                EXPECT_EQ(run.heard, 1) << "with no failure";
+            EXPECT_EQ(run.heard, 1) << which << ": the answer was lost";
+            EXPECT_EQ(run.again_under_an_end, 0) << which << ": a refusal was heard from inside the end of a closure";
+            if (!run.fired)
                 break;
-            }
             ++runs;
             heard += run.heard;
             ASSERT_LT(nth, 4000u) << "the armed part never ends";
@@ -344,6 +340,40 @@ TYPED_TEST(ClientAllocFailure, ARefusalKeptForTheClientsTurnIsHeardOrItsPushThro
     });
 }
 
+// The same with nothing owed, pushed from a callback of the client's: the turn that hears its refusal is asked of the loop by
+// this push. Refused that too, the refusal is heard inside the push: nothing else is due to ask a turn, and nobody was told.
+TYPED_TEST(ClientAllocFailure, ARefusalNoTurnCanBeAskedForIsHeardOrItsPushThrows) {
+    QBM_CLIENT_ALLOC_SKIP_IN_MSVC_DEBUG();
+    qb::io::async::init();
+    every_allocation(
+        [](std::size_t const nth, Told &run, bool const full) {
+            auto              client = make_client<TypeParam>();
+            qb::http::Request elsewhere{qb::io::uri{TypeParam::another}};
+            auto              again    = elsewhere;
+            auto              callback = watched<TypeParam>(*client, run);
+            if (full) {
+                ASSERT_TRUE(fill_the_loops_queue());
+            }
+            ASSERT_TRUE(client->push_request(elsewhere, [&](qb::http::Response) {
+                ++run.before;
+                arm(nth);
+                try {
+                    static_cast<void>(client->push_request(std::move(again), std::move(callback)));
+                } catch (std::bad_alloc const &) {
+                    run.threw = true;
+                }
+                run.fired = disarm();
+                callback  = nullptr;
+            }));
+            turns(4);
+            EXPECT_EQ(run.heard + (run.threw ? 1 : 0), 1) << "allocation " << nth << ": heard " << run.heard << ", threw " << run.threw;
+            run.destroying = true;
+            client.reset();
+            turns();
+        },
+        1);
+}
+
 // A queued request that disconnect() fails while an answer is owed: its answer is given where the client has no caller to hear
 // of a failure. An allocation that fails there is logged, or leaves disconnect(), or the answer is heard at once: the process
 // goes on, what was owed before is heard, and the closure ends once.
@@ -362,7 +392,7 @@ TYPED_TEST(ClientAllocFailure, AQueuedRequestAnsweredAtOnceNeverEndsTheProcess) 
 }
 
 // A client destroyed with no memory left, whichever allocation of its destructor is the first to fail. Two requests queued, a
-// batch and a connect(): each callback ends once, heard or not, and what its end asks finds the client whole.
+// batch and a connect(): each callback is heard and ends once, and what its end asks finds the client whole.
 TYPED_TEST(ClientAllocFailure, AClientDestroyedWithNoMemoryLeftEndsEveryCallbackOnce) {
     QBM_CLIENT_ALLOC_SKIP_IN_MSVC_DEBUG();
     qb::io::async::init();
@@ -380,7 +410,6 @@ TYPED_TEST(ClientAllocFailure, AClientDestroyedWithNoMemoryLeftEndsEveryCallback
             client.disconnect();
         }
     };
-    int unheard = 0;
     for (std::size_t nth = 1;; ++nth) {
         int        ends = 0, heard = 0, refused = 0;
         auto       client = make_client<TypeParam>();
@@ -399,16 +428,12 @@ TYPED_TEST(ClientAllocFailure, AClientDestroyedWithNoMemoryLeftEndsEveryCallback
         const bool fired = disarm();
         EXPECT_EQ(ends, 4) << "no memory from allocation " << nth << " on";
         EXPECT_EQ(refused, 4) << "no memory from allocation " << nth << " on: a refused callback never ended";
-        EXPECT_LE(heard, 4);
-        unheard += 4 - heard;
+        EXPECT_EQ(heard, 4) << "no memory from allocation " << nth << " on: a callback ended unheard";
         turns();
-        if (!fired) {
-            EXPECT_EQ(heard, 4) << "with no failure";
+        if (!fired)
             break;
-        }
         ASSERT_LT(nth, 4000u) << "the destructor never ends";
     }
-    EXPECT_GT(unheard, 0) << "no failure left a callback unheard: the case reads nothing";
 }
 
 // Queued requests alone, and the end of the first unheard closes the client again: the queue it empties is not the one being

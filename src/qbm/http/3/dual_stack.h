@@ -339,8 +339,10 @@ public:
                 done(joint->deadline ? qb::http::drain_outcome::deadline : qb::http::drain_outcome::drained);
             }
         };
-        (void) _http2->drain(deadline, report);
-        (void) _http3->drain(deadline, report);
+        auto h2 = _http2->prepare_drain(report); // both, or neither when there is no memory for one (Huly QB-1284)
+        auto h3 = _http3->prepare_drain(report);
+        (void) _http2->begin_drain(std::move(h2), deadline);
+        (void) _http3->begin_drain(std::move(h3), deadline);
         return true;
     }
 

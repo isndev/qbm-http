@@ -1548,8 +1548,25 @@ public:
      */
     bool
     drain(qb::duration deadline, std::function<void(qb::http::drain_outcome)> on_drained = {}) {
-        if (!_drain.begin(std::move(on_drained)))
+        if (_drain.started())
             return false;
+        return begin_drain(prepare_drain(std::move(on_drained)), deadline);
+    }
+
+private:
+    template <typename, typename>
+    friend class qb::http::dual_stack_server; // drains two servers, or neither when there is no memory for one
+
+    [[nodiscard]] qb::http::detail::drain_state::prepared
+    prepare_drain(std::function<void(qb::http::drain_outcome)> on_drained) {
+        return qb::http::detail::drain_state::prepare(std::move(on_drained), [this]() noexcept { drain_deadline_reached(); });
+    }
+
+    /// drain(), what it asks memory for made (prepare_drain()).
+    bool
+    begin_drain(qb::http::detail::drain_state::prepared made, qb::duration deadline) {
+        if (!_drain.begin(std::move(made), deadline))
+            return false;          // begun as the callback moved, which is the program's code
         this->stop();              // the accept watcher
         this->transport().close(); // and the listening socket: a new connection is refused
         for (auto const &[id, session] : this->sessions()) {
@@ -1560,14 +1577,12 @@ public:
             _drain.report(qb::http::drain_outcome::drained, "HTTP/2");
             return true;
         }
-        if (deadline <= qb::duration::zero()) {
+        if (deadline <= qb::duration::zero())
             drain_deadline_reached();
-            return true;
-        }
-        _drain.arm_deadline(deadline, [this]() noexcept { drain_deadline_reached(); });
         return true;
     }
 
+public:
     /**
      * @brief Whether drain() was called (the drain may be over: see its callback).
      */

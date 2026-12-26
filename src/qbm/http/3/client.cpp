@@ -27,6 +27,7 @@ namespace qb::http3 {
 
 using qb::http::detail::call_and_end; // a callback heard once, ended inside its call (Huly QB-1284)
 using qb::http::detail::notify;       // a user callback's call: contained while the client is being destroyed (Huly QB-1246)
+using qb::http::detail::reason_text;  // a text for people: what there is no memory for is left out
 
 // The engine opens this client's own endpoint call_scope around its connection's drain: never the no-op of an owner that is no
 // endpoint (Huly QB-1283).
@@ -53,10 +54,29 @@ struct FailureScope {
 /// In place of an answer kept for the client's turn that is taken back: its turn comes, and nothing is heard.
 void
 unheard() noexcept {}
+
+/// What a request fails with when there was no memory to go on with it once it was sent: it may have been processed.
+[[nodiscard]] std::error_code
+no_memory() noexcept {
+    return std::make_error_code(std::errc::not_enough_memory);
+}
+
+/// Why a connection ends, for `_deferred_close`, where no text at all means a disconnect() of the program's: cut short
+/// with no memory, it still says something -- a text every standard library holds in the string itself.
+template <typename... Parts>
+[[nodiscard]] std::string
+close_reason(Parts const &...parts) noexcept {
+    auto text = reason_text(parts...);
+    if (text.empty()) {
+        text = "closed";
+    }
+    return text;
+}
+
 /// An HTTP/3 error code for people: its RFC 9114 §8.1 name and its value -- what a server's reset said, named in the text
 /// of the request it fails (Huly QB-1284).
 [[nodiscard]] std::string
-h3_error_code_text(std::uint64_t const code) {
+h3_error_code_text(std::uint64_t const code) noexcept {
     static constexpr const char *names[] = {
         "H3_NO_ERROR",
         "H3_GENERAL_PROTOCOL_ERROR",
@@ -76,10 +96,8 @@ h3_error_code_text(std::uint64_t const code) {
         "H3_CONNECT_ERROR",
         "H3_VERSION_FALLBACK"
     };
-    char       digits[16];
-    const auto end  = std::to_chars(digits, digits + sizeof(digits), code, 16).ptr;
-    const auto name = code >= 0x100 && code - 0x100 < std::size(names) ? names[code - 0x100] : "unknown";
-    return std::string(name) + " (0x" + std::string(digits, end) + ")";
+    return reason_text(code >= 0x100 && code - 0x100 < std::size(names) ? names[code - 0x100] : "unknown", " (0x",
+                       qb::http::detail::digits(code, 16), ")");
 }
 } // namespace
 
@@ -187,13 +205,16 @@ Client::owe(Answer answer, std::uint64_t request, std::uint64_t batch) noexcept 
         qb::http::detail::contained("HTTP/3", [&] { call_now([&] { kept ? (*kept)() : answer(); }); });
         return;
     }
-    ask_turn();
+    if (!ask_turn()) {
+        _owed.pop_back(); // no turn could be asked either, and nothing else is due to ask one: heard now, as above
+        qb::http::detail::contained("HTTP/3", [&] { call_now([&] { (*kept)(); }); });
+    }
 }
 
-void
+bool
 Client::ask_turn() noexcept {
     if (_turn_asked) {
-        return;
+        return true;
     }
     try {
         qb::io::async::defer([weak_self = weak_from_this()] {
@@ -203,8 +224,9 @@ Client::ask_turn() noexcept {
         });
         _turn_asked = true; // once it is asked: had defer() thrown, nothing would ask again
     } catch (...) {
-        // no turn could be asked (an allocation): the next answer kept asks, or the turn under way, or the destructor hears
+        // no turn could be asked (an allocation): what was kept for it is heard by who asked
     }
+    return _turn_asked;
 }
 
 void
@@ -221,9 +243,7 @@ Client::run_turn() noexcept {
         // No caller is left to hear what it throws. It ends inside the call, where what its closure's end pushes is kept.
         qb::http::detail::contained("HTTP/3", [&] { call_now([&] { call_and_end(answer); }); });
     }
-    if (!_owed.empty()) {
-        ask_turn(); // asked already by the answer that was kept, unless that could not be (an allocation): asked again here
-    }
+    // What was kept meanwhile has asked its own turn: nothing stays owed that no turn was asked for (owe()).
 }
 
 void
@@ -278,7 +298,9 @@ Client::tell_connect(ConnectionCallback &callback, bool ok, std::string const &e
             if (now) {
                 call_and_end(callback, ok, error);
             } else {
-                owe([ok, error, callback = std::exchange(callback, nullptr)]() mutable { call_and_end(callback, ok, error); });
+                owe([ok, error = reason_text(error), callback = std::exchange(callback, nullptr)]() mutable {
+                    call_and_end(callback, ok, error);
+                });
             }
         });
     } catch (...) {
@@ -287,11 +309,12 @@ Client::tell_connect(ConnectionCallback &callback, bool ok, std::string const &e
 }
 
 std::exception_ptr
-Client::tell_connects(qb::http::detail::callable_list<ConnectionCallback> waited, bool ok, std::string const &error, from who) {
+Client::tell_connects(qb::http::detail::callable_list<ConnectionCallback> waited, bool ok, std::string_view error, from who) {
     std::exception_ptr thrown;
+    const std::string  told = reason_text(error);
     while (const auto one = waited.take_first()) {
         try {
-            notify(_destroying, "HTTP/3", [&] { tell_connect(one->callable, ok, error, who); });
+            notify(_destroying, "HTTP/3", [&] { tell_connect(one->callable, ok, told, who); });
         } catch (...) {
             if (!thrown) {
                 thrown = std::current_exception();
@@ -443,24 +466,23 @@ Client::connect_from(ConnectionCallback &callback, std::chrono::steady_clock::ti
 
 std::error_code
 Client::ended_in_flight() const noexcept {
-    return _closed_for_protocol_error ? make_error_code(qb::http::client_errc::protocol)
-                                      : make_error_code(qb::http::client_errc::connection_closed);
+    return _closed_for ? _closed_for : make_error_code(qb::http::client_errc::connection_closed);
 }
 
 bool
 Client::dial(std::vector<qb::io::endpoint> candidates, ConnectionCallback &callback, std::chrono::steady_clock::time_point began,
              std::error_code const &resolution) {
-    auto              owner    = weak_from_this().lock();
-    const auto *const waits    = callback ? _connection_callbacks.push_back(std::move(callback)) : nullptr;
-    const auto        epoch    = ++_connect_epoch;
-    _is_connecting             = true;
-    _h3_ready                  = false;
-    _closed_for_protocol_error = false; // a new connection: what this one ends is judged anew (QB-1284)
-    _remote_shutdown           = false;
-    _connect_deadline          = _connect_timeout > qb::duration::zero() ? began + _connect_timeout : std::chrono::steady_clock::time_point{};
-    _connect_next              = 0;
-    _refused_at_start          = 0;
-    _connect_candidates        = std::move(candidates);
+    auto              owner = weak_from_this().lock();
+    const auto *const waits = callback ? _connection_callbacks.push_back(std::move(callback)) : nullptr;
+    const auto        epoch = ++_connect_epoch;
+    _is_connecting          = true;
+    _h3_ready               = false;
+    _closed_for             = {}; // a new connection: what this one ends is judged anew (QB-1284)
+    _remote_shutdown        = false;
+    _connect_deadline       = _connect_timeout > qb::duration::zero() ? began + _connect_timeout : std::chrono::steady_clock::time_point{};
+    _connect_next           = 0;
+    _refused_at_start       = 0;
+    _connect_candidates     = std::move(candidates);
     // What throws from here on leaves nothing that connects: the next call dials, and this one's callback ends unheard (Huly
     // QB-1284).
     struct attempt_scope {
@@ -811,7 +833,7 @@ Client::end_replaced_connection(std::uint64_t const epoch) {
     static constexpr std::string_view reason = "HTTP/3 connection ended: its QUIC backend was replaced";
     close_failed_transport(reason);
     try {
-        handle_connection_failure(std::string(reason), ended_in_flight());
+        handle_connection_failure(reason, ended_in_flight());
     } catch (...) {
         start_deferred_connect();
         throw;
@@ -855,7 +877,7 @@ Client::prepare_request(qb::http::Request &request) {
     // client may send --: a qb server closed the connection for it, and every request on it failed for the fault of one.
     // The second, made absolute below, named another resource, and was sent (Huly QB-1246).
     if (const char *why = qb::http::detail::unsendable_target(request.uri())) {
-        return create_error_response(qb::http::status::BAD_REQUEST, std::string("HTTP/3 request URI cannot be sent: ") + why,
+        return create_error_response(qb::http::status::BAD_REQUEST, reason_text("HTTP/3 request URI cannot be sent: ", why),
                                      qb::http::client_errc::refused);
     }
     ensure_absolute_uri(request);
@@ -1467,10 +1489,10 @@ Client::submit_pending(from who, std::uint64_t own_request, std::uint64_t own_ba
             // engine wrote them again on the QPACK encoder's stream, which lives on past the request's -- the peer read
             // an instruction twice (H3_QPACK_ENCODER_STREAM_ERROR) or kept another table than ours. drain() counts them
             // now (a send throws only for a refusal, Huly QB-1283); what else an exception left half done is not known.
-            _deferred_close.emplace("HTTP/3 submission cut short by an exception");
+            _deferred_close.emplace(close_reason("HTTP/3 submission cut short by an exception"));
         }
-        const bool thrown_at_its_own_call =
-            cut_short && ((own_request != 0 && ctx->request_id == own_request) || (own_batch != 0 && ctx->batch_id == own_batch));
+        const bool its_own_call = (own_request != 0 && ctx->request_id == own_request) || (own_batch != 0 && ctx->batch_id == own_batch);
+        bool       thrown_at_its_own_call = cut_short && its_own_call;
         if (cut_short && (own_request != 0 || own_batch != 0)) {
             // The exception will leave the call of the program that ran this pass: what that call pushed goes out of the
             // registries now, before a close finished below can answer it -- whichever submission was cut short.
@@ -1478,7 +1500,7 @@ Client::submit_pending(from who, std::uint64_t own_request, std::uint64_t own_ba
         }
         // The request this pass was writing: taken back, or refused -- an answer the client gives by itself, through the
         // queue of what is owed, as every refusal of a push.
-        const auto settle = [&](std::string const &why, std::error_code const &failure) {
+        const auto settle = [&](std::string_view why, std::error_code const &failure) {
             ++_failed_requests;
             if (thrown_at_its_own_call) {
                 ctx->timer.reset();
@@ -1489,7 +1511,7 @@ Client::submit_pending(from who, std::uint64_t own_request, std::uint64_t own_ba
             // a callback threw, and is not logged as one. A field HTTP/1.1 cannot write is the request's own fault: 400,
             // naming it, as the two other clients answer; any other refusal is the connection's, 503 (Huly QB-1191).
             auto refusal = field_refusal.empty() ? create_error_response(qb::http::status::SERVICE_UNAVAILABLE, why, failure)
-                                                 : create_error_response(qb::http::status::BAD_REQUEST, "HTTP/3 " + field_refusal,
+                                                 : create_error_response(qb::http::status::BAD_REQUEST, reason_text("HTTP/3 ", field_refusal),
                                                                          qb::http::client_errc::refused);
             if (who == from::the_loop) {
                 // A refusal is the client's own answer, given by its rule, but here the loop is who submits: no call of
@@ -1544,7 +1566,25 @@ Client::submit_pending(from who, std::uint64_t own_request, std::uint64_t own_ba
             }
             return;
         }
-        if (!submitted) {
+        // In flight: timed from here if it was not while it waited, its timeout counted from its push (created_at). With no
+        // memory to keep it there its answer would find no request: its stream is abandoned below, and the connection goes on.
+        const bool kept = submitted && [&] {
+            try {
+                time(*ctx);
+                _active_requests.hold(stream_id, ctx);
+                return true;
+            } catch (std::exception const &) {
+                ctx->timer.reset();
+                ctx->timed = false;
+                if (its_own_call) {
+                    cut_short              = std::current_exception();
+                    thrown_at_its_own_call = true;
+                    take_back(taken, own_request, own_batch); // the others its call pushed
+                }
+                return false;
+            }
+        }();
+        if (!kept) [[unlikely]] {
             // The engine refused the request -- before nghttp3 took it, or after: its trailer section refused, nghttp3 holding
             // the header section and the body --, or an exception cut its submission short under a read, whose end closes the
             // connection. On a connection that stays, its stream is abandoned FIRST, the way the client cancels any request
@@ -1572,10 +1612,15 @@ Client::submit_pending(from who, std::uint64_t own_request, std::uint64_t own_ba
             }
             std::exception_ptr heard_error; // what the callback of the refusal throws reaches the caller of the push, as before
             try {
-                settle(not_opened.empty()
-                           ? std::string(cut_short ? "HTTP/3 request submission cut short by an exception" : "Failed to submit HTTP/3 request")
-                           : "HTTP/3 request stream not opened: " + not_opened,
-                       unsent_value(false, opened, static_cast<bool>(cut_short)));
+                if (submitted) {
+                    settle("HTTP/3 request given up: there was no memory to wait for its answer", no_memory());
+                } else if (not_opened.empty()) {
+                    settle(cut_short ? "HTTP/3 request submission cut short by an exception" : "Failed to submit HTTP/3 request",
+                           unsent_value(false, opened, static_cast<bool>(cut_short)));
+                } else {
+                    settle(reason_text("HTTP/3 request stream not opened: ", not_opened),
+                           unsent_value(false, opened, static_cast<bool>(cut_short)));
+                }
             } catch (...) {
                 heard_error = std::current_exception();
             }
@@ -1588,10 +1633,7 @@ Client::submit_pending(from who, std::uint64_t own_request, std::uint64_t own_ba
                 // then runs the pass again for the others, where what one more callback throws is dropped.
                 std::rethrow_exception(heard_error);
             }
-            continue;
         }
-        time(*ctx); // in flight: timed from here if it was not while it waited, its timeout counted from its push (created_at)
-        _active_requests.hold(stream_id, std::move(ctx));
     }
 }
 
@@ -1618,7 +1660,7 @@ Client::handle_connection_success(std::string const &alpn) {
         h3      = std::make_unique<h3_connection>(*this, 0, h3_connection::role::client);
         outcome = h3->bind_own_streams(unidirectional_streams_left());
     } catch (std::exception const &failure) { // the engine's own making: nghttp3's allocation, or ours
-        outcome = {NGHTTP3_H3_INTERNAL_ERROR, std::string("making its HTTP/3 engine: ") + failure.what(), nullptr};
+        outcome = {NGHTTP3_H3_INTERNAL_ERROR, reason_text("making its HTTP/3 engine: ", failure.what()), nullptr};
     }
     if (transport_epoch() != epoch) {
         h3.reset();
@@ -1632,7 +1674,8 @@ Client::handle_connection_success(std::string const &alpn) {
         close_failed_transport(outcome.close_code == NGHTTP3_H3_GENERAL_PROTOCOL_ERROR ? "HTTP/3 control and QPACK streams not allowed"
                                                                                        : "HTTP/3 control and QPACK streams could not be opened",
                                outcome.close_code);
-        handle_connection_failure("HTTP/3 control and QPACK streams could not be opened: " + outcome.cause, qb::http::client_errc::unavailable);
+        handle_connection_failure(close_reason("HTTP/3 control and QPACK streams could not be opened: ", outcome.cause),
+                                  qb::http::client_errc::unavailable);
         return;
     }
     ++_connect_epoch;
@@ -1649,7 +1692,7 @@ Client::handle_connection_success(std::string const &alpn) {
 }
 
 void
-Client::handle_connection_failure(std::string const &error, std::error_code const &in_flight, from who) {
+Client::handle_connection_failure(std::string_view error, std::error_code const &in_flight, from who) {
     const FailureScope failing{_failure_callbacks};
     ++_connect_epoch;
     _is_connected    = false;
@@ -1693,7 +1736,7 @@ Client::close_failed_transport(std::string_view reason, std::uint64_t app_error_
 }
 
 std::exception_ptr
-Client::fail_all_requests(std::string const &error, std::error_code const &in_flight, from who) {
+Client::fail_all_requests(std::string_view error, std::error_code const &in_flight, from who) {
     in_flight_requests::map_type                                           active = _active_requests.release_all();
     waiting_requests                                                       pending;
     qb::unordered_map<std::uint64_t, std::unique_ptr<BatchRequestContext>> batches;
@@ -1788,7 +1831,7 @@ Client::let_go_of_unanswered_requests() noexcept {
 }
 
 void
-Client::fail_request(std::uint64_t stream_id, std::string const &error, qb::http::status status, std::error_code const &failure, from who) {
+Client::fail_request(std::uint64_t stream_id, std::string_view error, qb::http::status status, std::error_code const &failure, from who) {
     auto it = _active_requests.find(stream_id);
     if (it == _active_requests.end()) {
         return;
@@ -1799,7 +1842,7 @@ Client::fail_request(std::uint64_t stream_id, std::string const &error, qb::http
 }
 
 void
-Client::fail_pending_request(RequestContext &waits, std::string const &error, qb::http::status status, std::error_code const &failure) {
+Client::fail_pending_request(RequestContext &waits, std::string_view error, qb::http::status status, std::error_code const &failure) {
     auto ctx = _pending_requests.take(waits);
     if (!ctx) {
         return;
@@ -1918,14 +1961,8 @@ Client::request_timed_out(std::uint64_t request_id) noexcept {
 }
 
 qb::http::Response
-Client::create_error_response(qb::http::status status, std::string const &message, std::error_code const &failure) {
-    qb::http::Response response;
-    response.status() = status;
-    response.failure  = failure;
-    response.body()   = message;
-    response.set_header("content-type", "text/plain");
-    response.set_header("content-length", std::to_string(message.size()));
-    return response;
+Client::create_error_response(qb::http::status status, std::string_view message, std::error_code const &failure) noexcept {
+    return qb::http::detail::made_by_the_client(status, message, failure);
 }
 
 std::uint64_t
@@ -1955,8 +1992,11 @@ Client::stop_http3_stream(std::uint64_t connection_id, std::uint64_t stream_id, 
 
 void
 Client::close_http3_connection(std::uint64_t, std::uint64_t app_error_code, std::string_view reason) {
-    _closed_for_protocol_error = true; // nghttp3 found an error of the server's: what is in flight fails `protocol` (QB-1284)
-    close(app_error_code, reason);
+    // nghttp3 found an error of the server's: what is in flight fails `protocol` (QB-1284). Or this side had no memory to read
+    // or to write: no fault of the server's, and the program is told that.
+    const bool no_room = _h3 && _h3->refused_memory();
+    _closed_for        = no_room ? no_memory() : make_error_code(qb::http::client_errc::protocol);
+    close(app_error_code, no_room ? std::string_view{"HTTP/3 connection ended: there was no memory to read or write on it"} : reason);
 }
 
 void
@@ -1972,15 +2012,14 @@ Client::on_http3_stream_closed(std::uint64_t stream_id, std::uint64_t app_error_
     // none of the request (RFC 9114 §4.1.1, §8.1) -- believed only where nothing of a response arrived on the stream:
     // after a response's header section the server contradicts itself, and the request fails `stream_reset` as for any
     // other code --, any other code that it may have, the code named.
-    std::string text = "HTTP/3 stream closed before response completion";
+    constexpr std::string_view text = "HTTP/3 stream closed before response completion";
     if (const auto own = _h3 ? _h3->refused_by_this_side(stream_id) : std::nullopt) {
         fail_request(stream_id, text, qb::http::status::BAD_GATEWAY,
                      *own ? make_error_code(qb::http::client_errc::body_limit) : make_error_code(qb::http::client_errc::protocol));
         return;
     }
-    text += " (" + h3_error_code_text(app_error_code) + ")";
     const bool begun = _h3 && _h3->response_begun(stream_id);
-    fail_request(stream_id, text, qb::http::status::BAD_GATEWAY,
+    fail_request(stream_id, reason_text(text, " (", h3_error_code_text(app_error_code), ")"), qb::http::status::BAD_GATEWAY,
                  app_error_code == NGHTTP3_H3_REQUEST_REJECTED && !begun ? make_error_code(qb::http::client_errc::not_processed)
                                                                          : make_error_code(qb::http::client_errc::stream_reset));
 }
@@ -2046,6 +2085,8 @@ Client::on_http3_response(std::uint64_t stream_id, qb::http::Response response) 
     if (it == _active_requests.end()) {
         return;
     }
+    response
+        .parse_set_cookie_headers(); // as the HTTP/1.1 and HTTP/2 clients do; no memory for them ends the connection, and its requests are told
     auto ctx = _active_requests.release(it);
     ++_successful_requests;
     give(*ctx, std::move(response)); // called at once when nothing is owed, kept behind what is otherwise
@@ -2057,7 +2098,7 @@ Client::dispatch(qb::io::async::quic::event::connected const &ev) {
     EventLifetime lifetime{*this};
     if (ev.negotiated_alpn != "h3") {
         close_failed_transport("HTTP/3 ALPN negotiation failed");
-        handle_connection_failure("HTTP/3 ALPN negotiation failed: " + ev.negotiated_alpn, qb::http::client_errc::unavailable);
+        handle_connection_failure(reason_text("HTTP/3 ALPN negotiation failed: ", ev.negotiated_alpn), qb::http::client_errc::unavailable);
         return;
     }
     handle_connection_success(ev.negotiated_alpn);
@@ -2084,12 +2125,15 @@ Client::dispatch(qb::io::async::quic::event::connection_closed const &ev) {
         next_attempt("was given up by QUIC");
         return;
     }
-    std::string reason = ev.reason_phrase.empty() ? "HTTP/3 connection closed" : ev.reason_phrase;
-    if (ev.error_code != 0) {
+    const std::string_view told = ev.reason_phrase.empty() ? std::string_view{"HTTP/3 connection closed"} : std::string_view{ev.reason_phrase};
+    std::string            reason;
+    if (ev.error_code == 0) {
+        reason = close_reason(told);
+    } else {
         // The number, and what it is a number of: QUIC's transport codes and HTTP/3's share 0x0100 and up -- "(266)" is
         // H3_MISSING_SETTINGS or a TLS alert 10, unexpected_message (CRYPTO_ERROR) (Huly QB-1284). No space told: the number alone.
         const std::string_view space = close_code_space_words(ev.code_space);
-        reason += " (" + std::to_string(ev.error_code) + (space.empty() ? std::string{} : ", " + std::string{space}) + ")";
+        reason                       = close_reason(told, " (", qb::http::detail::digits(ev.error_code), space.empty() ? "" : ", ", space, ")");
     }
     // If a read is on the stack, this close was delivered reentrantly from a send inside
     // nghttp3_conn_read_stream2. Tearing _h3 down now would call nghttp3_conn_del mid-read
@@ -2333,7 +2377,7 @@ make_client(qb::io::uri const &uri) {
 }
 
 void
-Client::in_flight_requests::hold(std::uint64_t const stream_id, std::unique_ptr<RequestContext> context) {
+Client::in_flight_requests::hold(std::uint64_t const stream_id, std::unique_ptr<RequestContext> &context) {
     const auto [held, added] = _by_stream.emplace(stream_id, nullptr);
     if (!added) {
         return; // as the registry always took one in: a stream that holds a request keeps it

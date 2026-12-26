@@ -185,10 +185,11 @@ struct ServerTestPeer {
     end_generation(internal::server<Derived, Session> &server) {
         server.end_generation();
     }
-    /// Connection @p id waits for its final GOAWAY, due at @p due.
+    /// Connection @p id waits for its final GOAWAY, due at @p due: the timer is made first, as the server makes it.
     template <typename Derived, typename Session>
     static void
     notice(internal::server<Derived, Session> &server, std::uint64_t const id, qb::mono_time const due) {
+        server.make_notice_timer();
         server._noticed_connections.emplace(id, due);
     }
     /// A firing of the notice's timer.

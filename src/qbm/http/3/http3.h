@@ -30,6 +30,7 @@
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <set>
 #include <string_view>
@@ -134,26 +135,19 @@ public:
     next_due() const noexcept {
         return _by_due.begin()->first;
     }
-    /// The connections due at @p now, appended to @p out in the order of their instants: the entries read, counted in
-    /// @p reads, are theirs and the first that is not due.
-    void
-    due_at(qb::mono_time now, std::vector<std::uint64_t> &out, std::uint64_t &reads) const {
-        for (auto const &[due, connection_id] : _by_due) {
-            ++reads;
-            if (due > now)
-                break;
-            out.push_back(connection_id);
-        }
-    }
-    /// @p connection_id out of the queue if it still waits and is due at @p now: whether it was.
-    bool
-    take_if_due(std::uint64_t connection_id, qb::mono_time now) noexcept {
-        const auto it = _due_of.find(connection_id);
-        if (it == _due_of.end() || it->second > now)
-            return false;
-        _by_due.erase({it->second, connection_id});
-        _due_of.erase(it);
-        return true;
+    /// The first connection due at @p now, out of the queue: one entry read, counted in @p reads, whether it is due or not.
+    [[nodiscard]] std::optional<std::uint64_t>
+    take_due(qb::mono_time now, std::uint64_t &reads) noexcept {
+        const auto first = _by_due.begin();
+        if (first == _by_due.end())
+            return std::nullopt;
+        ++reads;
+        if (first->first > now)
+            return std::nullopt;
+        const auto connection_id = first->second;
+        _by_due.erase(first);
+        _due_of.erase(connection_id);
+        return connection_id;
     }
 
 private:
@@ -700,6 +694,7 @@ private:
     /// The connections closed in the dispatch under way, which the reap destroys (reap_closed_connections()): each listed
     /// once, at its first close told, its engine marked closing (Huly QB-1284). A vector, so a reap reads these entries
     /// alone -- an empty one nothing --, whatever an earlier dispatch closed: a hash table's walk reads every slot it grew.
+    /// Each connection has its place here from its beginning: a close asks for no memory.
     std::vector<std::uint64_t> _closed_connections;
     /// The engines of a generation that ended (end_generation()): out of `_connections` at once -- no lookup finds them
     /// --, destroyed by the reap, never under a read.
@@ -709,9 +704,13 @@ private:
     bool _generation_end_owed = false;
     /// The connections refused for their own streams (ensure_connection()), until their close is told (Huly QB-1287).
     qb::unordered_set<std::uint64_t> _refused_connections;
+    bool                             _refusal_unrecorded = false; ///< one there was no memory to record, in this batch (refuse_connection())
     /// Connections sent the shutdown notice that wait for their final GOAWAY (Huly QB-91), and its timer.
     notice_queue                                  _noticed_connections;
     std::unique_ptr<qb::http::detail::loop_timer> _notice_timer;
+    /// The drain's deadline lists every connection here: a drain makes the room, and each connection after it its own, for the
+    /// deadline asks for no memory (Huly QB-1284).
+    std::vector<std::uint64_t> _deadline_room;
     /// What three steps read, counted for the suite's door (ServerTestPeer, Huly QB-1284): a connection's close, the
     /// sessions it cancels; closing(), the marks it reads; a firing of the notice's timer, the entries of the
     /// waiting connections it reads.
@@ -759,6 +758,26 @@ private:
             end_generation();
     }
 
+    /// Room for @p needed ids in all, grown as an insertion grows it.
+    static void
+    make_room(std::vector<std::uint64_t> &ids, std::size_t needed) {
+        if (ids.capacity() < needed)
+            ids.reserve(std::max(needed, 2 * ids.capacity()));
+    }
+
+    /// Nothing of the connection @p connection_id exists above the transport: recorded refused until its close is told, and
+    /// closed. Without the memory to record one, no connection is begun before the batch that brought it ends, whose
+    /// events alone may still name it: each is refused in its turn (Huly QB-1284).
+    void
+    refuse_connection(std::uint64_t connection_id, std::uint64_t app_error_code, std::string_view reason) {
+        try {
+            _refused_connections.insert(connection_id);
+        } catch (std::bad_alloc const &) {
+            _refusal_unrecorded = true;
+        }
+        close_http3_connection(connection_id, app_error_code, reason);
+    }
+
     /// The connection @p connection_id, made at its first event; `nullptr` for one refused. Its own streams -- the
     /// control stream and the two QPACK streams, which the client's transport parameters MUST allow (RFC 9114 §6.2) --
     /// are bound first, by the engine's one table (h3_connection::bind_own_streams()): a client whose credit says it
@@ -779,33 +798,42 @@ private:
         if (_refused_connections.find(connection_id) != _refused_connections.end()) {
             return nullptr;
         }
+        if (_refusal_unrecorded) [[unlikely]] {
+            refuse_connection(connection_id, NGHTTP3_H3_INTERNAL_ERROR, "no memory to serve the connection");
+            return nullptr;
+        }
         // The engine opens this endpoint's own call_scope around the connection's drain: never the no-op of an owner that is
         // no endpoint (Huly QB-1283).
         static_assert(
             std::is_same_v<typename qb::protocol::http3::detail::owner_call_scope<server>::type, qb::io::async::quic::endpoint::call_scope>,
             "the HTTP/3 server's connection drains under its endpoint's call_scope");
-        if (!_settle_timer)
-            _settle_timer = std::make_unique<qb::http::detail::loop_timer>(qb::duration::zero(), [this]() noexcept { settle_refusals(); });
         std::unique_ptr<h3_connection>              conn;
+        h3_connection                              *ref = nullptr;
         typename h3_connection::own_streams_outcome outcome;
         try {
+            if (!_settle_timer)
+                _settle_timer = std::make_unique<qb::http::detail::loop_timer>(qb::duration::zero(), [this]() noexcept { settle_refusals(); });
+            // Its places in the lists its end is told by, which nothing refuses then.
+            const auto live = _connections.size() + 1;
+            make_room(_closed_connections, _closed_connections.size() + live);
+            if (_deadline_room.capacity() != 0)
+                make_room(_deadline_room, live);
             conn    = std::make_unique<h3_connection>(*this, connection_id, h3_connection::role::server);
+            ref     = conn.get();
             outcome = conn->bind_own_streams(this->unidirectional_streams_left(connection_id));
+            if (outcome.bound())
+                _connections.emplace(connection_id, std::move(conn));
         } catch (std::exception const &failure) { // the engine's own making: nghttp3's allocation, or ours
-            outcome = {NGHTTP3_H3_INTERNAL_ERROR, std::string("making its HTTP/3 engine: ") + failure.what(), nullptr};
+            outcome = {NGHTTP3_H3_INTERNAL_ERROR, qb::http::detail::reason_text("making its HTTP/3 engine: ", failure.what()), nullptr};
         }
         if (!outcome.bound()) {
             LOG_HTTP_DEBUG("HTTP/3 connection " << connection_id << " refused: its control and QPACK streams: " << outcome.cause);
             conn.reset();
-            _refused_connections.insert(connection_id);
-            close_http3_connection(connection_id, outcome.close_code,
-                                   outcome.close_code == NGHTTP3_H3_GENERAL_PROTOCOL_ERROR
-                                       ? "HTTP/3 control and QPACK streams not allowed"
-                                       : "HTTP/3 control and QPACK streams could not be opened");
+            refuse_connection(connection_id, outcome.close_code,
+                              outcome.close_code == NGHTTP3_H3_GENERAL_PROTOCOL_ERROR ? "HTTP/3 control and QPACK streams not allowed"
+                                                                                      : "HTTP/3 control and QPACK streams could not be opened");
             return nullptr;
         }
-        auto *ref = conn.get();
-        _connections.emplace(connection_id, std::move(conn));
         return ref;
     }
 
@@ -862,48 +890,77 @@ private:
         return std::max<qb::duration>(twice, std::chrono::milliseconds(1));
     }
 
+    /// One step of a graceful shutdown on @p connection_id. The output the transport refused in it is asked again
+    /// (settle_refusals()); a connection there is no memory to shut down is closed: nothing else would end it (Huly
+    /// QB-1284). Anything else that leaves the step is a handler's, logged.
+    template <typename Step>
     void
-    arm_notice_timer(qb::mono_time now) {
+    shutdown_step(std::uint64_t connection_id, char const *what, Step &&step) noexcept {
+        contained_step(what, [&] {
+            auto const *conn = connection(connection_id);
+            const bool  owed = conn && conn->owes_transport();
+            try {
+                step();
+            } catch (std::bad_alloc const &) {
+                conn = connection(connection_id);
+                if (!conn || closing(*conn) || (!owed && conn->owes_transport()))
+                    return;
+                LOG_HTTP_WARN("HTTP/3 server: no memory to shut a connection down; it is closed");
+                close_http3_connection(connection_id, NGHTTP3_H3_INTERNAL_ERROR, "no memory to shut the connection down");
+            }
+        });
+    }
+
+    /// The notice's timer, made idle before a first notice is sent.
+    void
+    make_notice_timer() {
+        if (!_notice_timer)
+            _notice_timer = std::make_unique<qb::http::detail::loop_timer>(qb::duration::zero(), [this]() noexcept { send_final_goaways(); });
+    }
+
+    void
+    arm_notice_timer(qb::mono_time now) noexcept {
         if (_noticed_connections.empty()) {
             if (_notice_timer)
                 _notice_timer->stop();
             return;
         }
+        assert(_notice_timer && "make_notice_timer() comes before a first notice");
         ++_step_reads.notice_entries; // the earliest instant: the queue's first entry
         const auto due = _noticed_connections.next_due();
         // A zero timeout stops loop_timer. An overdue deadline must run on the next loop turn.
-        const auto wait = due <= now ? qb::duration{1} : std::chrono::duration_cast<qb::duration>(due - now);
-        if (_notice_timer) {
-            _notice_timer->restart(wait);
-        } else {
-            _notice_timer = std::make_unique<qb::http::detail::loop_timer>(wait, [this]() noexcept { send_final_goaways(); });
-        }
+        _notice_timer->restart(due <= now ? qb::duration{1} : std::chrono::duration_cast<qb::duration>(due - now));
     }
 
-    /// Phase 1 of the shutdown (RFC 9114 section 5.2, Huly QB-91): a GOAWAY naming the largest stream id on every
-    /// connection that has none, so that clients stop opening requests and none they opened is lost; the timer of
-    /// the final GOAWAY comes shutdown_notice_wait() later, or at @p cap.
+    /// The connections that have no notice yet, listed in @p out.
     void
-    begin_shutdown_notices(qb::duration cap) {
-        const auto                 now = qb::mono_now();
-        std::vector<std::uint64_t> connection_ids;
-        connection_ids.reserve(_connections.size());
+    list_unnoticed(std::vector<std::uint64_t> &out) const {
         for (auto const &[connection_id, engine] : _connections) {
             if (_shutdown_connections.find(connection_id) == _shutdown_connections.end() && !_noticed_connections.contains(connection_id)
                 && !closing(*engine)) {
-                connection_ids.push_back(connection_id);
+                out.push_back(connection_id);
             }
         }
+    }
+
+    /// Phase 1 of the shutdown (RFC 9114 section 5.2, Huly QB-91): a GOAWAY naming the largest stream id on each of
+    /// @p connection_ids (list_unnoticed()), so that clients stop opening requests and none they opened is lost; the timer
+    /// of the final GOAWAY (make_notice_timer()) comes shutdown_notice_wait() later, or at @p cap.
+    void
+    begin_shutdown_notices(std::vector<std::uint64_t> const &connection_ids, qb::duration cap) noexcept {
+        const auto now = qb::mono_now();
         for (auto connection_id : connection_ids) {
-            if (auto *conn = connection(connection_id); conn && conn->submit_shutdown_notice()) {
-                // Submitting may close this peer reentrantly. Do not publish a stale notice or move an existing deadline.
-                if (auto const *still = connection(connection_id);
-                    still && !closing(*still) && _shutdown_connections.find(connection_id) == _shutdown_connections.end()) {
-                    const auto wait = std::min(
-                        {shutdown_notice_wait(connection_id), cap, std::chrono::duration_cast<qb::duration>(qb::mono_time::max() - now)});
-                    _noticed_connections.emplace(connection_id, now + wait);
-                }
-            }
+            shutdown_step(connection_id, "shutdown notice", [&] {
+                auto *conn = connection(connection_id);
+                if (!conn || closing(*conn) || _shutdown_connections.find(connection_id) != _shutdown_connections.end())
+                    return; // a send before this one closed it, or a handler under one shut it down
+                // Queued first: a notice the transport refused still has its final GOAWAY to come, and a close that its send
+                // causes takes the connection out.
+                const auto wait =
+                    std::min({shutdown_notice_wait(connection_id), cap, std::chrono::duration_cast<qb::duration>(qb::mono_time::max() - now)});
+                if (_noticed_connections.emplace(connection_id, now + wait) && !conn->submit_shutdown_notice())
+                    _noticed_connections.erase(connection_id);
+            });
         }
         arm_notice_timer(now);
     }
@@ -912,15 +969,12 @@ private:
     void
     send_final_goaways() noexcept {
         // A firing reads the peers due at it, in the order of their instants, and the next instant (Huly QB-1284).
-        const auto                 now = qb::mono_now();
-        std::vector<std::uint64_t> connection_ids;
-        _noticed_connections.due_at(now, connection_ids, _step_reads.notice_entries);
-        for (auto connection_id : connection_ids) {
-            if (!_noticed_connections.take_if_due(connection_id, now))
-                continue; // a previous send can close another peer or start another notice
+        // One at a time: a send can close another peer or start another notice, due later than now.
+        const auto now = qb::mono_now();
+        while (const auto connection_id = _noticed_connections.take_due(now, _step_reads.notice_entries)) {
             // The GOAWAY's send, and the close it may bring, are calls of the endpoint from a timer: what goes on from
             // one connection's is logged, and the others are still sent.
-            contained_step("final GOAWAY", [this, connection_id] { send_final_goaway(connection_id); });
+            shutdown_step(*connection_id, "final GOAWAY", [&] { send_final_goaway(*connection_id); });
         }
         arm_notice_timer(now);
     }
@@ -943,7 +997,7 @@ private:
         }
         _drain_aborting = true; // the closes below reap connections: the report is the deadline's
         std::vector<std::uint64_t> connection_ids;
-        connection_ids.reserve(_connections.size());
+        connection_ids.swap(_deadline_room); // each connection has its place there
         for (auto const &[connection_id, engine] : _connections) {
             if (!closing(*engine)) {
                 connection_ids.push_back(connection_id);
@@ -1121,12 +1175,10 @@ protected:
             // holds of it makes no engine and asks no second close, and its close is not told to the application, which
             // never heard it connected (Huly QB-1288). No engine exists for it yet: one is made at the start, below.
             assert(_connections.find(ev.connection_id) == _connections.end() && "an engine made before the ALPN refusal");
-            _refused_connections.insert(ev.connection_id);
-            close_http3_connection(ev.connection_id, NGHTTP3_H3_GENERAL_PROTOCOL_ERROR, "HTTP/3 ALPN mismatch");
+            refuse_connection(ev.connection_id, NGHTTP3_H3_GENERAL_PROTOCOL_ERROR, "HTTP/3 ALPN mismatch");
             return;
         }
-        auto *conn = ensure_connection(ev.connection_id);
-        if (!conn) {
+        if (!ensure_connection(ev.connection_id)) {
             return; // refused for its own streams, and closed: the application never hears of it (ensure_connection())
         }
         if (_drain.started()) {
@@ -1134,9 +1186,7 @@ protected:
             // read, names stream 0 -- no request was processed, the client may retry every one elsewhere -- and
             // nghttp3 rejects each that comes; the connection closes, H3_NO_ERROR, once the GOAWAY is acknowledged
             // (Huly QB-91).
-            _shutdown_connections.insert(ev.connection_id);
-            (void) conn->shutdown();
-            maybe_finish_graceful_shutdown(ev.connection_id);
+            shutdown_step(ev.connection_id, "GOAWAY to a connection met while it drains", [&] { send_final_goaway(ev.connection_id); });
         }
         if constexpr (requires(Derived &derived, qb::io::async::quic::event::connected const &e) { derived.on(e); }) {
             static_cast<Derived &>(*this).on(ev);
@@ -1148,8 +1198,9 @@ protected:
         if (ev.connection_id == 0) {
             end_generation(); // the listener's own close: its generation ends with it (end_generation())
         }
-        if (_refused_connections.erase(ev.connection_id) != 0) {
-            return; // refused for its own streams (ensure_connection()): nothing above it existed, its close neither
+        if (_refused_connections.erase(ev.connection_id) != 0
+            || (_refusal_unrecorded && ev.connection_id != 0 && !connection(ev.connection_id))) {
+            return; // refused (refuse_connection()): nothing above it existed, its close neither
         }
         // The connection's own sessions, found by its id: the close reads them and nothing of the other connections'
         // (Huly QB-1284). Out of the map before the first is cancelled: a cancellation runs the program's code.
@@ -1162,7 +1213,7 @@ protected:
             }
         }
         if (auto *conn = connection(ev.connection_id); conn && !closing(*conn)) {
-            _closed_connections.push_back(ev.connection_id); // first: listed and marked, or neither
+            _closed_connections.push_back(ev.connection_id); // its place is there since its beginning
             conn->mark_closing();
         }
         _shutdown_connections.erase(ev.connection_id);
@@ -1174,7 +1225,7 @@ protected:
 
     void
     dispatch(qb::io::async::quic::event::stream_data const &ev) override {
-        auto *conn = ensure_connection(ev.connection_id);
+        auto *const conn = ensure_connection(ev.connection_id);
         if (!conn) {
             return; // a refused connection's streams: dropped (ensure_connection())
         }
@@ -1184,7 +1235,7 @@ protected:
         // Guard the read: a request callback reached from nghttp3_conn_read_stream2 can
         // reentrantly close this (or another) connection. While the read is on the stack the
         // erase is deferred (after_dispatch_events becomes a no-op); reap once it unwinds.
-        // `conn` stays valid across the read — _connections holds unique_ptr (heap-stable), so
+        // `*conn` stays valid across the read — _connections holds unique_ptr (heap-stable), so
         // a deferred-but-not-yet-erased connection is not freed here. The RAII guard restores
         // _read_depth on every exit (including an exception escaping read_stream) so a throw
         // cannot wedge the counter ≥1 and leak every future closed connection.
@@ -1304,6 +1355,7 @@ protected:
         if (_read_depth > 0) {
             return;
         }
+        _refusal_unrecorded = false; // the batch is over, its closes told
         reap_closed_connections();
     }
 
@@ -1513,8 +1565,11 @@ public:
     graceful_shutdown() {
         // One call of the endpoint (Huly QB-1283): what a handler under a notice's send throws goes on
         // once every connection has its notice and the notice timer is armed -- not from the middle of the loop.
-        call_scope call{*this};
-        begin_shutdown_notices(qb::duration::max());
+        call_scope                 call{*this};
+        std::vector<std::uint64_t> unnoticed;
+        list_unnoticed(unnoticed);
+        make_notice_timer();
+        begin_shutdown_notices(unnoticed, qb::duration::max());
         call.finish();
     }
 
@@ -1545,9 +1600,34 @@ public:
      */
     bool
     drain(qb::duration deadline, std::function<void(qb::http::drain_outcome)> on_drained = {}) {
-        if (!_drain.begin(std::move(on_drained))) {
+        if (_drain.started())
             return false;
-        }
+        return begin_drain(prepare_drain(std::move(on_drained)), deadline);
+    }
+
+private:
+    template <typename, typename>
+    friend class qb::http::dual_stack_server; // drains two servers, or neither when there is no memory for one
+
+    /// What a drain asks memory for, made before anything of it begins (Huly QB-1284).
+    struct prepared_drain {
+        qb::http::detail::drain_state::prepared drain;
+        std::vector<std::uint64_t>              unnoticed; ///< room for each connection
+    };
+    [[nodiscard]] prepared_drain
+    prepare_drain(std::function<void(qb::http::drain_outcome)> on_drained) {
+        prepared_drain made{qb::http::detail::drain_state::prepare(std::move(on_drained), [this]() noexcept { drain_deadline_reached(); }), {}};
+        made.unnoticed.reserve(_connections.size());
+        _deadline_room.reserve(_connections.size() + 1); // never none: from here each connection makes its own
+        make_notice_timer();
+        return made;
+    }
+
+    /// drain(), what it asks memory for made (prepare_drain()).
+    bool
+    begin_drain(prepared_drain made, qb::duration deadline) {
+        if (!_drain.begin(std::move(made.drain), deadline))
+            return false; // begun as the callback moved, which is the program's code
         (void) this->set_accepting_connections(false);
         if (_connections.empty()) {
             _drain.report(qb::http::drain_outcome::drained, "HTTP/3");
@@ -1562,12 +1642,13 @@ public:
         // notice and the deadline is armed. From the middle of the notices, it left the later connections un-noticed,
         // no timer and no deadline armed, and a drain begun that no later drain() could restart.
         call_scope call{*this};
-        begin_shutdown_notices(deadline);
-        _drain.arm_deadline(deadline, [this]() noexcept { drain_deadline_reached(); });
+        list_unnoticed(made.unnoticed);
+        begin_shutdown_notices(made.unnoticed, deadline);
         call.finish();
         return true;
     }
 
+public:
     /**
      * @brief Whether drain() was called (the drain may be over: see its callback).
      */
@@ -1813,6 +1894,12 @@ public:
         // parser refuses is served without cookies.
         try {
             request.parse_cookie_header();
+        } catch (std::bad_alloc const &) {
+            // Without its cookies the application would judge another request: this stream alone is answered 503 (Huly QB-1284).
+            qb::http::Response unavailable(qb::http::status::SERVICE_UNAVAILABLE);
+            unavailable.stream_id = stream_id;
+            send_response(connection_id, stream_id, unavailable);
+            return;
         } catch (const std::exception &e) {
             LOG_HTTP_WARN("Failed to parse Cookie header: " << e.what());
         } catch (...) {

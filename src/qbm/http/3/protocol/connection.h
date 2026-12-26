@@ -1275,6 +1275,7 @@ private:
     stream_state *_acked_state    = nullptr;
     bool          _output_refused = false; ///< the transport refused a send of the last drain: owes_transport()
     bool          _reset_refused  = false; ///< and a reset of cancel_response()'s, its stream's state says which
+    bool          _refused_memory = false; ///< refused_memory()
 
     // RAII over one engine call. Holds its own copy of the alive flag: the owner can destroy this
     // connection from inside the call, and the scope must then touch nothing.
@@ -1393,14 +1394,14 @@ private:
 
     [[nodiscard]] stream_state &
     state_for(std::uint64_t stream_id) {
-        auto &ptr = _streams[stream_id];
-        if (!ptr) {
-            ptr     = std::make_unique<stream_state>();
-            ptr->id = stream_id;
-            if ((stream_id & 0x3u) == 0)
-                ++_open_request_streams; // has_open_request_stream(); left in erase_state()
-        }
-        return *ptr;
+        if (const auto known = _streams.find(stream_id); known != _streams.end()) [[likely]]
+            return *known->second;
+        auto made   = std::make_unique<stream_state>(); // first: no stream is left in the map without its state
+        made->id    = stream_id;
+        auto &state = *_streams.emplace(stream_id, std::move(made)).first->second;
+        if ((stream_id & 0x3u) == 0)
+            ++_open_request_streams; // has_open_request_stream(); left in erase_state()
+        return state;
     }
 
     /**
@@ -1561,12 +1562,16 @@ private:
     // exception (allocation failure, a throwing user request/response handler, a
     // bad URI during header materialization, ...) becomes
     // NGHTTP3_ERR_CALLBACK_FAILURE, which nghttp3 turns into a clean
-    // stream/connection failure instead of std::terminate.
+    // stream/connection failure instead of std::terminate. A refusal of
+    // memory is kept apart: no fault of the peer's (refused_memory()).
     template <typename Fn>
     static auto
-    guard_callback(Fn &&fn) noexcept -> decltype(fn()) {
+    guard_callback(void *conn_user_data, Fn &&fn) noexcept -> decltype(fn()) {
         try {
             return fn();
+        } catch (std::bad_alloc const &) {
+            self(conn_user_data)->_refused_memory = true;
+            return static_cast<decltype(fn())>(NGHTTP3_ERR_CALLBACK_FAILURE);
         } catch (...) {
             return static_cast<decltype(fn())>(NGHTTP3_ERR_CALLBACK_FAILURE);
         }
@@ -1586,7 +1591,7 @@ private:
     static nghttp3_ssize
     read_data_cb(nghttp3_conn *, int64_t stream_id, nghttp3_vec *vec, size_t veccnt, uint32_t *pflags, void *conn_user_data,
                  void *stream_user_data) {
-        return guard_callback([&]() -> nghttp3_ssize {
+        return guard_callback(conn_user_data, [&]() -> nghttp3_ssize {
             auto *me = self(conn_user_data);
             auto *state =
                 stream_user_data ? static_cast<stream_state *>(stream_user_data) : &me->state_for(static_cast<std::uint64_t>(stream_id));
@@ -1620,7 +1625,7 @@ private:
 
     static int
     acked_stream_data_cb(nghttp3_conn *, int64_t stream_id, uint64_t datalen, void *conn_user_data, void *) {
-        return guard_callback([&]() -> int {
+        return guard_callback(conn_user_data, [&]() -> int {
             auto      *me  = self(conn_user_data);
             const auto sid = static_cast<std::uint64_t>(stream_id);
             // A streamed response's blocks the peer acknowledged whole are released (Huly QB-86): nothing nghttp3 handed
@@ -1640,7 +1645,7 @@ private:
 
     static int
     stream_close_cb(nghttp3_conn *, int64_t stream_id, uint64_t app_error_code, void *conn_user_data, void *) {
-        return guard_callback([&]() -> int {
+        return guard_callback(conn_user_data, [&]() -> int {
             // Recorded, and nothing more (Huly QB-1284): nghttp3 deletes the stream after this callback and reads its
             // connection, so the owner -- which may end the connection, or run program code in a session it destroys -- is
             // told once nghttp3 has returned (settle_closes()), and the state goes then. Every close told under one call is
@@ -1652,7 +1657,7 @@ private:
 
     static int
     recv_data_cb(nghttp3_conn *, int64_t stream_id, const uint8_t *data, size_t datalen, void *conn_user_data, void *) {
-        return guard_callback([&]() -> int {
+        return guard_callback(conn_user_data, [&]() -> int {
             auto *me = self(conn_user_data);
             auto &st = me->state_for(static_cast<std::uint64_t>(stream_id));
             if (st.refused) {
@@ -1697,7 +1702,7 @@ private:
 
     static int
     deferred_consume_cb(nghttp3_conn *, int64_t stream_id, size_t consumed, void *conn_user_data, void *) {
-        return guard_callback([&]() -> int {
+        return guard_callback(conn_user_data, [&]() -> int {
             auto *me = self(conn_user_data);
             me->_owner.extend_http3_stream_credit(me->_connection_id, static_cast<std::uint64_t>(stream_id), consumed);
             return 0;
@@ -1706,7 +1711,7 @@ private:
 
     static int
     begin_headers_cb(nghttp3_conn *, int64_t stream_id, void *conn_user_data, void *) {
-        return guard_callback([&]() -> int {
+        return guard_callback(conn_user_data, [&]() -> int {
             auto &st          = self(conn_user_data)->state_for(static_cast<std::uint64_t>(stream_id));
             st.response_begun = true; // a header section, interim or final: a response begun on a client's stream (QB-1284)
             st.incoming_headers.release();
@@ -1723,7 +1728,7 @@ private:
     static int
     recv_header_cb(nghttp3_conn *, int64_t stream_id, int32_t, nghttp3_rcbuf *name, nghttp3_rcbuf *value, uint8_t, void *conn_user_data,
                    void *) {
-        return guard_callback([&]() -> int {
+        return guard_callback(conn_user_data, [&]() -> int {
             auto *me = self(conn_user_data);
             auto &st = me->state_for(static_cast<std::uint64_t>(stream_id));
             if (st.refused) {
@@ -1806,7 +1811,7 @@ private:
 
     static int
     end_headers_cb(nghttp3_conn *, int64_t stream_id, int fin, void *conn_user_data, void *) {
-        return guard_callback([&]() -> int {
+        return guard_callback(conn_user_data, [&]() -> int {
             auto *me = self(conn_user_data);
             auto &st = me->state_for(static_cast<std::uint64_t>(stream_id));
             if (st.refused) {
@@ -1850,7 +1855,7 @@ private:
 
     static int
     begin_trailers_cb(nghttp3_conn *, int64_t stream_id, void *conn_user_data, void *) {
-        return guard_callback([&]() -> int {
+        return guard_callback(conn_user_data, [&]() -> int {
             auto &st = self(conn_user_data)->state_for(static_cast<std::uint64_t>(stream_id));
             st.incoming_headers.release();
             st.incoming_header_fields = 0;
@@ -1862,7 +1867,7 @@ private:
 
     static int
     end_trailers_cb(nghttp3_conn *, int64_t stream_id, int, void *conn_user_data, void *) {
-        return guard_callback([&]() -> int {
+        return guard_callback(conn_user_data, [&]() -> int {
             auto *me = self(conn_user_data);
             auto &st = me->state_for(static_cast<std::uint64_t>(stream_id));
             if (st.refused) {
@@ -1891,7 +1896,7 @@ private:
 
     static int
     end_stream_cb(nghttp3_conn *, int64_t stream_id, void *conn_user_data, void *) {
-        return guard_callback([&]() -> int {
+        return guard_callback(conn_user_data, [&]() -> int {
             auto      *me = self(conn_user_data);
             auto      &st = me->state_for(static_cast<std::uint64_t>(stream_id));
             const auto id = static_cast<std::uint64_t>(stream_id);
@@ -1943,7 +1948,7 @@ private:
 
     static int
     stop_sending_cb(nghttp3_conn *, int64_t stream_id, uint64_t app_error_code, void *conn_user_data, void *) {
-        return guard_callback([&]() -> int {
+        return guard_callback(conn_user_data, [&]() -> int {
             auto *me = self(conn_user_data);
             me->refused_by_the_library(static_cast<std::uint64_t>(stream_id));
             me->_owner.stop_http3_stream(me->_connection_id, static_cast<std::uint64_t>(stream_id), app_error_code);
@@ -1953,7 +1958,7 @@ private:
 
     static int
     reset_stream_cb(nghttp3_conn *, int64_t stream_id, uint64_t app_error_code, void *conn_user_data, void *) {
-        return guard_callback([&]() -> int {
+        return guard_callback(conn_user_data, [&]() -> int {
             auto *me = self(conn_user_data);
             me->refused_by_the_library(static_cast<std::uint64_t>(stream_id));
             me->_owner.reset_http3_stream(me->_connection_id, static_cast<std::uint64_t>(stream_id), app_error_code);
@@ -1965,7 +1970,7 @@ private:
     // QB-1204). Read by `recv_settings2` from nghttp3 1.14, by `recv_settings` -- deprecated since -- below (QB-1242).
     static int
     recv_settings_cb(nghttp3_conn *, const auto *settings, void *conn_user_data) {
-        return guard_callback([&]() -> int {
+        return guard_callback(conn_user_data, [&]() -> int {
             self(conn_user_data)->_peer_max_field_section_size = settings->max_field_section_size;
             return 0;
         });
@@ -1973,7 +1978,7 @@ private:
 
     static int
     shutdown_cb(nghttp3_conn *, int64_t id, void *conn_user_data) {
-        return guard_callback([&]() -> int {
+        return guard_callback(conn_user_data, [&]() -> int {
             auto *me = self(conn_user_data);
             if constexpr (requires(Owner &owner, std::uint64_t connection_id, std::uint64_t last_id) {
                               owner.on_http3_shutdown(connection_id, last_id);
@@ -2277,6 +2282,7 @@ public:
         , _schedule_error(std::exchange(rhs._schedule_error, 0))
         , _output_refused(rhs._output_refused)
         , _reset_refused(rhs._reset_refused)
+        , _refused_memory(rhs._refused_memory)
         , _open_request_streams(std::exchange(rhs._open_request_streams, 0))
         , _closing(std::exchange(rhs._closing, false)) {
         if (_anchor) {
@@ -2346,7 +2352,7 @@ public:
         /// 0: bound. H3_GENERAL_PROTOCOL_ERROR: the peer allows fewer than three unidirectional streams, established
         /// before anything was opened. H3_INTERNAL_ERROR: any other failure -- nothing establishes it as the peer's.
         std::uint64_t      close_code = 0;
-        std::string        cause;  ///< what failed, for a log line and the client's failure: empty when bound
+        std::string        cause;  ///< what failed, for a log line and the client's failure: empty when bound, or without the memory to say it
         std::exception_ptr thrown; ///< what the bind threw, when it threw
 
         [[nodiscard]] bool
@@ -2372,11 +2378,14 @@ public:
      * @return The outcome: bound, or the code the caller closes the connection with and what failed.
      */
     [[nodiscard]] own_streams_outcome
-    bind_own_streams(std::optional<std::uint64_t> const credit) {
+    bind_own_streams(std::optional<std::uint64_t> const credit) noexcept {
+        using qb::http::detail::reason_text; // what there is no memory for is left out of the cause: the outcome is told all the same
         if (credit && (*credit == 1 || *credit == 2)) {
             return {
                 NGHTTP3_H3_GENERAL_PROTOCOL_ERROR,
-                "the peer allows " + std::to_string(*credit) + " unidirectional stream(s); RFC 9114 section 6.2 requires three", nullptr
+                reason_text("the peer allows ", qb::http::detail::digits(*credit),
+                            " unidirectional stream(s); RFC 9114 section 6.2 requires three"),
+                nullptr
             };
         }
         try {
@@ -2385,17 +2394,16 @@ public:
             }
             return {
                 NGHTTP3_H3_INTERNAL_ERROR,
-                _bind_step ? std::string(_bind_step) + ": " + nghttp3_strerror(_bind_refused_with) : std::string("a bind that failed before"),
+                _bind_step ? reason_text(_bind_step, ": ", nghttp3_strerror(_bind_refused_with)) : reason_text("a bind that failed before"),
                 nullptr
             };
         } catch (std::exception const &failure) {
             return {
-                NGHTTP3_H3_INTERNAL_ERROR, std::string(_bind_step ? _bind_step : "the bind") + ": " + failure.what(), std::current_exception()
+                NGHTTP3_H3_INTERNAL_ERROR, reason_text(_bind_step ? _bind_step : "the bind", ": ", failure.what()), std::current_exception()
             };
         } catch (...) {
             return {
-                NGHTTP3_H3_INTERNAL_ERROR, std::string(_bind_step ? _bind_step : "the bind") + ": an unknown exception",
-                std::current_exception()
+                NGHTTP3_H3_INTERNAL_ERROR, reason_text(_bind_step ? _bind_step : "the bind", ": an unknown exception"), std::current_exception()
             };
         }
     }
@@ -2421,7 +2429,11 @@ public:
      */
     bool
     read_stream(std::uint64_t stream_id, std::string_view data, bool fin) {
-        (void) state_for(stream_id);
+        try {
+            (void) state_for(stream_id);
+        } catch (std::bad_alloc const &) {
+            return read_failed(NGHTTP3_ERR_NOMEM); // these bytes come once: unread, the stream would stop there for ever
+        }
         // Hold the alive flag across the read. nghttp3_conn_read_stream2 runs owner callbacks (on_http3_response /
         // on_http3_request) that can synchronously trigger a send large enough to overflow the QUIC TX cap, which makes
         // the backend queue a connection close and reentrantly tear this connection down (nghttp3_conn_del + `*_alive =
@@ -2436,16 +2448,8 @@ public:
             settle_closes(nullptr);
         if (!*alive)
             return false; // connection destroyed mid-read; _conn and *this are gone
-        if (rv < 0) {
-            // The library's contract: a negative read is a CONNECTION error and nothing but
-            // nghttp3_conn_del may follow. What goes on the wire is the H3 error code nghttp3
-            // infers from it -- H3_MESSAGE_ERROR for a malformation its own validator found,
-            // H3_FRAME_ERROR, the QPACK codes... -- where the raw library code (105, 107) used to
-            // be sent as the application error code (Huly QB-234).
-            _owner.close_http3_connection(_connection_id, nghttp3_err_infer_quic_app_error_code(static_cast<int>(rv)),
-                                          "HTTP/3 protocol read error");
-            return false;
-        }
+        if (rv < 0)
+            return read_failed(static_cast<int>(rv));
         _owner.extend_http3_stream_credit(_connection_id, stream_id, static_cast<std::uint64_t>(rv));
         if (!*alive)
             return false;
@@ -2602,13 +2606,16 @@ public:
      * @brief Send a GOAWAY shutdown notice without closing the connection.
      * @return @c true on success (output is drained); @c false if nghttp3 rejects
      *         the notice, or the control stream is not bound.
+     * @throws std::bad_alloc when there is no memory for it.
      */
     bool
     submit_shutdown_notice() {
         if (!bound()) {
             return false; // no control stream to carry it (nghttp3 asserts one)
         }
-        if (nghttp3_conn_submit_shutdown_notice(_conn) != 0) {
+        if (const auto rv = nghttp3_conn_submit_shutdown_notice(_conn); rv != 0) {
+            if (rv == NGHTTP3_ERR_NOMEM)
+                throw std::bad_alloc();
             return false;
         }
         drain();
@@ -2623,6 +2630,7 @@ public:
      *
      * @return @c true on success; @c false if nghttp3 rejects the shutdown, or the
      *         control stream is not bound.
+     * @throws std::bad_alloc when there is no memory for it.
      */
     bool
     shutdown() {
@@ -2630,7 +2638,9 @@ public:
             return false; // no control stream to carry it (nghttp3 asserts one)
         }
         _shutdown_started = true;
-        if (nghttp3_conn_shutdown(_conn) != 0) {
+        if (const auto rv = nghttp3_conn_shutdown(_conn); rv != 0) {
+            if (rv == NGHTTP3_ERR_NOMEM)
+                throw std::bad_alloc();
             return false;
         }
         drain();
@@ -3112,6 +3122,13 @@ public:
         return _open_request_streams != 0;
     }
 
+    /// Whether this connection ends for want of memory here -- one of nghttp3's callbacks, or nghttp3 itself, was refused
+    /// it --, and not for an error of the peer's: the owner reads it as close_http3_connection() is called.
+    [[nodiscard]] bool
+    refused_memory() const noexcept {
+        return _refused_memory;
+    }
+
     /// Whether the owner marked this connection closing (mark_closing()): the HTTP/3 server marks a connection at the first
     /// close the transport tells of it, lists it once for the reap that destroys it, and asks whether it is closing by
     /// this mark, one read (Huly QB-1284). Nothing of the connection reads it; a move carries it.
@@ -3320,10 +3337,22 @@ private:
         return _local_streams.front().output;
     }
 
+    /// nghttp3 failed to read, or there was no memory to: always false. The library's contract: a negative read is a
+    /// CONNECTION error and nothing but nghttp3_conn_del may follow. What goes on the wire is the H3 error code nghttp3
+    /// infers from it -- H3_MESSAGE_ERROR for a malformation its own validator found, H3_FRAME_ERROR, the QPACK codes... --
+    /// where the raw library code (105, 107) used to be sent as the application error code (Huly QB-234).
+    bool
+    read_failed(int rv) {
+        _refused_memory |= rv == NGHTTP3_ERR_NOMEM;
+        _owner.close_http3_connection(_connection_id, nghttp3_err_infer_quic_app_error_code(rv), "HTTP/3 protocol read error");
+        return false; // *this may be gone
+    }
+
     /// nghttp3 failed to write: the connection ends, with the H3 code nghttp3 infers, as read_stream()'s does. *this may be
     /// gone after it.
     QB_NOINLINE void
     output_failed(int rv) {
+        _refused_memory |= rv == NGHTTP3_ERR_NOMEM;
         _owner.close_http3_connection(_connection_id, nghttp3_err_infer_quic_app_error_code(rv), "HTTP/3 protocol write error");
     }
 

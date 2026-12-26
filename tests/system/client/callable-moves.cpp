@@ -248,7 +248,7 @@ fresh_context(std::shared_ptr<Session> const &session) {
 
 /// For a door that takes a coroutine.
 inline constexpr auto coroutine = [](auto const &closure) {
-    return [closure](CtxPtr) -> qb::io::async::task<void> {
+    return [closure = closure](CtxPtr) -> qb::io::async::task<void> {
         co_return;
     };
 };
@@ -497,6 +497,7 @@ TEST(DrainCallableMoves, UnderTheReportNothingOfTheDrainIsRead) {
     using Drain     = qb::http::detail::drain_state;
     using Callback  = std::function<void(qb::http::drain_outcome)>;
     int events_seen = 0;
+    qb::io::async::init();
     for (int at = 1;; ++at) {
         ASSERT_LT(at, 50) << "no end to the events of one report";
         SCOPED_TRACE("event " + std::to_string(at));
@@ -507,8 +508,8 @@ TEST(DrainCallableMoves, UnderTheReportNothingOfTheDrainIsRead) {
             const auto closure = [held = Held(&events)](qb::http::drain_outcome) {
                 ++held.events->heard;
             };
-            ASSERT_TRUE(drain->begin(Callback(closure)));
-            EXPECT_FALSE(drain->begin(Callback(closure)));
+            ASSERT_TRUE(drain->begin(Drain::prepare(Callback(closure), [] {}), qb::duration::zero()));
+            EXPECT_FALSE(drain->begin(Drain::prepare(Callback(closure), [] {}), qb::duration::zero()));
             events.act = [&] {
                 acted = true;
                 drain.reset();

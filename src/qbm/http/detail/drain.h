@@ -31,6 +31,11 @@
 #include "../logger.h"
 #include "../types.h"
 
+namespace qb::http {
+template <typename, typename>
+class dual_stack_server; // drains its two servers in one call: their friend
+}
+
 namespace qb::http::detail {
 
 struct drain_test_peer; ///< the suites' door to what a drain's question read: declared here, defined by a test alone
@@ -109,31 +114,42 @@ class drain_state {
     question_reads _question_reads;
 
 public:
+    /// What a drain asks memory for, made before anything of it begins: one there is no memory for changes nothing (Huly
+    /// QB-1284).
+    struct prepared {
+        std::unique_ptr<std::function<void(qb::http::drain_outcome)>> on_drained;
+        std::unique_ptr<loop_timer>                                   deadline;
+    };
+
     /**
-     * @brief Begins the drain.
-     * @param on_drained Told how the drain ended; may be empty.
-     * @return False, and nothing changes, when a drain already began.
+     * @brief Makes what a drain needs. Its deadline's timer waits for begin().
+     * @param on_drained  Told how the drain ended; may be empty.
+     * @param on_deadline What the deadline runs; must not throw.
      */
-    [[nodiscard]] bool
-    begin(std::function<void(qb::http::drain_outcome)> on_drained) {
-        if (_started)
-            return false;
-        auto kept = on_drained ? std::make_unique<std::function<void(qb::http::drain_outcome)>>(std::move(on_drained)) : nullptr;
-        if (_started)
-            return false; // begun from inside that move
-        _started    = true;
-        _on_drained = std::move(kept);
-        return true;
+    [[nodiscard]] static prepared
+    prepare(std::function<void(qb::http::drain_outcome)> on_drained, std::function<void()> on_deadline) {
+        prepared made;
+        if (on_drained)
+            made.on_drained = std::make_unique<std::function<void(qb::http::drain_outcome)>>(std::move(on_drained));
+        made.deadline = std::make_unique<loop_timer>(qb::duration::zero(), std::move(on_deadline));
+        return made;
     }
 
     /**
-     * @brief Runs @p on_deadline once @p after has passed, unless the drain is reported first.
-     * @param after       How long from now.
-     * @param on_deadline What runs then; must not throw.
+     * @brief Begins the drain; its deadline's action runs once @p after has passed, unless the drain is reported first.
+     * @param made  What prepare() made.
+     * @param after How long from now; zero or less leaves the deadline to the caller.
+     * @return False, and nothing changes, when a drain already began.
      */
-    void
-    arm_deadline(qb::duration after, std::function<void()> on_deadline) {
-        _deadline = std::make_unique<loop_timer>(after, std::move(on_deadline));
+    [[nodiscard]] bool
+    begin(prepared made, qb::duration after) noexcept {
+        if (_started)
+            return false;
+        _started    = true;
+        _on_drained = std::move(made.on_drained);
+        _deadline   = std::move(made.deadline);
+        _deadline->restart(after);
+        return true;
     }
 
     /// Whether a drain began (it may be over).
