@@ -66,7 +66,7 @@ public:
     std::size_t max_file_size = 64ULL * 1024 * 1024;
     /// A body (the whole file, or the range asked for) of MORE than this
     /// many bytes is streamed where the session can stream the response
-    /// (HTTP/1.1, Huly QB-101): read and written in pieces of at most
+    /// (HTTP/1.1, 2 and 3, Huly QB-101): read and written in pieces of at most
     /// 64 KiB as the connection drains, so a download holds less than the
     /// stream's high watermark (1 MiB by default) and a piece in the
     /// session's output, and a piece of its own, whatever the file's
@@ -74,8 +74,8 @@ public:
     /// session that cannot stream (an HTTP/1.1 connection an HTTP/2
     /// server took through ALPN fallback), is read whole into
     /// the response, as before: `max_file_size` bounds it, and the
-    /// `PRE_RESPONSE_SEND` hooks (compression) see it -- a streamed body
-    /// leaves uncompressed. Defaults to 1 MiB, the default high
+    /// `PRE_RESPONSE_SEND` hooks see it -- of a streamed one they see the
+    /// head, and its pieces are coded one by one. Defaults to 1 MiB, the default high
     /// watermark; `0` streams every non-empty body, `SIZE_MAX` none.
     std::size_t stream_threshold = default_stream_high_watermark;
     /// The longest a streamed download may go without the socket -- the peer,

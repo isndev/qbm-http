@@ -83,10 +83,10 @@ constexpr std::size_t MAX_FRAME_SIZE = 16777215;
 /** @brief Default frame size (16,384 octets) per RFC 9113 */
 constexpr std::size_t DEFAULT_FRAME_SIZE = 16384;
 
-/** @brief Minimum frame size (16,384 octets) - allows 9-byte header + 1 payload */
+/** @brief The smallest value SETTINGS_MAX_FRAME_SIZE may take (16,384 octets, RFC 9113 section 6.5.2) */
 constexpr std::size_t MIN_FRAME_SIZE = 16384;
 
-/** @brief Maximum header list size (advisory only in HTTP/2) */
+/** @brief Maximum header list size: announced to the peer, and enforced on what it sends */
 constexpr std::size_t MAX_HEADER_LIST_SIZE = 1024 * 1024; // 1MB
 
 /** @brief Maximum encoded header block bytes across HEADERS + CONTINUATION */

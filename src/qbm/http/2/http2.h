@@ -376,9 +376,6 @@ private:
         }
     }
 
-    /// The socket took some of the output (`pending_write`, or `eos` with 0): every live response stream reads what
-    /// its peer has not taken -- the socket's remainder and the pieces its windows hold back -- and a producer parked
-    /// on `drain()` under the low mark is resumed, at the end of the turn; a stream gone with its producer is forgotten.
     /// The HTTP/2 protocol while the io still runs it, else null: a hook may clear the protocols under a drain (the
     /// drain's POST hook, as its test does) and the io's own disconnect clears them too, leaving `_http2_protocol` a
     /// freed object -- a later write pass or end of stream must not read it (ASan under QB-86's `notify_streams(0)`,
@@ -400,6 +397,9 @@ private:
         return _http1_protocol && !_http1_lifetime.expired() && this->protocol() == _http1_protocol ? _http1_protocol : nullptr;
     }
 
+    /// The socket took some of the output (`pending_write`, or `eos` with 0): every live response stream reads what
+    /// its peer has not taken -- the socket's remainder and the pieces its windows hold back -- and a producer parked
+    /// on `drain()` under the low mark is resumed, at the end of the turn; a stream gone with its producer is forgotten.
     void
     notify_streams(std::size_t socket_pending) noexcept {
         // The pieces the socket's write cap held back leave first -- before the map is consulted: stream_end() forgets

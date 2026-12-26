@@ -208,11 +208,11 @@ is_request_authority(std::string_view const text) noexcept {
  * @param authority       `:authority`, or the `host` field that stands for it: an authority
  *                        is_request_authority() accepts.
  * @param path            `:path`: an absolute path and an optional query, no fragment, no space or control
- *                        byte; or `*` for an OPTIONS request.
+ *                        byte, no byte from 0x7f up; or `*` for an OPTIONS request.
  * @param options_request Whether the request's method is OPTIONS.
  * @return The URI, or std::nullopt when the fields are malformed: an invalid scheme, an authority
  *         is_request_authority() refuses, a path that neither begins with '/' nor is the `*` of an
- *         OPTIONS request or that holds a `#`, a space or a control byte, or a text
+ *         OPTIONS request or that holds a `#`, a space, a control byte or one from 0x7f up, or a text
  *         qb::io::uri::absolute_form() refuses. A malformed request is a stream error
  *         (RFC 9113 §8.1.1, RFC 9114 §4.1.2).
  */

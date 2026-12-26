@@ -1420,8 +1420,8 @@ Client::submit_pending(from who, std::uint64_t own_request, std::uint64_t own_ba
     }
     // The pass stops at the client's own bound and at the server's QUIC stream credit (RFC 9000 §4.6): a request past
     // the credit waits in the queue -- its deadline, the pending bound, `unavailable` at a GOAWAY or a close --, sent when
-    // qb-io tells the credit raised (dispatch(stream_limit_raised)). The open past it threw (NGTCP2_ERR_STREAM_ID_BLOCKED):
-    // the push threw, and the connection closed with every request on it (Huly QB-1284). The credit as the transport
+    // qb-io tells the credit raised (dispatch(stream_limit_raised)). The open past it throws (NGTCP2_ERR_STREAM_ID_BLOCKED),
+    // so the pass asks before it opens: 3.3.0 did not, and the push threw (Huly QB-1284). The credit as the transport
     // tells it: a value -- what is left, 0 included -- gates the pass, and at 0 a request waits; no value -- a QUIC
     // backend that does not tell its credit, and so tells no raise either -- gates nothing: the open is tried, and one
     // it refuses fails that request alone (below). Read as 0, such a backend's requests waited for a raise never told.
