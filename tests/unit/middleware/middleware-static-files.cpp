@@ -663,6 +663,13 @@ unix_second(std::int64_t second) {
 
 constexpr FileTime::duration kLastTick = std::chrono::seconds(1) - FileTime::duration(1);
 
+/// libstdc++ on macOS sets a file's time whole and reads its seconds alone back; so does the server built with it.
+#if defined(__GLIBCXX__) && defined(__APPLE__) && !defined(_GLIBCXX_USE_ST_MTIM)
+constexpr bool kReadsWholeSeconds = true;
+#else
+constexpr bool kReadsWholeSeconds = false;
+#endif
+
 TEST(StaticFilesFileTimeTest, EveryTickOfASecondIsThatSecond) {
     for (const std::int64_t second : {0LL, 1LL, -1LL, -2LL, -14'182'940LL, 951'827'696LL, 1'700'000'000LL, 7'258'118'399LL}) {
         const auto first = file_time_at(unix_second(second));
@@ -718,7 +725,8 @@ TEST_F(StaticFilesMiddlewareTest, AFileTimeOnTheEdgeOfASecondIsToldAtThatSecondB
     const auto first = file_time_at(unix_second(1'700'000'000));
     for (const auto modified : {first, first + kLastTick}) {
         std::filesystem::last_write_time(path, modified);
-        ASSERT_EQ(std::filesystem::last_write_time(path), modified) << "the file system does not keep the time asked";
+        ASSERT_EQ(std::filesystem::last_write_time(path), kReadsWholeSeconds ? first : modified)
+            << "the file system does not keep the time asked";
         for (int answer = 0; answer < 50; ++answer) {
             configure_router_and_run(sf_mw, create_request(qb::http::method::GET, "/file1.txt"));
             ASSERT_EQ(_session->_response.status(), qb::http::status::OK);
