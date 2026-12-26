@@ -4652,8 +4652,8 @@ TEST(Http1ClientTest, ABodyThatStallsEndsATimeoutAfterItsLastRead) {
     raw_socket peer(thread->port());
     peer.send_all("POST /up HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nab");
     ASSERT_FALSE(peer.closes_within(kTimeout / 2));
+    const auto last = std::chrono::steady_clock::now(); // before the send: the server may read it before the next line runs
     peer.send_all("cd");
-    const auto last = std::chrono::steady_clock::now();
     ASSERT_TRUE(peer.closes_within(std::chrono::seconds(3))) << "a stalled body kept its connection";
     const auto took = since(last);
     EXPECT_GE(took, kTimeout * 8 / 10) << "cut before a timeout after the body's last read: " << took.count() << " ms";
@@ -4665,11 +4665,11 @@ TEST(Http1ClientTest, AnIdleConnectionStillEndsATimeoutAfterItsLastResponse) {
     const auto thread = start();
     ASSERT_TRUE(thread->ready());
     raw_socket peer(thread->port());
+    const auto asked = std::chrono::steady_clock::now(); // before the response the timeout counts from, written after it
     peer.send_all("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     ASSERT_EQ(peer.read_until("\r\n\r\n", std::chrono::seconds(3)).rfind("HTTP/1.1 200 ", 0), 0u);
-    const auto answered = std::chrono::steady_clock::now();
     ASSERT_TRUE(peer.closes_within(std::chrono::seconds(3))) << "an idle connection was kept";
-    const auto took = since(answered);
+    const auto took = since(asked);
     EXPECT_GE(took, kTimeout * 8 / 10) << took.count() << " ms";
     EXPECT_LT(took, kTimeout * 14 / 10) << took.count() << " ms";
 }

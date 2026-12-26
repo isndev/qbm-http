@@ -5232,7 +5232,8 @@ protected:
         return raw.streams[id].end_stream ? raw.streams[id].status() : 0;
     }
 
-    /// The connection ends within 0.8 to 1.4 timeouts of @p since.
+    /// The connection ends within 0.8 to 1.4 timeouts of @p since, read before what starts the timeout is sent: the
+    /// server's thread may start it before this one runs again.
     void
     expect_ended_a_timeout_after(Clock::time_point since, const char *what) {
         ASSERT_TRUE(ended_within(kTimeout * 3)) << what << ": the connection did not end";
@@ -5289,11 +5290,13 @@ TEST_F(Http2NativeTimeout, ABodyThatStallsEndsATimeoutAfterItsLastData) {
     using namespace http2_native_timeout_test;
     const auto block = raw.next_header_block("/up");
     ASSERT_TRUE(raw.frame(Raw::HEADERS, Raw::END_HEADERS, block.first, block.second));
+    auto last = Clock::now();
     for (int piece = 0; piece < 6; ++piece) { // a timeout and a half of steady pieces, then nothing
         ASSERT_FALSE(ended_within(kTimeout / 4)) << "cut after " << piece << " pieces";
+        last = Clock::now();
         ASSERT_TRUE(raw.frame(Raw::DATA, 0, block.first, std::vector<uint8_t>(1, 'x')));
     }
-    expect_ended_a_timeout_after(Clock::now(), "a body that stalled");
+    expect_ended_a_timeout_after(last, "a body that stalled");
 }
 
 // An empty DATA restarts nothing, by design: the frame layer counts it among the frames that make no progress, and a peer
@@ -5310,8 +5313,9 @@ TEST_F(Http2NativeTimeout, EmptyDataFramesDoNotHoldTheConnection) {
 
 TEST_F(Http2NativeTimeout, AnIdleConnectionStillEndsATimeoutAfterItsLastResponse) {
     using namespace http2_native_timeout_test;
+    const auto asked = Clock::now();
     ASSERT_EQ(answer(raw.request("/up", "POST")), 200);
-    expect_ended_a_timeout_after(Clock::now(), "an idle connection");
+    expect_ended_a_timeout_after(asked, "an idle connection");
 }
 
 // ===========================================================================
@@ -5426,8 +5430,8 @@ using http2_stream_sweep_test::Http2StreamSweep;
 TEST_F(Http2StreamSweep, ARequestItsHandlerDoesNotAnswerIsResetOnAConnectionThatWritesNothing) {
     using namespace http2_stream_sweep_test;
     start(/*clear_on_cancel=*/false);
-    const auto never  = raw.request("/never");
     const auto begun  = Clock::now();
+    const auto never  = raw.request("/never");
     const auto upload = raw.next_header_block("/up");
     ASSERT_TRUE(raw.frame(Raw::HEADERS, Raw::END_HEADERS, upload.first, upload.second));
     // An octet of the upload a quarter of the timeout apart: the session's timeout keeps restarting, the server has
@@ -5457,8 +5461,8 @@ TEST_F(Http2StreamSweep, ARequestItsHandlerDoesNotAnswerIsResetOnAConnectionThat
 TEST_F(Http2StreamSweep, TheSweepGoesOnWhileStreamsRemainWithNothingArrivingFromTheClient) {
     using namespace http2_stream_sweep_test;
     start(/*clear_on_cancel=*/false);
-    const auto never  = raw.request("/never");
     const auto begun  = Clock::now();
+    const auto never  = raw.request("/never");
     const auto ticker = raw.request("/ticker");
     ASSERT_TRUE(raw.read_until([&] { return raw.streams[never].reset || ended(raw); }, kTimeout * 4)) << "the first tick armed no second one";
     const auto after = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - begun);
@@ -7908,6 +7912,7 @@ TEST_F(Http2ClientTest, AConnectAskedFromACallbackOfALostConnectionHasItsDeadlin
         ASSERT_TRUE(client->push_request(hang(), [&](qb::http::Response) {
             if (++failures != 1)
                 return;
+            const auto began = std::chrono::steady_clock::now();
             client->connect([&](bool ok, const std::string &error) {
                 ++connect_answers;
                 ok_again = ok;
@@ -7915,7 +7920,6 @@ TEST_F(Http2ClientTest, AConnectAskedFromACallbackOfALostConnectionHasItsDeadlin
             });
             if (then != "nothing more")
                 client->push_request(reconnect::get_test(), [&](qb::http::Response) { ++pushed; });
-            const auto began = std::chrono::steady_clock::now();
             {
                 qb::http::test::watchdog bound("the loop a callback runs until its connect() is answered", 10s);
                 const auto               until = began + 3s; // a program's loop has no bound
