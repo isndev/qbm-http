@@ -597,9 +597,10 @@ protected:
 };
 
 namespace http3_generation_alloc_failure_test {
-/// The generation held whole after the failed end -- through close() too, for a server still `live`: its backend never
-/// started, nothing is told --, then listen() again: the end paid, and a new client reusing the id served by a fresh
-/// engine.
+/// The end asks for memory once, before its first effect. That one refused, the generation is held whole -- through close()
+/// too, for a server still `live`: its backend never started, nothing is told --, and listen() pays the end. A later one is
+/// the answer of a request the end cancelled, which has nowhere to go: refused, the end is done whole all the same. Either
+/// way a new client reusing the id is served by a fresh engine.
 inline void
 whole_then_paid(GenServer &server, std::uint16_t const port, std::uint64_t const former, char const *const caller, std::size_t const nth,
                 bool const live) {
@@ -607,12 +608,13 @@ whole_then_paid(GenServer &server, std::uint16_t const port, std::uint64_t const
               << ServerTestPeer::engines(server) << ", sessions " << ServerTestPeer::sessions(server) << ", held cancelled "
               << server.held.front()->is_cancelled() << std::endl;
     ASSERT_TRUE(server.reached) << "the case proves nothing: the end made no such allocation";
-    EXPECT_EQ(ServerTestPeer::engines(server), 1u) << "the end was left half done: the engine went";
-    EXPECT_EQ(ServerTestPeer::sessions(server), 1u) << "the end was left half done: the session went";
-    EXPECT_FALSE(server.held.front()->is_cancelled()) << "the end was left half done: the request was cancelled";
+    const bool owed = nth == 1;
+    EXPECT_EQ(ServerTestPeer::engines(server), owed ? 1u : 0u) << "the end was left half done: the engine";
+    EXPECT_EQ(ServerTestPeer::sessions(server), owed ? 1u : 0u) << "the end was left half done: the session";
+    EXPECT_EQ(server.held.front()->is_cancelled(), !owed) << "the end was left half done: the request";
     if (live) {
         server.close(); // a live server restarts through its close -- which tells nothing: no start returned on its backend
-        EXPECT_FALSE(server.held.front()->is_cancelled()) << "the generation did not stay whole until the next entry";
+        EXPECT_EQ(server.held.front()->is_cancelled(), !owed) << "the generation did not stay as it was until the next entry";
     }
     ASSERT_TRUE(listen(server, port));
     EXPECT_TRUE(server.held.front()->is_cancelled()) << "the start of the next generation did not pay the owed end";
@@ -621,7 +623,7 @@ whole_then_paid(GenServer &server, std::uint16_t const port, std::uint64_t const
 }
 } // namespace http3_generation_alloc_failure_test
 
-// A backend replaced on a live server, the end's first or second allocation failing.
+// A backend replaced on a live server, the first or the second allocation from its end's start failing.
 TEST_F(Http3GenerationAllocFailure, AReplacedBackendsEndThatCannotAllocateLeavesTheGenerationWholeAndOwed) {
     for (std::size_t nth : {1u, 2u}) {
         SCOPED_TRACE("allocation " + std::to_string(nth));
@@ -643,7 +645,7 @@ TEST_F(Http3GenerationAllocFailure, AReplacedBackendsEndThatCannotAllocateLeaves
     }
 }
 
-// Connection 0's close told alone, the end's first or second allocation failing.
+// Connection 0's close told alone, the first or the second allocation from the end's start failing.
 TEST_F(Http3GenerationAllocFailure, TheListenersCloseToldAloneThatCannotAllocateLeavesTheGenerationWholeAndOwed) {
     for (std::size_t nth : {1u, 2u}) {
         SCOPED_TRACE("allocation " + std::to_string(nth));

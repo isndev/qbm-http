@@ -1381,8 +1381,8 @@ protected:
      *          engine leaves the map at once -- no lookup finds it, a new connection reusing its id gets a fresh one --
      *          and is destroyed by the reap, never under a read; the graceful shutdown forgets them, its notice timer
      *          stopped. A peer's close told after it finds nothing of its own, and is told to the application once, as
-     *          before; `close()`, which tells the listener's close first, cancels the sessions there. Its allocations
-     *          come before its first effect: when one fails, nothing of the end is done -- the generation is whole --
+     *          before; `close()`, which tells the listener's close first, cancels the sessions there. Its one allocation
+     *          comes before its first effect: when it fails, nothing of the end is done -- the generation is whole --
      *          and the end is owed, paid by the next end -- the start of the next generation, a listen() after a close,
      *          ends it before any connection of it is met -- or by a connection's lookup (ensure_connection()), should
      *          one come without a start.
