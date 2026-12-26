@@ -2824,10 +2824,11 @@ public:
      *          connection and every exchange on it (Huly QB-1284).
      * @param stream_id Stream the request arrived on.
      * @param response  Response to send.
-     * @return @c true on success; @c false if this endpoint's own streams are not bound (bound()), the status is
-     *         informational -- no response ends with one --, the declared @c content-length is malformed or (where it
-     *         must match) disagrees with the body, header assembly fails, nghttp3 rejects the submission, or a @c trailer
-     *         header is present but no valid trailer block can be built. On
+     * @return @c true on success; @c false if the request's stream has closed -- nothing of the answer is kept then (Huly
+     *         QB-1305) --, this endpoint's own streams are not bound (bound()), the status is informational -- no response
+     *         ends with one --, the declared @c content-length is malformed or (where it must match) disagrees with the
+     *         body, header assembly fails, nghttp3 rejects the submission, or a @c trailer header is present but no valid
+     *         trailer block can be built. On
      *         success the body is captured, trailers are submitted when present,
      *         per-stream user data is registered, and output is drained.
      */
@@ -2836,7 +2837,11 @@ public:
         if (!bound()) {
             return false; // no QPACK encoder stream (Huly QB-1287)
         }
-        auto &st = state_for(stream_id);
+        auto *const asked = asked_on(stream_id);
+        if (!asked) {
+            return false;
+        }
+        auto &st = *asked;
         // A second response on one stream is a protocol error (RFC 9114 section 4.1).
         // Refuse it *before* `tx_body` is touched: nghttp3 keeps the `nghttp3_vec`
         // handed out by `read_data_cb` — a raw pointer into that buffer — until the
@@ -2908,14 +2913,19 @@ public:
      *        none is made: what a PRE_RESPONSE_SEND hook left in `response`'s body is not what the stream carries (Huly
      *        QB-1284). A status without content has nothing to stream, and is refused; the answer to a HEAD is whole at
      *        its head, and ends there.
-     * @return @c true once the head is submitted and the output drained; @c false when it was refused, or bound() is not.
+     * @return @c true once the head is submitted and the output drained; @c false when it was refused, bound() is not, or
+     *         the request's stream has closed: nothing of the answer is kept then (Huly QB-1305).
      */
     bool
     begin_streamed_response(std::uint64_t stream_id, qb::http::Response const &response) {
         if (!bound()) {
             return false; // no QPACK encoder stream (Huly QB-1287): its trailers, at the end, need a head accepted here
         }
-        auto &st = state_for(stream_id);
+        auto *const asked = asked_on(stream_id);
+        if (!asked) {
+            return false;
+        }
+        auto &st = *asked;
         if (st.body_submitted || st.given_up) {
             return false; // a second response on one stream (RFC 9114 section 4.1)
         }
@@ -3422,6 +3432,14 @@ private:
             return owner.settings();
         else
             return {};
+    }
+
+    /// The state of the stream a request came on, or null: the stream closed, and an answer made for it now leaves nothing
+    /// here (Huly QB-1305). A state made for one would stay until the connection ends: no other close tells it gone.
+    [[nodiscard]] stream_state *
+    asked_on(std::uint64_t stream_id) const noexcept {
+        const auto it = _streams.find(stream_id);
+        return it == _streams.end() ? nullptr : it->second.get();
     }
 
     /// The state of a stream that carries a streamed response whose end has not been written, or null.

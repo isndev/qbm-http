@@ -189,6 +189,9 @@ private:
     std::uint64_t                                    _stream_taken          = 0; ///< the bytes of its pieces taken, ever
     bool                                             _stream_live           = false;
     bool                                             _stream_gone           = false;
+    /// The whole stream closed, both halves: an answer has nowhere to go (Huly QB-1305). A stream whose client ended its half
+    /// alone, or stopped ours, still takes the answer of the context that cancels.
+    bool _stream_closed = false;
     /// Inside stream_end() or a HEAD's stream_head(): a FIN the drain forwards at once would run `POST_RESPONSE_SEND`
     /// before `ResponseStream::end()` completes the context (and drop the session's reference to it, which may be the
     /// last); the hook is deferred to the tail of the turn instead (finish_streamed_response_sent).
@@ -343,10 +346,12 @@ public:
         });
     }
 
-    /// The same, for an end the library names: no memory asked.
+    /// The same, for an end the library names: no memory asked. @p closed: that end is the whole stream's close, and nothing
+    /// is answered on it, now or later (Huly QB-1305).
     template <std::same_as<qb::http::detail::cancel_cause> Cause>
     void
-    cancel_context(Cause const cause) noexcept {
+    cancel_context(Cause const cause, bool const closed = false) noexcept {
+        _stream_closed = _stream_closed || closed;
         end_context(cause, [cause](ContextType &context) noexcept { context.cancel(cause); });
     }
 
@@ -459,15 +464,16 @@ public:
      * Stamps the response with this stream id and fills in @c content-length when
      * missing and a body is sent. The connection sends a HEAD's response as its head
      * alone, the body's length told, and a status without content without its body
-     * (connection::submit_response()).
+     * (connection::submit_response()). An answer made once the request's stream has
+     * closed is dropped (Huly QB-1305).
      *
      * @param response Response to send; its @c stream_id is overwritten.
      * @return Reference to the session's output pipe.
      */
     auto &
     operator<<(qb::http::Response &response) {
-        if (!_server) [[unlikely]]
-            return _out; // its server is gone, and the connection with it: nothing to write on
+        if (!_server || _stream_closed) [[unlikely]]
+            return _out; // its stream has closed, or its server is gone and the connection with it: nothing to write on
         response.stream_id = _stream_id;
         _work_done         = true; // a buffered response handed: work done (premature_cancellation(), Huly QB-1288)
         if (qb::protocol::http3::detail::response_body_length_must_match(response, _request_method) && !response.body().empty()
@@ -1296,7 +1302,7 @@ protected:
             const bool clients =
                 ev.reason == qb::io::quic::stream_close_reason::reset && !session->given_up_here(); // sessions: request streams alone
             const bool premature = clients && session->premature_cancellation();
-            session->cancel_context(qb::http::detail::cancel_cause::stream_closed);
+            session->cancel_context(qb::http::detail::cancel_cause::stream_closed, !ev.one_half);
             erase_session(ev.connection_id, ev.id);
             if (clients)
                 count_client_cancellation(ev.connection_id, premature);
@@ -1977,8 +1983,9 @@ public:
      * @param connection_id Owning QUIC connection.
      * @param stream_id     Target stream.
      * @param response      Response to encode and send.
-     * @return True if the response was submitted; false if the stream was reset, the connection is gone, or the stream had a
-     *         response, which goes on: it was reset, and an answer that had left was taken back.
+     * @return True if the response was submitted; false if the stream was reset, or has closed -- nothing of the response is
+     *         kept then (Huly QB-1305) --, the connection is gone, or the stream had a response, which goes on: it was reset,
+     *         and an answer that had left was taken back.
      * @throws What refused the response its memory before the connection had it: nothing was submitted, the stream is as it
      *         was, and the caller may answer it again. Or what a handler threw under the sends of one it has
      *         (response_submitted() tells): answered again, that stream refuses the second.
