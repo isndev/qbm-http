@@ -52,6 +52,7 @@
 
 #include <nghttp3/nghttp3.h>
 #include <openssl/rand.h>
+#include <qb/io/async/io.h>       // with_timeout: the timer of the stream sweep (Huly QB-1304)
 #include <qb/io/async/listener.h> // qb::io::async::defer: what a drain leaves goes on at the loop's next turn
 #include <qb/io/quic/types.h>     // settings: the bounds of what a QUIC backend holds unacknowledged
 #include <qb/system/container/unordered_map.h>
@@ -65,6 +66,15 @@
 #include "../../request.h"
 #include "../../response.h"
 #include "../../utility.h"
+
+/// The bounds of an HTTP/3 server's streams: those of HTTP/2's (`qb::http2::constants`), under their names (Huly QB-1304).
+namespace qb::http3::constants {
+/// A response its peer has not taken -- what QUIC holds of it unacknowledged, what waits here for room in QUIC -- is reset
+/// once nothing of it was handed to QUIC, and nothing of it acknowledged, for this long.
+constexpr qb::duration STREAM_IDLE_TIMEOUT = std::chrono::seconds(30);
+/// The longest interval between two sweeps of a connection's streams, which these bounds give.
+constexpr qb::duration CLEANUP_INTERVAL = std::chrono::seconds(5);
+} // namespace qb::http3::constants
 
 namespace qb::protocol::http3 {
 
@@ -800,6 +810,15 @@ public:
         empty() const noexcept {
             return _chunks == 0;
         }
+        /// The bytes ever handed over, and those of them the peer acknowledged: what the sweep compares (Huly QB-1304).
+        [[nodiscard]] std::uint64_t
+        handed() const noexcept {
+            return _sent;
+        }
+        [[nodiscard]] std::uint64_t
+        acknowledged() const noexcept {
+            return _acked;
+        }
     };
 
     explicit output_ledger(qb::io::quic::settings const &settings) noexcept
@@ -1160,6 +1179,14 @@ private:
         /// The size of the section being read, as RFC 9114 §4.2.2 counts it, against detail::max_field_section_size
         /// (Huly QB-1196).
         std::uint64_t field_section_size = 0;
+        /// What the last sweep saw of this stream: read and written by the sweep alone (cleanup_idle_streams(), Huly QB-1304).
+        struct {
+            std::chrono::steady_clock::time_point since{};          ///< the sweep that last saw it move, or first saw it wait
+            std::uint64_t                         handed       = 0; ///< of `output`
+            std::uint64_t                         acknowledged = 0;
+            std::uint64_t                         ahead        = 0; ///< what QUIC held of the others at `since`, less what it delivered
+            bool                                  waits        = false;
+        } swept;
     };
 
     Owner                                                          &_owner;
@@ -1446,9 +1473,60 @@ private:
         auto made   = std::make_unique<stream_state>(); // first: no stream is left in the map without its state
         made->id    = stream_id;
         auto &state = *_streams.emplace(stream_id, std::move(made)).first->second;
-        if ((stream_id & 0x3u) == 0)
+        if ((stream_id & 0x3u) == 0) {
             ++_open_request_streams; // has_open_request_stream(); left in erase_state()
+            if (!_stream_sweep_armed && _role == role::server) [[unlikely]]
+                arm_stream_sweep(); // the first one open, or the first since a sweep found none
+        }
         return state;
+    }
+
+    /// Whether a response waits for its peer: QUIC holds some of it, its end included, or some of it has yet to go there. One
+    /// given up does not -- its close comes, or its reset is asked again (settle()) --, nor a streamed one whose producer has
+    /// nothing to say: that one is the producer's.
+    [[nodiscard]] static bool
+    waits_for_its_peer(stream_state const &st) noexcept {
+        if (!st.body_submitted || st.given_up)
+            return false;
+        if (!st.output.empty())
+            return true;
+        return !st.output_drained && (!st.streamed || st.streamed->ended || st.streamed->pending() != 0);
+    }
+
+    /// How often the streams are swept: half the smallest of the sweep's bounds, `CLEANUP_INTERVAL` at most. A stream's
+    /// time counts from the sweep that saw its last progress, so its reset comes within about a period of that time's end.
+    [[nodiscard]] static constexpr qb::duration
+    stream_sweep_period() noexcept {
+        namespace constants = qb::http3::constants;
+        return std::min<qb::duration>(constants::STREAM_IDLE_TIMEOUT / 2, constants::CLEANUP_INTERVAL);
+    }
+
+    /// A request stream opened, or the sweep left some open: the next sweep is due, unless one already is. Without a timer --
+    /// the loop could not register it -- the streams are not swept, and the next one that opens asks again: as HTTP/2.
+    QB_NOINLINE void
+    arm_stream_sweep() noexcept {
+        if (_stream_sweep_armed)
+            return;
+        if (!_stream_sweep) {
+            try {
+                _stream_sweep = std::make_unique<StreamSweep>(_anchor.get());
+            } catch (...) {
+                return;
+            }
+        }
+        _stream_sweep_armed = true;
+        _stream_sweep->setTimeout(stream_sweep_period());
+    }
+
+    /// The sweep's tick: the streams are swept, and the next tick is armed while some are open. A reset runs the program's
+    /// code, which may end this connection, and the timer under this call with it.
+    void
+    on_stream_sweep_tick() noexcept {
+        _stream_sweep_armed = false;
+        const auto alive    = _alive;
+        (void) cleanup_idle_streams(std::chrono::steady_clock::now(), qb::http3::constants::STREAM_IDLE_TIMEOUT);
+        if (*alive && has_open_request_stream() && !_closing && !_close_asked)
+            arm_stream_sweep();
     }
 
     /**
@@ -2342,7 +2420,10 @@ public:
         , _output_left(std::exchange(rhs._output_left, false))
         , _turn_asked(std::exchange(rhs._turn_asked, false))
         , _open_request_streams(std::exchange(rhs._open_request_streams, 0))
-        , _closing(std::exchange(rhs._closing, false)) {
+        , _closing(std::exchange(rhs._closing, false))
+        , _stream_sweep(std::move(rhs._stream_sweep))
+        , _stream_sweep_armed(std::exchange(rhs._stream_sweep_armed, false))
+        , _swept_held(std::exchange(rhs._swept_held, 0)) {
         if (_anchor) {
             _anchor->self = this;
         }
@@ -3159,6 +3240,90 @@ public:
         return left;
     }
 
+    /**
+     * @brief Give up the responses their peer does not take (server role, Huly QB-1304): one sweep of the streams, HTTP/2's
+     *        (ServerHttp2Protocol::cleanup_idle_streams()).
+     * @details A response with output that waits -- in QUIC, unacknowledged, or here for room in QUIC -- is reset once nothing
+     *          of it was handed to QUIC, and nothing of it acknowledged, for @p max_idle. The client's part of an exchange
+     *          alone is bounded: neither a request its handler has not answered, nor a streamed response whose producer has
+     *          nothing to say, however long.
+     *
+     *          What moved is read from what the connection counts anyway: each stream's bytes handed and acknowledged, beside
+     *          those the last sweep saw. So a response costs nothing as it moves, and the time is the sweep's.
+     *
+     *          QUIC sends what it is handed in that order. A response handed behind a long one, or that waits for the room
+     *          others hold, moves with them until QUIC has delivered as much as it held of them when this one last moved: a
+     *          small answer behind a slow download is not one its peer does not take. Past that it is on its own.
+     *
+     *          One allocation, when a stream is to be reset: refused, the next sweep does it.
+     * @param now      The time of this sweep, on the steady clock, never earlier than a previous one's.
+     * @param max_idle Longest time without progress of a response its peer has not taken.
+     * @return Number of streams reset. One whose reset the transport refused is asked again as any other (settle()), and the
+     *         streams after it are left to the next sweep.
+     */
+    std::uint32_t
+    cleanup_idle_streams(std::chrono::steady_clock::time_point now, qb::duration max_idle) noexcept {
+        if (_role != role::server || _closing || _close_asked)
+            return 0;
+        // Nothing of the owner runs in these two passes: what the last sweep saw in QUIC and is there still, what is there now;
+        // then each stream.
+        std::uint64_t still = 0, held = 0;
+        for (auto const &[id, state] : _streams) {
+            auto const &output = state->output;
+            still += state->swept.handed > output.acknowledged() ? state->swept.handed - output.acknowledged() : 0;
+            held += state->given_up ? 0 : output.handed() - output.acknowledged();
+        }
+        const auto                 delivered = _swept_held - still;
+        std::vector<std::uint64_t> overdue;
+        for (auto &[id, state] : _streams) {
+            auto const &output = state->output;
+            auto       &swept  = state->swept;
+            const bool  waited = std::exchange(swept.waits, waits_for_its_peer(*state));
+            const bool  moved  = moved_since_the_sweep(*state);
+            swept.handed       = state->given_up ? 0 : output.handed();
+            swept.acknowledged = state->given_up ? 0 : output.acknowledged();
+            if (!swept.waits)
+                continue;
+            if (!waited || moved) {
+                swept.since = now;
+                swept.ahead = held - (swept.handed - swept.acknowledged);
+            } else if (delivered != 0 && swept.ahead != 0) {
+                swept.since = now;
+                swept.ahead -= std::min(swept.ahead, delivered);
+            } else if (now - swept.since > max_idle) {
+                try { // those that wait for the room of others last: a reset before theirs gives them some
+                    overdue.insert(state->waiting ? overdue.end() : overdue.begin(), id);
+                } catch (...) {
+                    // the next sweep's
+                }
+            }
+        }
+        _swept_held = held;
+
+        std::uint32_t reset = 0;
+        const auto    alive = _alive;
+        for (const auto id : overdue) { // each found again: a reset runs the program's code
+            const auto it = _streams.find(id);
+            if (it == _streams.end() || it->second->given_up || moved_since_the_sweep(*it->second))
+                continue;
+            auto &swept = it->second->swept;
+            if (reset != 0 && it->second->waiting) { // it waited for the room of those: it has its time from here
+                swept.since = now;
+                continue;
+            }
+            LOG_HTTP_WARN("HTTP/3 stream " << id << ": its response is given up, its peer took nothing of it for "
+                                           << std::chrono::duration_cast<std::chrono::seconds>(now - swept.since).count() << " s");
+            _swept_held -= swept.handed - swept.acknowledged; // no delivery, for those behind it
+            swept.handed = swept.acknowledged = 0;
+            if (!cancel_response(id))
+                break; // no memory for it: nor for the others'
+            ++reset;
+            if (!*alive || _closing || _close_asked)
+                break;
+        }
+        return reset;
+    }
+
     /// Whether part of what `stream_id` has to write waits for room in QUIC, whatever little it is (Huly QB-1284): the
     /// owner is told once all of it went, on_http3_stream_has_room().
     [[nodiscard]] bool
@@ -3222,6 +3387,12 @@ public:
     }
 
 private:
+    /// Whether bytes of @p st were handed to QUIC, or acknowledged, since the last sweep.
+    [[nodiscard]] static bool
+    moved_since_the_sweep(stream_state const &st) noexcept {
+        return st.output.handed() != st.swept.handed || st.output.acknowledged() != st.swept.acknowledged;
+    }
+
     /// The settings the owner's QUIC endpoint runs with; the default ones for an owner that is none (a test's double).
     [[nodiscard]] static qb::io::quic::settings
     transport_settings(Owner const &owner) noexcept {
@@ -3600,6 +3771,21 @@ private:
     std::size_t _open_request_streams = 0;
     /// The owner's mark: closing().
     bool _closing = false;
+    /// The sweep's timer (Huly QB-1304), as the HTTP/2 session's: one a connection, made at its first request stream, armed
+    /// while some are open and left to lapse when none is. It names the connection by its anchor, which a move re-points.
+    struct StreamSweep final : qb::io::async::with_timeout<StreamSweep> {
+        native_anchor *anchor;
+        explicit StreamSweep(native_anchor *of) // may throw: the loop registers the timer (arm_stream_sweep() catches)
+            : qb::io::async::with_timeout<StreamSweep>(qb::duration::zero())
+            , anchor(of) {}
+        void
+        on(qb::io::async::event::timer const &) {
+            anchor->self->on_stream_sweep_tick(); // may end this timer with its connection: nothing after it
+        }
+    };
+    std::unique_ptr<StreamSweep> _stream_sweep;
+    bool                         _stream_sweep_armed = false; ///< a tick is due
+    std::uint64_t                _swept_held         = 0;     ///< the bytes QUIC held of all the responses at the last sweep
 
     /// A stream's state out of the map, and out of the request streams' count when it is one.
     void

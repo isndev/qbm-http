@@ -87,6 +87,8 @@ struct Transport {
     int                             refuse_resets = 0; ///< the resets to come that are refused
     /// Called under each send, its chunk held: what the transport tells there, or a handler does.
     std::function<void(std::uint64_t)> under_send;
+    /// The same under each reset that is not refused: its stream's close is told there.
+    std::function<void(std::uint64_t)> under_reset;
 
     [[nodiscard]] qb::io::quic::settings const &
     settings() const noexcept {
@@ -126,6 +128,8 @@ struct Transport {
             throw std::bad_alloc{};
         resets.push_back(id);
         drop(id);
+        if (const auto told = under_reset)
+            told(id);
     }
     void
     stop_http3_stream(std::uint64_t, std::uint64_t, std::uint64_t) {
@@ -1231,6 +1235,274 @@ TEST(Http3OutputBounds, EveryRefusedResetIsAskedAgain) {
     std::sort(pair.server_side.resets.begin(), pair.server_side.resets.end());
     EXPECT_EQ(pair.server_side.resets, (std::vector<std::uint64_t>{0, 4}));
     EXPECT_EQ(pair.server_side.refusals, 3) << "each told, for the owner to ask again";
+}
+
+// The part of one stream, from the default settings (16 MiB, 4096 chunks, 100 streams), nothing acknowledged: three
+// quarters of the bound are the requests'; a quarter of these over the streams is the share each keeps, 31 457 bytes and 7
+// chunks; a stream alone takes its share and half of the rest, 28.3 % of the bound. The next one its share and half of what
+// that leaves, and so on: the last of a hundred still has its share.
+TEST(Http3OutputBounds, AStreamAloneTakesLittleMoreThanAQuarterOfItsConnection) {
+    const auto turns = [] {
+        for (int turn = 0; turn < 50; ++turn)
+            qb::io::async::run(EVRUN_NOWAIT); // what a drain leaves goes on at the loop's passes
+    };
+    Pair       pair{qb::io::quic::settings{}};
+    const auto taken = [&](std::uint64_t id) {
+        pair.ask(id);
+        EXPECT_TRUE(pair.server->submit_response(id, answer(pattern(5 * 1024 * 1024))));
+        turns();
+        return pair.server_side.streams[id].wire.size();
+    };
+    EXPECT_EQ(taken(0), 4750049u);
+    EXPECT_EQ(taken(4), 2390753u);
+    for (std::uint64_t id = 8; id < 4 * 99; id += 4)
+        EXPECT_GE(taken(id), 31457u) << "stream " << id;
+    EXPECT_EQ(taken(4 * 99), 31457u);
+    pair.expect_within();
+
+    Pair pieces{qb::io::quic::settings{}};
+    pieces.ask(0);
+    ASSERT_TRUE(pieces.server->begin_streamed_response(0, answer()));
+    for (int i = 0; i < 4000; ++i)
+        ASSERT_TRUE(pieces.server->write_streamed_body(0, "a piece"));
+    turns();
+    EXPECT_EQ(pieces.server_side.streams[0].held.size(), 1159u);
+    pieces.expect_within();
+}
+
+// The sweep of a server's streams (Huly QB-1304), its times chosen: a response is reset once nothing of it was handed to
+// QUIC, and nothing of it acknowledged, for STREAM_IDLE_TIMEOUT.
+struct Sweeps {
+    Pair                                 &pair;
+    std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+
+    /// One more sweep, `later` than the one before: the streams it reset.
+    std::uint32_t
+    operator()(qb::duration later) {
+        now += later;
+        return pair.server->cleanup_idle_streams(now, qb::http3::constants::STREAM_IDLE_TIMEOUT);
+    }
+};
+using Ids = std::vector<std::uint64_t>;
+
+TEST(Http3StreamSweep, AResponseNothingOfWhichMovesIsReset) {
+    Pair   pair{bounds(16, 64 * 1024)};
+    Sweeps sweep{pair};
+    pair.ask(0);
+    ASSERT_TRUE(pair.server->submit_response(0, answer(pattern(200 * 1024))));
+    EXPECT_EQ(sweep(0s), 0u);
+    EXPECT_EQ(sweep(30s), 0u) << "its time is not past yet";
+    EXPECT_EQ(sweep(1ms), 1u);
+    EXPECT_EQ(pair.server_side.resets, Ids{0});
+    EXPECT_EQ(sweep(1h), 0u) << "given up once";
+    pair.close(0);
+    EXPECT_FALSE(pair.server->has_open_request_stream());
+    pair.expect_within();
+}
+
+TEST(Http3StreamSweep, AResponseThatMovesIsServedHoweverSlowly) {
+    Pair   pair{bounds(16, 64 * 1024)};
+    Sweeps sweep{pair};
+    pair.ask(0);
+    ASSERT_TRUE(pair.server->submit_response(0, answer(pattern(200 * 1024))));
+    EXPECT_EQ(sweep(0s), 0u);
+    for (int i = 0; i < 40; ++i) {
+        ASSERT_TRUE(pair.acknowledge_server(0, 1));
+        EXPECT_EQ(sweep(29s), 0u) << "one byte acknowledged is progress";
+    }
+    EXPECT_EQ(sweep(29s), 0u);
+    EXPECT_EQ(sweep(2s), 1u);
+    pair.expect_within();
+}
+
+// The client's part alone is timed: not the handler's, nor a producer's that has nothing to say.
+TEST(Http3StreamSweep, OnlyWhatWaitsForThePeerCounts) {
+    Pair   pair{{}};
+    Sweeps sweep{pair};
+    pair.ask(0); // its handler does not answer
+    pair.ask(4);
+    ASSERT_TRUE(pair.server->begin_streamed_response(4, answer()));
+    ASSERT_TRUE(pair.server->write_streamed_body(4, "an event"));
+    pair.ask(8);
+    ASSERT_TRUE(pair.server->submit_response(8, answer("whole")));
+    pair.settle();
+    for (int i = 0; i < 3; ++i)
+        EXPECT_EQ(sweep(1h), 0u);
+    ASSERT_TRUE(pair.server->write_streamed_body(4, "another"));
+    EXPECT_EQ(sweep(1h), 0u) << "timed from the sweep that saw it wait";
+    EXPECT_EQ(sweep(30s), 0u);
+    EXPECT_EQ(sweep(1ms), 1u);
+    EXPECT_EQ(pair.server_side.resets, Ids{4});
+}
+
+// The end of a response that left alone, no byte with it: nothing tells its acknowledgement but the stream's close.
+TEST(Http3StreamSweep, AnEndThatLeftAloneIsWaitedForAsTheRest) {
+    Pair   pair{{}};
+    Sweeps sweep{pair};
+    pair.ask(0);
+    ASSERT_TRUE(pair.server->begin_streamed_response(0, answer()));
+    ASSERT_TRUE(pair.server->write_streamed_body(0, "all of it"));
+    pair.settle();
+    EXPECT_EQ(sweep(0s), 0u);
+    ASSERT_TRUE(pair.server->end_streamed_response(0, nullptr));
+    ASSERT_TRUE(pair.server_side.streams[0].fin);
+    ASSERT_EQ(pair.server_side.streams[0].held.size(), 1u);
+    EXPECT_EQ(sweep(1h), 0u);
+    EXPECT_EQ(sweep(30s), 0u);
+    EXPECT_EQ(sweep(1ms), 1u);
+}
+
+// QUIC sends in the order it is handed. A small answer handed behind a long one leaves when the long one's bytes before it
+// have: it is given that long, and no more.
+TEST(Http3StreamSweep, AResponseBehindAnothersBytesMovesWithThem) {
+    Pair   pair{bounds(4096, 1024 * 1024)};
+    Sweeps sweep{pair};
+    pair.ask(0);
+    pair.ask(4);
+    ASSERT_TRUE(pair.server->submit_response(0, answer(pattern(4 * 1024 * 1024))));
+    ASSERT_TRUE(pair.server->submit_response(4, answer("small")));
+    EXPECT_EQ(sweep(0s), 0u);
+    const auto before_it = pair.server_side.streams[0].wire.size();
+    ASSERT_GT(before_it, 200u * 1024);
+    for (int part = 1; part <= 5; ++part) {
+        ASSERT_TRUE(pair.acknowledge_server(0, part == 5 ? before_it - before_it / 5 * 4 : before_it / 5));
+        EXPECT_EQ(sweep(20s), 0u) << "part " << part << " of what was before it";
+    }
+    ASSERT_GT(pair.server_side.streams[0].wire.size(), before_it) << "the case proves nothing: the long one does not go on";
+    ASSERT_TRUE(pair.acknowledge_server(0, 1000));
+    EXPECT_EQ(sweep(20s), 0u);
+    ASSERT_TRUE(pair.acknowledge_server(0, 1000));
+    EXPECT_EQ(sweep(20s), 1u) << "all that was before it was taken, and nothing of it";
+    EXPECT_EQ(pair.server_side.resets, Ids{4});
+    pair.expect_within();
+}
+
+// The answers that wait for the room others hold have their time from the reset of these, which gives them some.
+TEST(Http3StreamSweep, AResponseThatWaitsForRoomHasItsTimeOnceThereIsSome) {
+    Pair   pair{bounds(16, 64 * 1024)};
+    Sweeps sweep{pair};
+    Ids    in_quic, waiting;
+    for (std::uint64_t id = 0; id <= 4 * 30; id += 4) {
+        pair.ask(id);
+        ASSERT_TRUE(pair.server->submit_response(id, answer(pattern(id == 0 ? 200 * 1024 : 10))));
+        (pair.server_side.streams[id].wire.empty() ? waiting : in_quic).push_back(id);
+    }
+    ASSERT_FALSE(waiting.empty());
+    EXPECT_EQ(sweep(0s), 0u);
+    EXPECT_EQ(sweep(31s), in_quic.size());
+    auto resets = pair.server_side.resets;
+    std::sort(resets.begin(), resets.end());
+    EXPECT_EQ(resets, in_quic);
+    for (const auto id : in_quic) {
+        pair.close(id, 0x10c);
+        pair.server_side.streams.erase(id); // nothing more of it is read
+    }
+    EXPECT_EQ(sweep(29s), 0u);
+    pair.settle();
+    for (const auto id : waiting)
+        EXPECT_EQ(pair.client_side.responses.count(id), 1u) << "stream " << id;
+    pair.expect_within();
+}
+
+TEST(Http3StreamSweep, AResetRefusedIsAskedAgainAndTheNextStreamWaitsForItsOwn) {
+    Pair   pair{bounds(16, 64 * 1024)};
+    Sweeps sweep{pair};
+    for (const std::uint64_t id : {0u, 4u}) {
+        pair.ask(id);
+        ASSERT_TRUE(pair.server->submit_response(id, answer("small")));
+    }
+    EXPECT_EQ(sweep(0s), 0u);
+    pair.server_side.refuse_resets = 1;
+    EXPECT_EQ(sweep(31s), 0u);
+    EXPECT_TRUE(pair.server_side.resets.empty());
+    EXPECT_EQ(pair.server_side.refusals, 1) << "one is asked: there is no memory for the other's either";
+    pair.server->settle();
+    EXPECT_EQ(pair.server_side.resets.size(), 1u);
+    EXPECT_EQ(sweep(5s), 1u);
+    EXPECT_EQ(pair.server_side.resets.size(), 2u);
+    EXPECT_FALSE(pair.server->owes_transport());
+}
+
+// A reset tells the stream's close, and the program's code runs there: it may end the connection. The sweep stops at it.
+TEST(Http3StreamSweep, AResetMayEndTheConnectionUnderTheSweep) {
+    for (const bool destroyed : {false, true}) {
+        SCOPED_TRACE(destroyed);
+        Pair   pair{bounds(16, 64 * 1024)};
+        Sweeps sweep{pair};
+        for (const std::uint64_t id : {0u, 4u, 8u}) {
+            pair.ask(id);
+            ASSERT_TRUE(pair.server->submit_response(id, answer("small")));
+        }
+        pair.server_side.under_reset = [&](std::uint64_t) {
+            if (destroyed)
+                pair.server.reset();
+            else
+                pair.server->mark_closing();
+        };
+        EXPECT_EQ(sweep(0s), 0u);
+        EXPECT_EQ(sweep(31s), 1u);
+        EXPECT_EQ(pair.server_side.resets.size(), 1u);
+        if (!destroyed) {
+            EXPECT_EQ(sweep(1h), 0u) << "a connection that ends is swept no more";
+        }
+    }
+}
+
+} // namespace http3_output_bounds_test
+
+template <>
+struct qb::protocol::http3::ConnectionTestPeer<http3_output_bounds_test::ServerConnection> {
+    static bool
+    sweep_armed(http3_output_bounds_test::ServerConnection const &server) {
+        return server._stream_sweep_armed;
+    }
+    static void
+    sweep_tick(http3_output_bounds_test::ServerConnection &server) {
+        server.on_stream_sweep_tick();
+    }
+};
+
+namespace http3_output_bounds_test {
+
+using SweepPeer = qb::protocol::http3::ConnectionTestPeer<ServerConnection>;
+
+TEST(Http3StreamSweep, ATickIsDueWhileRequestStreamsAreOpen) {
+    Pair pair{{}};
+    EXPECT_FALSE(SweepPeer::sweep_armed(*pair.server)) << "no request yet, the connection's own streams alone";
+    pair.ask(0);
+    EXPECT_TRUE(SweepPeer::sweep_armed(*pair.server));
+    SweepPeer::sweep_tick(*pair.server);
+    EXPECT_TRUE(SweepPeer::sweep_armed(*pair.server)) << "one is open still";
+    pair.close(0);
+    SweepPeer::sweep_tick(*pair.server);
+    EXPECT_FALSE(SweepPeer::sweep_armed(*pair.server));
+    pair.ask(4);
+    EXPECT_TRUE(SweepPeer::sweep_armed(*pair.server));
+    pair.server->mark_closing();
+    SweepPeer::sweep_tick(*pair.server);
+    EXPECT_FALSE(SweepPeer::sweep_armed(*pair.server)) << "the connection ends";
+}
+
+// The connection's own timer, at its real time: one sweep's period at most. The connection has moved since it was armed,
+// and is destroyed under the reset, the timer in its own tick with it.
+TEST(Http3StreamSweep, TheTimerSweepsAConnectionThatMovedAndMayEndWithIt) {
+    Pair pair{bounds(16, 64 * 1024)};
+    pair.ask(0);
+    ASSERT_TRUE(pair.server->submit_response(0, answer(pattern(200 * 1024))));
+    const auto before = std::chrono::steady_clock::now() - qb::http3::constants::STREAM_IDLE_TIMEOUT;
+    ASSERT_EQ(pair.server->cleanup_idle_streams(before, qb::http3::constants::STREAM_IDLE_TIMEOUT), 0u); // seen to wait since then
+    pair.server                  = std::make_unique<ServerConnection>(std::move(*pair.server));
+    pair.server_side.under_reset = [&](std::uint64_t) {
+        pair.server.reset();
+    };
+    const auto deadline = std::chrono::steady_clock::now() + 2 * qb::http3::constants::CLEANUP_INTERVAL;
+    while (pair.server && std::chrono::steady_clock::now() < deadline) {
+        if (!qb::io::async::run(EVRUN_NOWAIT))
+            std::this_thread::sleep_for(1ms);
+    }
+    EXPECT_FALSE(pair.server) << "no tick came";
+    EXPECT_EQ(pair.server_side.resets, Ids{0});
+    qb::io::async::run(EVRUN_NOWAIT);
 }
 
 // ================================================================================================= part 2: QUIC loopback
