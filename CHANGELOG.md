@@ -273,21 +273,22 @@ All notable changes to the qbm-http module are documented here. The format is ba
   dependent, the unqualified name is still the namespace's).
 
 - **The HTTP/3 server gives up a response its client takes nothing of for 30 s (Huly QB-1304).** Its stream is reset,
-  `H3_REQUEST_CANCELLED`, and the connection serves on. The bound is HTTP/2's: `qb::http3::constants::STREAM_IDLE_TIMEOUT`.
-  3.3.0 kept such a response until its connection ended. A client that takes some of it every 30 s is served, however
-  slowly, and a response behind others on the connection moves with them. A handler that has not answered and a streamed
-  response with nothing to send have no bound here: a silent event stream still ends at QUIC's idle timeout. New:
-  `http3_sweep_streams(now)` on the server runs at once the sweep that each connection's timer runs every 5 s while it
-  has requests. In a program with an owner of its own for the HTTP/3 engine, a connection of the server role now arms
-  that timer; its sweep is `cleanup_idle_streams(now, max_idle, max_incomplete)`.
+  `H3_REQUEST_CANCELLED`, and the connection serves on. The bound is HTTP/2's:
+  `qb::http3::constants::STREAM_IDLE_TIMEOUT`. 3.3.0 kept such a response until its connection ended. A client that
+  takes some of it every 30 s is served, however slowly, and a response behind others on the connection moves with them.
+  A handler that has not answered and a streamed response with nothing to send have no bound here: a silent event stream
+  still ends at QUIC's idle timeout. New: `http3_sweep_streams(now)` on the server runs at once the sweep that each
+  connection's timer runs every 5 s while it has requests. In a program with an owner of its own for the HTTP/3 engine,
+  a connection of the server role now arms that timer; its sweep is
+  `cleanup_idle_streams(now, max_idle, max_incomplete)`.
 
-- **The HTTP/3 server resets a request whose body stops for 10 s (Huly QB-1304).** No octet of the body of a request that
-  is not complete came for `qb::http3::constants::STREAM_INCOMPLETE_TIMEOUT`, HTTP/2's bound: its stream is reset,
+- **The HTTP/3 server resets a request whose body stops for 10 s (Huly QB-1304).** No octet of the body of a request
+  that is not complete came for `qb::http3::constants::STREAM_INCOMPLETE_TIMEOUT`, HTTP/2's bound: its stream is reset,
   `H3_REQUEST_CANCELLED`, its handler never called, and the connection serves on. 3.3.0 waited as long as the connection
-  lived. A slow body that moves is served, however slow. The bound is each request's own: one whose client sends its body
-  only after another's, more than 10 s later, is reset too, as on HTTP/2. A header section has the same time to end. What
-  a refused request leaves open, answered `413`, `414` or `431` and never ended by its client, is reset by the same
-  bound once the answer was taken.
+  lived. A slow body that moves is served, however slow. The bound is each request's own: one whose client sends its
+  body only after another's, more than 10 s later, is reset too, as on HTTP/2. A header section has the same time to
+  end. What a refused request leaves open, answered `413`, `414` or `431` and never ended by its client, is reset by the
+  same bound once the answer was taken.
 
 - **The HTTP/2 server bounds a stream by whose turn it is, on every connection (Huly QB-1248).** A request whose
   handler writes nothing for the session's inactivity timeout (60 s by default) is reset `RST_STREAM(CANCEL)`, its
@@ -449,6 +450,25 @@ All notable changes to the qbm-http module are documented here. The format is ba
   `send_response()` returns `false`, as the engine's `submit_response()` and `begin_streamed_response()` do. Where a
   stream closes whole under its handler, the `503` of the cancelled request is dropped too, and its `POST_RESPONSE_SEND`
   hook does not run: nothing was sent.
+
+- **A final GOAWAY refused its memory is sent when there is memory, and the close waits for it (Huly QB-1315).** An
+  HTTP/3 server that shuts down tells its client the last request it served. When the memory of that frame was refused,
+  3.3.0 took the frame for acknowledged and closed: the client could not tell which of its requests had not been
+  processed. The frame is now owed until QUIC has it, asked again on the server's next turns, and the connection closes
+  once it is acknowledged.
+
+- **An HTTP/3 request that was cancelled sends nothing more, its reset refused or not (Huly QB-1315).** The callback of
+  a request the client cancelled had its `499`, or the `408` of its timeout. When the reset of its stream was then
+  refused its memory, 3.3.0 sent the request all the same, its body with it. Nothing of it leaves now, and the reset is
+  asked again until it leaves.
+
+- **`set_max_pending_requests()` holds when a callback sends a request while it is copied (Huly QB-1316).** In 3.3.0 the
+  three clients read the bound, then took the callback: a request that its copy sent was not counted, and one more than
+  the bound was kept. The bound is read again once the callback is taken. The request past it gets its `503`, as before.
+
+- **The HTTP/1.1 client's `set_max_body_size()` holds for the body it decodes too (Huly QB-1317).** A response with a
+  `Content-Encoding` is decoded within that limit: smaller, larger, or none (`0`). 3.3.0 had no such setting and stopped
+  at 100 MiB, as `Body::uncompress(encoding)` still does. New: `Body::uncompress(encoding, max_size)`, `0` for no limit.
 
 - **The HTTP/1.1 client counts a response it made itself as failed (Huly QB-1284).** `get_stats()` counted it as a
   success when the client gave up on the server's answer. A response whose `failure` is set is a failure; a 502 the
