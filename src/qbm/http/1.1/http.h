@@ -609,15 +609,12 @@ private:
             else
                 LOG_HTTP_INFO_PA(this->id(), "HTTP/1.1 session disconnected -> " << reason(e.reason));
         }
-        if (_stream_live) {
-            // The connection ended under a streamed response: the producer is told and the context ends, whatever the
-            // reason -- the message can no longer be completed (Huly QB-86).
+        // No answer can leave any more, whoever ended the connection: the producer of a streamed response is told
+        // (Huly QB-86), and the request ends cancelled, as on HTTP/2 and HTTP/3 (Huly QB-1284).
+        if (_stream_live)
             cancel_live_stream();
-            if (const auto context = _context; context && !context->is_completed())    // held across it: a hook may extract
-                context->cancel(qb::http::detail::cancel_cause::session_disconnected); // the session (Huly QB-1246)
-        }
-        if (const auto context = _context; e.reason == DisconnectedReason::ByUser && context && !context->is_completed()) {
-            LOG_HTTP_DEBUG_PA(this->id(), "Cancelling incomplete context due to user disconnection.");
+        if (const auto context = _context; context && !context->is_completed()) {
+            LOG_HTTP_DEBUG_PA(this->id(), "Cancelling the request its connection left incomplete.");
             // held across it: a hook it runs may extract the session (Huly QB-1246)
             context->cancel(qb::http::detail::cancel_cause::session_disconnected);
         }

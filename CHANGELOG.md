@@ -1698,6 +1698,11 @@ All notable changes to the qbm-http module are documented here. The format is ba
   and the state is read after. Twelve cases of `http1-`, `http2-` and `http3-client-failure` do each of these from a copy
   of the closure and from its end, through a push, a batch, a `connect()` and one that waits.
 
+- **An HTTP/1.1 request is cancelled with its connection, whoever ended it (Huly QB-1284).** Only the peer's end cancelled
+  it: after a local `disconnect()`, the inactivity timeout or the deadline of a drain, the handler went on for an answer
+  that could not leave, `is_cancelled()` false, the hooks and the observers told of no cancellation. HTTP/2 and HTTP/3
+  cancel it in every case, and HTTP/1.1 does now. A handler that goes on after its own `disconnect()` must not count on
+  `complete()`: it does nothing on a cancelled request.
 - **A cancelled request tells one reason for one event, whatever the version of HTTP (Huly QB-1284).** A client that left
   read "Cancelled by application" on HTTP/1.1, where the application had cancelled nothing, "Session disconnected" on HTTP/2
   and "HTTP/3 connection closed" on HTTP/3. `cancellation_reason()` answers "Session disconnected" on the three, and

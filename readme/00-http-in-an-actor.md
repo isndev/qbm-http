@@ -255,23 +255,17 @@ It is set in exactly the places the session knows the response can no longer be 
 
 | Trigger | What sets it |
 |:---|:---|
-| The peer closes the socket while a request is incomplete | `session::on(disconnected)`, on the `DisconnectedReason::ByUser` (`0`) path used by a TCP EOF |
+| The connection ends while a request is incomplete, for any reason — the peer, the inactivity timeout, a local `disconnect()`, the deadline of a drain | `session::on(disconnected)`, on HTTP/1.1 as on HTTP/2 and HTTP/3: a live stream is cancelled, and the context with it |
 | The session is handed to another handler — a WebSocket upgrade, an ownership transfer | `session::on(extracted)`, which every `extractSession()` of an HTTP/1.1 or HTTP/2 session runs, stops the session's watcher; the HTTP/1.1 session cancels a live stream and calls `_context->cancel()` unless `suppress_response()` was called, the HTTP/2 session cancels the context of every stream it holds |
-| The connection ends under a streamed response, for any reason — the peer, the inactivity timeout, a local `disconnect()` | `session::on(disconnected)`: a live stream is cancelled, and the context with it, whatever the reason |
 | A streamed response is aborted — `stream->abort()`, a stream dropped before `end()`, a piece past a declared length, an `end()` short of it | `session::stream_abort()`: the context is cancelled, then the connection closed |
 | The head of a streamed response cannot be written | `Context::begin_stream()`: the session closed the connection, the context is cancelled |
 | Your own code | `ctx->cancel()`; under a streamed head, the connection closes too |
 
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:619-622 (disconnected: cancel only when ByUser and incomplete), :560 (extracted: the watcher stops), :564-567 (extracted: cancel then reset), :182-183 (the detector befriended whole, for the probe on the concrete session), :1278-1292 (the server runs it when a session class's own on() hides it); qbm/http/src/qbm/http/2/http2.h:1235-1246 (HTTP/2 extracted: the watcher stops, every stream's context cancelled), :1613-1628 (the HTTP/2 server runs it when a session class's own on() hides it) -->
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:612-618 (disconnected under a live stream: cancel whatever the reason), :563 (extracted: a live stream cancelled), :934-943 (stream_abort: cancel, then disconnect); qbm/http/src/qbm/http/routing/context.h:1768-1774 (begin_stream: a head the session cannot write cancels), :1565-1566 (cancel: a streamed head keeps its status) -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:612-620 (disconnected: a live stream, then the incomplete request, cancelled), :560 (extracted: the watcher stops), :564-567 (extracted: cancel then reset), :182-183 (the detector befriended whole, for the probe on the concrete session), :1278-1292 (the server runs it when a session class's own on() hides it); qbm/http/src/qbm/http/2/http2.h:1235-1246 (HTTP/2 extracted: the watcher stops, every stream's context cancelled), :1613-1628 (the HTTP/2 server runs it when a session class's own on() hides it) -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:563 (extracted: a live stream cancelled), :934-943 (stream_abort: cancel, then disconnect); qbm/http/src/qbm/http/routing/context.h:1768-1774 (begin_stream: a head the session cannot write cancels), :1565-1566 (cancel: a streamed head keeps its status) -->
 
-Note what is **not** in that table, outside a streamed response: an explicit local `disconnect()` and a session
-inactivity timeout. qb-io's default local reason, `disconnect_reason::user_initiated`, has integer value `1`; an
-explicit `disconnect(0)` is remapped to that same value because zero is qb-io's internal "no disconnect pending"
-sentinel. The qbm-http enum independently assigns value `1` to `DisconnectedReason::ByTimeout`, so both a local
-default/zero disconnect and the timeout handler miss the HTTP/1.1 session's reason-`0` cancellation branch. A
-long-running handler therefore cannot treat `is_cancelled()` as a general liveness signal: it is set for peer EOF and
-extraction, and for any end of a connection under a live stream, but otherwise not for either local teardown path.
+So `is_cancelled()` tells a long-running handler that nobody waits for its answer any more. Until 3.3, an HTTP/1.1 request
+outlived a connection that its own side ended, by `disconnect()` or by the inactivity timeout: only the peer's end cancelled it.
 <!-- src: qbm/http/src/qbm/http/1.1/http.h:454-488 (timeout disconnects with ByTimeout) -->
 
 ### `http_awaiter` — the client's awaiter is not cancellation-aware
