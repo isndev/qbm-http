@@ -297,6 +297,7 @@ public:
     bool push_requests(std::vector<qb::http::Request> requests, BatchResponseCallback callback);
     /**
      * @brief Coroutine batch request.
+     * If the client is gone at first await, each request gets a 503 with client_errc::unavailable.
      * @param requests The requests to send.
      * @return An awaiter resolving to all responses in request order.
      */

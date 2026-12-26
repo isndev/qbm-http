@@ -815,7 +815,12 @@ Client::push_requests(std::vector<qb::http::Request> requests) {
         [weak_self, reqs = std::move(requests)](std::function<void(std::vector<qb::http::Response> &&)> complete) mutable {
             auto self = weak_self.lock();
             if (!self) {
-                complete({});
+                std::vector<qb::http::Response> answers;
+                answers.reserve(reqs.size());
+                for (std::size_t i = 0; i < reqs.size(); ++i)
+                    answers.push_back(create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/1.1 client no longer available",
+                                                            qb::http::client_errc::unavailable));
+                complete(std::move(answers));
                 return;
             }
             if (self->_deferred_connection_reset && self->_callback_depth > 0) { // as the single request, above

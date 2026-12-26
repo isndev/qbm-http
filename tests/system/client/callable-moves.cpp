@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include <qb/io/async/coroutine.h>
 #include <qbm/http/1.1/client.h>
 #include <qbm/http/2/client.h>
 #include <qbm/http/detail/drain.h>
@@ -333,6 +334,31 @@ TYPED_TEST(ClientCallableMoves, UnderAPushTheRequestIsAnsweredByTheEndOfTheClien
         at_every_event([&] { return under_way ? this->connecting() : this->fresh(); }, as<qb::http1::ResponseCallback>(),
                        [&](auto &client, auto const &given) { EXPECT_TRUE(client.push_request(this->request(), given())); },
                        [](int const heard) { EXPECT_EQ(heard, 1); });
+    }
+}
+
+TYPED_TEST(ClientCallableMoves, ABatchAwaitedAfterTheClientEndsAnswersEveryRequest) {
+    auto                           client = this->fresh();
+    std::vector<qb::http::Request> requests;
+    requests.push_back(this->request());
+    requests.push_back(this->request());
+    auto pending = client->push_requests(std::move(requests));
+    client.reset();
+    bool                            done = false;
+    std::vector<qb::http::Response> answers;
+    auto                            scenario = [&]() -> qb::io::async::task<void> {
+        answers = co_await std::move(pending);
+        done    = true;
+    };
+    auto task = scenario();
+    task.handle().resume();
+    for (int i = 0; i < 10 && !done; ++i)
+        qb::io::async::run(EVRUN_NOWAIT);
+    ASSERT_TRUE(done);
+    ASSERT_EQ(answers.size(), 2u);
+    for (auto &answer : answers) {
+        EXPECT_EQ(answer.status().code(), 503);
+        EXPECT_EQ(answer.failure, qb::http::client_errc::unavailable);
     }
 }
 

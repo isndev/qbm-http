@@ -594,6 +594,7 @@ public:
 
     /**
      * @brief Send multiple HTTP requests as a batch (coroutine-style).
+     * If the client is gone at first await, each request gets a 503 with client_errc::unavailable.
      *
      * The requests are sent on separate HTTP/2 streams concurrently; the
      * returned awaitable yields when all responses are in (order preserved).

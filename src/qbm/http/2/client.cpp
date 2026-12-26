@@ -2219,7 +2219,12 @@ Client::push_requests(std::vector<qb::http::Request> requests) {
         [weak_self, reqs = std::move(requests)](std::function<void(std::vector<qb::http::Response> &&)> complete) mutable {
             auto self = weak_self.lock();
             if (!self) {
-                complete({});
+                std::vector<qb::http::Response> answers;
+                answers.reserve(reqs.size());
+                for (std::size_t i = 0; i < reqs.size(); ++i)
+                    answers.push_back(create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/2 client no longer available",
+                                                            qb::http::client_errc::unavailable));
+                complete(std::move(answers));
                 return;
             }
             if (self->_closing_callbacks > 0 && !reqs.empty()) { // as the single request, above

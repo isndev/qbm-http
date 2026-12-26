@@ -196,7 +196,7 @@ client->push_request(std::move(request), [](qb::http::Response res) {
 The awaiter overloads integrate with the module's coroutine layer (`#include <qbm/http/http.h>` already pulls in `coro.h`):
 
 ```cpp
-// src: qbm/http/src/qbm/http/3/client.h:488,546,571
+// src: qbm/http/src/qbm/http/3/client.h:488,546,572
 qb::http::async::awaiter<ConnectResult>            connect();
 qb::http::async::awaiter<qb::http::Response>       push_request(qb::http::Request request);
 qb::http::async::awaiter<std::vector<qb::http::Response>>
@@ -214,6 +214,8 @@ if (result) {
 `ConnectResult` is explicitly convertible to `bool` (`true` when `ok`). For tests and scripts, `qb::http::run_sync(client->push_request(...))` drives the loop until the awaiter completes and returns the `Response`.
 
 ### Batch requests
+
+If the client is gone when you first await `push_requests`, each request gets a 503 with `client_errc::unavailable` at its original index.
 
 `push_requests` issues a vector of requests concurrently over independent QUIC streams and completes once with the responses in submission order:
 
