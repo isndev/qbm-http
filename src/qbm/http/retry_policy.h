@@ -8,7 +8,7 @@
  * `multiplier` up to `max_delay`, each wait jittered by up to a quarter either way when `jitter` is
  * on, `max_attempts` bounds the run (-1 = unlimited), and `on_retry(attempt, next_delay)` is told,
  * before each wait, how many attempts failed and how long the wait will be. The HTTP/2 client's
- * attempts keep the deadline its own `set_connect_timeout()` sets.
+ * retries use a positive `connect_timeout`, otherwise the client's own `set_connect_timeout()`.
  *
  * @author qb - C++ Actor Framework
  * @copyright Copyright (c) 2011-2026 qb - isndev (cpp.actor)

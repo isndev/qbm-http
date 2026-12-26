@@ -360,7 +360,8 @@ private:
     uint64_t                                                          _next_request_id = 1; ///< RequestContext::id
 
     // Configuration
-    qb::duration _connect_timeout        = std::chrono::seconds(30);
+    qb::duration _connect_timeout = std::chrono::seconds(30);
+    qb::duration _attempt_timeout{}; ///< Chosen once when an attempt starts, before any wait for a close.
     qb::duration _request_timeout        = std::chrono::seconds(60);
     bool         _verify_peer            = true; /**< Verify the server TLS certificate (h2 is TLS-only). */
     size_t       _max_concurrent_streams = 100;
@@ -687,8 +688,8 @@ public:
      * the outstanding work fails with "Connection closed" and, as in the HTTP/1.1 client, only a
      * request pushed afterwards (from that verdict's callback included) connects again, on its own.
      * `on_retry(attempt, next_delay)` is called before each wait with the number of attempts
-     * failed so far. The connect timeout of every attempt is `set_connect_timeout()`'s -- the one
-     * redis field this policy does not carry.
+     * failed so far. A positive policy.connect_timeout overrides set_connect_timeout() for each retry.
+     * One timeout covers the previous transport's close through HTTP/2 readiness.
      *
      * Every attempt fires from the client's own timer, after the transport that dropped has been
      * disposed, never from inside the handler that observed the failure; a request pushed from a

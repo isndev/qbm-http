@@ -532,7 +532,9 @@ Client::connect(ConnectionCallback callback) {
     _handshake_completed    = false;
     _intentional_disconnect = false;
     // An explicit connect() is a fresh intent: whatever reconnection run was going, it is over.
-    if (!_reconnect_firing) {
+    const bool retry = std::exchange(_reconnect_firing, false);
+    _attempt_timeout = retry && _reconnect_policy.connect_timeout > qb::duration::zero() ? _reconnect_policy.connect_timeout : _connect_timeout;
+    if (!retry) {
         _reconnect_attempts  = 0;
         _reconnect_scheduled = false;
     }
@@ -1143,6 +1145,15 @@ Client::start_connection() {
     // context (inherited by the minted SSL — no per-connection re-set needed after the connector moves it).
     qb::io::transport::stcp::transport_io_type socket{qb::io::ssl::Context::client().alpn({"h2"})};
     auto                                       weak_self = weak_from_this();
+    auto                                       remaining = _attempt_timeout;
+    if (remaining > qb::duration::zero()) {
+        const auto elapsed = std::chrono::duration_cast<qb::duration>(std::chrono::steady_clock::now() - _connect_started_at);
+        if (elapsed >= remaining) {
+            handle_connection_failure("Connection timeout", qb::http::client_errc::unavailable);
+            return;
+        }
+        remaining -= elapsed;
+    }
     qb::io::async::tcp::connect<qb::io::transport::stcp::transport_io_type>(
         std::move(socket), _base_uri,
         [weak_self, epoch](qb::io::transport::stcp::transport_io_type &&transport_socket, std::error_code const &code) {
@@ -1172,7 +1183,7 @@ Client::start_connection() {
             ++self->_transports_started; // the transport a close will own, by this number
             self->start();               // Start handshake protocol
         },
-        _connect_timeout, _verify_peer);
+        remaining, _verify_peer);
 }
 
 void
@@ -1318,6 +1329,12 @@ Client::send_pending(from who, std::uint64_t own_request, std::uint64_t own_batc
 
 void
 Client::handle_connection_success() {
+    // A ready event may precede the timer on the same turn.
+    if (connect_deadline_expired(std::chrono::steady_clock::now())) {
+        const auto owner = weak_from_this().lock();
+        handle_connection_failure("Connection timeout", qb::http::client_errc::unavailable);
+        return;
+    }
     LOG_HTTP_INFO_PA(_client_id, "HTTP/2 connection established successfully");
 
     _is_connected                        = true;
@@ -1712,7 +1729,7 @@ Client::arm_request_timeout() {
     };
 
     if (_is_connecting && !_handshake_completed) {
-        update_delay(_connect_started_at, _connect_timeout);
+        update_delay(_connect_started_at, _attempt_timeout);
     }
     if (_reconnect_scheduled) {
         // A zero delay (the immediate first attempt) still goes through the timer: `update_delay`
@@ -1745,7 +1762,7 @@ Client::arm_request_timeout() {
 
 bool
 Client::connect_deadline_expired(std::chrono::steady_clock::time_point now) const noexcept {
-    return _is_connecting && !_handshake_completed && _connect_timeout > qb::duration::zero() && now - _connect_started_at >= _connect_timeout;
+    return _is_connecting && !_handshake_completed && _attempt_timeout > qb::duration::zero() && now - _connect_started_at >= _attempt_timeout;
 }
 
 void

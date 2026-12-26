@@ -42,6 +42,35 @@ TEST(Http1Deadlines, DisablingTheTimeoutProtectsQueuedAndActiveRequestsAtAnOldWa
 namespace qb::http2 {
 struct ClientTestPeer {
     static void
+    attempt(Client &client, qb::duration policy_limit, bool retry) {
+        qb::http::RetryPolicy policy;
+        policy.connect_timeout = policy_limit;
+        client.enable_auto_reconnect(std::move(policy));
+        client.set_connect_timeout(10s);
+        client._transport_closing = true;
+        if (retry) {
+            auto request        = std::make_unique<RequestContext>();
+            request->created_at = std::chrono::steady_clock::now();
+            request->callback   = [](auto) {
+            };
+            client._pending_requests.push_back(std::move(request));
+            client.fire_scheduled_reconnection();
+        } else {
+            ASSERT_TRUE(client.connect(nullptr));
+        }
+        ASSERT_TRUE(client._connect_after_close);
+        const auto limit = retry && policy_limit > 0s ? policy_limit : 10s;
+        EXPECT_GT(client.getTimeout(), 0s);
+        EXPECT_LE(client.getTimeout(), limit);
+        const auto start = client._connect_started_at;
+        EXPECT_FALSE(client.connect_deadline_expired(start + limit - 1ms));
+        EXPECT_TRUE(client.connect_deadline_expired(start + limit));
+        client._connect_started_at -= limit;
+        client.handle_connection_success();
+        EXPECT_FALSE(client.is_connected());
+    }
+
+    static void
     disable(Client &client, qb::duration limit) {
         auto request        = std::make_unique<RequestContext>();
         request->created_at = std::chrono::steady_clock::now();
@@ -56,6 +85,13 @@ struct ClientTestPeer {
         EXPECT_FALSE(client._pending_requests.empty());
     }
 };
+TEST(Http2Deadlines, APositivePolicyLimitBoundsOnlyTheRetryThroughReadiness) {
+    qb::io::async::init();
+    for (auto limit : {2s, 0s, -1s}) {
+        for (bool retry : {true, false})
+            ClientTestPeer::attempt(*make_client("https://127.0.0.1:9"), limit, retry);
+    }
+}
 TEST(Http2Deadlines, DisablingTheTimeoutRemovesTheRequestDeadline) {
     qb::io::async::init();
     for (const auto limit : {0s, -1s})
