@@ -62,8 +62,12 @@ disarm() noexcept {
 } // namespace body_alloc_failure_test
 
 bool
-qb::test::global_allocation::admit(std::size_t) noexcept {
+qb::test::global_allocation::admit([[maybe_unused]] std::size_t const bytes) noexcept {
     using namespace body_alloc_failure_test;
+#if defined(_ITERATOR_DEBUG_LEVEL) && _ITERATOR_DEBUG_LEVEL > 0
+    if (bytes <= sizeof(std::_Container_proxy)) // Microsoft's checked containers ask for one in moves that cannot throw
+        return true;
+#endif
     ++g_made;
     if (g_fail_in != 0 && --g_fail_in == 0) {
         g_fired = true;

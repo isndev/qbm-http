@@ -549,8 +549,9 @@ INSTANTIATE_TEST_SUITE_P(Each, MiddlewareAllocFailure, ::testing::Range<std::siz
 // An origin there is no memory to judge is not told that it is refused.
 TEST(MiddlewareAllocFailure, AnOriginThereIsNoMemoryToJudgeIsNoVerdict) {
     QBM_MIDDLEWARE_ALLOC_SKIP_IN_MSVC_DEBUG();
-    std::regex const  pattern(R"(^https://(?=.*page)([a-z-]{1,200})\.example\.test$)");
-    std::string const origin   = "https://a-page-of-this-program.example.test";
+    // A group repeated a few hundred times: Microsoft's matcher asks for memory past the 4 KiB it has on the stack.
+    std::regex const  pattern(R"(^https://(?=.*page)([a-z]-?)+\.example\.test$)");
+    std::string const origin   = "https://a-page-of-" + std::string(300, 'x') + ".example.test";
     std::size_t       refusals = 0;
     for (std::size_t nth = 1;; ++nth) {
         ASSERT_LT(nth, 5000u);

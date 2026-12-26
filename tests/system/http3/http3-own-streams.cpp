@@ -196,6 +196,8 @@ public:
     std::optional<std::string> told_alpn;
     /// The connection closes this side asked of the transport: (connection, code).
     std::vector<std::pair<std::uint64_t, std::uint64_t>> closes_asked;
+    /// Run as this side asks one, before the transport is told (Huly QB-1288).
+    std::function<void()> on_close_asked;
     /// The connections whose close the transport handed over in the batch of events that started them.
     int closed_in_the_batch_of_their_start = 0;
     /// Of those, the connections whose stream data -- a request -- came in that batch too.
@@ -385,6 +387,8 @@ public:
     void
     close_connection(std::uint64_t id, std::uint64_t code, std::string_view reason) override {
         closes_asked.emplace_back(id, code);
+        if (on_close_asked)
+            on_close_asked();
         _native->close_connection(id, code, reason);
     }
     void
@@ -2113,7 +2117,9 @@ TEST_F(Http3OwnStreams, ABrowsersBurstOfCancellationsIsServed) {
 // Once this side has asked a connection's close, nothing more of it is served: its close is told at the end of the batch
 // of transport events, and a request that batch still holds is not dispatched. The client's requests and their
 // cancellations, one after the other, reach the server in ONE batch (the server reads nothing while they are sent):
-// past the limit the connection is cut, and the requests read after the decision run no handler.
+// past the limit the connection is cut, and the requests read after the decision run no handler. The runs are compared
+// with those at the decision, which has no fixed place: a transport that does not tell a stop at its receipt tells a
+// cancellation whose stop is read before its reset at the stream's close, later than the requests that follow it.
 TEST_F(Http3OwnStreams, NothingReadAfterTheCloseIsAskedIsDispatched) {
     using http3_own_streams_test::limit;
     const auto port    = qb::http::test::ephemeral_udp_port();
@@ -2131,6 +2137,10 @@ TEST_F(Http3OwnStreams, NothingReadAfterTheCloseIsAskedIsDispatched) {
         const auto left = client->bidirectional_streams_left(0);
         return left && *left >= 90u;
     }));
+    int at_the_decision   = 0;
+    probe->on_close_asked = [&] {
+        at_the_decision = server->held_runs;
+    };
     probe->hold_incoming = true; // from here the server reads nothing until released
     constexpr int flight = 90;   // within the credit; past the limit with the 60 before
     for (int i = 0; i < flight; ++i) {
@@ -2145,10 +2155,12 @@ TEST_F(Http3OwnStreams, NothingReadAfterTheCloseIsAskedIsDispatched) {
     probe->release_incoming();
     ASSERT_TRUE(pump([&] { return client->closed.count > 0; })) << "the client was never told a close";
     std::cout << "[cancellations] a flight of " << flight << " requests and their cancellations in one batch, " << before
-              << " counted before: " << server->held_runs << " handler run(s); the client read code " << client->closed.code << std::endl;
+              << " counted before: " << at_the_decision << " handler run(s) at the decision, " << server->held_runs
+              << " in all; the client read code " << client->closed.code << std::endl;
     EXPECT_EQ(client->closed.code, http3_own_streams_test::excessive_load) << client->closed.phrase;
-    EXPECT_GE(server->held_runs, limit + 1);
-    EXPECT_LE(server->held_runs, limit + 1) << "a request read after the decision ran its handler";
+    EXPECT_GE(at_the_decision, limit + 1);
+    EXPECT_LT(at_the_decision, before + flight) << "the case proves nothing: no request was left to read";
+    EXPECT_EQ(server->held_runs, at_the_decision) << "a request read after the decision ran its handler";
     EXPECT_EQ(probe->closes_asked.size(), 1u) << "the close was asked more than once";
     client->disconnect();
     server->close();
