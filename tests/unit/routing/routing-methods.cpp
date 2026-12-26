@@ -55,7 +55,7 @@ protected:
 TEST_P(RoutingVerbDispatchTest, DispatchesToRegisteredVerbHandler) {
     const auto &tc = GetParam();
 
-    auto handler = [tc](auto ctx) {
+    auto handler = [tc = tc](auto ctx) {
         ctx->response().status() = tc.status;
         if (tc.expect_body) {
             ctx->response().body() = std::string(tc.body);

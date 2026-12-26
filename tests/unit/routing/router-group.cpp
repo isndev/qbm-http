@@ -103,7 +103,7 @@ protected:
     qb::http::RouteHandlerFn<MockRouteGroupSession>
     make_simple_handler(const std::string &id, qb::http::status status = qb::http::status::OK,
                         const std::string &body_prefix = "Handler response: ") {
-        return [id, status, body_prefix](std::shared_ptr<qb::http::Context<MockRouteGroupSession>> ctx) {
+        return [id = id, status, body_prefix = body_prefix](std::shared_ptr<qb::http::Context<MockRouteGroupSession>> ctx) {
             if (ctx->session()) {
                 ctx->session()->trace(id);
                 ctx->session()->_handler_executed_flag = true;

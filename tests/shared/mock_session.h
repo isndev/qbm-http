@@ -150,7 +150,7 @@ create_request(qb::http::method method_val, const std::string &target_path) {
 template <typename SessionType>
 [[nodiscard]] inline auto
 make_verifying_handler(const std::string &handler_id) {
-    return [handler_id](std::shared_ptr<qb::http::Context<SessionType>> ctx) {
+    return [handler_id = handler_id](std::shared_ptr<qb::http::Context<SessionType>> ctx) {
         if (auto session = ctx->session()) {
             session->_handler_executed = true;
             session->_handler_id       = handler_id;

@@ -401,6 +401,12 @@ if (NOT (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT APPLE
     qhttp_test(system cancel-alloc-failure system/server/cancel-alloc-failure.cpp REQUIRES ssl live EXTRA_LABELS http1 http2 ssl)
     # What throws while a request is routed, on the servers of the three protocols (Huly QB-1284): the same.
     qhttp_test(system routing-throws system/server/routing-throws.cpp REQUIRES ssl live EXTRA_LABELS http1 http2 ssl routing)
+    # An exchange, each of its allocations refused in turn, on the servers of the three protocols (Huly QB-1284): the same.
+    # ONE source, a binary for the clients of each version, QB_REFUSED_EXCHANGE_OVER: 70 s in one, 35 s in the longest.
+    qhttp_test(system refused-exchange system/server/refused-exchange.cpp REQUIRES ssl live DEFINES QB_REFUSED_EXCHANGE_OVER=1
+               EXTRA_LABELS http1 http2 ssl)
+    qhttp_test(system refused-exchange-http2 system/server/refused-exchange.cpp REQUIRES ssl live DEFINES QB_REFUSED_EXCHANGE_OVER=2
+               EXTRA_LABELS http2 ssl)
     # A WebSocket connection, each of its allocations refused in turn, the clients and the servers of the module (Huly QB-1284): the same.
     qhttp_test(system ws-refused-exchange system/ws/ws-refused-exchange.cpp REQUIRES ssl live EXTRA_LABELS ws coro)
     # A callable of the program kept, replaced or refused with no memory to be had (Huly QB-1284): the same.
@@ -427,10 +433,13 @@ if (NOT (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT APPLE
         # An HTTP/3 server whose generation's end, then whose answers, cannot allocate (Huly QB-1284): the binary fails the
         # n-th allocation of either, so it shares its binary with no other test.
         qhttp_test(system http3-generation-alloc-failure "system/http3/http3-generation-alloc-failure.cpp;system/http3/http3-answer-alloc-failure.cpp" REQUIRES quic ssl live EXTRA_LABELS http3 quic ssl)
+        # The exchange of refused-exchange above, on the HTTP/3 server.
+        qhttp_test(system refused-exchange-http3 system/server/refused-exchange.cpp REQUIRES quic ssl live DEFINES QB_REFUSED_EXCHANGE_OVER=3
+                   EXTRA_LABELS http3 quic ssl)
     endif()
 else ()
     # Not silent: what this runtime's strong new/delete keeps out, by name.
-    qb_status_message("qbm-http tests not built under QB_SANITIZE=${QB_SANITIZE} (clang off Apple): http1-parse-alloc-failure, context-cancel-alloc-failure, cancel-alloc-failure, routing-throws, callable-alloc-failure, client-alloc-failure, batch-alloc-failure, http2-head-alloc-failure, http2-protocol-identity, http3-client-alloc-failure, http3-generation-alloc-failure")
+    qb_status_message("qbm-http tests not built under QB_SANITIZE=${QB_SANITIZE} (clang off Apple): http1-parse-alloc-failure, body-alloc-failure, context-cancel-alloc-failure, middleware-alloc-failure, cancel-alloc-failure, routing-throws, refused-exchange, refused-exchange-http2, refused-exchange-http3, ws-refused-exchange, callable-alloc-failure, client-alloc-failure, batch-alloc-failure, http2-head-alloc-failure, http2-protocol-identity, http3-client-alloc-failure, http3-generation-alloc-failure")
 endif ()
 
 # SSL resources are copied by qb_setup_test_resources() (qb/CMakeLists.txt); tests find them in CWD.

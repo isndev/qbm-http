@@ -246,7 +246,7 @@ make_request(qb::http::method method_val, const std::string &path) {
 /** @brief Final handler that records its id, marks the session, sets 200 + body, completes. */
 qb::http::RouteHandlerFn<TraceSession>
 final_handler(const std::string &id = "final_handler") {
-    return [id](std::shared_ptr<qb::http::Context<TraceSession>> ctx) {
+    return [id = id](std::shared_ptr<qb::http::Context<TraceSession>> ctx) {
         if (ctx->session()) {
             ctx->session()->trace(id);
             ctx->session()->_final_handler_called = true;
@@ -261,7 +261,7 @@ final_handler(const std::string &id = "final_handler") {
 std::vector<std::shared_ptr<qb::http::IAsyncTask<TraceSession>>>
 make_error_chain(const std::string &id, qb::http::status status, const std::string &body) {
     return {std::make_shared<qb::http::MiddlewareTask<TraceSession>>(std::make_shared<qb::http::FunctionalMiddleware<TraceSession>>(
-        [id, status, body](auto ctx, auto /*next*/) {
+        [id = id, status, body = body](auto ctx, auto /*next*/) {
             if (ctx->session()) {
                 ctx->session()->trace(id);
             }

@@ -167,7 +167,7 @@ protected:
     /** @brief Terminal handler that traces and captures the X-Chain1-Passed header the handler sees. */
     qb::http::RouteHandlerFn<ConditionalSession>
     tracing_handler(const std::string &id = "FinalHandler") {
-        return [this, id](std::shared_ptr<qb::http::Context<ConditionalSession>> ctx) {
+        return [this, id = id](std::shared_ptr<qb::http::Context<ConditionalSession>> ctx) {
             if (_session) {
                 _session->trace(id);
                 _session->_final_handler_called  = true;

@@ -559,11 +559,11 @@ struct DataFixture : Fixture {
 bool
 complete_batch(std::shared_ptr<qb::http3::Client> const &client, std::vector<qb::http::Request> work,
                std::shared_ptr<DataOutcome> const &outcome) {
-    const bool accepted = client->push_requests(std::move(work), [outcome](auto responses) {
+    const bool accepted = client->push_requests(std::move(work), [outcome = outcome](auto responses) {
         outcome->responses = std::move(responses);
         outcome->done      = true;
     });
-    return accepted && http_client_bench::pump_until([outcome] { return outcome->done; }, std::chrono::seconds(10));
+    return accepted && http_client_bench::pump_until([outcome = outcome] { return outcome->done; }, std::chrono::seconds(10));
 }
 
 void

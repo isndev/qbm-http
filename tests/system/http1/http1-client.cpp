@@ -3417,7 +3417,7 @@ struct Outcome {
 
 [[nodiscard]] inline auto
 recorder(std::shared_ptr<Outcome> const &outcome) {
-    return [outcome](qb::http::async::Reply &&reply) {
+    return [outcome = outcome](qb::http::async::Reply &&reply) {
         ++outcome->count;
         outcome->response = std::move(reply.response);
     };
@@ -5822,7 +5822,7 @@ another_started_from_the_callback(std::string const &url, std::string const &nex
     try {
         qb::http::GET(
             qb::http::Request{{url}},
-            [first, second, token, next, throws](qb::http::async::Reply &&reply) {
+            [first, second, token, next = next, throws](qb::http::async::Reply &&reply) {
                 ++first->calls;
                 first->status = static_cast<int>(reply.response.status().code());
                 qb::http::GET(

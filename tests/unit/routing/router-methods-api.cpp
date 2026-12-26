@@ -65,7 +65,7 @@ echo_injected_headers(const std::shared_ptr<qb::http::Context<Session>> &ctx) {
 
 qb::http::RouteHandlerFn<Session>
 lambda_handler(const std::string &id) {
-    return [id](std::shared_ptr<qb::http::Context<Session>> ctx) {
+    return [id = id](std::shared_ptr<qb::http::Context<Session>> ctx) {
         echo_injected_headers(ctx);
         ctx->response().status() = qb::http::status::OK;
         ctx->response().body()   = "Lambda " + id;

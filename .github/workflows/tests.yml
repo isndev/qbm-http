@@ -142,6 +142,12 @@ jobs:
           ref: ${{ env.QB_REF }}
           path: qb
 
+      # A closure that captures a reference by its bare name copies what it refers to, and MSVC takes that copy for one
+      # that cannot throw: a std::bad_alloc there ends the program (Huly QB-1284). `[name = name]`. Pure Python, qb's guard
+      # over this module's sources and tests: NAME:MIN_FILES:MIN_NAMES.
+      - name: Closures - no capture of a reference by its bare name
+        run: ./qb/scripts/check-reference-capture.py module/src:125:95 module/tests:200:530
+
       - name: Install dependencies
         run: ./qb/scripts/ci-install-linux-dependencies.sh --profile build
 

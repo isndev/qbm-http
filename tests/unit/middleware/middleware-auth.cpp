@@ -137,7 +137,7 @@ protected:
     /// Handler that records the authenticated User (default "user" slot) and replies 200.
     qb::http::RouteHandlerFn<AuthSession>
     user_capturing_handler(const std::string &context_key = "user") {
-        return [this, context_key](std::shared_ptr<qb::http::Context<AuthSession>> ctx) {
+        return [this, context_key = context_key](std::shared_ptr<qb::http::Context<AuthSession>> ctx) {
             _session->_final_handler_called = true;
             if (ctx->has(context_key)) {
                 _session->_user_in_context = ctx->template get<User>(context_key);

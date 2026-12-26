@@ -50,14 +50,14 @@ struct Traced {
 
     [[nodiscard]] Fn
     says(std::string const &what) {
-        return [this, what] {
+        return [this, what = what] {
             trace.push_back(what);
         };
     }
     /// Says @p what called and @p what "ends" as its closure does.
     [[nodiscard]] Fn
     ends_too(std::string const &what) {
-        return [this, what, held = std::make_shared<AtItsEnd>([this, what] { trace.push_back(what + " ends"); })] {
+        return [this, what = what, held = std::make_shared<AtItsEnd>([this, what = what] { trace.push_back(what + " ends"); })] {
             trace.push_back(what);
         };
     }
