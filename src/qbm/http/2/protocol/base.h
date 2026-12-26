@@ -97,6 +97,13 @@ constexpr std::size_t MAX_HEADER_TABLE_SIZE = 4 * 1024 * 1024; // 4MB
 /** @brief Maximum concurrent streams per connection (safe default) */
 constexpr std::size_t MAX_CONCURRENT_STREAMS = 1000;
 
+/** @brief The pushed streams a server holds on one connection and has not ended -- reserved, answered and waiting for
+ *  the client's room, open, half-closed --, whatever the client advertises: a promise past it is refused, as one past the
+ *  client's SETTINGS_MAX_CONCURRENT_STREAMS is (ServerHttp2Protocol::send_push_promise(); Huly QB-1288). With the
+ *  server's own SETTINGS_MAX_CONCURRENT_STREAMS on the client's streams, it bounds every walk of a connection's streams.
+ *  The value lets a page's assets through at once. */
+constexpr std::uint32_t MAX_PUSHED_STREAMS = 128;
+
 /** @brief Maximum connection idle time before GOAWAY (seconds) */
 constexpr std::size_t MAX_IDLE_TIMEOUT_SECONDS = 300; // 5 minutes
 

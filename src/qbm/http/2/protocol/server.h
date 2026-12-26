@@ -147,6 +147,11 @@ steady_whole_seconds(std::int64_t start_ticks, std::int64_t now_ticks) noexcept 
 /// HTTP/2 ":status" response pseudo-header name.
 constexpr std::string_view STATUS_HEADER_NAME_SV = ":status";
 
+/// The tests' door to a protocol's state (declared in client.h too): the qbm-http test suite specializes it, no
+/// production code names it.
+template <typename Protocol>
+struct ProtocolTestPeer;
+
 /**
  * @brief HTTP/2 server protocol implementation
  *
@@ -161,6 +166,8 @@ class ServerHttp2Protocol : public Http2Protocol<IO_Handler, ServerHttp2Protocol
 public:
     using FramerBase = Http2Protocol<IO_Handler, ServerHttp2Protocol<IO_Handler>>;
     friend class qb::protocol::http2::Http2Protocol<IO_Handler, ServerHttp2Protocol<IO_Handler>>;
+    template <typename>
+    friend struct ProtocolTestPeer;
 
 private:
     qb::unordered_map<uint32_t, Http2ServerStream> _server_streams;                      ///< Active stream contexts
@@ -1865,9 +1872,14 @@ public:
         if (!this->fits_peer_header_list(associated_stream_id, hf_vector)) {
             return PushPromiseFailureReason::PEER_HEADER_LIST_SIZE_EXCEEDED;
         }
-        if (get_active_stream_count(true) >= _peer_max_concurrent_streams) {
-            LOG_HTTP_WARN_PA(associated_stream_id,
-                             "Server: push " << promised_stream_id << " refused: MAX_CONCURRENT_STREAMS " << _peer_max_concurrent_streams);
+        // The pushed streams this connection holds are bounded by the server's own limit too, whatever the client
+        // advertises -- reserved ones included, which the client's limit does not count: a stream ends, and the next
+        // promise can be made (Huly QB-1288). The same refusal, the one that only has to wait.
+        if (pushed_streams_held() >= ::qb::http2::protocol_limits::MAX_PUSHED_STREAMS
+            || get_active_stream_count(true) >= _peer_max_concurrent_streams) {
+            LOG_HTTP_WARN_PA(associated_stream_id, "Server: push " << promised_stream_id << " refused: MAX_CONCURRENT_STREAMS "
+                                                                   << _peer_max_concurrent_streams << ", pushed streams held "
+                                                                   << pushed_streams_held());
             return PushPromiseFailureReason::PEER_CONCURRENCY_LIMIT_REACHED;
         }
         // Create a new stream context for the promised stream
@@ -3611,6 +3623,19 @@ private:
             }
         }
         return false;
+    }
+
+    /**
+     * @brief The pushed streams this connection holds and has not ended -- reserved, answered and waiting for the
+     *        client's room, open, half-closed: every even id the connection's streams still hold (a stream leaves them
+     *        when it ends). Bounded by protocol_limits::MAX_PUSHED_STREAMS (send_push_promise(), Huly QB-1288).
+     */
+    [[nodiscard]] uint32_t
+    pushed_streams_held() const noexcept {
+        uint32_t held = 0;
+        for (const auto &[stream_id, stream_obj] : _server_streams)
+            held += (stream_id & 1u) == 0u ? 1u : 0u;
+        return held;
     }
 
     /**

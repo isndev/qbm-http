@@ -1610,6 +1610,14 @@ All notable changes to the qbm-http module are documented here. The format is ba
   decides -- its send queue overflowing, a protocol error it raises -- is known to the server when it is told, at the end
   of the batch: what that batch had read is dispatched. Cases of both entries: the system test `http3-own-streams`.
 
+- **An HTTP/2 server holds 128 pushed streams a connection at most (Huly QB-1288).** `send_push_promise()` returns
+  `PEER_CONCURRENCY_LIMIT_REACHED` -- the refusal that only has to wait, judged last as before -- also while the
+  connection holds `protocol_limits::MAX_PUSHED_STREAMS` (128) pushed streams it has not ended: reserved, answered and
+  waiting for the client's room, open. The client's own `SETTINGS_MAX_CONCURRENT_STREAMS` applies as before, and a
+  reserved stream still does not count against it. A stream that ends makes room for the next promise. A program that
+  promises more than 128 at once answers some of them first, then promises the rest. Cases: the unit test
+  `http2-server-protocol`.
+
 - **The rate limiter's sweep removes two stale entries a request at most (Huly QB-1288).** The entries are kept in the
   order of their window's start, so the stale ones are the oldest. The sweep keeps its schedule -- once a minute, and at
   every request once the table holds 90 % of its 100 000 clients -- and one that could not finish goes on at the next

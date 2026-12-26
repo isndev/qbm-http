@@ -11815,3 +11815,160 @@ TEST(HTTP2ServerProtocol, AStreamAloneIsServedEverythingItsWindowsAllow) {
     EXPECT_EQ(sum_data_bytes(io.output, 1), 65535u + 10u * 16384u);
 }
 } // namespace qb1248_sweep_test
+
+// ===========================================================================
+// The pushed streams a connection holds are bounded by a limit of the server's own (Huly QB-1288), whatever the client
+// advertises: reserved, answered and waiting for the client's room, or open with their DATA held by a zero window. A
+// promise past it is refused, the refusal that only has to wait -- after the ones that can never succeed --, and a
+// stream that ends makes room. Every walk of the connection's streams then reads at most the client's streams and these.
+// ===========================================================================
+
+template <typename IO>
+struct qb::protocol::http2::ProtocolTestPeer<qb::protocol::http2::ServerHttp2Protocol<IO>> {
+    using ServerProtocol = qb::protocol::http2::ServerHttp2Protocol<IO>;
+    /// The entries of the connection's streams: what a walk of them -- a client's HEADERS, a promise, a SETTINGS
+    /// entry, a sweep -- reads.
+    [[nodiscard]] static std::size_t
+    streams(ServerProtocol const &protocol) {
+        return protocol._server_streams.size();
+    }
+    /// The pushed streams the connection holds: its even ids.
+    [[nodiscard]] static std::size_t
+    pushed_held(ServerProtocol const &protocol) {
+        std::size_t held = 0;
+        for (auto const &[id, stream] : protocol._server_streams)
+            held += (id & 1u) == 0u ? 1u : 0u;
+        return held;
+    }
+};
+
+namespace qb1288_push_bound_test {
+
+using Peer         = qb::protocol::http2::ProtocolTestPeer<ServerProtocol>;
+using ObservedPeer = qb::protocol::http2::ProtocolTestPeer<qb1202_observer_test::ObservedProtocol>;
+
+/// How the client holds the pushed streams: their DATA behind a zero window (the client sets no concurrency limit, a
+/// response opens at once), or a limit of one (the answered responses wait for room), or not at all (the program has
+/// not answered its promises yet: reserved).
+enum class Held { OpenBehindAZeroWindow, AnsweredAndWaiting, Reserved };
+
+struct Count {
+    std::size_t made = 0, refused_to_wait = 0, refused_otherwise = 0, held = 0, streams_before_headers = 0;
+    bool        next_request_served = false;
+    bool        one_more_refused    = false; ///< a promise made once the answers were given (open, waiting) is refused
+};
+
+Count
+promise(std::size_t P, Held how) {
+    Count          count;
+    Http2FakeIO    io;
+    ServerProtocol protocol(io);
+    push_preface(io);
+    std::vector<std::pair<Http2SettingIdentifier, uint32_t>> settings{
+        {Http2SettingIdentifier::SETTINGS_ENABLE_PUSH, 1}, {Http2SettingIdentifier::SETTINGS_INITIAL_WINDOW_SIZE, 0}
+    };
+    if (how == Held::AnsweredAndWaiting)
+        settings.emplace_back(Http2SettingIdentifier::SETTINGS_MAX_CONCURRENT_STREAMS, 1);
+    push_frame(io, FrameType::SETTINGS, 0, 0, encode_settings_payload(settings));
+    drive(protocol, io);
+    open_post_stream_open(protocol, io, 1, "/parent");
+    std::vector<uint32_t> made;
+    for (std::size_t i = 1; i <= P; ++i) {
+        const auto id      = static_cast<uint32_t>(2 * i);
+        const auto failure = protocol.send_push_promise(1, id, make_promised_request("https://example.test/" + std::to_string(i)));
+        if (!failure)
+            made.push_back(id);
+        else if (*failure == PushPromiseFailureReason::PEER_CONCURRENCY_LIMIT_REACHED)
+            ++count.refused_to_wait;
+        else
+            ++count.refused_otherwise;
+    }
+    count.made = made.size();
+    if (how != Held::Reserved) {
+        for (const uint32_t id : made)
+            EXPECT_TRUE(protocol.send_response(id, pushed_response("held"))) << id;
+    }
+    const auto one_more = protocol.send_push_promise(1, static_cast<uint32_t>(2 * (P + 1)), make_promised_request("https://example.test/more"));
+    count.one_more_refused       = one_more.has_value() && *one_more == PushPromiseFailureReason::PEER_CONCURRENCY_LIMIT_REACHED;
+    count.held                   = Peer::pushed_held(protocol);
+    count.streams_before_headers = Peer::streams(protocol);
+    open_get_stream_end_stream(protocol, io, 3, "/next");
+    count.next_request_served = protocol.ok() && io.last_request_stream_id == 3;
+    return count;
+}
+
+} // namespace qb1288_push_bound_test
+
+TEST(HTTP2ServerProtocol, ThePushedStreamsAConnectionHoldsAreBoundedByTheServersOwnLimit) {
+    using namespace qb1288_push_bound_test;
+    constexpr std::size_t bound = ::qb::http2::protocol_limits::MAX_PUSHED_STREAMS;
+    for (const std::size_t P : {std::size_t{200}, std::size_t{1000}}) {
+        for (const Held how : {Held::OpenBehindAZeroWindow, Held::AnsweredAndWaiting, Held::Reserved}) {
+            const auto count = promise(P, how);
+            const int  kind  = static_cast<int>(how);
+            EXPECT_EQ(count.made, bound) << P << " promises, held as " << kind;
+            EXPECT_EQ(count.refused_to_wait, P - bound) << P << ", " << kind << ": the refusal that only has to wait";
+            EXPECT_EQ(count.refused_otherwise, 0u) << P << ", " << kind;
+            EXPECT_TRUE(count.one_more_refused) << P << ", " << kind << ": a promise once the answers were given";
+            EXPECT_LE(count.held, bound) << P << ", " << kind << ": pushed streams held";
+            EXPECT_LE(count.streams_before_headers, bound + 1) << P << ", " << kind << ": the entries the next HEADERS walks";
+            EXPECT_TRUE(count.next_request_served) << P << ", " << kind;
+        }
+    }
+}
+
+// A pushed stream that ends -- here the client resets it -- makes room: the next promise is made. A promise that can
+// never succeed is refused for what it is, even at the bound: that refusal comes first.
+TEST(HTTP2ServerProtocol, APushedStreamThatEndsMakesRoomAndADefinitiveRefusalComesFirst) {
+    using namespace qb1288_push_bound_test;
+    constexpr uint32_t bound = ::qb::http2::protocol_limits::MAX_PUSHED_STREAMS;
+    Http2FakeIO        io;
+    ServerProtocol     protocol(io);
+    handshake_push_enabled(protocol, io);
+    open_post_stream_open(protocol, io, 1, "/parent");
+    for (uint32_t i = 1; i <= bound; ++i)
+        ASSERT_FALSE(protocol.send_push_promise(1, 2 * i, make_promised_request("https://example.test/" + std::to_string(i))).has_value()) << i;
+    const auto full = protocol.send_push_promise(1, 2 * (bound + 1), make_promised_request("https://example.test/full"));
+    ASSERT_TRUE(full.has_value()) << "a promise past the bound was made";
+    EXPECT_EQ(*full, PushPromiseFailureReason::PEER_CONCURRENCY_LIMIT_REACHED);
+    qb::http::Request post{qb::io::uri{"https://example.test/never"}};
+    post.method()    = qb::http::method::POST;
+    const auto never = protocol.send_push_promise(1, 2 * (bound + 2), std::move(post));
+    ASSERT_TRUE(never.has_value());
+    EXPECT_EQ(*never, PushPromiseFailureReason::INVALID_PROMISED_REQUEST) << "a promise that can never succeed is refused for what it is";
+    push_frame(io, FrameType::RST_STREAM, 0, 2, {0x00, 0x00, 0x00, 0x08}); // CANCEL: the client wants none of stream 2
+    drive(protocol, io);
+    ASSERT_TRUE(protocol.ok());
+    EXPECT_EQ(Peer::pushed_held(protocol), bound - 1);
+    EXPECT_FALSE(protocol.send_push_promise(1, 2 * (bound + 3), make_promised_request("https://example.test/room")).has_value())
+        << "the stream that ended made room";
+}
+
+// The responses that wait for the client's room count toward the bound too. While one waits, the pushed streams open
+// fill the client's limit, which refuses a promise on its own -- except from an observer of the stream whose end makes
+// room, before the waiting responses leave: there a program that promises twice makes one promise at most.
+TEST(HTTP2ServerProtocol, APromiseFromTheObserverOfAPushedStreamsEndCountsTheResponsesThatWait) {
+    using namespace qb1202_observer_test;
+    using qb1288_push_bound_test::ObservedPeer;
+    constexpr uint32_t bound = ::qb::http2::protocol_limits::MAX_PUSHED_STREAMS;
+    ObservingIO        io;
+    ObservedProtocol   protocol(io);
+    handshake(protocol, io, 1);
+    for (uint32_t i = 1; i <= bound; ++i)
+        ASSERT_FALSE(protocol.send_push_promise(1, 2 * i, make_promised_request("https://example.test/" + std::to_string(i))).has_value()) << i;
+    for (uint32_t i = 1; i <= bound; ++i)
+        ASSERT_TRUE(protocol.send_response(2 * i, pushed_response("held"))) << i; // stream 2 opens, the others wait
+    uint32_t made      = 0;
+    io.on_stream_error = [&](const qb::protocol::http2::Http2StreamErrorEvent &e) {
+        if (e.stream_id != 2)
+            return;
+        for (const uint32_t id : {2 * bound + 2, 2 * bound + 4})
+            made +=
+                protocol.send_push_promise(1, id, make_promised_request("https://example.test/" + std::to_string(id))).has_value() ? 0u : 1u;
+    };
+    push_frame(io, FrameType::RST_STREAM, 0, 2, {0x00, 0x00, 0x00, 0x08}); // the client cancels stream 2: room
+    drive(protocol, io);
+    EXPECT_LE(made, 1u) << "promises made while " << bound - 1 << " responses waited";
+    EXPECT_LE(ObservedPeer::pushed_held(protocol), bound);
+    EXPECT_TRUE(protocol.ok());
+}
