@@ -391,6 +391,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Changed
 
+- An HTTP/1.1 request now has one timeout from admission through the final response. A request that waited in the queue has that much less time for its answer. Expiry returns 408 while queued and 504 once sent.
+
 - A stream accepts one drain waiter across both forms. `on_drain(fn)` returns `false` for an empty callback or a second waiter. A second coroutine receives `false` too. The first waiter stays registered.
 
 - **A function that asks for memory is no longer declared `noexcept` (Huly QB-1284).** Refused it, each ended the program;

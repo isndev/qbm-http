@@ -13,6 +13,53 @@ using namespace std::chrono_literals;
 
 namespace qb::http1 {
 struct ClientTestPeer {
+    struct Connection final : Client::connection_base {
+        int          sent = 0;
+        qb::duration armed{};
+        void
+        connect(qb::io::uri const &, qb::duration, bool) override {}
+        void
+        disconnect() override {}
+        void
+        stop_request_timer() noexcept override {
+            armed = 0s;
+        }
+        void
+        send(qb::http::Request, qb::duration limit) override {
+            ++sent;
+            armed = limit;
+        }
+        bool
+        is_open() const noexcept override {
+            return true;
+        }
+    };
+
+    static void
+    queued(Client &client, qb::duration waited) {
+        client.set_request_timeout(10s);
+        client._is_connecting = true;
+        int status            = 0;
+        ASSERT_TRUE(client.push_request(qb::http::Request{qb::io::uri("/one")}, [&](auto response) { status = response.status().code(); }));
+        client._pending_requests.first()->created_at -= waited;
+        auto  connection   = std::make_unique<Connection>();
+        auto *wire         = connection.get();
+        client._connection = std::move(connection);
+        client.handle_connection_success();
+        if (waited >= 10s) {
+            EXPECT_EQ(status, 408);
+            EXPECT_EQ(wire->sent, 0);
+        } else {
+            ASSERT_EQ(wire->sent, 1);
+            EXPECT_GT(wire->armed, 0s);
+            EXPECT_LE(wire->armed, 10s - waited);
+            client._active_request->created_at -= 10s;
+            client.handle_response(qb::http::Response{});
+            EXPECT_EQ(status, 504);
+        }
+        client.disconnect();
+    }
+
     static void
     during_close(Client &client) {
         client._deferred_connection_reset = true;
@@ -58,6 +105,11 @@ struct ClientTestPeer {
         EXPECT_TRUE(client._active_request);
     }
 };
+TEST(Http1Deadlines, TimeSpentQueuedReducesTheTimeForTheFinalResponse) {
+    qb::io::async::init();
+    for (auto waited : {7s, 11s})
+        ClientTestPeer::queued(*make_client("http://127.0.0.1:9"), waited);
+}
 TEST(Http1Deadlines, AConnectAcceptedDuringCloseCanExpireBeforeTheCallbackReturns) {
     qb::io::async::init();
     ClientTestPeer::during_close(*make_client("http://127.0.0.1:9"));

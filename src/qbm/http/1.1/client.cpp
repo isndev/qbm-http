@@ -158,6 +158,14 @@ public:
         const std::size_t queued = this->out().size();
         try {
             *this << request;
+            if (timeout > qb::duration::zero()) {
+                // Copying, coding and serializing also spent time. Zero would disable the timer.
+                timeout = _owner.request_remaining(*_owner._active_request);
+                if (timeout <= qb::duration::zero()) {
+                    _owner.handle_timeout();
+                    return;
+                }
+            }
             this->setTimeout(timeout);
         } catch (std::exception const &e) { // a request it cannot write: what was put of it is taken back, the connection serves on
             if (this->out().size() > queued) {
@@ -849,6 +857,14 @@ Client::push_requests(std::vector<qb::http::Request> requests) {
         });
 }
 
+qb::duration
+Client::request_remaining(RequestContext const &request) const noexcept {
+    if (_request_timeout <= qb::duration::zero())
+        return qb::duration::zero();
+    const auto elapsed = std::chrono::duration_cast<qb::duration>(std::chrono::steady_clock::now() - request.created_at);
+    return elapsed < _request_timeout ? _request_timeout - elapsed : qb::duration::zero();
+}
+
 void
 Client::process_pending_requests() {
     if (_active_request || _pending_requests.empty()) {
@@ -872,10 +888,26 @@ Client::process_pending_requests() {
         }
         return;
     }
+    // A response or a connect can release the queue before the loop delivers its timers.
+    qb::duration remaining{};
+    while (_request_timeout > qb::duration::zero()) {
+        remaining = request_remaining(*_pending_requests.first());
+        if (remaining > qb::duration::zero())
+            break;
+        auto expired = _pending_requests.take_first();
+        ++_failed_requests;
+        give(*expired, [&] {
+            return create_error_response(qb::http::status::REQUEST_TIMEOUT, "HTTP/1.1 request timeout while pending",
+                                         qb::http::client_errc::timeout);
+        });
+        // The callback may have sent the next request or closed this connection.
+        if (_active_request || _pending_requests.empty() || !can_send())
+            return;
+    }
     _active_request = _pending_requests.take_first();
-    _active_request->timer.reset(); // its wait is over: the connection times it from here
+    _active_request->timer.reset();
     try {
-        _connection->send(_active_request->request, _request_timeout);
+        _connection->send(_active_request->request, remaining);
     } catch (std::exception const &e) { // no memory for the copy it is sent from: a request it cannot write, as in send()
         fail_unsent_request(e);
     }
@@ -1236,7 +1268,9 @@ Client::time_waiting(RequestContext &queued) {
     }
     // Owned by the request: it goes with it, when it is sent or answered (give()). Armed through the loop it stayed armed
     // for the whole request timeout whatever became of the request -- one live watcher a request that waited.
-    queued.timer.emplace(*this, queued.request_id, _request_timeout);
+    const auto remaining = request_remaining(queued);
+    // Already due during admission: dispatch on the next turn, outside the queue walk.
+    queued.timer.emplace(*this, queued.request_id, remaining > qb::duration::zero() ? remaining : std::chrono::microseconds(1));
 }
 
 void
@@ -1317,6 +1351,10 @@ void
 Client::handle_response(qb::http::Response response) noexcept {
     auto self_guard = weak_from_this().lock();
     if (!_active_request) {
+        return;
+    }
+    if (_request_timeout > qb::duration::zero() && request_remaining(*_active_request) == qb::duration::zero()) {
+        handle_timeout();
         return;
     }
     auto       ctx        = std::move(_active_request);

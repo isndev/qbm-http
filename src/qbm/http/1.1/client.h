@@ -325,6 +325,7 @@ public:
     set_connect_timeout(qb::duration value) noexcept {
         _connect_timeout = value;
     }
+    /// Count once from admission through the final response, including time spent waiting for a connection or a turn.
     /// A nonpositive timeout also stops the timers of queued and active requests.
     void
     set_request_timeout(qb::duration value) noexcept {
@@ -479,10 +480,11 @@ private:
     /// There was no memory to start a connection: every connect() that waits hears it, and every request, `unavailable`.
     void not_connected() noexcept;
     /// For a request still queued; nothing otherwise. @return whether it is.
-    bool arm_pending_timeout(std::uint64_t request_id);
-    void time_waiting(RequestContext &queued);
-    void time_waiting(std::uint64_t first, std::uint64_t end); ///< Those of ids in [@p first, @p end) still queued
-    void batch_member_answered(std::uint64_t batch_id, std::size_t index, qb::http::Response &&response);
+    bool                       arm_pending_timeout(std::uint64_t request_id);
+    [[nodiscard]] qb::duration request_remaining(RequestContext const &request) const noexcept;
+    void                       time_waiting(RequestContext &queued);
+    void                       time_waiting(std::uint64_t first, std::uint64_t end); ///< Those of ids in [@p first, @p end) still queued
+    void                       batch_member_answered(std::uint64_t batch_id, std::size_t index, qb::http::Response &&response);
     /// What a push_request() that throws leaves behind: its request, still queued, the callback ended unheard. @return false
     /// when it is not queued: it was answered, which is its one outcome (Huly QB-1284).
     bool withdraw_request(std::uint64_t request_id) noexcept;
