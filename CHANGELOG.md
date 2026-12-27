@@ -337,9 +337,9 @@ All notable changes to the qbm-http module are documented here. The format is ba
 - **`Request` and `Response` build a message with no body without making one: their constructors are overloads, not one
   form with two defaulted arguments (Huly QB-1270).** Every call that compiled still does, and means the same.
   `Response{status}`, `Request{method, uri}`, `Request{uri}` and the forms with headers alone no longer make an empty
-  `Body` to move it into the message. With g++ 14 and `-fsanitize=address`, they no longer raise
-  `-Wmaybe-uninitialized` in `qb/system/allocator/pipe.h`; libstdc++'s own `<regex>` still does. A server's request
-  costs about 110 instructions less, of some 48 000 for a browser's `GET`.
+  `Body` to move it into the message. With g++ 14 and `-fsanitize=address`, they no longer raise `-Wmaybe-uninitialized`
+  in `qb/system/allocator/pipe.h`; libstdc++'s own `<regex>` still does. A server's request costs about 110 instructions
+  less, of some 48 000 for a browser's `GET` (g++ 14).
 
 - **A connection the HTTP/2 server or client ends for a flood is closed at once (Huly QB-1270).** qb-io now closes a
   connection this side ends after its peer: it reads what the peer still sends for `linger()`, up to 16 MiB (qb's
@@ -366,8 +366,9 @@ All notable changes to the qbm-http module are documented here. The format is ba
 - **A request no route answers costs less than in 3.3.0, and one a route answers does too (Huly QB-1284).** There is
   nothing to write in a program: `Allow`, path parameters and what a middleware sees are unchanged. A 404 on the first
   segment makes 10 allocations, where it made 16; a 405 and a route found make fewer too. One path costs more: one that
-  spells `%5B`, `%5D` or `%7C`, which 3.3.0 did not decode, up to 9 % more instructions on a route found.
-  `qbm-http-test-unit-router-match` counts the allocations.
+  spells `%5B`, `%5D` or `%7C`, which 3.3.0 did not decode, up to 9 % more instructions on a route found with Apple's
+  clang and libc++, 0.3 % at most with g++ 14 and clang 22 on arm64 Linux. `qbm-http-test-unit-router-match` counts the
+  allocations.
 
 - **A plain HTTP/1.1 request costs less than in 3.3.0, its `Host` checked (Huly QB-1284).** There is nothing to write
   in a program. A request with no body makes one allocation fewer than in 3.3.0, and four fewer with two cookies. The
@@ -424,14 +425,14 @@ All notable changes to the qbm-http module are documented here. The format is ba
   copy of the raw header block and four members nothing read; the request's method and URI are in `assembled_request`.
   `qbm-http-bench-http2-server-request` times it.
 
-- **`StaticFilesMiddleware` streams a body over `StaticFilesOptions::stream_threshold` on HTTP/1.1: a download holds
-  the stream's high watermark and two 64 KiB pieces, not the file, so N concurrent downloads no longer cost N copies of
-  it (Huly QB-101).** `with_stream_threshold()` sets the threshold, 1 MiB by default: `0` streams every body,
-  `SIZE_MAX` none. HTTP/2 and HTTP/3 stream too; an HTTP/2 server's HTTP/1.1 connection does not. Status, fields and
-  bytes are those of a buffered answer, but for a coding (under Added). `max_file_size` (64 MiB) bounds only a body
-  read whole: a larger file that streams, its range and its `HEAD` are served, was 413. `PRE_RESPONSE_SEND` hooks see
-  an empty body. A file that fails or shrinks after the head left ends the answer short. The file stays open until its
-  last byte; on Windows it can be renamed meanwhile. Sixteen downloads of 64 MiB peak at 43 MiB, was 2,117.
+- **`StaticFilesMiddleware` streams a body over `StaticFilesOptions::stream_threshold` on HTTP/1.1: a download holds the
+  stream's high watermark and two 64 KiB pieces, not the file, so N concurrent downloads no longer cost N copies of it
+  (Huly QB-101).** `with_stream_threshold()` sets the threshold, 1 MiB by default: `0` streams every body, `SIZE_MAX`
+  none. HTTP/2 and HTTP/3 stream too; an HTTP/2 server's HTTP/1.1 connection does not. Status, fields and bytes are
+  those of a buffered answer, but for a coding (under Added). `max_file_size` (64 MiB) bounds only a body read whole: a
+  larger file that streams, its range and its `HEAD` are served, was 413. `PRE_RESPONSE_SEND` hooks see an empty body. A
+  file that fails or shrinks after the head left ends the answer short. The file stays open until its last byte; on
+  Windows it can be renamed meanwhile. Sixteen downloads of 64 MiB peak at 43 MiB, was 2,117 (Apple M4 Pro).
 
 - **`connect()` on the three HTTP clients returns `false` only when it refuses, and the HTTP/3 client starts the
   `connect()` asked during a close once that close has run (Huly QB-1246).** `true` means that the callback will hear
@@ -1849,8 +1850,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 - **The HTTP/2 server's response fields, the HTTP/2 client's response parse and HTTP/3's field paths no longer copy and
   fold each field name (Huly QB-1191).** Only the cost changes: `make_response_headers()` takes 34 % fewer instructions
-  for a response of eight fields. `detail::lower_header_name()` of the HTTP/3 header is gone: a program that called it
-  no longer compiles. The names of a message's headers map are lowercase already.
+  for a response of eight fields (g++ 14). `detail::lower_header_name()` of the HTTP/3 header is gone: a program that
+  called it no longer compiles. The names of a message's headers map are lowercase already.
 
 - **The HTTP/3 server sends a response's `host` field, as HTTP/1.1 and HTTP/2 send it (Huly QB-1189).** 3.3.0 left it
   out of the response. The HTTP/3 client delivers it. A request's `host` is still left out: `:authority` names the
