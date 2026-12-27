@@ -3847,6 +3847,69 @@ TEST(Http1ProtocolFraming, AProgramsBoundOnAMessageHoldsAChunkedBody) {
     }
 }
 
+// The message bound counts the decoded body. Flushing the reported size leaves the next request intact.
+TEST(Http1ProtocolFraming, AMessageBoundJudgesTheSameUploadAlikeInOneReadOrTwo) {
+    using http1_qb1280_read_cap_test::head;
+    using http1_qb1380_message_bound_test::BoundedServerFakeIO;
+    const std::string body(1024, 'b');
+    const std::string first = head + "400\r\n" + body + "\r\n";
+    const std::string last  = "0\r\n\r\n";
+    const std::string next  = "GET /next HTTP/1.1\r\nHost: h\r\n\r\n";
+    for (const bool split : {false, true}) {
+        SCOPED_TRACE(split ? "split before the last chunk" : "one read");
+        BoundedServerFakeIO io;
+        io.bound = body.size();
+        qb::protocol::http::server<BoundedServerFakeIO> proto(io);
+        if (split) {
+            feed(io, first);
+            ASSERT_EQ(proto.getMessageSize(), 0u);
+            ASSERT_TRUE(proto.ok());
+            ASSERT_TRUE(io.refusals.empty());
+            ASSERT_EQ(io.request_count, 0);
+            feed(io, last + next);
+        } else {
+            feed(io, first + last + next);
+        }
+
+        const auto size = proto.getMessageSize();
+        ASSERT_GT(size, 0u);
+        ASSERT_LE(size, io.max_message_size());
+        ASSERT_LE(size, io.input.size());
+        proto.onMessage(size);
+        io.input.free_front(size);
+        ASSERT_TRUE(proto.ok());
+        ASSERT_EQ(io.request_count, 1);
+        ASSERT_TRUE(io.last_request);
+        EXPECT_EQ(io.last_request->body().as<std::string>(), body);
+        ASSERT_EQ(std::string_view(io.input.begin(), io.input.size()), next);
+        ASSERT_EQ(step(proto, io), next.size());
+        ASSERT_EQ(io.request_count, 2);
+        ASSERT_TRUE(io.last_request);
+        EXPECT_EQ(io.last_request->method(), HTTP_GET);
+        EXPECT_EQ(io.last_request->uri().path(), "/next");
+        EXPECT_EQ(io.last_request->header("Host"), "h");
+        EXPECT_EQ(io.input.size(), 0u);
+        EXPECT_TRUE(io.refusals.empty());
+        EXPECT_TRUE(proto.ok());
+    }
+}
+
+// One octet over the bound is refused even before the last chunk arrives.
+TEST(Http1ProtocolFraming, AChunkOverTheMessageBoundIsRefusedWithOrWithoutTheLastChunk) {
+    using http1_qb1280_read_cap_test::head;
+    using http1_qb1380_message_bound_test::BoundedServerFakeIO;
+    for (const bool whole : {true, false}) {
+        SCOPED_TRACE(whole);
+        BoundedServerFakeIO io;
+        io.bound = 1024;
+        qb::protocol::http::server<BoundedServerFakeIO> proto(io);
+        feed(io, head + "401\r\n" + std::string(1025, 'b') + "\r\n" + (whole ? "0\r\n\r\n" : ""));
+        EXPECT_EQ(proto.getMessageSize(), 0u);
+        EXPECT_EQ(io.request_count, 0);
+        EXPECT_EQ(io.refusals, std::vector<int>{413});
+    }
+}
+
 // The controls: a body limit under the cap is the bound, as before; an io whose cap is none (the largest size) leaves a
 // limit of none without a bound, and so does one that tells no cap; a close-delimited response is held to the limit alone.
 TEST(Http1ProtocolFraming, ABodyLimitUnderTheReadCapIsStillTheBound) {

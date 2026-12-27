@@ -6263,10 +6263,8 @@ struct Server : qb::http::use<Server>::server<Session> {
 
 } // namespace http1_message_bound_test
 
-// A program's bound on a message (set_max_message_size()) judges a chunked upload by its content, wherever the reads cut it
-// (Huly QB-1435): brought by one read, its header section and its framing counted too, and the connection ended without an
-// answer where two reads had it served. A header section past the bound is answered 431, not an end without a word.
-TEST(Http1ClientTest, AMessageBoundJudgesTheSameUploadAlikeInOneReadOrTwo) {
+// The server reports the decoded size at the bound, 413 above it and 431 for oversized headers.
+TEST(Http1ClientTest, AMessageBoundAllowsTheFullUploadAndRefusesExcessBodyOrHeaders) {
     ServerThread<http1_message_bound_test::Server> server{[](http1_message_bound_test::Server &made) {
         if (made.transport().listen_v4(0, "127.0.0.1") != 0)
             return false;
@@ -6277,16 +6275,16 @@ TEST(Http1ClientTest, AMessageBoundJudgesTheSameUploadAlikeInOneReadOrTwo) {
     const std::string head = "POST /up HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n", last = "0\r\n\r\n";
     for (const auto &[size, chunk, status] : {std::tuple{1024, "400\r\n", "HTTP/1.1 200"}, std::tuple{1025, "401\r\n", "HTTP/1.1 413"}}) {
         for (const bool whole : {true, false}) {
-            SCOPED_TRACE(std::to_string(size) + (whole ? " octets, in one read" : " octets, in two"));
+            SCOPED_TRACE(std::to_string(size) + (whole ? " octets, with the last chunk" : " octets, last chunk withheld"));
             const auto body = chunk + std::string(static_cast<std::size_t>(size), 'b') + "\r\n";
             raw_socket socket{server.port()};
             socket.send_all(head + body + (whole ? last : ""));
-            if (!whole && size == 1024) { // the other is answered at its size line
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            if (!whole && size == 1024) // the other is answered at its size line
                 socket.send_all(last);
-            }
-            const auto answer = socket.read_until("\r\n\r\n");
+            const auto answer = socket.read_until(size == 1024 ? "\r\n\r\n1024" : "\r\n\r\n");
             EXPECT_EQ(answer.rfind(status, 0), 0u) << answer;
+            if (size == 1024)
+                EXPECT_TRUE(answer.ends_with("\r\n\r\n1024")) << answer;
         }
     }
     raw_socket socket{server.port()};
