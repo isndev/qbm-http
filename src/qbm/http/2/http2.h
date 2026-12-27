@@ -727,6 +727,10 @@ public:
             // used to disconnect at once, which a peer still sending turns into a reset that can destroy the response
             // (Huly QB-168). `close` joins the Connection field a handler set, a keep-alive included; a 1xx, which ends no
             // exchange, carries none (Huly QB-1280).
+            if (_connection_left) { // as above: what an extracted session writes, nothing sends (Huly QB-1434)
+                LOG_HTTP_WARN_PA(this->id(), "HTTP/1.1 response dropped: the session's connection left");
+                return this->out();
+            }
             try {
                 if (res.status().code() >= 200)
                     qb::http::detail::add_connection_option(res, "close");
@@ -1151,6 +1155,8 @@ public:
      */
     void
     on(qb::http::Request &&request, uint32_t stream_id) {
+        if (_connection_left) [[unlikely]] // extracted under the request before it, in one read with this one: nobody's to serve (Huly QB-1434)
+            return;
         LOG_HTTP_INFO_PA(this->id(),
                          "Received HTTP/2 request on stream " << stream_id << ": " << request.method() << " " << request.uri().source());
         // Store stream_id directly in request (no string conversion needed)

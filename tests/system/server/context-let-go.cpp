@@ -355,6 +355,8 @@ protected:
             ASSERT_TRUE(pump([this] { return answer.has_value(); }));
             EXPECT_EQ(*answer, (std::pair<int, std::string>{200, "the next owner's"}));
         }
+        if constexpr (!std::is_same_v<Protocol, Http2>)
+            EXPECT_EQ(session->out().size(), 0u) << "an answer queued on a session that has no connection left"; // Huly QB-1434
         taken->close();
         session.reset();
         EXPECT_EQ(ended, 1);
@@ -366,6 +368,51 @@ protected:
 
 using HandedOver = ::testing::Types<Http1, Http2, Http1OnHttp2>; // a QUIC connection is not handed over
 TYPED_TEST_SUITE(HandedOverByItsHandler, HandedOver, Names);
+
+/// Two requests that one read brings, the first of which hands its connection over: the second is in the input the session
+/// has read already.
+template <typename Protocol>
+class HandedOverWithOneBehind : public HandedOverByItsHandler<Protocol> {
+protected:
+    using typename HandedOverByItsHandler<Protocol>::Ctx;
+
+    void
+    run() {
+        int behind   = 0;
+        this->server = std::make_unique<typename Protocol::Server>();
+        this->server->router().get("/over", [this](std::shared_ptr<Ctx> ctx) { this->handle(ctx, HandedOverWithOneBehind::then::suppressed); });
+        this->server->router().get("/behind", [&behind](std::shared_ptr<Ctx> ctx) {
+            ++behind;
+            ctx->text("served");
+        });
+        this->server->router().compile();
+        const auto                                 origin = Protocol::listen(*this->server);
+        qb::io::tcp::socket                        raw;
+        std::shared_ptr<typename Protocol::Client> client;
+        if constexpr (std::is_same_v<Protocol, Http1>) {
+            constexpr std::string_view both = "GET /over HTTP/1.1\r\nHost: h\r\n\r\nGET /behind HTTP/1.1\r\nHost: h\r\n\r\n";
+            ASSERT_EQ(raw.connect(qb::io::uri(origin)), 0);
+            ASSERT_EQ(raw.write(both.data(), both.size()), static_cast<int>(both.size()));
+        } else { // both wait for the connection, and leave together
+            client = std::make_shared<typename Protocol::Client>(origin);
+            client->set_verify_peer(false);
+            for (const char *path : {"/over", "/behind"})
+                ASSERT_TRUE(client->push_request(qb::http::Request{qb::http::method::GET, qb::io::uri(origin + path)},
+                                                 [](qb::http::Response const &) {}));
+        }
+        ASSERT_TRUE(pump([this] { return this->taken.has_value(); }));
+        static_cast<void>(pump([] { return false; }, 20ms));
+        EXPECT_EQ(behind, 0) << "served for a connection that is its next owner's";
+        this->taken->close();
+        this->session.reset();
+        client.reset();
+        this->server.reset();
+        static_cast<void>(pump([] { return false; }, 20ms));
+    }
+};
+
+using HandedOverOnOneRead = ::testing::Types<Http1, Http2>; // the fallback serves one exchange a connection
+TYPED_TEST_SUITE(HandedOverWithOneBehind, HandedOverOnOneRead, Names);
 
 } // namespace context_let_go_test
 
@@ -383,4 +430,10 @@ TYPED_TEST(HandedOverByItsHandler, AnAnswerGivenAfterwardsDoesNotLeave) {
 
 TYPED_TEST(HandedOverByItsHandler, AStreamBegunAfterwardsDoesNotLeave) {
     this->run(TestFixture::then::streams);
+}
+
+// What came behind the request that hands its connection over is nobody's to serve: its handler ran, on a session without a
+// connection, and its answer went nowhere (Huly QB-1434).
+TYPED_TEST(HandedOverWithOneBehind, IsNotServed) {
+    this->run();
 }

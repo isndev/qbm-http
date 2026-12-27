@@ -418,6 +418,8 @@ private:
      */
     void
     on(typename Protocol::request &&request) {
+        if (_connection_left) [[unlikely]] // extracted under the request before it, in one read with this one: nobody's to serve (Huly QB-1434)
+            return;
         LOG_HTTP_INFO_PA(this->id(), "Received HTTP/1.1 request: " << request.method() << " " << request.uri().source());
 
         if (_context) {
