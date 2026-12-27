@@ -107,12 +107,12 @@ public:
 };
 ```
 
-`switch_protocol` has two server overloads. It constructs the selected protocol and returns its pointer on success. <!-- src: qb/src/qb/io/async/io.h:2438-2449 -->
+`switch_protocol` has two server overloads. It constructs the selected protocol and returns its pointer on success. <!-- src: qb/src/qb/io/async/io.h:2550-2561 -->
 
 - **One-call form** — validates the handshake, builds the `101` response, **and queues it on the session** before installing the framer. This is the form shown above. <!-- src: src/qbm/http/ws/ws.h:1032-1039 -->
 - **`switch_protocol<ws_protocol>(*this, request, response)`** — fills a `response` you own but does **not** send it, so you can add headers (or transfer the socket to another actor) before flushing it yourself with `session << response`. Use this when an HTTP router handled the request and you want to hand the upgrade off. <!-- src: src/qbm/http/ws/ws.h:1047-1055 -->
 
-`switch_protocol<_Protocol>(...)` returns a `_Protocol*` (here a `ws_protocol*`), not a `bool`: it yields the installed protocol pointer on success and `nullptr` — marking the protocol `not_ok` — when the request is not a valid RFC 6455 upgrade. Test it as a pointer (`if (!this->switch_protocol<ws_protocol>(...))`). On failure the connection is still yours, and still HTTP. The one-call form has queued the `400` itself: call `close_after_deliver()`, so the client reads it before the socket closes, and queue no second answer. With the three-argument form the `400` is in the `response` you own: send it, then `close_after_deliver()`. `disconnect()` ends the connection without waiting for what is queued. <!-- src: qb/src/qb/io/async/io.h:2438-2449 -->
+`switch_protocol<_Protocol>(...)` returns a `_Protocol*` (here a `ws_protocol*`), not a `bool`: it yields the installed protocol pointer on success and `nullptr` — marking the protocol `not_ok` — when the request is not a valid RFC 6455 upgrade. Test it as a pointer (`if (!this->switch_protocol<ws_protocol>(...))`). On failure the connection is still yours, and still HTTP. The one-call form has queued the `400` itself: call `close_after_deliver()`, so the client reads it before the socket closes, and queue no second answer. With the three-argument form the `400` is in the `response` you own: send it, then `close_after_deliver()`. `disconnect()` ends the connection without waiting for what is queued. <!-- src: qb/src/qb/io/async/io.h:2550-2561 -->
 
 ### What the handshake validator enforces
 
@@ -120,7 +120,7 @@ public:
 
 ### Broadcasting from a server
 
-A server (or `io_handler`) owns its sessions, so `stream(...)` fans a frame out to every connected session and `stream_if(predicate, ...)` to a filtered subset. If HTTP and WebSocket sessions share a server, use `stream_if` to select only peers that have upgraded. The following example assumes every peer has upgraded. <!-- src: qb/src/qb/io/async/io_handler.h:1140-1183 -->
+A server (or `io_handler`) owns its sessions, so `stream(...)` fans a frame out to every connected session and `stream_if(predicate, ...)` to a filtered subset. If HTTP and WebSocket sessions share a server, use `stream_if` to select only peers that have upgraded. The following example assumes every peer has upgraded. <!-- src: qb/src/qb/io/async/io_handler.h:1163-1206 -->
 
 ```cpp
 qb::http::ws::MessageText msg;
@@ -134,7 +134,7 @@ server().stream_if([this](const WsSession &s) {        // a subset
 
 ### Handing the upgrade off to another actor
 
-A common pattern (see `examples/06-modules/ws/01-chat-server.cpp`) keeps the HTTP listener separate from the WebSocket actor: the HTTP route extracts the transport with `extractSession(...)`, ships it to the WebSocket actor in a `qb::Event`, and calls `ctx->suppress_response()` so the routing context destructor does not send a stale, moved-from HTTP response over the now-transferred socket. The receiving actor calls `registerSession(...)`, then the three-argument `switch_protocol` overload, then flushes the `101`: <!-- src: qb/src/qb/io/async/io_handler.h:977,1094; qbm/http/src/qbm/http/ws/ws.h:1047-1055; qbm/http/src/qbm/http/routing/context.h:1634-1638 -->
+A common pattern (see `examples/06-modules/ws/01-chat-server.cpp`) keeps the HTTP listener separate from the WebSocket actor: the HTTP route extracts the transport with `extractSession(...)`, ships it to the WebSocket actor in a `qb::Event`, and calls `ctx->suppress_response()` so the routing context destructor does not send a stale, moved-from HTTP response over the now-transferred socket. The receiving actor calls `registerSession(...)`, then the three-argument `switch_protocol` overload, then flushes the `101`: <!-- src: qb/src/qb/io/async/io_handler.h:1000,1117; qbm/http/src/qbm/http/ws/ws.h:1047-1055; qbm/http/src/qbm/http/routing/context.h:1634-1638 -->
 
 ```cpp
 void on(TransferToWebSocketEvent &event) {

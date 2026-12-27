@@ -33,7 +33,7 @@ Gate your own SSL-dependent code on `QB_HAS_SSL`, never on `QBM_HTTP_HAS_SSL` �
 
 A TLS server needs a certificate chain and the matching private key, both PEM-encoded. `qb::io::ssl::Context::server(cert, key)` loads them from files by path (a `std::filesystem::path` — the same type `listen(uri, cert, key)` forwards), delegating to `Context::identity`, which also checks that the key matches the certificate. Each path is resolved through `qb::io::sys::resolve_resource()` before OpenSSL opens it: an absolute path is used unchanged, while a relative path is looked up against the current working directory first, then against the running executable's own directory. A server shipped next to its `cert.pem` / `key.pem` therefore loads them regardless of the cwd it was launched from — the same resolution applies to `Context::trust`, to the legacy raw `create_server_context`, and to the CA, client-certificate, and DH-parameter helpers below.
 
-<!-- src: qb/src/qb/io/tcp/ssl/context.cpp:391-407,486-501,460-475; qb/src/qb/io/tcp/ssl/socket.cpp:197-210; qb/src/qb/io/system/file.h:379-389 -->
+<!-- src: qb/src/qb/io/tcp/ssl/context.cpp:392-408,490-505,463-479; qb/src/qb/io/tcp/ssl/socket.cpp:210-223; qb/src/qb/io/system/file.h:379-389 -->
 
 - **Production** — obtain a certificate from a trusted CA (Let's Encrypt, your internal PKI, a commercial CA). Deploy the leaf certificate (concatenated with any intermediates) and the private key as PEM files.
 - **Development** — a self-signed certificate is fine for local testing. Browsers and verifying clients reject it unless you add it to a trust store or disable verification (see [Peer verification](#peer-verification-and-trust)).
@@ -56,7 +56,7 @@ qbm-http never touches OpenSSL directly for the common path. Two qb-io transport
 | `qb::io::transport::saccept` | Secure acceptor — accepts a TCP connection and drives the TLS handshake, yielding a `qb::io::tcp::ssl::socket` per client. | `qb::http::ssl::Server`, `qb::http2::Server` |
 | `qb::io::transport::stcp` | Secure stream — an SSL/TLS socket as a read/write stream, including SSL-buffer draining on read. | `qb::http::async::HTTPS`, the persistent `http1::Client` (https), `qb::http2::Client` |
 
-<!-- src: qb/src/qb/io/transport/saccept.h:44-50; qb/src/qb/io/transport/stcp.h:44-47 -->
+<!-- src: qb/src/qb/io/transport/saccept.h:45-54; qb/src/qb/io/transport/stcp.h:44-47 -->
 
 Both expose `static constexpr bool is_secure()` returning `true`, which is how the server `listen` method (below) decides whether to build a TLS context at all. The context type lives in `qb::io::ssl` and is `Context` — RAII, value-semantic, reference-counted, secure-by-default:
 
@@ -82,7 +82,7 @@ There is **no user-visible `SSL_CTX_free`**: copies share one `SSL_CTX`, which i
 
 The older raw-pointer factories `qb::io::ssl::create_server_context(method, cert, key)` and `create_client_context(method)` still exist and still take an explicit `TLS_server_method()` / `TLS_client_method()`, but they are the **escape hatch**, not the common path — `listen` uses `Context`, and `listener::init` documents the `Context` overload as preferred.
 
-<!-- src: qb/src/qb/io/tcp/ssl/socket.h:85,97; qb/src/qb/io/tcp/ssl/listener.h:104-106 -->
+<!-- src: qb/src/qb/io/tcp/ssl/socket.h:104,116; qb/src/qb/io/tcp/ssl/listener.h:104-106 -->
 
 The caller owns the returned raw `SSL_CTX`. Handing one to `listener::init(SSL_CTX*)` **transfers** that single reference into the listener's `qb::io::ssl::Context` (through `Context::adopt`, which takes no extra reference), so you must not `SSL_CTX_free` it afterwards. It is not a `unique_ptr`: the listener member is a value-semantic, reference-counted `Context` shared with every accepted connection, and the `SSL_CTX` is freed exactly once, when the last copy of the context and the last `SSL` minted from it are gone.
 
@@ -206,7 +206,7 @@ For SNI, configure every child context with `{"http/1.1"}` for HTTPS or `{"h2", 
 
 **The raw `SSL_CTX` path still exists as an escape hatch.** `qb::io::ssl::create_server_context` plus the free helpers (`set_cipher_list`, `set_ciphersuites_tls13`, `set_tls_protocol_versions`, `configure_mtls_server_context`) all take an `SSL_CTX*`, and `listener::init(SSL_CTX*)` adopts it — but its own documentation says to prefer the `Context` overload, and ALPN on that path needs the separate `set_supported_alpn_protocols` member because `adopt()` treats a bare context as client-role. Reach for it only for an OpenSSL feature `Context` does not expose. The listener mirrors the free helpers as members once a context is installed — `set_cipher_list`, `set_ciphersuites_tls13`, `configure_mtls`, `set_supported_alpn_protocols` — and adds OCSP stapling, SNI host selection, and session caching; see `qb/src/qb/io/tcp/ssl/socket.h` and `qb/src/qb/io/tcp/ssl/listener.h`.
 
-<!-- src: qb/src/qb/io/tcp/ssl/socket.h:97,125,134,144,156; qb/src/qb/io/tcp/ssl/listener.h:104-106,110,209,216,232,315; qb/src/qb/io/tcp/ssl/context.h:189-191 -->
+<!-- src: qb/src/qb/io/tcp/ssl/socket.h:116,144,153,163,179; qb/src/qb/io/tcp/ssl/listener.h:104-106,110,209,216,235,319; qb/src/qb/io/tcp/ssl/context.h:189-191 -->
 
 The same secure HTTP/1.1 transport carries secure WebSocket (`wss://`): the connection upgrades over TLS exactly as plaintext WebSocket upgrades over TCP. See [WebSocket](./20-websocket.md).
 
@@ -320,7 +320,7 @@ Client-side certificate verification is **secure by default** across every clien
 - Disable verification (`verify_peer=false` / `set_verify_peer(false)`) **only** for endpoints you trust and control, typically self-signed development servers. It turns off both chain and hostname checks and exposes the connection to interception.
 - For private PKI, prefer adding your CA to the trust store over disabling verification. At the qb-io level you can load CAs into a client `SSL_CTX` with `qb::io::ssl::load_ca_certificates(ctx, path)` or `load_ca_directory(ctx, dir)`, set SNI/ALPN on the socket (`set_sni_hostname`, `set_alpn_protocols`), and present a client certificate (`configure_client_certificate`) for mTLS.
 
-<!-- src: qb/src/qb/io/tcp/ssl/socket.h:106,116,166,1211,1224 -->
+<!-- src: qb/src/qb/io/tcp/ssl/socket.h:125,135,190,1279,1292 -->
 
 ## How a TLS connection ends
 

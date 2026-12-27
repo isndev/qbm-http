@@ -113,7 +113,7 @@ Request
   -> route handler
 ```
 
-Compilation happens in `router.compile()` (or lazily on the first `route()` call). A change through `Router` resets the compiled flag. The next `route()` recompiles. After a change through a retained `RouteGroup` or `Controller`, call `compile()` yourself. <!-- src: qbm/http/src/qbm/http/routing/router.h:74,245-246,616-619 -->
+Compilation happens in `router.compile()` (or lazily on the first `route()` call). A change through `Router` resets the compiled flag, `_is_compiled`. The next `route()` recompiles. After a change through a retained `RouteGroup` or `Controller`, call `compile()` yourself. <!-- src: qbm/http/src/qbm/http/routing/router.h:74,245-246,616-619 -->
 
 ### Short-circuiting: `AsyncTaskResult`
 
