@@ -3715,6 +3715,7 @@ struct BoundedServerFakeIO : http1_qb1280_framing_test::CappedServerFakeIO {
 struct BoundedClientFakeIO {
     using base_io_t = BoundedClientFakeIO;
     qb::allocator::pipe<char> input;
+    std::size_t               bound = 128;
 
     qb::allocator::pipe<char> &
     in() noexcept {
@@ -3722,7 +3723,7 @@ struct BoundedClientFakeIO {
     }
     [[nodiscard]] std::size_t
     max_message_size() const noexcept {
-        return 128;
+        return bound;
     }
     [[nodiscard]] std::size_t
     max_read_buffer_size() const noexcept {
@@ -3766,6 +3767,65 @@ TEST(Http1ProtocolFraming, AHeaderSectionThatReachesTheBoundOnAMessageUnendedIsR
 }
 
 /**
+ * @test A header section past the bound on a message is refused as one, wherever the reads cut it
+ * @brief Huly QB-1435: read whole at once, it was judged by what it declares first -- 413 for a length past the body limit --;
+ *        cut at the bound, 431.
+ */
+TEST(Http1ProtocolFraming, AHeaderSectionPastTheBoundOnAMessageIsJudgedAlikeInOneReadOrTwo) {
+    using http1_qb1380_message_bound_test::BoundedServerFakeIO;
+    std::string wire = "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 4096\r\nx-pad: ";
+    wire += std::string(1100 - 4 - wire.size(), 'a') + "\r\n\r\n";
+    for (const std::size_t first : {std::size_t{1100}, std::size_t{1024}, std::size_t{700}}) {
+        SCOPED_TRACE(first);
+        BoundedServerFakeIO                             io;
+        qb::protocol::http::server<BoundedServerFakeIO> proto(io);
+        io.bound                = 1024;
+        io.limits.max_body_size = 1024;
+        feed(io, std::string_view(wire).substr(0, first));
+        EXPECT_EQ(step(proto, io), 0u);
+        if (io.refusals.empty()) {
+            feed(io, std::string_view(wire).substr(first));
+            EXPECT_EQ(step(proto, io), 0u);
+        }
+        EXPECT_EQ(io.refusals, std::vector<int>{431});
+        EXPECT_EQ(io.request_count, 0);
+    }
+}
+
+/**
+ * @test A bound lowered while a header section comes judges the rest of its message
+ * @brief Huly QB-1435: the section was held to the bound it began under, and the io ended the connection at the lower one,
+ *        without an answer. One raised changes nothing of a message begun.
+ */
+TEST(Http1ProtocolFraming, ABoundLoweredUnderAHeaderSectionRefusesIt) {
+    using http1_qb1380_message_bound_test::BoundedServerFakeIO;
+    const std::string line = "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 600\r\nx-pad: ";
+    struct row {
+        std::size_t      bound, section;
+        std::vector<int> refusals;
+    };
+    for (auto const &[bound, section, refusals] :
+         {row{512, 1000, {431}}, row{1024, 1000, {413}}, row{1600, 1000, {}}, row{8192, 1000, {}}, row{8192, 4097, {431}}}) {
+        SCOPED_TRACE(std::to_string(bound) + ", a section of " + std::to_string(section));
+        BoundedServerFakeIO                             io;
+        qb::protocol::http::server<BoundedServerFakeIO> proto(io);
+        io.bound               = 4096;
+        const std::string wire = line + std::string(section - 4 - line.size(), 'a') + "\r\n\r\n";
+        feed(io, std::string_view(wire).substr(0, 300));
+        EXPECT_EQ(step(proto, io), 0u);
+        EXPECT_TRUE(io.refusals.empty());
+        io.bound = bound;
+        feed(io, std::string_view(wire).substr(300, 400));
+        static_cast<void>(step(proto, io));
+        if (io.refusals.empty()) {
+            feed(io, std::string_view(wire).substr(700));
+            static_cast<void>(step(proto, io));
+        }
+        EXPECT_EQ(io.refusals, refusals);
+    }
+}
+
+/**
  * @test A response's header section past the client's bound on a message fails with that bound
  * @brief Huly QB-1435: it was told as a trailer section past the limits of its fields, one that was never read.
  */
@@ -3779,6 +3839,7 @@ TEST(Http1ProtocolFraming, AResponsesHeaderSectionPastTheBoundOnAMessageFailsNam
         feed(io, ended ? head + "\r\n\r\n" : head);
         EXPECT_EQ(proto.getMessageSize(), 0u);
         EXPECT_FALSE(proto.ok());
+        io.bound = 4096; // changed since: the error names the one that refused the response
         qb::io::async::event::disconnected event;
         event.reason   = static_cast<int>(qb::io::async::event::disconnect_reason::protocol_error);
         const auto why = proto.cut_of(event);

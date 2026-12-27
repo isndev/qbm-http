@@ -140,8 +140,8 @@ public:
     /// The bound or the end that cut the response a connection lost (`cut`). The body limit when the parser refused the
     /// body on it: a declared length before a byte of it is read, a chunked body as its bytes pass it, a close-delimited
     /// one, which once its header section is read fails for nothing else but memory. A response there was no memory to keep --
-    /// a field, a chunk, the body --: that, the failure `std::errc::not_enough_memory`. qb-io's read cap, with the value the io
-    /// has, when the body met it -- a limit of none, or one raised past the cap: a declared length the cap cannot hold behind
+    /// a field, a chunk, the body --: that, the failure `std::errc::not_enough_memory`. qb-io's read cap, with the value that cut
+    /// it, when the body met it -- a limit of none, or one raised past the cap: a declared length the cap cannot hold behind
     /// its header section, a chunked body's octets --, when the header section alone is past it (Huly QB-1435), or when the connection ended
     /// for a full input buffer (`buffer_overflow`,
     /// @p event's reason) once the header section was read. A header or a trailer section longer than its field limits allow,
@@ -171,17 +171,17 @@ public:
             const bool refused = event.reason == static_cast<int>(qb::io::async::event::disconnect_reason::protocol_error) || !this->ok();
             return cut{{}, make_error_code(refused ? qb::http::client_errc::protocol : qb::http::client_errc::connection_closed)};
         };
-        const auto capped = [this] { // the build's constant is named where the cap is the build's, not where the io set its own
-            const auto cap = this->read_cap();
-            return cut{
-                reason_text("HTTP/1.1 response exceeds the connection's read buffer cap of ", digits(cap), " bytes",
-                            cap == QB_MAX_READ_BUFFER_SIZE ? " (QB_MAX_READ_BUFFER_SIZE)" : ""),
-                make_error_code(qb::http::client_errc::read_cap)
+        const auto capped =
+            [](std::size_t const cap) { // the build's constant is named where the cap is the build's, not where the io set its own
+                return cut{
+                    reason_text("HTTP/1.1 response exceeds the connection's read buffer cap of ", digits(cap), " bytes",
+                                cap == QB_MAX_READ_BUFFER_SIZE ? " (QB_MAX_READ_BUFFER_SIZE)" : ""),
+                    make_error_code(qb::http::client_errc::read_cap)
+                };
             };
-        };
         const bool refused = this->_http_obj.refusal_status() == HTTP_STATUS_PAYLOAD_TOO_LARGE;
         if (refused && this->_http_obj.body_bound() < limit)
-            return capped();
+            return capped(this->judged_cap());
         if (refused && limit != std::numeric_limits<std::size_t>::max())
             return past_the_limit();
         if (this->_http_obj.refusal_status() == HTTP_STATUS_SERVICE_UNAVAILABLE)
@@ -189,7 +189,7 @@ public:
                 reason_text("HTTP/1.1 response refused: there is no memory to keep it"), std::make_error_code(std::errc::not_enough_memory)
             };
         if (this->header_past_cap())
-            return capped();
+            return capped(this->judged_cap());
         if (const auto section = this->_http_obj.section_cut(); section != 0)
             return {
                 reason_text("HTTP/1.1 response ", this->_http_obj.headers_completed() ? "trailer" : "header", " section exceeds the ",
@@ -199,7 +199,7 @@ public:
         if (this->_http_obj.refusal_status() == HTTP_STATUS_INTERNAL_SERVER_ERROR || !this->_http_obj.headers_completed())
             return nothing(); // the io's handler threw; or no response was read whole enough for its body to be cut
         if (event.reason == static_cast<int>(qb::io::async::event::disconnect_reason::buffer_overflow))
-            return capped();
+            return capped(this->read_cap());
         const bool close_delimited = http_message_needs_eof(&this->_http_obj);
         if (close_delimited && !this->ok() && limit != std::numeric_limits<std::size_t>::max())
             return past_the_limit();

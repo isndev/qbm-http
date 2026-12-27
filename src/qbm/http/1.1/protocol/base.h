@@ -1212,8 +1212,9 @@ namespace qb::protocol::http {
 template <typename IO_Handler, typename Trait>
 class base : public qb::io::async::AProtocol<IO_Handler> {
     using String            = typename qb::http::Parser<std::remove_const_t<Trait>>::String;
-    std::size_t body_offset = 0;                                       ///< Current offset for body parsing
-    std::size_t _read_cap   = std::numeric_limits<std::size_t>::max(); ///< The io's read cap as the message began (read_cap())
+    std::size_t body_offset = 0; ///< Current offset for body parsing
+    std::size_t _read_cap =
+        std::numeric_limits<std::size_t>::max(); ///< The io's read cap as the message began, or lower under its header section (read_cap())
     /// How many bytes of the *current* header block have already been handed to llhttp. The header block is parsed
     /// INCREMENTALLY: each call feeds only the bytes that arrived since the last one. Re-feeding the whole buffer every
     /// time is quadratic in the header size — see getMessageSize().
@@ -1262,6 +1263,11 @@ protected:
     [[nodiscard]] bool
     header_past_cap() const noexcept {
         return _header_past_cap;
+    }
+    /// The io's cap the message is judged under, that such an error names. A program may have changed the io's since (Huly QB-1435).
+    [[nodiscard]] std::size_t
+    judged_cap() const noexcept {
+        return _read_cap;
     }
 
     /// Refuses the message onMessage() was given, for which there is no memory: its io answers @p status and ends the
@@ -1402,13 +1408,18 @@ public:
                 if constexpr (requires(IO_Handler &io) { io.http1_response_body_forbidden(); })
                     _http_obj._body_forbidden = this->_io.http1_response_body_forbidden();
                 read_progress(); // its first byte: the header section has the whole inactivity timeout from now (Huly QB-1248)
+            } else if (const auto now = read_cap(); now < _read_cap) [[unlikely]] {
+                _http_obj.set_body_ceiling(_read_cap = now); // lowered under the section: the io takes no more of this message (Huly QB-1435)
             }
             // The parser is handed the section up to its raw bound and no further (Huly QB-1280): one that has not ended there holds
-            // octets no field limit counts -- whitespace before a field value -- and is refused, 431, wherever the reads cut it.
-            const auto bound = _http_obj.header_section_bound();
-            const auto ret   = _http_obj.parse(buf + header_parsed, std::min(total, bound) - header_parsed);
+            // octets no field limit counts -- whitespace before a field value -- and is refused, 431, wherever the reads cut it. No
+            // further than the io's cap on a message either: a section that has not ended there never will, and what one read brought
+            // behind it is not looked at (Huly QB-1435).
+            const auto section = _http_obj.header_section_bound();
+            const auto bound   = std::min({total, section, _read_cap});
+            const auto ret     = header_parsed < bound ? _http_obj.parse(buf + header_parsed, bound - header_parsed) : HPE_OK;
             if (ret == HPE_OK) {
-                if (total > bound) [[unlikely]]
+                if (section < _read_cap && total > section) [[unlikely]]
                     return refuse_header_section();
                 if (total >= _read_cap) [[unlikely]]
                     return refuse_header_past_cap(); // it needs an octet more than the io takes of a message
@@ -1422,8 +1433,6 @@ public:
             // `error_pos` is an absolute pointer into the same buffer, so it stays correct regardless of where this pass started.
             body_offset   = static_cast<std::size_t>(_http_obj.error_pos - buf);
             header_parsed = 0;
-            if (body_offset > _read_cap) [[unlikely]]
-                return refuse_header_past_cap();
         }
 
         if constexpr (std::remove_const_t<Trait>::type == HTTP_RESPONSE) {
@@ -1564,8 +1573,8 @@ private:
         return fail_message();
     }
 
-    /// The header section, ended or not, is alone past what the io takes of a message: 431, not an end without an answer. A
-    /// client's error names that cap (cut_by(), Huly QB-1435).
+    /// The header section has not ended within what the io takes of a message: 431, not an end without an answer. A client's
+    /// error names that cap (cut_by(), Huly QB-1435).
     std::size_t
     refuse_header_past_cap() noexcept {
         _header_past_cap = true;
