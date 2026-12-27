@@ -472,6 +472,36 @@ struct ClientTestPeer {
         client.disconnect();
     }
 
+    // The limit changes on a client that is never empty (Huly QB-1372): what it reads, once the last request of the other
+    // limit has ended, and what a batch reads while two limits are mixed.
+    static void
+    common_again(Client &client) {
+        client._is_connecting = true;
+        const auto push       = [&](qb::duration timeout) {
+            client.set_request_timeout(timeout);
+            EXPECT_TRUE(client.push_request(qb::http::Request{qb::io::uri("/")}, [](auto) {}));
+        };
+        const auto arming = [&](auto &&step) {
+            const auto before = client._step_reads.arming;
+            step();
+            return client._step_reads.arming - before;
+        };
+        push(10s);
+        push(60s);
+        std::vector<qb::http::Request> members(8, qb::http::Request{qb::io::uri("/")});
+        EXPECT_EQ(arming([&] { EXPECT_TRUE(client.push_requests(std::move(members), [](auto) {})); }), 10u)
+            << "a batch reads the requests once, not once a member";
+        for (int i = 0; i < 22; ++i)
+            push(60s);
+        for (auto *p = client._pending_requests.first(); p; p = p->waits_behind)
+            p->created_at -= 11s;
+        client.check_request_timeouts(); // the one with ten seconds has ended
+        EXPECT_EQ(client._pending_requests.size(), 31u);
+        EXPECT_EQ(arming([&] { push(60s); }), 1u) << "one limit is common to all again";
+        EXPECT_EQ(arming([&] { push(5s); }), 33u) << "and mixed again with another";
+        client.disconnect();
+    }
+
     static void
     callback(Client &client) {
         client._is_connecting = true;
@@ -636,6 +666,10 @@ TEST(Http2Deadlines, AShorterLimitExpiresTheSecondRequestFirst) {
 TEST(Http2Deadlines, MixedLimitsThenAnEmptyClientRestoreTheTwoReads) {
     qb::io::async::init();
     ClientTestPeer::mixed(*make_client("https://127.0.0.1:9"));
+}
+TEST(Http2Deadlines, TheLastRequestOfAnotherLimitEndsAndOneReadIsEnoughAgain) {
+    qb::io::async::init();
+    ClientTestPeer::common_again(*make_client("https://127.0.0.1:9"));
 }
 TEST(Http2Deadlines, AChangeFromTheFirstTimeoutCallbackDoesNotStopTheSweep) {
     qb::io::async::init();

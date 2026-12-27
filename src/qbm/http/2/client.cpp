@@ -984,8 +984,8 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
 
             include_timeout(context->timeout);
             _pending_requests.push_back(std::move(context));
-            arm_request_timeout();
         }
+        arm_request_timeout(); // once for the batch: its members have one instant and one limit
     } catch (...) {
         withdraw(0, batch_id);
         throw;
@@ -1798,14 +1798,26 @@ Client::arm_request_timeout() {
     }
 
     if (_common_timeout != qb::duration::zero()) {
-        const bool mixed = _common_timeout < qb::duration::zero();
-        for (auto const *ctx = _active_requests.oldest(); ctx; ctx = mixed ? ctx->due_after : nullptr) {
+        const bool                  mixed = _common_timeout < qb::duration::zero();
+        std::optional<qb::duration> common;
+        bool                        one_limit = true;
+        const auto                  read      = [&](RequestContext const &ctx) {
             ++_step_reads.arming;
-            update_delay(ctx->created_at, ctx->timeout);
+            update_delay(ctx.created_at, ctx.timeout);
+            const auto limit = std::max(ctx.timeout, qb::duration::zero());
+            one_limit        = one_limit && common.value_or(limit) == limit;
+            common           = limit;
+        };
+        for (auto const *ctx = _active_requests.oldest(); ctx; ctx = mixed ? ctx->due_after : nullptr) {
+            read(*ctx);
         }
         for (auto const *ctx = _pending_requests.first(); ctx; ctx = mixed ? ctx->waits_behind : nullptr) {
-            ++_step_reads.arming;
-            update_delay(ctx->created_at, ctx->timeout);
+            read(*ctx);
+        }
+        if (mixed && common && one_limit) {
+            // The last request of another limit has ended: every request was read, and one limit is common to all again. A client
+            // never empty kept reading them all at each push (Huly QB-1372).
+            _common_timeout = *common;
         }
     }
 

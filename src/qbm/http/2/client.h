@@ -357,9 +357,10 @@ private:
     uint64_t                                                          _next_batch_id   = 1;
     uint64_t                                                          _next_request_id = 1; ///< RequestContext::id
 
-    // A nonnegative value is common to all queued and active requests. A negative value means scan both lists.
-    // Removing requests preserves a common value. Recheck every insertion, including a return from send_request()
-    // where callbacks could have emptied both lists and pushed new work. Detached requests never rejoin either list.
+    // A nonnegative value is common to all queued and active requests. A negative value means scan both lists: the scan
+    // that finds one limit left makes it common again. Removing requests preserves a common value. Recheck every
+    // insertion, including a return from send_request() where callbacks could have emptied both lists and pushed new work.
+    // Detached requests never rejoin either list.
     qb::duration _common_timeout{};
     void         include_timeout(qb::duration timeout) noexcept;
 
