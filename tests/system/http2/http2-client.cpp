@@ -5583,6 +5583,7 @@ public:
             seen->left      = session->appended_total();
             seen->extracted = transfer.second;
             taken.emplace(std::move(transfer.first));
+            session->setTimeout(kExtractTimeout); // the extraction took it: with none, a tick has no bound to hold a handler to
             qb::io::async::callback(
                 [session, observed = seen] {
                     observed->later = session->appended_total();
