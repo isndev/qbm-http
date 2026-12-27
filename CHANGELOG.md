@@ -1006,6 +1006,16 @@ All notable changes to the qbm-http module are documented here. The format is ba
   `RateLimitMiddleware` is a limiter of its own; one moved from is left empty, with its options, and serves requests.
   Cases: the unit test `middleware-rate-limit`.
 
+- **The rate limiter counts a client by the address of its connection over HTTP/3 too, an IPv6 one by its /64, and reads
+  one header, when told to (Huly QB-1379).** An HTTP/3 session now has `ip()` and `port()`, an address its peer has
+  proven it receives at, and the access log writes it. In 3.3.0 it told none, and the limiter counted by a forwarding
+  header, or each stream apart. No header is read now unless `trust_forwarded_headers()` says so. It is then
+  `X-Forwarded-For`, all its lines as one list, and the client is the address `trusted_hops()` from the right, 1 by
+  default; a shorter list leaves the connection's address. 3.3.0 read `CF-Connecting-IP`, then `True-Client-IP`, before
+  it: behind the network that writes one of them, name it, `forwarded_header("CF-Connecting-IP")`. An IPv6 client is
+  counted by its subnet; `ipv6_prefix(128)` counts each address by itself, as 3.3.0 did. A `client_id_extractor()` is
+  asked first, as before.
+
 - **An HTTP/3 connection begins once this side's control and QPACK streams are open (Huly QB-1287).** RFC 9114 §6.2
   requires each side to allow its peer three unidirectional streams. A connection's start now opens, binds and first
   writes this side's before anything above it exists. A connection whose peer allows 1 or 2 is closed
@@ -1849,6 +1859,15 @@ All notable changes to the qbm-http module are documented here. The format is ba
   watcher now stops and the contexts are cancelled at the extraction: a handler still at work for that session sees its
   context cancelled, and the cancellation hooks run. Your session class needs no change; when its own `on()` hides the
   handler, the server calls `http1_extracted()` or `http2_extracted()`.
+
+- **A request past the bound its session set with `set_max_message_size()` is answered `413 Content Too Large` (Huly
+  QB-1380).** The answer leaves, and the connection closes, as soon as the length the request declares, or the chunks
+  received, pass the bound. 3.3.0 received the whole request, then closed without an answer.
+
+- **A SETTINGS frame moves the windows of the HTTP/2 streams once, after its acknowledgement (Huly QB-1380).** A frame
+  may carry `SETTINGS_INITIAL_WINDOW_SIZE` several times. 3.3.0's server and client moved every stream's window at each
+  value, and sent what it let out before the acknowledgement. The last value is now the one applied, once the frame is
+  read whole, and what it lets out leaves after the acknowledgement (RFC 9113 section 6.5.3).
 
 - **A completion delivered after the thread's loop is destroyed is dropped (Huly QB-1246).** This concerns a program
   that ends an HTTP or WebSocket operation from the destructor of a static object, after the main thread's loop is
