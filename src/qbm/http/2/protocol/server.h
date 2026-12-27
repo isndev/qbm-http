@@ -2491,7 +2491,7 @@ private:
 
             for (auto &hf : _decoded_header_fields) {
                 std::string &name  = hf.name;  // name and value move into the request below: the field vector is read once
-                std::string &value = hf.value; // (the value since QB-1215, the name since QB-1216 gave convert() an rvalue overload)
+                std::string &value = hf.value; // (the value since QB-1215, the name since QB-1216: the map folds a moved name in place)
 
                 if (name.empty()) {
                     this->reset_malformed_request(stream.id, "Empty header field name received.");
