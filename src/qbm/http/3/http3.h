@@ -1070,13 +1070,12 @@ private:
                 it->second->mark_given_up_here();
     }
 
-    /// @p connection_id, or for 0 the sole peer the endpoint would act on: the one connection it holds, a refused one
-    /// counted (Huly QB-1288). 0 when there is none or more than one, as the endpoint resolves it.
+    /// The connection the endpoint acts on for @p connection_id: itself, or for 0 the sole connected peer, by the endpoint's
+    /// own rule -- a refused one counted (Huly QB-1288), a closed one no more, whether its engine is still held or not (Huly
+    /// QB-1380). 0 when there is none or more than one.
     [[nodiscard]] std::uint64_t
     sole_peer(std::uint64_t connection_id) const noexcept {
-        if (connection_id != 0 || _connections.size() + _refused_connections.size() != 1 || _connections.empty())
-            return connection_id;
-        return _connections.begin()->first;
+        return this->connection_for(connection_id);
     }
 
     /**

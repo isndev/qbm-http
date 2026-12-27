@@ -1289,14 +1289,18 @@ public:
         return this->_io.in().size() != 0 || _http_obj.headers_completed();
     }
 
-    /// The io's read cap as it is now (`max_read_buffer_size()`): the most its input buffer holds of a message. The largest
-    /// size, no cap, for an io that tells none (Huly QB-1280).
+    /// The octets of a message the io takes as it is now: its read cap (`max_read_buffer_size()`), the most its input buffer
+    /// holds (Huly QB-1280), and its own bound on a message (`max_message_size()`) where its program lowered it -- the framing
+    /// loop judges that one on the size it is told, which for a chunked body is only what the last read brought (Huly QB-1380).
+    /// The largest size, no cap, for an io that tells neither.
     [[nodiscard]] std::size_t
     read_cap() const noexcept {
+        std::size_t cap = std::numeric_limits<std::size_t>::max();
         if constexpr (requires(IO_Handler &io) { io.max_read_buffer_size(); })
-            return this->_io.max_read_buffer_size();
-        else
-            return std::numeric_limits<std::size_t>::max();
+            cap = this->_io.max_read_buffer_size();
+        if constexpr (requires(IO_Handler &io) { io.max_message_size(); })
+            cap = std::min<std::size_t>(cap, this->_io.max_message_size());
+        return cap;
     }
 
     /**

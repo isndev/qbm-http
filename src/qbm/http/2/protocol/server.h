@@ -33,6 +33,7 @@
 #include <concepts>    // std::convertible_to: counts_appended_output (Huly QB-1212)
 #include <limits>      // std::numeric_limits: a newcomer's place among the turns, a turn with no cap (Huly QB-1248)
 #include <string_view> // detail::name_is
+#include <optional>    // the last window size a SETTINGS frame carries (Huly QB-1380)
 #include <array>       // the client streams erased last, for the Rapid Reset guard (Huly QB-1282)
 #include <chrono>      // detail::steady_whole_seconds: a request's age on the steady clock (Huly QB-1282)
 
@@ -876,7 +877,10 @@ public:
             return;
         }
 
-        // SETTINGS frame from client (not an ACK) - validate and process each setting
+        // SETTINGS frame from client (not an ACK): every value is read and checked, in order, before any stream is served by
+        // them (RFC 9113 §6.5.3). A frame may carry thousands of window sizes; the last one is the one in force -- as
+        // nghttp2 keeps the last value of each setting --, and the streams' windows move once, by it (Huly QB-1380).
+        std::optional<uint32_t> initial_window;
         for (const auto &setting_entry : settings_event.payload.entries) {
             Http2SettingIdentifier id    = setting_entry.identifier;
             uint32_t               value = setting_entry.value;
@@ -907,11 +911,7 @@ public:
                     break;
 
                 case Http2SettingIdentifier::SETTINGS_INITIAL_WINDOW_SIZE:
-                    // The window lets waiting streams send (resume_waiting_streams()): a turn that reset its stream may
-                    // have had its observer clear the io's protocols. That reset saw this protocol retired and ended
-                    // its part (retired()): the entries that follow in this frame write nothing through it, and its
-                    // ACK does not leave (Huly QB-1248).
-                    this->update_initial_peer_window_size(value);
+                    initial_window = value;
                     break;
 
                 case Http2SettingIdentifier::SETTINGS_MAX_FRAME_SIZE:
@@ -934,6 +934,13 @@ public:
             }
         }
 
+        const bool windows_reopened = initial_window && update_initial_peer_window_size(*initial_window);
+        // A window past its limit ended the connection -- or its reset's observer retired this protocol (retired()), which
+        // writes nothing more (Huly QB-1248): no ACK.
+        if (!this->ok() || !_connection_active) {
+            return;
+        }
+
         // Send the SETTINGS ACK -- unless a thousand ACKs and PONGs the client solicited are still queued. Bound
         // SETTINGS-ACK amplification (CVE-2019-9515): like PONGs, ACKs are exempt from flow control, so a flood of empty
         // SETTINGS frames from a client that does not read grows the output pipe without limit. One count with the
@@ -950,12 +957,14 @@ public:
         // A SETTINGS_MAX_CONCURRENT_STREAMS raised makes room for a promised response that waits (Huly QB-1202) -- for
         // several at once, which share the connection's window as every stream that waits does: their heads leave
         // here, their DATA in turns. Sent one after the other as far as the windows went, the first took the whole of
-        // the connection's window and the others none (Huly QB-1248).
-        if (!_waiting_push_responses.empty()) [[unlikely]] {
-            {
-                const HeldForAScope serving{_serving_turns, true};
-                send_waiting_push_responses();
-            }
+        // the connection's window and the others none (Huly QB-1248). The streams whose windows the frame reopened take
+        // their turns with them: after the ACK, which the client reads before anything sent by its new values.
+        const bool responses_wait = !_waiting_push_responses.empty();
+        if (responses_wait) [[unlikely]] {
+            const HeldForAScope serving{_serving_turns, true};
+            send_waiting_push_responses();
+        }
+        if (responses_wait || windows_reopened) {
             resume_waiting_streams();
         }
     }
@@ -3126,8 +3135,9 @@ private:
      * received from peer.
      *
      * @param new_size New initial window size
+     * @return Whether a stream that waited has a window again: the caller lets it send, once the frame is acknowledged.
      */
-    void
+    [[nodiscard]] bool
     update_initial_peer_window_size(uint32_t new_size) {
         // This `new_size` is client's SETTINGS_INITIAL_WINDOW_SIZE
         // It affects how much data *we* (server) can send on *new* streams initiated by client
@@ -3135,9 +3145,8 @@ private:
         const uint32_t old_size   = _initial_peer_window_size;
         _initial_peer_window_size = new_size;
 
-        // Snapshot stream ids first: try_send_pending_data_for_stream may flush a
-        // stream to CLOSED and erase it from _server_streams, invalidating a live
-        // iterator into the map mid-loop (UAF). Re-find each id before use.
+        // Snapshot stream ids first: the reset of a stream whose window overflows tells
+        // its observer, which may end others. Re-find each id before use.
         std::vector<uint32_t> stream_ids;
         stream_ids.reserve(_server_streams.size());
         for (auto &pair : _server_streams)
@@ -3162,7 +3171,7 @@ private:
                                           "Stream window overflow (server side) due to client SETTINGS_INITIAL_WINDOW_SIZE change");
                     this->send_goaway_and_close(ErrorCode::FLOW_CONTROL_ERROR,
                                                 "Client SETTINGS_INITIAL_WINDOW_SIZE change caused stream window overflow (conn error)");
-                    return;
+                    return false;
                 }
                 // A NEGATIVE window is legal and MUST NOT be an error. RFC 9113 §6.9.2: "A change to
                 // SETTINGS_INITIAL_WINDOW_SIZE can cause the available space in a flow-control
@@ -3187,9 +3196,7 @@ private:
         }
         // Every window first, then the turns: the streams the setting reopened together share the connection's window
         // (Huly QB-1248). Served one after the other as each window changed, the first took all of it.
-        if (reopened) {
-            resume_waiting_streams();
-        }
+        return reopened;
     }
 
     /**

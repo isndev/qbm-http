@@ -1506,6 +1506,28 @@ TEST(HTTP2ClientProtocol, RaisingInitialWindowSizeFlushesStalledStreamBody) {
     EXPECT_EQ(sum_data_payload_for_stream(io.output, 1, before), 100u);
 }
 
+/// @test One SETTINGS frame lets a body that waits send once, by its last window, after its ACK (Huly QB-1380).
+TEST(HTTP2ClientProtocol, ASettingsFrameFlushesAStalledBodyOnceByItsLastWindow) {
+    Http2ClientFakeIO                          io;
+    h2::ClientHttp2Protocol<Http2ClientFakeIO> protocol(io);
+    protocol.on(make_settings_frame({{h2::Http2SettingIdentifier::SETTINGS_INITIAL_WINDOW_SIZE, 0}}));
+    qb::http::Request req;
+    req.method() = qb::http::method::POST;
+    req.uri()    = qb::io::uri("https://example.test/stalled");
+    req.body()   = std::string(100, 'z');
+    ASSERT_TRUE(protocol.send_request(std::move(req), 1));
+    const std::size_t before = io.output.size();
+
+    protocol.on(make_settings_frame(
+        {{h2::Http2SettingIdentifier::SETTINGS_INITIAL_WINDOW_SIZE, 10},
+         {h2::Http2SettingIdentifier::SETTINGS_INITIAL_WINDOW_SIZE, 20},
+         {h2::Http2SettingIdentifier::SETTINGS_INITIAL_WINDOW_SIZE, 40}}));
+    ASSERT_TRUE(protocol.ok());
+    EXPECT_EQ(sum_data_payload_for_stream(io.output, 1, before), 40u);
+    EXPECT_EQ(io.output.size() - before, 9u + 9u + 40u) << "the ACK and one DATA frame";
+    EXPECT_EQ(static_cast<unsigned char>(io.output.begin()[before + 3]), 4u) << "the ACK goes first";
+}
+
 // ===========================================================================
 // A lowered SETTINGS_INITIAL_WINDOW_SIZE can leave a stream window negative: a
 // debt, never an error (RFC 9113 §6.9.2). Nothing is sent until WINDOW_UPDATE

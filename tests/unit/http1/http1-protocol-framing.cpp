@@ -3699,6 +3699,48 @@ TEST(Http1ProtocolFraming, TheReadCapIsReadAsEachMessageBegins) {
     EXPECT_EQ(io.refusals, std::vector<int>{413});
 }
 
+/// An io of qb-io's whose program lowered its bound on a message (set_max_message_size()), and left its read cap.
+namespace http1_qb1380_message_bound_test {
+struct BoundedServerFakeIO : http1_qb1280_framing_test::CappedServerFakeIO {
+    using base_io_t   = BoundedServerFakeIO;
+    std::size_t bound = 64 * 1024;
+
+    [[nodiscard]] std::size_t
+    max_message_size() const noexcept {
+        return bound;
+    }
+};
+} // namespace http1_qb1380_message_bound_test
+
+/**
+ * @test A program's bound on a message holds a chunked body as it does a declared one
+ * @brief Huly QB-1380: a chunked body's input is released as it is read, so the size the framing loop judges is only what
+ *        the last read brought, and a session whose program had lowered set_max_message_size() took it whole.
+ */
+TEST(Http1ProtocolFraming, AProgramsBoundOnAMessageHoldsAChunkedBody) {
+    using namespace http1_qb1280_read_cap_test;
+    using http1_qb1380_message_bound_test::BoundedServerFakeIO;
+    for (const bool declared : {false, true}) {
+        SCOPED_TRACE(declared ? "declared" : "chunked");
+        BoundedServerFakeIO                             io;
+        qb::protocol::http::server<BoundedServerFakeIO> proto(io);
+        io.limits.max_body_size = 0;
+        io.cap                  = 16 * 1024 * 1024; // the read cap is not what holds it
+        read_all(proto, io, declared ? upload(kCap + 1) : head + chunked(kCap + 1));
+        EXPECT_EQ(io.request_count, 0);
+        EXPECT_EQ(io.refusals, std::vector<int>{413});
+    }
+    { // the control: under the bound, served
+        BoundedServerFakeIO                             io;
+        qb::protocol::http::server<BoundedServerFakeIO> proto(io);
+        io.limits.max_body_size = 0;
+        io.cap                  = 16 * 1024 * 1024;
+        read_all(proto, io, head + chunked(kCap));
+        EXPECT_EQ(io.request_count, 1);
+        EXPECT_TRUE(io.refusals.empty());
+    }
+}
+
 // The controls: a body limit under the cap is the bound, as before; an io whose cap is none (the largest size) leaves a
 // limit of none without a bound, and so does one that tells no cap; a close-delimited response is held to the limit alone.
 TEST(Http1ProtocolFraming, ABodyLimitUnderTheReadCapIsStillTheBound) {

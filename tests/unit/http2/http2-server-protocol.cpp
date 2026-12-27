@@ -11852,70 +11852,74 @@ frames_after_the_first_reset(const qb::allocator::pipe<char> &output) {
     return after;
 }
 
-// Nor do the entries that follow in the same SETTINGS frame act on a protocol the turns retired:
-// a second window served another stream through it, an invalid entry made it end the
-// connection -- a GOAWAY written, its io told.
-TEST(HTTP2ServerProtocol, AProtocolItsTurnsRetiredActsOnNoLaterEntryOfTheSettingsFrame) {
+/**
+ * @test The streams a SETTINGS frame lets send are served once, by its last window, after its ACK
+ * @brief Huly QB-1380: they were served at each window the frame carried, before the next value was read (RFC 9113 section
+ *        6.5.3): one frame of 2 000 windows, each an octet wider, drew 6 000 DATA frames of one octet.
+ */
+TEST(HTTP2ServerProtocol, ASettingsFrameServesTheStreamsThatWaitOnceByItsLastWindow) {
+    ThreeWaiting w(0); // no stream may send a DATA octet yet
+    socket_takes_everything(w.io);
+    std::vector<std::pair<Http2SettingIdentifier, uint32_t>> entries;
+    for (uint32_t window = 1; window <= 2000; ++window) {
+        entries.emplace_back(Http2SettingIdentifier::SETTINGS_INITIAL_WINDOW_SIZE, window);
+    }
+    push_frame(w.io, FrameType::SETTINGS, 0, 0, encode_settings_payload(entries));
+    drive(w.protocol, w.io);
+    ASSERT_TRUE(w.protocol.ok());
+    std::string written;
+    for (const auto &frame : parse_emitted_frames(w.io.output)) {
+        written += std::to_string(static_cast<int>(frame.type)) + "(" + std::to_string(frame.stream_id) + ") ";
+    }
+    EXPECT_EQ(written, "4(0) 0(1) 0(3) 0(5) ") << "the ACK, then one DATA frame a stream";
+    for (const uint32_t id : {1u, 3u, 5u}) {
+        EXPECT_EQ(w.sent(id), 2000u) << "stream " << id;
+    }
+}
+
+/// @test A value refused ends the connection before any stream is served by the values it follows (Huly QB-1380).
+TEST(HTTP2ServerProtocol, ASettingsFrameWithARefusedValueServesNoStream) {
+    ThreeWaiting w(0);
+    socket_takes_everything(w.io);
+    push_frame(w.io, FrameType::SETTINGS, 0, 0,
+               encode_settings_payload(
+                   {{Http2SettingIdentifier::SETTINGS_INITIAL_WINDOW_SIZE, 65535u}, {Http2SettingIdentifier::SETTINGS_ENABLE_PUSH, 2u}}));
+    drive(w.protocol, w.io);
+    EXPECT_FALSE(w.protocol.ok());
+    EXPECT_EQ(w.sent(1) + w.sent(3) + w.sent(5), 0u);
+    for (const auto &frame : parse_emitted_frames(w.io.output)) {
+        EXPECT_EQ(static_cast<int>(frame.type), static_cast<int>(FrameType::GOAWAY)) << "no ACK for a frame refused";
+    }
+}
+
+// Nor does a stream after it in the turns of a SETTINGS frame take one through a protocol the turns retired.
+TEST(HTTP2ServerProtocol, AProtocolItsTurnsRetiredServesNoOtherStreamOfTheSettingsFrame) {
     qb::http::Response head;
     head.status() = qb::http::status::OK;
-    {
-        SCOPED_TRACE("a second SETTINGS_INITIAL_WINDOW_SIZE");
-        Connection c(10);
-        c.get(1, "/one");
-        ASSERT_TRUE(c.protocol.begin_streamed_response(1, head, false));
-        ASSERT_TRUE(c.protocol.write_streamed_body(1, std::string(20, 'a'))); // 10 leave, 10 wait: its window is 0
-        // The client lowers its initial window to 0: stream 1's goes to -10 (RFC 9113 §6.9.2).
-        push_frame(c.io, FrameType::SETTINGS, 0, 0, encode_settings_payload({{Http2SettingIdentifier::SETTINGS_INITIAL_WINDOW_SIZE, 0u}}));
-        drive(c.protocol, c.io);
-        ASSERT_TRUE(c.protocol.ok());
-        c.get(3, "/three"); // its window: 0
-        ASSERT_TRUE(c.protocol.begin_streamed_response(3, head, false));
-        ASSERT_TRUE(c.protocol.write_streamed_body(3, "0123456789"));
+    Connection c(0);
+    for (const uint32_t id : {1u, 3u}) {
+        c.get(id, "/stream");
+        ASSERT_TRUE(c.protocol.begin_streamed_response(id, head, false));
+        ASSERT_TRUE(c.protocol.write_streamed_body(id, "0123456789"));
         qb::http::Response last = head;
         last.trailers().set_header("x-sum", std::string(64, 's'));
-        ASSERT_TRUE(c.protocol.end_streamed_response(3, &last)); // its piece and its trailer section wait
-        ASSERT_EQ(c.protocol.streamed_body_pending(1), 10u);
-        ASSERT_EQ(c.protocol.streamed_body_pending(3), 10u);
-        socket_takes_everything(c.io);
-        c.io.observer_clears = true;
-        // A bound stream 3's trailer section no longer fits; a window that reopens stream 3 alone -- its turn sends its
-        // piece, its trailer section is refused, the reset's observer retires the protocol --; a second window, which
-        // would reopen stream 1.
-        push_frame(c.io, FrameType::SETTINGS, 0, 0,
-                   encode_settings_payload(
-                       {{Http2SettingIdentifier::SETTINGS_MAX_HEADER_LIST_SIZE, 16u},
-                        {Http2SettingIdentifier::SETTINGS_INITIAL_WINDOW_SIZE, 10u},
-                        {Http2SettingIdentifier::SETTINGS_INITIAL_WINDOW_SIZE, 30u}}));
-        drive(c.protocol, c.io);
-        ASSERT_EQ(c.io.running, nullptr) << "the observer did not retire the protocol: the case proves nothing";
-        ASSERT_EQ(c.io.stream_error_count, 1);
-        EXPECT_EQ(frames_after_the_first_reset(c.io.output), "") << "written after the reset whose observer retired the protocol";
+        ASSERT_TRUE(c.protocol.end_streamed_response(id, &last)); // its piece and its trailer section wait
     }
-    {
-        SCOPED_TRACE("an invalid entry");
-        Connection c(0);
-        for (const uint32_t id : {1u, 3u}) {
-            c.get(id, "/stream");
-            ASSERT_TRUE(c.protocol.begin_streamed_response(id, head, false));
-            ASSERT_TRUE(c.protocol.write_streamed_body(id, "0123456789"));
-            qb::http::Response last = head;
-            last.trailers().set_header("x-sum", std::string(64, 's'));
-            ASSERT_TRUE(c.protocol.end_streamed_response(id, &last));
-        }
-        socket_takes_everything(c.io);
-        c.io.observer_clears = true;
-        push_frame(c.io, FrameType::SETTINGS, 0, 0,
-                   encode_settings_payload(
-                       {{Http2SettingIdentifier::SETTINGS_MAX_HEADER_LIST_SIZE, 16u},
-                        {Http2SettingIdentifier::SETTINGS_INITIAL_WINDOW_SIZE, 65535u},
-                        {Http2SettingIdentifier::SETTINGS_ENABLE_PUSH, 2u}}));
-        drive(c.protocol, c.io);
-        ASSERT_EQ(c.io.running, nullptr) << "the observer did not retire the protocol: the case proves nothing";
-        ASSERT_EQ(c.io.stream_error_count, 1);
-        EXPECT_EQ(frames_after_the_first_reset(c.io.output), "") << "written after the reset whose observer retired the protocol";
-        EXPECT_EQ(c.io.goaway_count, 0) << "the retired protocol told its io it ended the connection";
-        EXPECT_FALSE(c.protocol.ok()) << "a protocol seen retired still reads as one that may write";
-    }
+    socket_takes_everything(c.io);
+    c.io.observer_clears = true;
+    // A bound the trailer sections no longer fit, and windows that reopen both streams: the first one's turn sends its
+    // piece, its trailer section is refused, and the reset's observer retires the protocol.
+    push_frame(c.io, FrameType::SETTINGS, 0, 0,
+               encode_settings_payload(
+                   {{Http2SettingIdentifier::SETTINGS_MAX_HEADER_LIST_SIZE, 16u},
+                    {Http2SettingIdentifier::SETTINGS_INITIAL_WINDOW_SIZE, 10u},
+                    {Http2SettingIdentifier::SETTINGS_INITIAL_WINDOW_SIZE, 30u}}));
+    drive(c.protocol, c.io);
+    ASSERT_EQ(c.io.running, nullptr) << "the observer did not retire the protocol: the case proves nothing";
+    ASSERT_EQ(c.io.stream_error_count, 1);
+    EXPECT_EQ(frames_after_the_first_reset(c.io.output), "") << "written after the reset whose observer retired the protocol";
+    EXPECT_EQ(c.io.goaway_count, 0) << "the retired protocol told its io it ended the connection";
+    EXPECT_FALSE(c.protocol.ok()) << "a protocol seen retired still reads as one that may write";
 }
 
 // A stream alone is served everything its windows allow at once, as before: the turns share, they do not ration.

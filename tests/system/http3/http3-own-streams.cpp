@@ -437,6 +437,7 @@ public:
     CloseRead                  closed;
     std::vector<std::uint64_t> connected_ids; ///< what the transport told connected, the refused ones included
     bool                       drops_peer_closes = false;
+    std::function<void()>      after_a_close; ///< run by the application's hook of a close, once counted (Huly QB-1380)
 
     void
     on(qb::io::async::quic::event::connected const &) {
@@ -445,6 +446,8 @@ public:
     void
     on(qb::io::async::quic::event::connection_closed const &ev) {
         closed.take(ev);
+        if (after_a_close)
+            after_a_close();
     }
 
 protected:
@@ -697,6 +700,14 @@ bind(Connection &connection) {
     }
 }
 
+/// A request answered 200 on @p client's connection.
+inline bool
+served(RecordingClient &client, std::uint16_t const port) {
+    Outcome outcome;
+    if (!client.push_request(get(port, "/ok"), [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }))
+        return false;
+    return pump([&] { return outcome.count > 0; }) && outcome.status == 200;
+}
 } // namespace http3_own_streams_test
 
 namespace http3_own_streams_test {
@@ -721,6 +732,15 @@ struct ServerTestPeer {
     static std::size_t
     engines(internal::server<Derived, Session> const &server) {
         return server._connections.size();
+    }
+    /// The requests @p connection_id cancelled before any work was done, as its engine counts them; none without an engine.
+    template <typename Derived, typename Session>
+    static std::optional<unsigned>
+    premature(internal::server<Derived, Session> const &server, std::uint64_t connection_id) {
+        const auto own = server._connections.find(connection_id);
+        if (own == server._connections.end())
+            return std::nullopt;
+        return static_cast<unsigned>(own->second->cancellations().premature);
     }
     /// Whether the server holds the session of @p stream_id on @p connection_id (Huly QB-1288).
     template <typename Derived, typename Session>
@@ -1695,6 +1715,75 @@ TEST_F(Http3OwnStreams, APeerThatClosesAControlStreamIsAConnectionErrorOnEachRol
     }
 }
 
+// A peer that resets a critical stream of ITS OWN and stops none of this side's: the close alone tells the error, at the
+// stream's close in nghttp3 (RFC 9114 section 6.2.1, RFC 9204 section 4.2). Every other case stops a stream too, and the
+// stop's receipt tells the error first. One close is asked, whichever door told it (Huly QB-1380).
+TEST_F(Http3OwnStreams, APeerThatResetsItsOwnCriticalStreamAloneIsAConnectionErrorOnEachRole) {
+    using namespace http3_own_streams_test;
+    struct Named {
+        std::uint64_t server_id, client_id;
+        char const   *name;
+    };
+    for (auto const &each : {Named{3, 2, "control"}, Named{7, 6, "QPACK encoder"}, Named{11, 10, "QPACK decoder"}}) {
+        for (const bool by_the_client : {true, false}) {
+            SCOPED_TRACE(std::string(by_the_client ? "the client resets its " : "the server resets its ") + each.name + " stream");
+            const auto port      = qb::http::test::ephemeral_udp_port();
+            auto       served_by = std::make_unique<CountedOpens>(), asked_by = std::make_unique<CountedOpens>();
+            auto      *server_backend = served_by.get(), *client_backend = asked_by.get();
+            // the resetting side's own engine does not read its own reset: the peer's reading is the case
+            (by_the_client ? client_backend : server_backend)->hidden.push_back(by_the_client ? each.client_id : each.server_id);
+            auto server = server_on(port, 100, std::move(served_by));
+            ASSERT_TRUE(server);
+            auto client = client_of(port);
+            client->set_backend(std::move(asked_by));
+            client->set_auto_reconnect(false);
+            client->set_request_timeout(30s); // past the pump's bound: an answer that waited for it is the failure
+            ASSERT_TRUE(served(*client, port));
+            Outcome outcome;
+            ASSERT_TRUE(client->push_request(get(port, "/held"), [&outcome](qb::http::Response r) { outcome.take(std::move(r)); }));
+            ASSERT_TRUE(pump([&] { return server->held_runs == 1; }));
+            if (by_the_client)
+                client->reset_stream(0, each.client_id, closed_critical_stream);
+            else
+                server->reset_stream(server->connected_ids.at(0), each.server_id, closed_critical_stream);
+            EXPECT_TRUE(pump([&] { return outcome.count > 0 && client->closed.count > 0 && server->closed.count > 0; }))
+                << "the connection was served on";
+            EXPECT_EQ(by_the_client ? client->closed.code : server->closed.code, closed_critical_stream);
+            if (by_the_client) { // a client ends its endpoint, and asks its backend no connection's close
+                EXPECT_EQ(server_backend->closes_asked.size(), 1u);
+            }
+            client->disconnect();
+            server->close();
+        }
+    }
+}
+
+// The stop and the reset in one batch: two doors, one close asked.
+TEST_F(Http3OwnStreams, ACriticalStreamStoppedAndAnotherResetInOneBatchAskOneClose) {
+    using namespace http3_own_streams_test;
+    const auto port      = qb::http::test::ephemeral_udp_port();
+    auto       served_by = std::make_unique<CountedOpens>(), asked_by = std::make_unique<CountedOpens>();
+    auto      *server_backend = served_by.get(), *client_backend = asked_by.get();
+    client_backend->hidden = {2};
+    auto server            = server_on(port, 100, std::move(served_by));
+    ASSERT_TRUE(server);
+    auto client = client_of(port);
+    client->set_backend(std::move(asked_by));
+    client->set_auto_reconnect(false);
+    ASSERT_TRUE(served(*client, port));
+    server_backend->hold_incoming = true; // the datagrams of both arrive, then are read in one batch
+    client->stop_stream(0, 3, closed_critical_stream);
+    client->reset_stream(0, 2, closed_critical_stream);
+    for (int turn = 0; turn < 10; ++turn)
+        (void) qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT);
+    server_backend->release_incoming();
+    ASSERT_TRUE(pump([&] { return client->closed.count > 0 && server->closed.count > 0; }));
+    EXPECT_EQ(server_backend->closes_asked.size(), 1u);
+    EXPECT_EQ(client->closed.code, closed_critical_stream);
+    client->disconnect();
+    server->close();
+}
+
 // A drain under way when the peer stops the server's control stream -- the stream its GOAWAY rides --: where the
 // transport tells the stop at its receipt, the connection is closed at once, H3_CLOSED_CRITICAL_STREAM, and the drain
 // reports `drained` long before its deadline -- whatever of the GOAWAY was acknowledged: the stop is the violation. Where
@@ -1882,15 +1971,6 @@ cancel_one_unread(RecordingClient &client, CountedOpens &held, HookServer &serve
         (void) qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT);
     held.release_incoming();
     return cancelled;
-}
-
-/// A request answered 200 on @p client's connection.
-inline bool
-served(RecordingClient &client, std::uint16_t const port) {
-    Outcome outcome;
-    if (!client.push_request(get(port, "/ok"), [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }))
-        return false;
-    return pump([&] { return outcome.count > 0; }) && outcome.status == 200;
 }
 } // namespace http3_own_streams_test
 
@@ -2262,6 +2342,42 @@ TEST_F(Http3OwnStreams, AConnectionRefusedForItsAlpnMakesNoEngineAndIsClosedOnce
         server->close();
     }
     EXPECT_TRUE(in_the_batch_of_its_start) << "the case proves nothing: no connection had stream data in the batch of its start";
+}
+
+// Connection id 0 names the sole connected peer, by the endpoint's rule, wherever it is asked from. From the hook of
+// another peer's close the closed connection's engine is still held: counted with the one left, 0 named neither, the
+// server marked nothing, and its own reset was counted as the client's cancellation (Huly QB-1380).
+TEST_F(Http3OwnStreams, AResetOfTheSolePeersStreamIsTheServersOwnFromTheHookOfAnotherPeersClose) {
+    using namespace http3_own_streams_test;
+    const auto port   = qb::http::test::ephemeral_udp_port();
+    auto       server = server_on(port);
+    ASSERT_TRUE(server);
+    auto gone = client_of(port), left = client_of(port);
+    gone->set_auto_reconnect(false);
+    left->set_auto_reconnect(false);
+    ASSERT_TRUE(served(*gone, port));
+    ASSERT_TRUE(served(*left, port));
+    ASSERT_EQ(server->connected_ids.size(), 2u);
+    const auto id = server->connected_ids.at(1);
+    Outcome    outcome;
+    ASSERT_TRUE(left->push_request(get(port, "/held"), [&outcome](qb::http::Response r) { outcome.take(std::move(r)); }));
+    ASSERT_TRUE(pump([&] { return server->held_runs == 1; }));
+    const auto stream = qb::http3::ClientTestPeer::one_request_stream(*left);
+    ASSERT_TRUE(stream);
+    std::size_t engines   = 0;
+    server->after_a_close = [&] {
+        engines = ServerTestPeer::engines(*server);
+        server->reset_stream(0, *stream, NGHTTP3_H3_REQUEST_CANCELLED);
+        server->after_a_close = nullptr;
+    };
+    gone->disconnect();
+    ASSERT_TRUE(pump([&] { return outcome.count > 0; })) << "the reset asked with 0 named no connection";
+    ASSERT_EQ(engines, 2u) << "the case proves nothing: the closed connection's engine was gone already";
+    for (int turn = 0; turn < 20; ++turn)
+        (void) qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT);
+    EXPECT_EQ(ServerTestPeer::premature(*server, id), 0u) << "the server's own reset was counted as the client's cancellation";
+    left->disconnect();
+    server->close();
 }
 
 // Once this side asks a connection's close, nothing more of it is served -- by whichever member of the server asked it:

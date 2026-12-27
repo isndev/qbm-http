@@ -956,6 +956,9 @@ public:
         LOG_HTTP_DEBUG_PA(0, "Client: Processing " << settings_event.payload.entries.size() << " settings from server");
         const uint32_t stream_limit_before = _peer_max_concurrent_streams;
         bool           limit_advertised    = false;
+        // The last window size is the one in force: the streams' windows move once, by it, whatever the number of them the
+        // frame carries, and what they let out leaves after the ACK (RFC 9113 §6.5.3, Huly QB-1380).
+        std::optional<uint32_t> initial_window;
 
         for (const auto &setting_entry : settings_event.payload.entries) {
             Http2SettingIdentifier id    = setting_entry.identifier;
@@ -987,7 +990,7 @@ public:
                     break;
                 case Http2SettingIdentifier::SETTINGS_INITIAL_WINDOW_SIZE:
                     LOG_HTTP_DEBUG_PA(0, "Client: Updating initial window size from " << _initial_peer_window_size << " to " << value);
-                    update_initial_peer_window_size(value);
+                    initial_window = value;
                     break;
                 case Http2SettingIdentifier::SETTINGS_MAX_FRAME_SIZE:
                     LOG_HTTP_DEBUG_PA(0, "Client: Updating peer max frame size to " << value);
@@ -1013,6 +1016,13 @@ public:
             _peer_settings_seen = true;
         }
 
+        std::vector<uint32_t> unblocked;
+        if (initial_window) {
+            unblocked = update_initial_peer_window_size(*initial_window);
+            if (!this->ok() || !_connection_active)
+                return; // a window past its limit ended the connection
+        }
+
         // Send the SETTINGS ACK -- unless a thousand ACKs and PONGs the server solicited are still queued. Bound
         // SETTINGS-ACK amplification (CVE-2019-9515): like PONGs, ACKs are exempt from flow control, so a flood of
         // empty SETTINGS from a server that does not read grows the output pipe without limit. One count with the
@@ -1028,6 +1038,16 @@ public:
             return;
         }
         LOG_HTTP_DEBUG_PA(0, "Client: SETTINGS ACK sent to server");
+        for (const uint32_t stream_id : unblocked) {
+            auto it = _client_streams.find(stream_id);
+            if (it == _client_streams.end())
+                continue; // erased by an earlier one's flush
+            if (it->second.has_pending_data_to_send) {
+                try_send_pending_data_for_stream(it->first, it->second);
+                if (!this->ok() || !_connection_active)
+                    return;
+            }
+        }
         // The frame applied whole and acknowledged: a limit it changed is told now, so that what waits past it is sent
         // under the frame's other settings, never mid-frame (Huly QB-1284).
         if (_peer_max_concurrent_streams != stream_limit_before) {
@@ -2573,20 +2593,16 @@ private:
     /**
      * @brief Update initial peer window size setting
      * @param new_size New window size
+     * @return The streams that waited and have a window again: the caller lets them send, once the frame is acknowledged.
      */
-    void
+    [[nodiscard]] std::vector<uint32_t>
     update_initial_peer_window_size(uint32_t new_size) {
         const uint32_t old_size   = _initial_peer_window_size;
         _initial_peer_window_size = new_size;
 
-        // Update all stream windows. The per-stream window bump is an in-place field mutation (safe
-        // during iteration); but flushing a newly-unblocked stream can flush it to CLOSED and erase
-        // it from _client_streams, and erase() unlinks the node the loop iterator points at — so the
-        // iteration would resume from a freed node. So defer the flushes: bump every window in-loop,
-        // collect the unblocked ids, flush after (re-find()ing each, since an earlier flush may have
-        // erased it).
+        // Every window first; what they let out, by the caller: a stream flushed may close and leave the table.
+        std::vector<uint32_t> unblocked_ids;
         if (new_size != old_size) {
-            std::vector<uint32_t> unblocked_ids;
             for (auto &[stream_id, stream] : _client_streams) {
                 if (stream_id % 2 != 0) { // Client-initiated streams
                     const int64_t old_stream_peer_window = stream.peer_window_size;
@@ -2595,24 +2611,15 @@ private:
                     if (!stream.update_peer_window_size(new_size, old_size)) {
                         send_goaway_and_close(ErrorCode::FLOW_CONTROL_ERROR,
                                               "SETTINGS_INITIAL_WINDOW_SIZE change caused stream window to exceed limit");
-                        return;
+                        return {};
                     }
 
                     if (old_stream_peer_window <= 0 && stream.peer_window_size > 0 && stream.has_pending_data_to_send)
                         unblocked_ids.push_back(stream_id);
                 }
             }
-            for (uint32_t unblocked_id : unblocked_ids) {
-                auto it = _client_streams.find(unblocked_id);
-                if (it == _client_streams.end())
-                    continue; // erased by an earlier flush in this loop
-                if (it->second.has_pending_data_to_send) {
-                    try_send_pending_data_for_stream(it->first, it->second);
-                    if (!this->_connection_active)
-                        break;
-                }
-            }
         }
+        return unblocked_ids;
     }
 
     /**
