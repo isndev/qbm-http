@@ -229,6 +229,14 @@ private:
         }
     };
 
+    /// The client's address; none for a session bound to no connection, whose id 0 would name another's.
+    [[nodiscard]] std::optional<qb::io::endpoint>
+    peer_endpoint() const noexcept {
+        if (!_server || _connection_id == 0)
+            return std::nullopt;
+        return static_cast<qb::io::async::quic::endpoint const *>(_server)->peer_endpoint(_connection_id);
+    }
+
     /// A live response stream ends with this session: its producer is told (a parked drain resumes false).
     void
     cancel_live_stream() noexcept {
@@ -273,6 +281,19 @@ public:
     [[nodiscard]] std::uint64_t
     id() const noexcept {
         return _stream_id;
+    }
+    /// The client's IP address, as a TCP session tells it: one the client has proven it receives at, another once it has
+    /// moved (`qb::io::async::quic::endpoint::peer_endpoint()`). Empty once its connection has ended.
+    [[nodiscard]] std::string
+    ip() const {
+        const auto peer = peer_endpoint();
+        return peer ? peer->ip() : std::string{};
+    }
+    /// The client's port, beside `ip()`; 0 once its connection has ended.
+    [[nodiscard]] unsigned short
+    port() const noexcept {
+        const auto peer = peer_endpoint();
+        return peer ? peer->port() : static_cast<unsigned short>(0);
     }
     [[nodiscard]] qb::allocator::pipe<char> &
     out() noexcept {

@@ -10,7 +10,7 @@
 
 `qb::http::Server<>` is a mixin, not a runtime. It brings an acceptor and a session table; the `qb::Actor` it is mixed into brings the thread, the mailbox and the lifecycle. An HTTP/1.1 server is therefore an actor that mixes in `qb::http::Server<>`, defines routes on `router()`, compiles the router, then calls `listen`, which binds and starts.
 
-<!-- src: qbm/http/src/qbm/http/routing/router.h:131-144; qbm/http/src/qbm/http/1.1/http.h:1319-1323 -->
+<!-- src: qbm/http/src/qbm/http/routing/router.h:131-144; qbm/http/src/qbm/http/1.1/http.h:1329-1333 -->
 
 ```cpp
 #include <qb/main.h>
@@ -140,7 +140,7 @@ void on(RefreshCatalog const &) {
 
 The one-shot free functions (`GET`, `POST`, `REQUEST`, …) also have a callback form that heap-allocates a self-deleting session and delivers a `qb::http::async::Reply` (the request snapshot for that attempt plus the response), taking a `qb::duration` timeout:
 
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:1858-1875, 1504-1507, 1528-1768 (REQUEST and GET; Reply; the self-deleting session) -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:1868-1885, 1514-1517, 1538-1778 (REQUEST and GET; Reply; the self-deleting session) -->
 
 ```cpp
 qb::http::Request req{{"http://localhost:8080/users/42"}};
@@ -153,7 +153,7 @@ qb::http::GET(std::move(req), [](qb::http::async::Reply &&reply) {
 ```
 
 Capture by value what the callback must retain: a network completion runs from a later turn, while a local scheme or TLS-capability rejection can complete inline. The actor that issued an outstanding request may be gone when it completes.
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:1800-1817 -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:1810-1827 -->
 
 Both spellings share the same names: `GET`/`POST`/`REQUEST` have callback overloads and coroutine overloads that return `qb::http::async::awaiter<qb::http::async::Reply>`. Drive the latter with `co_await` inside a coroutine, or with `qb::http::run_sync(...)` from a plain function.
 

@@ -37,7 +37,9 @@
 #include <gtest/gtest.h>
 
 #include <qbm/http/http.h>
+#include <qbm/http/middleware/access_log.h>
 #include <qbm/http/middleware/compression.h>
+#include <qbm/http/middleware/rate_limit.h>
 
 #include "qb_test_private_member.h"
 
@@ -6494,6 +6496,65 @@ TEST_F(Http3LoopbackTest, StaticFilesStreamABodyOverTheStreamThresholdAndMaxFile
     EXPECT_EQ(over.body().size(), std::size_t{2} * 1024 * 1024);
 
     client->disconnect();
+    server->close();
+}
+
+/**
+ * @test An HTTP/3 client is limited by its address, whatever headers and connections it makes
+ * @brief Huly QB-1379: an HTTP/3 session told no address, so the limiter read `CF-Connecting-IP`, `True-Client-IP` and
+ *        `X-Forwarded-For` though nothing trusted them: a client that wrote another address at each request was never limited.
+ *        The access log had no address either.
+ */
+TEST_F(Http3LoopbackTest, ARateLimitCountsAnHttp3ClientByItsAddress) {
+    const auto               port   = next_port();
+    auto                     server = qb::http3::make_server();
+    std::vector<std::string> seen;   // the address each request's session told
+    std::vector<int>         ports;  // and its port
+    std::vector<std::string> logged; // the access log's lines
+    server->router().use(
+        qb::http::rate_limit_middleware<qb::http3::DefaultSession>(qb::http::RateLimitOptions().max_requests(2).window(std::chrono::hours(1))));
+    server->router().get("/", [&](std::shared_ptr<qb::http::Context<qb::http3::DefaultSession>> ctx) {
+        seen.push_back(ctx->session()->ip());
+        ports.push_back(ctx->session()->port());
+        ctx->response().status() = qb::http::status::OK;
+        ctx->complete();
+    });
+    server->router().compile();
+    server->router().add_observer(qb::http::access_log<qb::http3::DefaultSession>([&](std::string_view line) { logged.emplace_back(line); }));
+    ASSERT_TRUE(server->listen(qb::io::uri(https_origin(port)), cert_path(), key_path()));
+
+    int        sent = 0;
+    const auto ask  = [&](auto &client) {
+        auto              state = std::make_shared<std::optional<qb::http::Response>>();
+        qb::http::Request request{qb::io::uri(https_origin(port) + "/")};
+        const auto        forged = "203.0.113." + std::to_string(++sent);
+        request.set_header("X-Forwarded-For", forged);
+        request.set_header("CF-Connecting-IP", forged);
+        request.set_header("True-Client-IP", forged);
+        EXPECT_TRUE(client->push_request(std::move(request), [state](qb::http::Response r) { *state = std::move(r); }));
+        EXPECT_TRUE(pump([&] { return state->has_value(); }, 10s));
+        return state->has_value() ? state->value().status().code() : 0;
+    };
+    auto client = qb::http3::make_client(https_origin(port));
+    client->set_verify_peer(false);
+    EXPECT_EQ(ask(client), 200);
+    EXPECT_EQ(ask(client), 200);
+    EXPECT_EQ(ask(client), 429) << "another address written in a header is no other client";
+    auto again = qb::http3::make_client(https_origin(port));
+    again->set_verify_peer(false);
+    EXPECT_EQ(ask(again), 429) << "another connection from the same address is the same client";
+
+    ASSERT_EQ(seen.size(), 2u);
+    EXPECT_EQ(seen.front(), "127.0.0.1");
+    EXPECT_EQ(seen.back(), "127.0.0.1");
+    EXPECT_GT(ports.front(), 0);
+    EXPECT_EQ(ports.front(), ports.back()) << "one connection, one port";
+    ASSERT_EQ(logged.size(), 4u);
+    for (auto const &line : logged)
+        EXPECT_TRUE(line.starts_with("127.0.0.1 ")) << line;
+
+    client->disconnect();
+    again->disconnect();
     server->close();
 }
 

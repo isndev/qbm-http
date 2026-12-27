@@ -43,7 +43,6 @@
 #include <qbm/http/middleware/rate_limit.h>
 
 using qb::http::test::MiddlewareTestFixture;
-using qb::http::test::MockMiddlewareSession;
 
 namespace {
 
@@ -54,18 +53,28 @@ header_value(const qb::http::Response &resp, const std::string &name) {
 
 } // namespace
 
+namespace rate_limit_window_test {
+
+/// A session whose connection has an address: the client the limiter counts.
+struct Session : qb::http::test::MockMiddlewareSession {
+    std::string _ip;
+    [[nodiscard]] std::string
+    ip() const {
+        return _ip;
+    }
+};
+
+} // namespace rate_limit_window_test
+
 /**
- * @brief Slow rate-limit fixture: same shared mock session + X-Forwarded-For helper.
+ * @brief Slow rate-limit fixture: the shared one, with a request sent from an address.
  */
-class RateLimitWindowTest : public MiddlewareTestFixture<MockMiddlewareSession> {
+class RateLimitWindowTest : public MiddlewareTestFixture<rate_limit_window_test::Session> {
 protected:
     qb::http::Request
     request_for(const std::string &path = "/mw_test", const std::string &client_ip = "") {
-        qb::http::Request req = create_request(qb::http::method::GET, path);
-        if (!client_ip.empty()) {
-            req.set_header(std::string("X-Forwarded-For"), client_ip);
-        }
-        return req;
+        _session->_ip = client_ip;
+        return create_request(qb::http::method::GET, path);
     }
 };
 
@@ -76,7 +85,7 @@ TEST_F(RateLimitWindowTest, ClientIsAllowedAgainAfterWindowElapses) {
     constexpr auto             kWindow = std::chrono::milliseconds(80);
     qb::http::RateLimitOptions options;
     options.max_requests(2).window(kWindow);
-    auto mw = qb::http::rate_limit_middleware<MockMiddlewareSession>(options);
+    auto mw = qb::http::rate_limit_middleware<rate_limit_window_test::Session>(options);
 
     // Exhaust the window: 2 OK then 1 429. The window is a real one, opened by the first request: a burst that a loaded
     // host stretched past it says nothing, and another client makes the next.
@@ -125,7 +134,7 @@ TEST_F(RateLimitWindowTest, RequestsWithinOneWindowShareCounter) {
     constexpr auto             kWindow = std::chrono::hours(24);
     qb::http::RateLimitOptions options;
     options.max_requests(2).window(kWindow);
-    auto mw = qb::http::rate_limit_middleware<MockMiddlewareSession>(options);
+    auto mw = qb::http::rate_limit_middleware<rate_limit_window_test::Session>(options);
 
     // Request 1 (start of window) -> OK, Remaining 1.
     configure_router_and_run(mw, request_for("/mw_test", "straddle"));
@@ -149,7 +158,7 @@ TEST_F(RateLimitWindowTest, OpportunisticCleanupRecoversCapacityAfterWindowElaps
     constexpr auto             kWindow = std::chrono::milliseconds(60);
     qb::http::RateLimitOptions options;
     options.max_requests(1).window(kWindow);
-    auto mw = qb::http::rate_limit_middleware<MockMiddlewareSession>(options);
+    auto mw = qb::http::rate_limit_middleware<rate_limit_window_test::Session>(options);
 
     constexpr int kBurst = 20;
     for (int i = 0; i < kBurst; ++i) {
@@ -180,7 +189,7 @@ TEST_F(RateLimitWindowTest, SubMillisecondWindowElapsesAtItsOwnLength) {
     };
     qb::http::RateLimitOptions options;
     options.max_requests(1).window(kWindow);
-    auto mw = qb::http::rate_limit_middleware<MockMiddlewareSession>(options);
+    auto mw = qb::http::rate_limit_middleware<rate_limit_window_test::Session>(options);
 
     // Eviction: an entry whose sub-millisecond window has passed is stale.
     configure_router_and_run(mw, request_for("/mw_test", "sub_ms"));
@@ -205,7 +214,7 @@ TEST_F(RateLimitWindowTest, ImmediateSweepKeepsFreshClientAndCounter) {
     constexpr auto             kWindow = std::chrono::hours(24);
     qb::http::RateLimitOptions options;
     options.max_requests(3).window(kWindow);
-    auto mw = qb::http::rate_limit_middleware<MockMiddlewareSession>(options);
+    auto mw = qb::http::rate_limit_middleware<rate_limit_window_test::Session>(options);
 
     // Active client: hit immediately before the sweep.
     configure_router_and_run(mw, request_for("/mw_test", "active"));

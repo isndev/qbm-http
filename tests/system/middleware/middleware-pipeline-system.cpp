@@ -696,9 +696,10 @@ TEST_F(MiddlewarePipelineTest, RateLimitMiddlewareLimitsThenResets) {
     });
     ASSERT_TRUE(server->ready());
 
-    auto make_request = [&] {
+    // Each request writes another address in the header a proxy would: untrusted here, it names no client.
+    auto make_request = [&, sent = 0]() mutable {
         qb::http::Request request{{base_url() + "/rate_limited_route"}};
-        request.add_header("X-Forwarded-For", "127.0.0.1"); // stable client id
+        request.add_header("X-Forwarded-For", "203.0.113." + std::to_string(++sent));
         return qb::http::run_sync(qb::http::GET(request)).response;
     };
 

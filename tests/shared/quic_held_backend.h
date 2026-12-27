@@ -207,6 +207,10 @@ public:
     do_tells_received_stop_sending(qb::io::quic::backend_hook) const noexcept override {
         return _native->tells_received_stop_sending();
     }
+    [[nodiscard]] std::optional<qb::io::endpoint>
+    do_peer_endpoint(std::uint64_t connection_id, qb::io::quic::backend_hook) const noexcept override {
+        return _native->peer_endpoint(connection_id);
+    }
 };
 
 /// Whether this build's native QUIC backend tells a received STOP_SENDING at its receipt (ngtcp2 1.24.0 and later).

@@ -77,7 +77,7 @@ public:
      * - Time window: 1 minute
      * - Status code on limit: 429 Too Many Requests
      * - Message on limit: "Rate limit exceeded. Please try again later."
-     * Client ID extraction defaults to using X-Forwarded-For or a session placeholder.
+     * - Client identifier: the address of the connection (see `extract_client_id()`)
      */
     RateLimitOptions()
         : _max_requests(100)
@@ -135,7 +135,7 @@ public:
     /**
      * @brief Sets a custom function to extract a client identifier string from the request context.
      * This identifier is used as the key for tracking request counts.
-     * If not set, a default extractor attempts to use "X-Forwarded-For" header or a session-based ID.
+     * If not set, the client is the address of its connection, or the one a trusted proxy tells (`extract_client_id()`).
      * @tparam SessionType The session type of the `Context` that the extractor function will receive.
      * @param extractor A function with signature `std::string(const Context<SessionType>&)`.
      * @return Reference to this `RateLimitOptions` instance for chaining.
@@ -156,14 +156,12 @@ public:
     }
 
     /**
-     * @brief Opt into deriving the client identifier from proxy forwarding headers.
+     * @brief The client's address is the one the proxy in front of this server tells, in `forwarded_header()`.
      *
-     * OFF by default (secure): the built-in extractor keys on the real socket peer IP, which a
-     * client cannot forge. Enable this ONLY when the server sits behind a trusted proxy that sets
-     * CF-Connecting-IP / True-Client-IP / X-Forwarded-For to the real client IP (and strips any
-     * client-supplied copies) — otherwise every request keys to the single proxy IP. When on, the
-     * forwarding headers take precedence over the peer IP.
-     * @param enabled Whether to trust the forwarding headers.
+     * Off by default: the client is the address of its connection, which it cannot forge. Enable it only when every request
+     * comes through proxies that write that header themselves; on a direct connection the client writes it. Behind such a
+     * proxy it is needed: every request comes from the proxy's own address otherwise.
+     * @param enabled Whether to read the header.
      * @return Reference to this `RateLimitOptions` for chaining.
      */
     RateLimitOptions &
@@ -171,6 +169,36 @@ public:
         _trust_forwarded_headers = enabled;
         return *this;
     }
+
+    /**
+     * @brief The one header read for the client's address once `trust_forwarded_headers()` is on: the one the proxy writes.
+     *
+     * `X-Forwarded-For` by default. A header the proxy does not write is one the client can send through it: name
+     * `CF-Connecting-IP` or `True-Client-IP` only behind the network that sets it. No other header is read.
+     * @param name A header whose value is an address, or a list of them each proxy adds to on the right.
+     * @return Reference to this `RateLimitOptions` for chaining.
+     * @throw std::invalid_argument for an empty name, or `Forwarded`, whose values (RFC 7239) are not addresses.
+     */
+    RateLimitOptions &forwarded_header(std::string name);
+
+    /**
+     * @brief How many proxies each request comes through, each adding the address it was reached from: 1 by default.
+     *
+     * The client is the address at that place from the right of the header's list, all of its lines read as one (RFC 9110
+     * section 5.3): what stands on its left was sent by the client. A shorter list did not come through all of them: the
+     * client is then the address of the connection.
+     * @return Reference to this `RateLimitOptions` for chaining.
+     * @throw std::invalid_argument for 0.
+     */
+    RateLimitOptions &trusted_hops(std::size_t hops);
+
+    /**
+     * @brief How many leading bits of an IPv6 address name one client: 64 by default, the subnet one subscriber is given and
+     *        takes any address of (RFC 4291 section 2.5.4). 128 counts each address by itself.
+     * @return Reference to this `RateLimitOptions` for chaining.
+     * @throw std::invalid_argument for 0 or more than 128.
+     */
+    RateLimitOptions &ipv6_prefix(unsigned bits);
 
     /**
      * @brief Provides a pre-configured `RateLimitOptions` instance with permissive settings.
@@ -207,23 +235,51 @@ public:
     }
 
     [[nodiscard]] bool
+    get_trust_forwarded_headers() const noexcept {
+        return _trust_forwarded_headers;
+    }
+    [[nodiscard]] const std::string &
+    get_forwarded_header() const noexcept {
+        return _forwarded_header;
+    }
+    [[nodiscard]] std::size_t
+    get_trusted_hops() const noexcept {
+        return _trusted_hops;
+    }
+    [[nodiscard]] unsigned
+    get_ipv6_prefix() const noexcept {
+        return _ipv6_prefix;
+    }
+
+    /**
+     * @brief The identifier the limiter counts the client of this address under.
+     *
+     * An IPv4 address is its own identifier, and so is one carried in IPv6 (`::ffff:192.0.2.1`); of another IPv6 address, the
+     * subnet of `ipv6_prefix()`: `2001:db8:0:1::/64`. A text that is no IPv6 address is returned as it is.
+     */
+    [[nodiscard]] std::string client_id_of(std::string address) const;
+
+    [[nodiscard]] bool
     has_custom_client_id_extractor() const noexcept {
         return static_cast<bool>(_client_id_extractor_fn);
     }
 
     /**
-     * @brief Extracts a client identifier string from the provided request context.
+     * @brief The identifier of the client a request comes from.
      *
-     * If a custom extractor function was set via `client_id_extractor()`, it is used.
-     * Otherwise, this method attempts to use the value of the "X-Forwarded-For" HTTP header
-     * (taking the first IP if it's a list). If that header is not present or empty, and a session
-     * exists in the context, a placeholder session identifier is generated.
-     * As a final fallback, it returns "unknown_client".
+     * The custom function's answer if one was set (`client_id_extractor()`); one that throws is passed over, unless it was
+     * refused memory. Otherwise, the first of these there is, an address as `client_id_of()` gives it:
+     * - with `trust_forwarded_headers()`, the address `forwarded_header()` tells, `trusted_hops()` from the right of it;
+     * - the address of the connection, HTTP/3's included: one the peer has proven it receives at;
+     * - `connection:` and the id of the connection, for a session that tells one and no address;
+     * - an identifier made for the session, one for each connection on HTTP/1.1 and HTTP/2;
+     * - `unknown_client`, for a request without a session.
+     *
+     * A header is never read unless trusted: a client that sends one, whatever it says, is counted by its connection.
      *
      * @tparam SessionType The session type of the `Context`.
-     * @param ctx The request `Context` from which to extract the client identifier.
-     * @return A string representing the client identifier.
-     * @note This method is not strictly `noexcept` due to potential string operations (e.g., from header access or `std::to_string`).
+     * @param ctx The request's `Context`.
+     * @throw std::bad_alloc when the memory for the identifier is refused.
      */
     template <typename SessionType>
     [[nodiscard]] std::string
@@ -244,93 +300,37 @@ public:
             }
         }
 
-        // Secure default: key on the REAL socket peer IP unless the caller opted into trusting
-        // proxy forwarding headers. The peer IP is the actual TCP source — unspoofable — so a
-        // client cannot get a fresh rate-limit bucket per request by forging a header. Only a
-        // real transport-backed session exposes ip(); a session type without it (e.g. a unit-test
-        // mock, or a deployment that genuinely has no socket) falls through to the header logic.
-        // Behind a trusted proxy the peer IP is the proxy's, so operators set
-        // trust_forwarded_headers(true) to key on the proxy-supplied client IP instead.
-        if (!_trust_forwarded_headers) {
-            if (auto session = ctx.session()) {
-                if constexpr (requires { session->ip(); }) {
-                    std::string peer_ip(session->ip());
-                    if (!peer_ip.empty()) {
-                        return peer_ip;
-                    }
-                }
+        if (_trust_forwarded_headers) {
+            if (auto told = forwarded_client(ctx.request()); !told.empty())
+                return told;
+        }
+        if (const auto session = ctx.session()) {
+            if constexpr (requires { std::string(session->ip()); }) {
+                if (auto peer = client_id_of(std::string(session->ip())); !peer.empty())
+                    return peer;
             }
+            if constexpr (requires { std::to_string(session->connection_id()); })
+                return "connection:" + std::to_string(session->connection_id());
+            else
+                return "session_placeholder_id:" + std::to_string(reinterpret_cast<uintptr_t>(session.get()));
         }
-
-        // Fallback / trusted-proxy path: derive the id from forwarding headers.
-        std::string client_id_str;
-
-        // Order of preference (most secure to least):
-        // 1. CF-Connecting-IP (Cloudflare) - set by trusted proxy
-        // 2. True-Client-IP (Akamai) - set by trusted proxy
-        // 3. X-Forwarded-For - can be forged, take rightmost IP
-        const auto &cf_header          = ctx.request().header("CF-Connecting-IP");
-        const auto &true_client_header = ctx.request().header("True-Client-IP");
-        const auto &xff_header         = ctx.request().header("X-Forwarded-For");
-
-        std::string_view header_val_obj;
-
-        if (!cf_header.empty()) {
-            header_val_obj = cf_header;
-        } else if (!true_client_header.empty()) {
-            header_val_obj = true_client_header;
-        } else if (!xff_header.empty()) {
-            header_val_obj = xff_header;
-        }
-
-        if (!header_val_obj.empty()) {
-            if constexpr (std::is_convertible_v<decltype(header_val_obj), std::string>) {
-                client_id_str = header_val_obj;
-            } else if constexpr (std::is_convertible_v<decltype(header_val_obj), std::string_view>) {
-                client_id_str = std::string(header_val_obj);
-            } else {
-                // Fallback for custom String types
-                client_id_str.assign(header_val_obj.data(), header_val_obj.length());
-            }
-        }
-
-        // SECURITY FIX: For X-Forwarded-For, use the RIGHTMOST IP (closest to server)
-        // This is less spoofable than the leftmost IP which is client-controlled
-        // Note: CF-Connecting-IP and True-Client-IP are already single IPs set by trusted proxies
-        if (!client_id_str.empty() && xff_header.empty() == false && header_val_obj.data() == xff_header.data()) {
-            // We got the value from X-Forwarded-For, extract rightmost IP
-            size_t last_comma = client_id_str.rfind(',');
-            if (last_comma != std::string::npos) {
-                // Take the last IP and trim whitespace
-                client_id_str = client_id_str.substr(last_comma + 1);
-                // Trim leading whitespace
-                size_t start = client_id_str.find_first_not_of(" \t");
-                if (start != std::string::npos) {
-                    client_id_str = client_id_str.substr(start);
-                }
-            }
-        }
-
-        if (!client_id_str.empty()) {
-            return client_id_str;
-        }
-
-        if (ctx.session()) {
-            // Requires Context::session() to return a type convertible to bool or a smart pointer
-            // Using reinterpret_cast for a unique ID from pointer address. This is a placeholder for a real session ID.
-            return "session_placeholder_id:" + std::to_string(reinterpret_cast<uintptr_t>(ctx.session().get()));
-        }
-        return "unknown_client"; // Fallback identifier
+        return "unknown_client";
     }
 
 private:
+    /// The identifier of the address the trusted header tells; empty when it tells none (`trusted_hops()`).
+    [[nodiscard]] std::string forwarded_client(qb::http::Request const &request) const;
+
     size_t                                   _max_requests;
     qb::duration                             _window;
     qb::http::status                         _status_code;
     std::string                              _message;
     std::function<std::string(const void *)> _client_id_extractor_fn;                 // Type-erased client ID extractor
     std::type_index                          _client_id_extractor_type{typeid(void)}; // SessionType the extractor was configured for
-    bool _trust_forwarded_headers = false; // Opt-in: key on proxy forwarding headers instead of the socket peer IP
+    bool                                     _trust_forwarded_headers = false;
+    std::string                              _forwarded_header        = "X-Forwarded-For";
+    std::size_t                              _trusted_hops            = 1;
+    unsigned                                 _ipv6_prefix             = 64;
 };
 
 /// The tests' door to a rate limiter's table: declared and befriended here, defined by no shipped file.
@@ -578,12 +578,16 @@ public:
 
     /**
      * @brief Resets rate limiting data for a specific client identifier.
-     * @param client_id The identifier of the client whose rate limit data should be reset.
+     * @param client_id The identifier of the client whose rate limit data should be reset, or its address
+     *                  (`RateLimitOptions::client_id_of()`).
      * @return Reference to this `RateLimitMiddleware` for chaining.
      */
     RateLimitMiddleware &
     reset_client(const std::string &client_id) {
-        if (const auto it = _client_data.find(client_id); it != _client_data.end()) {
+        auto it = _client_data.find(client_id);
+        if (it == _client_data.end())
+            it = _client_data.find(_options->client_id_of(client_id));
+        if (it != _client_data.end()) {
             unlink(it->second);
             _client_data.erase(it);
         }

@@ -33,6 +33,7 @@
 #include <string>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -53,9 +54,7 @@ header_value(const qb::http::Response &resp, const std::string &name) {
     return std::string(resp.header(name));
 }
 
-/// @brief Session that exposes a socket peer IP — like a real transport-backed session, and
-///        unlike MockMiddlewareSession — so the built-in extractor's secure `session->ip()`
-///        default (rather than the header fallback) is exercised.
+/// @brief A session whose connection has an address, as each of the module's: the client is that address.
 struct MockSessionWithIp : qb::http::test::MockMiddlewareSession {
     std::string _ip;
     [[nodiscard]] std::string
@@ -66,23 +65,14 @@ struct MockSessionWithIp : qb::http::test::MockMiddlewareSession {
 
 } // namespace
 
-/**
- * @brief Fast rate-limit fixture: shared mock session + per-run router reset.
- *
- * Adds a small helper to attach an `X-Forwarded-For` header (the default
- * client-id source) to a request built by the shared fixture's
- * `create_request`.
- */
-class RateLimitFastTest : public MiddlewareTestFixture<MockMiddlewareSession> {
+/// @brief The shared fixture, with a request sent from an address: the client the limiter counts.
+class RateLimitFastTest : public MiddlewareTestFixture<MockSessionWithIp> {
 protected:
-    /// @brief Build a GET request for @p path optionally carrying an X-Forwarded-For client IP.
+    /// @brief A GET request for @p path from the client at @p client_ip.
     qb::http::Request
     request_for(const std::string &path = "/mw_test", const std::string &client_ip = "") {
-        qb::http::Request req = create_request(qb::http::method::GET, path);
-        if (!client_ip.empty()) {
-            req.set_header(std::string("X-Forwarded-For"), client_ip);
-        }
-        return req;
+        _session->_ip = client_ip;
+        return create_request(qb::http::method::GET, path);
     }
 };
 
@@ -147,7 +137,7 @@ TEST_F(RateLimitFastTest, CountsRequestsAndEmitsHeadersUntilLimit) {
     qb::http::RateLimitOptions options;
     // Large window so wall-clock never crosses it during the test; pure counting.
     options.max_requests(3).window(std::chrono::minutes(5));
-    auto mw = qb::http::rate_limit_middleware<MockMiddlewareSession>(options);
+    auto mw = qb::http::rate_limit_middleware<MockSessionWithIp>(options);
 
     // Request 1 -> OK, Remaining 2.
     configure_router_and_run(mw, request_for("/mw_test", "client_A"));
@@ -187,7 +177,7 @@ TEST_F(RateLimitFastTest, CountsRequestsAndEmitsHeadersUntilLimit) {
 TEST_F(RateLimitFastTest, DistinctClientsAreTrackedIndependently) {
     qb::http::RateLimitOptions options;
     options.max_requests(1).window(std::chrono::minutes(5));
-    auto mw = qb::http::rate_limit_middleware<MockMiddlewareSession>(options);
+    auto mw = qb::http::rate_limit_middleware<MockSessionWithIp>(options);
 
     // Client 1: first OK, second 429.
     configure_router_and_run(mw, request_for("/mw_test", "client_1"));
@@ -211,7 +201,7 @@ TEST_F(RateLimitFastTest, DistinctClientsAreTrackedIndependently) {
 TEST_F(RateLimitFastTest, ZeroMaxRequestsBlocksEveryRequest) {
     qb::http::RateLimitOptions options;
     options.max_requests(0).window(std::chrono::minutes(5));
-    auto mw = qb::http::rate_limit_middleware<MockMiddlewareSession>(options);
+    auto mw = qb::http::rate_limit_middleware<MockSessionWithIp>(options);
 
     configure_router_and_run(mw, request_for("/mw_test", "zero_max_client"));
     EXPECT_EQ(_session->_response.status(), qb::http::status::TOO_MANY_REQUESTS);
@@ -227,7 +217,7 @@ TEST_F(RateLimitFastTest, CustomErrorMessageAndStatusCode) {
         .window(std::chrono::minutes(5))
         .status_code(qb::http::status::SERVICE_UNAVAILABLE)
         .message("Custom rate limit message.");
-    auto mw = qb::http::rate_limit_middleware<MockMiddlewareSession>(options);
+    auto mw = qb::http::rate_limit_middleware<MockSessionWithIp>(options);
 
     configure_router_and_run(mw, request_for("/mw_test", "client_B"));
     EXPECT_EQ(_session->_response.status(), qb::http::status::SERVICE_UNAVAILABLE);
@@ -242,9 +232,9 @@ TEST_F(RateLimitFastTest, CustomErrorMessageAndStatusCode) {
 TEST_F(RateLimitFastTest, CustomClientIdExtractorKeysOffHeader) {
     qb::http::RateLimitOptions options;
     options.max_requests(1).window(std::chrono::minutes(5));
-    options.client_id_extractor<MockMiddlewareSession>(
-        [](const qb::http::Context<MockMiddlewareSession> &ctx) { return std::string(ctx.request().header(std::string("X-Client-ID"))); });
-    auto mw = qb::http::rate_limit_middleware<MockMiddlewareSession>(options);
+    options.client_id_extractor<MockSessionWithIp>(
+        [](const qb::http::Context<MockSessionWithIp> &ctx) { return std::string(ctx.request().header(std::string("X-Client-ID"))); });
+    auto mw = qb::http::rate_limit_middleware<MockSessionWithIp>(options);
 
     auto req1 = create_request(qb::http::method::GET, "/mw_test");
     req1.set_header(std::string("X-Client-ID"), "custom_client_1");
@@ -267,11 +257,11 @@ TEST_F(RateLimitFastTest, CustomClientIdExtractorKeysOffHeader) {
 TEST_F(RateLimitFastTest, ThrowingCustomExtractorFallsBackToDefaultExtraction) {
     qb::http::RateLimitOptions options;
     options.max_requests(1).window(std::chrono::minutes(5));
-    options.client_id_extractor<MockMiddlewareSession>(
-        [](const qb::http::Context<MockMiddlewareSession> & /*ctx*/) -> std::string { throw std::runtime_error("extractor crash"); });
-    auto mw = qb::http::rate_limit_middleware<MockMiddlewareSession>(options);
+    options.client_id_extractor<MockSessionWithIp>(
+        [](const qb::http::Context<MockSessionWithIp> & /*ctx*/) -> std::string { throw std::runtime_error("extractor crash"); });
+    auto mw = qb::http::rate_limit_middleware<MockSessionWithIp>(options);
 
-    // The throw is swallowed; the default X-Forwarded-For path keys the client.
+    // The throw is swallowed: the client is the address of its connection.
     EXPECT_NO_THROW(configure_router_and_run(mw, request_for("/mw_test", "10.0.0.1")));
     EXPECT_EQ(_session->_response.status(), qb::http::status::OK);
 
@@ -285,12 +275,12 @@ TEST_F(RateLimitFastTest, AnExtractorRefusedItsMemoryCountsNobody) {
     bool                       refused = true;
     qb::http::RateLimitOptions options;
     options.max_requests(1).window(std::chrono::minutes(5));
-    options.client_id_extractor<MockMiddlewareSession>([&refused](const qb::http::Context<MockMiddlewareSession> &) -> std::string {
+    options.client_id_extractor<MockSessionWithIp>([&refused](const qb::http::Context<MockSessionWithIp> &) -> std::string {
         if (refused)
             throw std::bad_alloc();
         return "10.0.0.1"; // what the built-in extractor reads too
     });
-    auto mw = qb::http::rate_limit_middleware<MockMiddlewareSession>(options);
+    auto mw = qb::http::rate_limit_middleware<MockSessionWithIp>(options);
 
     EXPECT_NO_THROW(configure_router_and_run(mw, request_for("/mw_test", "10.0.0.1")));
     EXPECT_EQ(_session->_response.status(), qb::http::status::INTERNAL_SERVER_ERROR);
@@ -303,9 +293,9 @@ TEST_F(RateLimitFastTest, AnExtractorRefusedItsMemoryCountsNobody) {
 TEST_F(RateLimitFastTest, EmptyClientIdIsASingleTrackedBucket) {
     qb::http::RateLimitOptions options;
     options.max_requests(1).window(std::chrono::minutes(5));
-    options.client_id_extractor<MockMiddlewareSession>(
-        [](const qb::http::Context<MockMiddlewareSession> & /*ctx*/) -> std::string { return std::string(); });
-    auto mw = qb::http::rate_limit_middleware<MockMiddlewareSession>(options);
+    options.client_id_extractor<MockSessionWithIp>(
+        [](const qb::http::Context<MockSessionWithIp> & /*ctx*/) -> std::string { return std::string(); });
+    auto mw = qb::http::rate_limit_middleware<MockSessionWithIp>(options);
 
     // Two requests both resolve to the "" bucket: first OK, second 429.
     configure_router_and_run(mw, create_request(qb::http::method::GET, "/mw_test"));
@@ -318,86 +308,182 @@ TEST_F(RateLimitFastTest, EmptyClientIdIsASingleTrackedBucket) {
 }
 
 // ---------------------------------------------------------------------------
-// Forwarding-header client-id extraction.
-//
-// MockMiddlewareSession exposes no ip(), so the built-in extractor's secure
-// peer-IP default is unavailable and it falls through to the forwarding-header
-// logic even at the default trust_forwarded_headers=false. These cases cover the
-// CF-Connecting-IP / True-Client-IP precedence arms and the X-Forwarded-For
-// rightmost-IP extraction, none of which the single-token XFF tests above reach.
+// Who the client is (Huly QB-1379): the identifier read from a request, by the options. The limiter's own cases above
+// and below count under it.
 // ---------------------------------------------------------------------------
 
-TEST_F(RateLimitFastTest, CfConnectingIpIsPreferredClientKey) {
-    qb::http::RateLimitOptions options;
-    options.max_requests(1).window(std::chrono::minutes(5));
-    auto mw = qb::http::rate_limit_middleware<MockMiddlewareSession>(options);
+namespace rate_limit_client_test {
 
-    auto with_cf = [this](const std::string &cf, const std::string &xff) {
-        auto req = create_request(qb::http::method::GET, "/mw_test");
-        req.set_header(std::string("CF-Connecting-IP"), cf);
-        if (!xff.empty()) {
-            req.set_header(std::string("X-Forwarded-For"), xff);
-        }
-        return req;
-    };
+using qb::http::RateLimitOptions;
 
-    // First request keyed on CF-Connecting-IP -> OK.
-    configure_router_and_run(mw, with_cf("cf-1.2.3.4", "9.9.9.9"));
-    EXPECT_EQ(_session->_response.status(), qb::http::status::OK);
+/// A session with neither an address nor the id of a connection.
+using Unaddressed = qb::http::test::MockMiddlewareSession;
 
-    // Same CF, DIFFERENT X-Forwarded-For -> still the same bucket (CF wins) -> 429.
-    configure_router_and_run(mw, with_cf("cf-1.2.3.4", "8.8.8.8"));
-    EXPECT_EQ(_session->_response.status(), qb::http::status::TOO_MANY_REQUESTS);
+/// A session whose connection has an id, and an address only while `_ip` is not empty: HTTP/3's.
+struct Numbered : MockSessionWithIp {
+    std::uint64_t _connection = 0;
+    [[nodiscard]] std::uint64_t
+    connection_id() const noexcept {
+        return _connection;
+    }
+};
 
-    // Different CF -> independent bucket -> OK.
-    configure_router_and_run(mw, with_cf("cf-5.6.7.8", "9.9.9.9"));
-    EXPECT_EQ(_session->_response.status(), qb::http::status::OK);
+/// The identifier @p options reads for a request of @p session that carries @p headers.
+template <typename Session>
+std::string
+client_of(RateLimitOptions const &options, std::shared_ptr<Session> session,
+          std::vector<std::pair<std::string, std::string>> const &headers = {}) {
+    std::string               id;
+    qb::http::Router<Session> router;
+    router.get("/r", [&](std::shared_ptr<qb::http::Context<Session>> ctx) {
+        id = options.extract_client_id(*ctx);
+        ctx->complete();
+    });
+    router.compile();
+    qb::http::Request request;
+    request.method() = qb::http::method::GET;
+    request.uri()    = qb::io::uri("/r");
+    for (auto const &[name, value] : headers)
+        request.add_header(name, value);
+    router.route(session, std::move(request));
+    return id;
 }
 
-TEST_F(RateLimitFastTest, TrueClientIpUsedWhenCfAbsent) {
-    qb::http::RateLimitOptions options;
-    options.max_requests(1).window(std::chrono::minutes(5));
-    auto mw = qb::http::rate_limit_middleware<MockMiddlewareSession>(options);
-
-    auto with_true_client = [this](const std::string &tci, const std::string &xff) {
-        auto req = create_request(qb::http::method::GET, "/mw_test");
-        req.set_header(std::string("True-Client-IP"), tci);
-        if (!xff.empty()) {
-            req.set_header(std::string("X-Forwarded-For"), xff);
-        }
-        return req;
-    };
-
-    // No CF header present: True-Client-IP is the key.
-    configure_router_and_run(mw, with_true_client("akamai-1.1.1.1", "9.9.9.9"));
-    EXPECT_EQ(_session->_response.status(), qb::http::status::OK);
-
-    // Same True-Client-IP, different XFF -> same bucket -> 429.
-    configure_router_and_run(mw, with_true_client("akamai-1.1.1.1", "7.7.7.7"));
-    EXPECT_EQ(_session->_response.status(), qb::http::status::TOO_MANY_REQUESTS);
-
-    // Different True-Client-IP -> independent bucket -> OK.
-    configure_router_and_run(mw, with_true_client("akamai-2.2.2.2", "9.9.9.9"));
-    EXPECT_EQ(_session->_response.status(), qb::http::status::OK);
+std::string
+client_at(RateLimitOptions const &options, std::string ip, std::vector<std::pair<std::string, std::string>> const &headers = {}) {
+    auto session = std::make_shared<MockSessionWithIp>();
+    session->_ip = std::move(ip);
+    return client_of(options, session, headers);
 }
 
-TEST_F(RateLimitFastTest, XForwardedForKeysOnRightmostIp) {
+const std::string kProxy = "10.0.0.1";
+
+} // namespace rate_limit_client_test
+
+/**
+ * @test No header names the client unless trusted, and whatever the session knows of itself
+ * @brief A session without an address keyed on `CF-Connecting-IP`, `True-Client-IP` or `X-Forwarded-For` whether or not they
+ *        were trusted -- every HTTP/3 session was one --: a client that changed it at each request was never limited.
+ */
+TEST(RateLimitClient, NoHeaderNamesTheClientUnlessTrusted) {
+    using namespace rate_limit_client_test;
+    const RateLimitOptions                                 options;
+    const std::vector<std::pair<std::string, std::string>> forged{
+        {"CF-Connecting-IP", "203.0.113.1"}, {"True-Client-IP", "203.0.113.2"}, {"X-Forwarded-For", "203.0.113.3"}
+    };
+
+    EXPECT_EQ(client_at(options, "192.0.2.1", forged), "192.0.2.1");
+    auto numbered         = std::make_shared<Numbered>();
+    numbered->_connection = 42;
+    EXPECT_EQ(client_of(options, numbered, forged), "connection:42") << "no address: the id of its connection";
+    numbered->_ip = "192.0.2.7";
+    EXPECT_EQ(client_of(options, numbered, forged), "192.0.2.7") << "an address goes before the id of the connection";
+    auto unaddressed = std::make_shared<Unaddressed>();
+    auto another     = std::make_shared<Unaddressed>();
+    EXPECT_EQ(client_of(options, unaddressed, forged), client_of(options, unaddressed));
+    EXPECT_NE(client_of(options, unaddressed, forged), client_of(options, another, forged)) << "each session by itself";
+    EXPECT_EQ(client_of(options, std::shared_ptr<Unaddressed>{}, forged), "unknown_client");
+}
+
+/// @test The trusted header is the one named, no other: a header the proxy does not write is the client's own.
+TEST(RateLimitClient, TheTrustedHeaderIsTheOneNamed) {
+    using namespace rate_limit_client_test;
+    const std::vector<std::pair<std::string, std::string>> headers{
+        {"CF-Connecting-IP", "203.0.113.1"}, {"True-Client-IP", "203.0.113.2"}, {"X-Forwarded-For", "203.0.113.3"}
+    };
+    RateLimitOptions options;
+    options.trust_forwarded_headers();
+    EXPECT_EQ(options.get_forwarded_header(), "X-Forwarded-For");
+    EXPECT_EQ(client_at(options, kProxy, headers), "203.0.113.3");
+    options.forwarded_header("cf-connecting-ip");
+    EXPECT_EQ(client_at(options, kProxy, headers), "203.0.113.1") << "a header's name has no case";
+    options.forwarded_header("X-Real-IP");
+    EXPECT_EQ(client_at(options, kProxy, headers), kProxy) << "absent: the address of the connection";
+    options.trust_forwarded_headers(false).forwarded_header("X-Forwarded-For");
+    EXPECT_EQ(client_at(options, kProxy, headers), kProxy) << "named and not trusted";
+}
+
+/// @test The client is `trusted_hops()` from the right of the list, its lines read as one, and never further than it goes.
+TEST(RateLimitClient, TheClientIsTheTrustedHopFromTheRight) {
+    using namespace rate_limit_client_test;
+    RateLimitOptions options;
+    options.trust_forwarded_headers();
+    const auto told = [&](std::vector<std::string> const &lines) {
+        std::vector<std::pair<std::string, std::string>> headers;
+        for (auto const &line : lines)
+            headers.emplace_back("X-Forwarded-For", line);
+        return client_at(options, kProxy, headers);
+    };
+    EXPECT_EQ(told({"6.6.6.6, 203.0.113.7"}), "203.0.113.7") << "what the client wrote stands on the left";
+    EXPECT_EQ(told({"6.6.6.6", "203.0.113.7"}), "203.0.113.7") << "a proxy may add a line of its own";
+    EXPECT_EQ(told({"6.6.6.6,\t203.0.113.7 , ,"}), "203.0.113.7") << "an empty element is none";
+    EXPECT_EQ(told({"203.0.113.7", " , "}), "203.0.113.7");
+
+    options.trusted_hops(2);
+    EXPECT_EQ(told({"6.6.6.6, 203.0.113.7, 10.0.0.9"}), "203.0.113.7");
+    EXPECT_EQ(told({"6.6.6.6, 203.0.113.7", "10.0.0.9"}), "203.0.113.7");
+    EXPECT_EQ(told({"10.0.0.9"}), kProxy) << "it did not come through both proxies";
+    EXPECT_EQ(told({""}), kProxy);
+}
+
+/// @test A port is left out, and a value that is no address leaves the client at the address of its connection.
+TEST(RateLimitClient, AValueThatIsNoAddressTellsNone) {
+    using namespace rate_limit_client_test;
+    RateLimitOptions options;
+    options.trust_forwarded_headers().ipv6_prefix(128);
+    const auto told = [&](std::string const &value) {
+        return client_at(options, kProxy, {{"X-Forwarded-For", value}});
+    };
+    EXPECT_EQ(told("203.0.113.7:51234"), "203.0.113.7");
+    EXPECT_EQ(told("[2001:db8::7]:51234"), "2001:db8::7");
+    EXPECT_EQ(told("[2001:db8::7]"), "2001:db8::7");
+    EXPECT_EQ(told("2001:DB8:0:0::7"), "2001:db8::7") << "one address, one identifier";
+    for (const char *value :
+         {"unknown", "_hidden", "203.0.113", "203.0.113.7:", "203.0.113.7:x", "203.0.113.7:123456", "[2001:db8::7", "[2001:db8::7]x", "[]", ":",
+          "2001:db8::7::1", "6.6.6.6 203.0.113.7", "fe80::1%en0"})
+        EXPECT_EQ(told(value), kProxy) << value;
+    EXPECT_EQ(told(std::string(300, '1')), kProxy) << "no value is refused for its length: it is no address";
+    EXPECT_EQ(told(std::string("203.0.113.7\0.6", 14)), kProxy);
+}
+
+/// @test An IPv6 client is the subnet of its address, one carried in IPv6 the IPv4 address it carries.
+TEST(RateLimitClient, AnIpv6ClientIsItsSubnet) {
+    using namespace rate_limit_client_test;
+    RateLimitOptions options;
+    EXPECT_EQ(client_at(options, "2001:db8:0:1::5"), "2001:db8:0:1::/64");
+    EXPECT_EQ(client_at(options, "2001:db8:0:1:ffff:ffff:ffff:ffff"), "2001:db8:0:1::/64");
+    EXPECT_NE(client_at(options, "2001:db8:0:2::5"), client_at(options, "2001:db8:0:1::5"));
+    EXPECT_EQ(client_at(options, "::ffff:192.0.2.1"), "192.0.2.1") << "a listener of both families tells IPv4 clients so";
+    EXPECT_EQ(options.client_id_of("192.0.2.1"), "192.0.2.1");
+    EXPECT_EQ(options.client_id_of("not an address: kept"), "not an address: kept");
+    EXPECT_EQ(options.client_id_of(""), "");
+
+    options.ipv6_prefix(56);
+    EXPECT_EQ(client_at(options, "2001:db8:0:1ff::5"), "2001:db8:0:100::/56");
+    options.ipv6_prefix(60);
+    EXPECT_EQ(client_at(options, "2001:db8:0:1ff::5"), "2001:db8:0:1f0::/60") << "bits, not bytes";
+    options.ipv6_prefix(1);
+    EXPECT_EQ(client_at(options, "ffff:db8::5"), "8000::/1");
+    options.ipv6_prefix(128);
+    EXPECT_EQ(client_at(options, "2001:db8:0:1::5"), "2001:db8:0:1::5");
+
+    options.ipv6_prefix(64).trust_forwarded_headers();
+    EXPECT_EQ(client_at(options, kProxy, {{"X-Forwarded-For", "2001:db8:0:1::5"}}), "2001:db8:0:1::/64");
+    EXPECT_EQ(client_at(options, kProxy, {{"X-Forwarded-For", "::ffff:203.0.113.7"}}), "203.0.113.7");
+}
+
+/// @test What names no header, no hop or no prefix is refused where it is set, and changes nothing.
+TEST(RateLimitClient, AnOptionThatNamesNothingIsRefused) {
     qb::http::RateLimitOptions options;
-    options.max_requests(1).window(std::chrono::minutes(5));
-    auto mw = qb::http::rate_limit_middleware<MockMiddlewareSession>(options);
-
-    // Only X-Forwarded-For set: the extractor takes the RIGHTMOST IP (closest to
-    // the server, least spoofable) and trims the leading whitespace after the comma.
-    configure_router_and_run(mw, request_for("/mw_test", "1.1.1.1, 203.0.113.7"));
-    EXPECT_EQ(_session->_response.status(), qb::http::status::OK);
-
-    // Different leftmost, SAME rightmost -> same bucket -> 429.
-    configure_router_and_run(mw, request_for("/mw_test", "2.2.2.2, 203.0.113.7"));
-    EXPECT_EQ(_session->_response.status(), qb::http::status::TOO_MANY_REQUESTS);
-
-    // Different rightmost -> independent bucket -> OK.
-    configure_router_and_run(mw, request_for("/mw_test", "2.2.2.2, 198.51.100.9"));
-    EXPECT_EQ(_session->_response.status(), qb::http::status::OK);
+    EXPECT_THROW(options.forwarded_header(""), std::invalid_argument);
+    EXPECT_THROW(options.forwarded_header("forwarded"), std::invalid_argument) << "RFC 7239: its values are not addresses";
+    EXPECT_THROW(options.trusted_hops(0), std::invalid_argument);
+    EXPECT_THROW(options.ipv6_prefix(0), std::invalid_argument);
+    EXPECT_THROW(options.ipv6_prefix(129), std::invalid_argument);
+    EXPECT_EQ(options.get_forwarded_header(), "X-Forwarded-For");
+    EXPECT_EQ(options.get_trusted_hops(), 1u);
+    EXPECT_EQ(options.get_ipv6_prefix(), 64u);
+    EXPECT_FALSE(options.get_trust_forwarded_headers());
 }
 
 // A client id longer than MAX_CLIENT_ID_LENGTH (256) is rejected with 400 before
@@ -405,9 +491,9 @@ TEST_F(RateLimitFastTest, XForwardedForKeysOnRightmostIp) {
 TEST_F(RateLimitFastTest, OverlongClientIdIsRejectedWithBadRequest) {
     qb::http::RateLimitOptions options;
     options.max_requests(100).window(std::chrono::minutes(5));
-    options.client_id_extractor<MockMiddlewareSession>(
-        [](const qb::http::Context<MockMiddlewareSession> & /*ctx*/) -> std::string { return std::string(300, 'x'); });
-    auto mw = qb::http::rate_limit_middleware<MockMiddlewareSession>(options);
+    options.client_id_extractor<MockSessionWithIp>(
+        [](const qb::http::Context<MockSessionWithIp> & /*ctx*/) -> std::string { return std::string(300, 'x'); });
+    auto mw = qb::http::rate_limit_middleware<MockSessionWithIp>(options);
 
     configure_router_and_run(mw, request_for("/mw_test"));
     EXPECT_EQ(_session->_response.status(), qb::http::status::BAD_REQUEST);
@@ -423,13 +509,16 @@ TEST_F(RateLimitFastTest, OverlongClientIdIsRejectedWithBadRequest) {
 TEST_F(RateLimitFastTest, ResetClientClearsASingleClient) {
     qb::http::RateLimitOptions options;
     options.max_requests(1).window(std::chrono::minutes(5));
-    auto mw = qb::http::rate_limit_middleware<MockMiddlewareSession>(options);
+    auto mw = qb::http::rate_limit_middleware<MockSessionWithIp>(options);
 
     configure_router_and_run(mw, request_for("/mw_test", "client_to_reset"));
     EXPECT_EQ(_session->_response.status(), qb::http::status::OK);
     configure_router_and_run(mw, request_for("/mw_test", "client_to_reset"));
     EXPECT_EQ(_session->_response.status(), qb::http::status::TOO_MANY_REQUESTS);
 
+    mw->reset_client("another_client");
+    configure_router_and_run(mw, request_for("/mw_test", "client_to_reset"));
+    EXPECT_EQ(_session->_response.status(), qb::http::status::TOO_MANY_REQUESTS);
     mw->reset_client("client_to_reset");
 
     configure_router_and_run(mw, request_for("/mw_test", "client_to_reset"));
@@ -437,10 +526,25 @@ TEST_F(RateLimitFastTest, ResetClientClearsASingleClient) {
     EXPECT_EQ(header_value(_session->_response, "X-RateLimit-Remaining"), "0");
 }
 
+// A client is reset by its address too, whatever identifier the limiter counts it under.
+TEST_F(RateLimitFastTest, ResetClientTakesAnAddress) {
+    qb::http::RateLimitOptions options;
+    options.max_requests(1).window(std::chrono::minutes(5));
+    auto mw = qb::http::rate_limit_middleware<MockSessionWithIp>(options);
+
+    configure_router_and_run(mw, request_for("/mw_test", "2001:db8:0:1::5"));
+    configure_router_and_run(mw, request_for("/mw_test", "2001:db8:0:1::6"));
+    EXPECT_EQ(_session->_response.status(), qb::http::status::TOO_MANY_REQUESTS) << "one subnet, one client";
+    mw->reset_client("2001:db8:0:1::7");
+    EXPECT_EQ(mw->tracked_client_count(), 0u);
+    configure_router_and_run(mw, request_for("/mw_test", "2001:db8:0:1::6"));
+    EXPECT_EQ(_session->_response.status(), qb::http::status::OK);
+}
+
 TEST_F(RateLimitFastTest, ResetAllClientsClearsEveryClient) {
     qb::http::RateLimitOptions options;
     options.max_requests(1).window(std::chrono::minutes(5));
-    auto mw = qb::http::rate_limit_middleware<MockMiddlewareSession>(options);
+    auto mw = qb::http::rate_limit_middleware<MockSessionWithIp>(options);
 
     for (const auto *client : {"clientA", "clientB"}) {
         configure_router_and_run(mw, request_for("/mw_test", client));
@@ -464,14 +568,14 @@ TEST_F(RateLimitFastTest, ResetAllClientsClearsEveryClient) {
 // ---------------------------------------------------------------------------
 
 TEST_F(RateLimitFastTest, FactoryPresetsNameAndConfigureMiddleware) {
-    auto default_mw = qb::http::rate_limit_middleware<MockMiddlewareSession>();
+    auto default_mw = qb::http::rate_limit_middleware<MockSessionWithIp>();
     ASSERT_NE(default_mw, nullptr);
     EXPECT_EQ(default_mw->name(), "RateLimitMiddleware");
     EXPECT_EQ(default_mw->get_options().get_max_requests(), 100U);
     EXPECT_EQ(default_mw->get_options().get_window(), std::chrono::minutes(1));
     EXPECT_EQ(default_mw->get_options().get_status_code(), qb::http::status::TOO_MANY_REQUESTS);
 
-    auto dev_mw = qb::http::rate_limit_dev_middleware<MockMiddlewareSession>("MyDevRateLimiter");
+    auto dev_mw = qb::http::rate_limit_dev_middleware<MockSessionWithIp>("MyDevRateLimiter");
     ASSERT_NE(dev_mw, nullptr);
     EXPECT_EQ(dev_mw->name(), "MyDevRateLimiter");
     const auto &dev_opts = dev_mw->get_options();
@@ -480,7 +584,7 @@ TEST_F(RateLimitFastTest, FactoryPresetsNameAndConfigureMiddleware) {
     EXPECT_EQ(dev_opts.get_status_code(), qb::http::status::TOO_MANY_REQUESTS);
     EXPECT_EQ(dev_opts.get_message(), "You have reached the rate limit. Please try again later.");
 
-    auto secure_mw = qb::http::rate_limit_secure_middleware<MockMiddlewareSession>();
+    auto secure_mw = qb::http::rate_limit_secure_middleware<MockSessionWithIp>();
     ASSERT_NE(secure_mw, nullptr);
     EXPECT_EQ(secure_mw->name(), "SecureRateLimitMiddleware");
     const auto &sec_opts = secure_mw->get_options();
@@ -491,7 +595,7 @@ TEST_F(RateLimitFastTest, FactoryPresetsNameAndConfigureMiddleware) {
 }
 
 TEST_F(RateLimitFastTest, PermissivePresetEmitsExpectedHeadersOnFirstRequest) {
-    auto mw = qb::http::rate_limit_dev_middleware<MockMiddlewareSession>();
+    auto mw = qb::http::rate_limit_dev_middleware<MockSessionWithIp>();
     configure_router_and_run(mw, request_for("/mw_test", "client_perm"));
     EXPECT_EQ(_session->_response.status(), qb::http::status::OK);
     EXPECT_TRUE(_session->_final_handler_called);
@@ -500,7 +604,7 @@ TEST_F(RateLimitFastTest, PermissivePresetEmitsExpectedHeadersOnFirstRequest) {
 }
 
 TEST_F(RateLimitFastTest, SecurePresetEmitsExpectedHeadersOnFirstRequest) {
-    auto mw = qb::http::rate_limit_secure_middleware<MockMiddlewareSession>();
+    auto mw = qb::http::rate_limit_secure_middleware<MockSessionWithIp>();
     configure_router_and_run(mw, request_for("/mw_test", "client_sec"));
     EXPECT_EQ(_session->_response.status(), qb::http::status::OK);
     EXPECT_TRUE(_session->_final_handler_called);
@@ -519,7 +623,7 @@ TEST_F(RateLimitFastTest, StaleEntriesEvictedOnDemand) {
     // Zero-length window: each entry is "stale" the instant after it is written,
     // because (now - last_reset_time) >= 0 == window for any later `now`.
     options.max_requests(5).window(std::chrono::milliseconds(0));
-    auto mw = qb::http::rate_limit_middleware<MockMiddlewareSession>(options);
+    auto mw = qb::http::rate_limit_middleware<MockSessionWithIp>(options);
 
     for (const auto *client : {"c_one", "c_two", "c_three"}) {
         configure_router_and_run(mw, request_for("/mw_test", client));
@@ -543,7 +647,7 @@ TEST_F(RateLimitFastTest, ActiveEntriesSurviveEviction) {
     // deterministic no-op: this proves the eviction is surgical, no sleep needed.
     qb::http::RateLimitOptions options;
     options.max_requests(3).window(std::chrono::hours(1));
-    auto mw = qb::http::rate_limit_middleware<MockMiddlewareSession>(options);
+    auto mw = qb::http::rate_limit_middleware<MockSessionWithIp>(options);
 
     configure_router_and_run(mw, request_for("/mw_test", "active_one"));
     EXPECT_EQ(_session->_response.status(), qb::http::status::OK);
@@ -564,13 +668,19 @@ TEST_F(RateLimitFastTest, ActiveEntriesSurviveEviction) {
 // ---------------------------------------------------------------------------
 // Type-safety: a SessionType-mismatched custom extractor must NOT be invoked
 // (its static_cast<Context<A>*> on a Context<B>* would be UB). The recorded
-// type tag forces a fall-through to the built-in X-Forwarded-For extractor.
+// type tag forces a fall-through to the built-in extractor.
 // ---------------------------------------------------------------------------
 
 namespace {
 /// @brief A second, distinct session type to mismatch the extractor's SessionType.
 struct OtherRateLimitSession {
     qb::http::Response _response;
+    std::string        _ip;
+
+    [[nodiscard]] std::string
+    ip() const {
+        return _ip;
+    }
 
     [[nodiscard]] qb::http::Response &
     get_response_ref() {
@@ -591,9 +701,9 @@ struct OtherRateLimitSession {
 TEST(RateLimitMiddlewareTypeSafety, MismatchedExtractorSessionTypeFallsBackToDefault) {
     qb::http::RateLimitOptions options;
     options.max_requests(1).window(std::chrono::minutes(5));
-    // Extractor configured for MockMiddlewareSession, used by a middleware
+    // Extractor configured for MockSessionWithIp, used by a middleware
     // instantiated for OtherRateLimitSession: it must NOT fire.
-    options.client_id_extractor<MockMiddlewareSession>([](const qb::http::Context<MockMiddlewareSession> &) -> std::string { return "FIXED"; });
+    options.client_id_extractor<MockSessionWithIp>([](const qb::http::Context<MockSessionWithIp> &) -> std::string { return "FIXED"; });
 
     auto mw = qb::http::rate_limit_middleware<OtherRateLimitSession>(options);
 
@@ -609,7 +719,7 @@ TEST(RateLimitMiddlewareTypeSafety, MismatchedExtractorSessionTypeFallsBackToDef
         qb::http::Request req;
         req.method() = qb::http::method::GET;
         req.uri()    = qb::io::uri("/r");
-        req.set_header(std::string("X-Forwarded-For"), ip);
+        session->_ip = ip;
         router.route(session, std::move(req));
         return session->_response.status();
     };
@@ -651,22 +761,22 @@ TEST(RateLimitMiddlewareConcurrency, PerListenerInstancesCountExactlyUnderThread
             // supported per-listener topology. No shared mutable state.
             qb::http::RateLimitOptions options;
             options.max_requests(kLimit).window(std::chrono::minutes(5));
-            auto mw = qb::http::rate_limit_middleware<MockMiddlewareSession>(options);
+            auto mw = qb::http::rate_limit_middleware<MockSessionWithIp>(options);
 
-            qb::http::Router<MockMiddlewareSession> router;
+            qb::http::Router<MockSessionWithIp> router;
             router.use(mw);
-            router.get("/r", [](std::shared_ptr<qb::http::Context<MockMiddlewareSession>> ctx) {
+            router.get("/r", [](std::shared_ptr<qb::http::Context<MockSessionWithIp>> ctx) {
                 ctx->response().status() = qb::http::status::OK;
                 ctx->complete();
             });
             router.compile();
 
             for (int i = 0; i < kRequestsPerThread; ++i) {
-                auto              session = std::make_shared<MockMiddlewareSession>();
+                auto              session = std::make_shared<MockSessionWithIp>();
                 qb::http::Request req;
                 req.method() = qb::http::method::GET;
                 req.uri()    = qb::io::uri("/r");
-                req.set_header(std::string("X-Forwarded-For"), "192.168.0." + std::to_string(t));
+                session->_ip = "192.168.0." + std::to_string(t);
                 router.route(session, std::move(req));
                 if (session->_response.status() == qb::http::status::TOO_MANY_REQUESTS) {
                     ++limited[t];
@@ -698,8 +808,8 @@ TEST(RateLimitMiddlewareConcurrency, PerListenerInstancesCountExactlyUnderThread
 // ---------------------------------------------------------------------------
 
 template <>
-struct qb::http::RateLimitTestPeer<qb::http::RateLimitMiddleware<MockMiddlewareSession>> {
-    using Limiter = qb::http::RateLimitMiddleware<MockMiddlewareSession>;
+struct qb::http::RateLimitTestPeer<qb::http::RateLimitMiddleware<MockSessionWithIp>> {
+    using Limiter = qb::http::RateLimitMiddleware<MockSessionWithIp>;
     /// Every entry the limiter's sweeps have read so far.
     [[nodiscard]] static std::size_t
     examined(Limiter const &limiter) {
@@ -780,35 +890,35 @@ struct qb::http::RateLimitTestPeer<qb::http::RateLimitMiddleware<MockMiddlewareS
 
 namespace rate_limit_order_test {
 
-using Peer                 = qb::http::RateLimitTestPeer<qb::http::RateLimitMiddleware<MockMiddlewareSession>>;
+using Peer                 = qb::http::RateLimitTestPeer<qb::http::RateLimitMiddleware<MockSessionWithIp>>;
 constexpr std::size_t kCap = qb::http::rate_limit_security::MAX_TRACKED_CLIENTS;
 
-/// A limiter behind a router built once, its requests keyed by X-Forwarded-For: a request, its status and headers.
+/// A limiter behind a router built once, its requests keyed by their session's address: a request, its status and headers.
 struct Table {
-    std::shared_ptr<qb::http::RateLimitMiddleware<MockMiddlewareSession>> limiter;
-    qb::http::Router<MockMiddlewareSession>                               router;
-    qb::http::Response                                                    last;
+    std::shared_ptr<qb::http::RateLimitMiddleware<MockSessionWithIp>> limiter;
+    qb::http::Router<MockSessionWithIp>                               router;
+    qb::http::Response                                                last;
 
-    explicit Table(std::shared_ptr<qb::http::RateLimitMiddleware<MockMiddlewareSession>> l)
+    explicit Table(std::shared_ptr<qb::http::RateLimitMiddleware<MockSessionWithIp>> l)
         : limiter(std::move(l)) {
         router.use(limiter);
-        router.get("/r", [](std::shared_ptr<qb::http::Context<MockMiddlewareSession>> ctx) {
+        router.get("/r", [](std::shared_ptr<qb::http::Context<MockSessionWithIp>> ctx) {
             ctx->response().status() = qb::http::status::OK;
             ctx->complete();
         });
         router.compile();
     }
     Table()
-        : Table(qb::http::rate_limit_middleware<MockMiddlewareSession>(
+        : Table(qb::http::rate_limit_middleware<MockSessionWithIp>(
               qb::http::RateLimitOptions().max_requests(1000000).window(std::chrono::hours(1)))) {}
 
     int
     request(std::string const &client) {
-        auto              session = std::make_shared<MockMiddlewareSession>();
+        auto              session = std::make_shared<MockSessionWithIp>();
         qb::http::Request req;
         req.method() = qb::http::method::GET;
         req.uri()    = qb::io::uri("/r");
-        req.set_header(std::string("X-Forwarded-For"), client);
+        session->_ip = client;
         router.route(session, std::move(req));
         last = session->_response;
         return last.status().code();
@@ -943,7 +1053,7 @@ TEST(RateLimitOrder, ACopyIsALimiterOfItsOwn) {
         source.request(c);
     Peer::age_all(*source.limiter, std::chrono::hours(2));
     source.request("a"); // a restarts: b is the oldest
-    auto copy = std::make_shared<qb::http::RateLimitMiddleware<MockMiddlewareSession>>(*source.limiter);
+    auto copy = std::make_shared<qb::http::RateLimitMiddleware<MockSessionWithIp>>(*source.limiter);
     EXPECT_EQ(copy->tracked_client_count(), 3u);
     Peer::age_all(*copy, std::chrono::hours(4)); // the copy's entries alone
     EXPECT_EQ(copy->evict_stale_entries_now(), 3u) << "the copy's sweep read its own entries";
@@ -951,7 +1061,7 @@ TEST(RateLimitOrder, ACopyIsALimiterOfItsOwn) {
     EXPECT_EQ(source.limiter->evict_stale_entries_now(), 2u) << "the source's order is its own: b and c";
     for (const auto *c : {"x", "y"})
         Table(copy).request(c);
-    const auto kept = std::make_shared<qb::http::RateLimitMiddleware<MockMiddlewareSession>>(*copy);
+    const auto kept = std::make_shared<qb::http::RateLimitMiddleware<MockSessionWithIp>>(*copy);
     copy.reset(); // the source of the second copy is gone
     Table second(kept);
     EXPECT_EQ(second.request("z"), 200);
@@ -966,14 +1076,14 @@ TEST(RateLimitOrder, AMovedFromLimiterIsEmptyAndUsable) {
     Table source;
     for (const auto *c : {"a", "b", "c"})
         source.request(c);
-    auto moved = std::make_shared<qb::http::RateLimitMiddleware<MockMiddlewareSession>>(std::move(*source.limiter));
+    auto moved = std::make_shared<qb::http::RateLimitMiddleware<MockSessionWithIp>>(std::move(*source.limiter));
     EXPECT_EQ(source.limiter->tracked_client_count(), 0u);
     EXPECT_EQ(source.request("d"), 200) << "the moved-from limiter serves a request";
     EXPECT_EQ(source.limiter->tracked_client_count(), 1u);
     EXPECT_EQ(moved->tracked_client_count(), 3u);
     Peer::age_all(*moved, std::chrono::hours(2));
     EXPECT_EQ(moved->evict_stale_entries_now(), 3u);
-    auto assigned = std::make_shared<qb::http::RateLimitMiddleware<MockMiddlewareSession>>();
+    auto assigned = std::make_shared<qb::http::RateLimitMiddleware<MockSessionWithIp>>();
     Table(assigned).request("e");
     *assigned = std::move(*source.limiter);
     EXPECT_EQ(assigned->tracked_client_count(), 1u) << "d alone: what the limiter held is released";
@@ -987,7 +1097,7 @@ TEST(RateLimitOrder, AssigningOverALimiterReleasesWhatItHeld) {
     Table source;
     for (const auto *c : {"a", "b"})
         source.request(c);
-    auto target = std::make_shared<qb::http::RateLimitMiddleware<MockMiddlewareSession>>();
+    auto target = std::make_shared<qb::http::RateLimitMiddleware<MockSessionWithIp>>();
     for (const auto *c : {"x", "y", "z"})
         Table(target).request(c);
     *target = *source.limiter;
@@ -1008,7 +1118,7 @@ TEST(RateLimitOrder, AssigningOverALimiterReleasesWhatItHeld) {
 // left. The verdict is the invariant alone, never a count the timing decides (Huly QB-1288).
 TEST(RateLimitOrder, TheOrderHoldsItsInvariantAfterEachOperation) {
     using namespace rate_limit_order_test;
-    using Limiter                      = qb::http::RateLimitMiddleware<MockMiddlewareSession>;
+    using Limiter                      = qb::http::RateLimitMiddleware<MockSessionWithIp>;
     constexpr std::uint32_t kSeed      = 20261215;
     constexpr int           kOps       = 4000;
     constexpr int           kClients   = 24;

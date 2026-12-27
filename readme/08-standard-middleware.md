@@ -165,16 +165,25 @@ Configuration is `qb::http::RateLimitOptions`:
 | Window length | `window(qb::duration)` | `std::chrono::minutes(1)` |
 | Over-limit status | `status_code(qb::http::status)` | `TOO_MANY_REQUESTS` (429) |
 | Over-limit body | `message(std::string)` | "Rate limit exceeded…" |
-| Client identifier | `client_id_extractor(fn)` | the socket peer IP |
-| Trust proxy headers | `trust_forwarded_headers(bool)` | `false` — **opt-in** |
+| Client identifier | `client_id_extractor(fn)` | the address of the connection |
+| Trust the proxy's header | `trust_forwarded_headers(bool)` | `false` — **opt-in** |
+| The header it writes | `forwarded_header(std::string)` | `X-Forwarded-For` |
+| Proxies in front | `trusted_hops(size_t)` | `1` |
+| Bits of an IPv6 address that name a client | `ipv6_prefix(unsigned)` | `64` |
 
-The window is a **`qb::duration`**, and it is honoured at the clock's own resolution: the reset, the stale-entry sweep and `X-RateLimit-Reset` compare the elapsed `now - last_reset_time` with the window without rounding it to whole milliseconds first, so a 500 µs window ends after 500 µs. The entries are kept in the order of their window's start: a due sweep -- once a minute, and at every request once the table holds 90 % of its 100 000 clients -- removes the oldest entry while its window has elapsed, two at most a request, and goes on at the next one until the oldest is not stale (Huly QB-1288). At 100 000 entries, if no window has elapsed, a new client gets `503 Server capacity exceeded`. `evict_stale_entries_now()` removes every stale entry in its one call. <!-- src: qbm/http/src/qbm/http/middleware/rate_limit.h:46,485,504,534-535, qbm/http/src/qbm/http/middleware/rate_limit.h:517, qbm/http/src/qbm/http/middleware/rate_limit.h:627, qbm/http/src/qbm/http/middleware/rate_limit.h:685 -->
+The window is a **`qb::duration`**, and it is honoured at the clock's own resolution: the reset, the stale-entry sweep and `X-RateLimit-Reset` compare the elapsed `now - last_reset_time` with the window without rounding it to whole milliseconds first, so a 500 µs window ends after 500 µs. The entries are kept in the order of their window's start: a due sweep -- once a minute, and at every request once the table holds 90 % of its 100 000 clients -- removes the oldest entry while its window has elapsed, two at most a request, and goes on at the next one until the oldest is not stale (Huly QB-1288). At 100 000 entries, if no window has elapsed, a new client gets `503 Server capacity exceeded`. `evict_stale_entries_now()` removes every stale entry in its one call. <!-- src: qbm/http/src/qbm/http/middleware/rate_limit.h:46,485,504,534-535, qbm/http/src/qbm/http/middleware/rate_limit.h:517, qbm/http/src/qbm/http/middleware/rate_limit.h:631, qbm/http/src/qbm/http/middleware/rate_limit.h:689 -->
 
-With no `client_id_extractor`, the default extractor keys on the **socket peer IP** — the actual TCP source, which cannot be forged, so a client cannot mint a fresh bucket per request by inventing a header. It reads the forwarding headers **only** when you opt in with `trust_forwarded_headers(true)` (or when the session type exposes no `ip()`, as a test mock may not).
+**Who a client is.** With no `client_id_extractor`, a request is counted under the **address of its connection**, on HTTP/1.1, HTTP/2 and HTTP/3 alike: a client cannot forge it, so it cannot mint a fresh count per request by inventing a header. No header is read unless you say one may be trusted, whatever the session type (before 3.4 a session without an `ip()` -- HTTP/3's, then -- was counted by the headers its client sent; Huly QB-1379).
 
-> **Behind a reverse proxy this is the setting you must change.** nginx / ALB / Cloudflare terminate the connection, so the peer IP is the *proxy's* — every request in the fleet lands in one bucket and a single busy tenant 429s everyone. Call `trust_forwarded_headers(true)`, and only where the proxy is genuinely trusted: the headers are client-supplied on a direct connection.
+> **Behind a reverse proxy this is the setting you must change.** nginx, an ALB or Cloudflare terminates the connection, so its address is the *proxy's*: every request in the fleet lands in one count, and a single busy tenant 429s everyone. Call `trust_forwarded_headers(true)`, and only where **every** request comes through proxies that write the header themselves: on a direct connection the client writes it.
 
-On the opt-in path the extractor consults, in order, `CF-Connecting-IP`, then `True-Client-IP`, then the rightmost (closest-to-server) hop of `X-Forwarded-For`; failing all three it falls back to a per-session placeholder id, and finally to `"unknown_client"`. The rightmost `X-Forwarded-For` hop is chosen deliberately because the leftmost entries are client-controlled and forgeable.
+With `trust_forwarded_headers(true)`, one header is read, the one the proxy writes:
+
+- `forwarded_header(name)` names it, `X-Forwarded-For` by default. Behind Cloudflare or Akamai name `CF-Connecting-IP` or `True-Client-IP`: they are read only when named, because a proxy that does not write a header lets the client's own through (3.3.0 read them first, whatever the proxy). `Forwarded` (RFC 7239) is refused: its values are not addresses.
+- `trusted_hops(n)` says how many proxies each request comes through, each adding on the right the address it was reached from. The client is the n-th address from the right, the header's lines read as one list; what stands on its left was written by the client. It is Express's `trust proxy` given a number, and what nginx's `real_ip_recursive` finds by its list of trusted addresses.
+- An element may carry a port (`192.0.2.1:80`, `[2001:db8::1]:80`). A list too short, or an element that is no address, tells no client: the request is counted under the address of the connection.
+
+An IPv6 client is counted by its **/64**, the subnet one subscriber is given and takes any address of; `ipv6_prefix(bits)` changes it, 128 counting each address by itself. An IPv4 address carried in IPv6 (`::ffff:192.0.2.1`) is the IPv4 one. `options.client_id_of(address)` gives the identifier of an address, and `reset_client()` takes either. A session that tells no address is counted by its connection, and a request without a session under `"unknown_client"`.
 
 ```cpp
 #include <qbm/http/http.h>
