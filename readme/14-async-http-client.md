@@ -147,13 +147,13 @@ The short overloads check TLS truncation. For an explicit `tls_truncation` polic
 
 The callback form is the native non-blocking API. You provide a callable taking `qb::http::async::Reply&&`. Network responses and failures invoke it on the I/O thread; a locally rejected scheme or missing SSL capability invokes it on the calling thread before the helper returns. The request owns the callable until it has been called: a temporary is moved in, one given by name is copied, and `std::ref(callable)` shares yours, to be kept alive until it has been called. A name whose copy may not be the same callable does not compile, and the message says what to write. `std::move(callable)` or `std::ref(callable)` for a type that does not copy, a `std::function`, a `mutable` lambda with a capture or an object whose call operator is not const; `std::ref(callable)` for a polymorphic class that is not `final`, a CRTP base or a class that shares itself.
 
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:1687-1710,1800-1818,1868-1873,1988 -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:1687-1710,1800-1818,1868-1873,1986-1988 -->
 ```cpp
 template <typename _Func>
 std::enable_if_t<std::is_invocable_v<_Func, async::Reply&&>, void>
 GET(Request request, _Func&& func,
     qb::duration timeout = qb::duration::zero(), bool verify_peer = true);
-template <typename _Func>
+template <std::nullptr_t = nullptr, typename _Func>
 std::enable_if_t<std::is_invocable_v<_Func, async::Reply&&>, void>
 GET(Request request, _Func&& func, qb::duration timeout, bool verify_peer,
     tls_truncation truncation);
@@ -194,7 +194,7 @@ For `REQUEST`, set `request.method()` yourself; the verb-named functions set it 
 
 ## One-shot coroutine client (HTTP/1.1)
 
-Every verb is also overloaded to return an awaiter. These overloads are thin wrappers over the callback API — they allocate no extra thread or event loop, they only bridge the callback into `co_await`. Overload resolution distinguishes them by arity: the 3-argument form (`request, func, timeout`) is callback-style; the 2-argument form (`request, timeout`) is coroutine-style.
+Every verb is also overloaded to return an awaiter. These overloads are thin wrappers over the callback API — they allocate no extra thread or event loop, they only bridge the callback into `co_await`. Pass a callable after the request to use a callback. Omit the callable to get an awaiter. Both forms take an optional timeout and peer verification flag.
 
 <!-- src: qbm/http/src/qbm/http/1.1/http.h:2085-2090,2146 -->
 ```cpp
