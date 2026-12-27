@@ -1299,8 +1299,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
   progress:
   - its request incomplete: `STREAM_INCOMPLETE_TIMEOUT` (10 s);
   - its response not taken by the peer: `STREAM_IDLE_TIMEOUT` (30 s), moved by what the socket takes;
-  - its handler at work: the session's timeout (60 s by default), none when the session has none. It was 30 s: a slower
-    handler needs a longer `setTimeout()`.
+  - its handler at work: the session's timeout (60 s by default), none when the session has none; 30 s in 3.3.0.
+    A slower handler needs a longer `setTimeout()`.
 
   One octet taken within each bound keeps a response; `set_min_rate()` and `set_idle_deadline()` hold a streamed one to
   more. For a protocol you drive: `cleanup_idle_streams(now, max_idle, max_incomplete, max_unanswered)`; the
