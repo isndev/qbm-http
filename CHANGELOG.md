@@ -371,11 +371,12 @@ All notable changes to the qbm-http module are documented here. The format is ba
   request that carries `Connection: close` is answered. A `Content-Length` given twice is refused even when the values
   agree. An io without `http1_refuse_request()` closes, and a response still fails the client's request.
 
-- **`max_chunk_size` holds a request's chunk by the size it declares, before a byte of it is read (Huly QB-1248).** The
-  HTTP/1.1 server compared the limit (16 MiB by default) with each piece it read, 64 KiB at most: a larger chunk
-  passed. A request's chunk that declares more is now refused with `413 Content Too Large`. For clients that send
-  larger chunks -- qb 3.3.0's writes a chunked body as one --, raise `max_chunk_size` (`set_request_limits()`), or have
-  them send smaller ones. A response's chunk is held by the body limit alone. The serializer now writes a chunk past 64
+- **A request's chunk is held to its limits by the size it declares, before a byte of it is read (Huly QB-1248,
+  QB-1421).** The HTTP/1.1 server compared `max_chunk_size`, 16 MiB by default, with each piece it read, 64 KiB at most:
+  a larger chunk passed. By default a chunk now has no limit of its own (`0`): one that declares more than the body may
+  still take is refused with `413 Content Too Large`. A `max_chunk_size` that a program sets holds as well, against the
+  declared size: raise it for clients that send larger chunks -- qb 3.3.0's writes a chunked body as one. A response's
+  chunk is held by the body limit alone. The serializer now writes a chunk past 64
   KiB as frames of 64 KiB, so a qb client passes a qb server whose chunk limit is at least that. A `Parser` driven
   directly no longer holds a `Content-Length` body to the chunk limit, and reports the refusal as
   `HPE_CB_CHUNK_HEADER`, no longer `HPE_USER`.

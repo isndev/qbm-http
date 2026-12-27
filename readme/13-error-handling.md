@@ -211,7 +211,7 @@ For HTTP/1.1, the parser enforces security limits and structural rules. A violat
 | header name | 1 KB |
 | header value | 8 KB |
 | header count | 100 |
-| chunk size | 16 MB |
+| chunk size | what the body may still take; a server may set its own |
 | total body | 100 MB |
 
 Structural rejections in the same path include `Transfer-Encoding` together with `Content-Length` (request smuggling guard), any unsupported transfer coding other than `chunked`, and the framings llhttp refuses at a field or a chunk size (a `Content-Length` that is no length, `chunked` named twice or not last, a chunk size it refuses). A request among them is answered `400 Bad Request` -- `501 Not Implemented` for a coding before a final `chunked` -- with `Connection: close`, then the connection closes (RFC 9112 §6.3; until 3.4 each closed it with no answer, Huly QB-1248); the server reads nothing after it, since it cannot trust the framing. A response among them fails the client's request. Any other request llhttp refuses as malformed -- its method, its version string, a field line, a line or a chunk not ended by CRLF -- is answered `400` the same way (RFC 9112 §2.2, Huly QB-1248); a response still fails the client's request.

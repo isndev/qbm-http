@@ -296,7 +296,7 @@ Serialization (the `pipe<char>::put<Chunk>` specialization) writes each segment 
 5\r\nfirst\r\n6\r\nsecond\r\n0\r\n\r\n
 ```
 
-Because `Chunk` borrows memory, keep `a` and `b` alive until the body is written. On the server side, the framework also enforces inbound framing limits (a single `chunked` transfer-encoding token, max chunk 16 MB, max body 100 MB) at the protocol layer; see [HTTP message parsing](./15-http-parsing.md).
+Because `Chunk` borrows memory, keep `a` and `b` alive until the body is written. On the server side, the framework also enforces inbound framing limits (a single `chunked` transfer-encoding token, a body of 100 MB at most, which a chunk's declared size is held to) at the protocol layer; see [HTTP message parsing](./15-http-parsing.md).
 
 ## The `Form` container
 

@@ -1874,7 +1874,7 @@ TEST(Http1ProtocolFraming, AChunkDeclaredPastTheLimitIsRefusedWith413AtItsSizeLi
 TEST(Http1ProtocolFraming, AResponseChunkIsHeldByTheBodyLimitAlone) {
     ClientFakeIO                             io;
     qb::protocol::http::client<ClientFakeIO> proto(io);
-    const std::size_t                        size = qb::http::protocol_limits::MAX_CHUNK_SIZE + 1; // past the default chunk limit
+    const std::size_t                        size = qb::http::protocol_limits::MAX_CHUNK_SIZE + 1;
     char                                     line[32];
     std::snprintf(line, sizeof line, "%zx\r\n", size);
     feed(io, std::string("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n") + line + std::string(size, 'x') + "\r\n0\r\n\r\n");

@@ -110,12 +110,15 @@ TEST_F(IncomingParserLimitsTest, OversizedContentLengthIsRejectedBeforeBodyAlloc
     EXPECT_EQ(result, HPE_CB_HEADERS_COMPLETE);
 }
 
-// MAX_CHUNK_SIZE parse-path: a chunked-transfer chunk declaring more than the
+// The chunk limit's parse-path: a chunked-transfer chunk declaring more than the
 // configured limit is refused by on_chunk_header at its chunk-size line, before
 // on_body sees a byte of it (Huly QB-1248); llhttp reports a refusal from that
 // callback as HPE_CB_CHUNK_HEADER. The 16MB that follow the line are not read.
 TEST_F(IncomingParserLimitsTest, OversizedChunkIsRejectedWhileParsing) {
     qb::http::Parser<Request> parser;
+    qb::http::request_limits  limits;
+    limits.max_chunk_size = protocol_limits::MAX_CHUNK_SIZE; // none by default (Huly QB-1421)
+    parser.set_request_limits(limits);
 
     const std::string headers = "POST /upload HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\n";
     ASSERT_EQ(parser.parse(headers.data(), headers.size()), HPE_PAUSED);
@@ -739,8 +742,69 @@ TEST(ChunkLimit, TheBodyLimitStillHoldsAcrossChunks) {
     parser.resume();
     const std::string chunk = "f000\r\n" + std::string(0xf000, 'x') + "\r\n"; // 60 KiB, under the chunk limit
     EXPECT_EQ(parser.parse(chunk.data(), chunk.size()), HPE_OK);
-    EXPECT_NE(parser.parse(chunk.data(), chunk.size()), HPE_OK) << "120 KiB passed a body limit of 100 KiB";
+    EXPECT_EQ(parser.parse(chunk.data(), 6), HPE_CB_CHUNK_HEADER) << "120 KiB passed a body limit of 100 KiB, or were read up to it";
     EXPECT_EQ(parser.refusal_status(), 413);
+    EXPECT_STREQ(http_get_error_reason(static_cast<http_t *>(&parser)), "HTTP body exceeds configured size limit");
+}
+
+// By default a chunk has no limit of its own: it is held, by the size it declares, to what the body may still take (Huly
+// QB-1421). Its default was 16 MiB, which 3.3.0 compared with each piece it read and so never refused: qb 3.3.0's client
+// writes a chunked body as one chunk, and one of 20 MiB that a 3.3.0 server took was answered 413.
+TEST(ChunkLimit, ByDefaultAChunkIsHeldToWhatTheBodyMayStillTake) {
+    constexpr std::size_t kPiece = 64 * 1024;
+    const std::string     head   = "POST /up HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n", piece(kPiece, 'x');
+    const auto            line   = [](std::size_t size) {
+        char text[32];
+        std::snprintf(text, sizeof text, "%zx\r\n", size);
+        return std::string(text);
+    };
+    const auto declare = [&](Parser<Request> &parser, std::size_t size) {
+        EXPECT_EQ(parser.parse(head.data(), head.size()), HPE_PAUSED);
+        parser.resume();
+        const auto text = line(size);
+        return parser.parse(text.data(), text.size());
+    };
+    { // the chunk of 3.3.0's client
+        Parser<Request>       parser;
+        constexpr std::size_t size = 20 * 1024 * 1024;
+        ASSERT_EQ(declare(parser, size), HPE_OK) << "a chunk of 20 MiB was refused with the default limits";
+        for (std::size_t fed = 0; fed < size; fed += kPiece)
+            ASSERT_EQ(parser.parse(piece.data(), kPiece), HPE_OK) << fed;
+        EXPECT_EQ(parser.parse("\r\n0\r\n\r\n", 7), HPE_CB_MESSAGE_COMPLETE);
+        EXPECT_EQ(parser.get_parsed_message().body().size(), size);
+    }
+    { // the whole body's limit, and one past it: refused at its size line
+        Parser<Request> at, past;
+        EXPECT_EQ(declare(at, protocol_limits::MAX_BODY_SIZE), HPE_OK);
+        EXPECT_EQ(declare(past, protocol_limits::MAX_BODY_SIZE + 1), HPE_CB_CHUNK_HEADER);
+        EXPECT_EQ(past.refusal_status(), 413);
+        EXPECT_STREQ(http_get_error_reason(static_cast<http_t *>(&past)), "HTTP body exceeds configured size limit");
+    }
+    { // a body limit the program raises, or sets to none, is the chunk's
+        Parser<Request> raised, none;
+        raised.set_max_body_size(3 * protocol_limits::MAX_BODY_SIZE);
+        none.set_max_body_size(0);
+        EXPECT_EQ(declare(raised, 3 * protocol_limits::MAX_BODY_SIZE), HPE_OK);
+        EXPECT_EQ(declare(none, 40 * protocol_limits::MAX_BODY_SIZE), HPE_OK);
+    }
+    { // behind another chunk: to what is left, that and no more
+        for (const std::size_t over : {std::size_t{0}, std::size_t{1}}) {
+            Parser<Request> parser;
+            parser.set_max_body_size(100);
+            ASSERT_EQ(declare(parser, 60), HPE_OK);
+            ASSERT_EQ(parser.parse(piece.data(), 60), HPE_OK);
+            const auto next = "\r\n" + line(40 + over);
+            EXPECT_EQ(parser.parse(next.data(), next.size()), over ? HPE_CB_CHUNK_HEADER : HPE_OK) << over;
+        }
+    }
+    { // a chunk limit the program sets still holds, its reason its own
+        Parser<Request>          parser;
+        qb::http::request_limits limits;
+        limits.max_chunk_size = kPiece;
+        parser.set_request_limits(limits);
+        EXPECT_EQ(declare(parser, kPiece + 1), HPE_CB_CHUNK_HEADER);
+        EXPECT_STREQ(http_get_error_reason(static_cast<http_t *>(&parser)), "HTTP chunk exceeds configured chunk size limit");
+    }
 }
 
 TEST(ChunkLimit, AContentLengthBodyIsNoChunk) {

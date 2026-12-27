@@ -62,7 +62,7 @@ constexpr std::size_t MAX_HEADER_VALUE_LENGTH = 8192;
 /** @brief Maximum number of headers per message (100) - RFC recommendation */
 constexpr std::size_t MAX_HEADERS_COUNT = 100;
 
-/** @brief Maximum chunk size for chunked encoding (16MB) - prevents OOM */
+/** @brief A chunk limit (16MB) for a program that sets one (`request_limits::max_chunk_size`): none is set by default (Huly QB-1421) */
 constexpr std::size_t MAX_CHUNK_SIZE = 16 * 1024 * 1024;
 
 /** @brief Maximum total body size (100MB) - default upload limit */
@@ -139,14 +139,14 @@ namespace qb::http {
  * @brief The limits a server applies to every request it reads, on HTTP/1.1, HTTP/2 and HTTP/3 alike (Huly QB-94).
  * @details A value type: a server keeps one (`set_request_limits` / `request_limits()` on the HTTP/1.1, HTTP/2,
  *          HTTP/3 and dual-stack servers) and reads it as each request arrives, so a change applies to the
- *          requests that follow, never to one half read. 0 means no limit of that kind. A request over a limit is
- *          answered, never dropped, once it is known well-formed -- a malformed request stays the error it is,
- *          whatever limit it also passes (Huly QB-1195, QB-1197): `414 URI Too Long` for the target, `431 Request
- *          Header Fields Too Large` for a
- *          field name, a field value or the number of regular fields of a section (the header section, the
+ *          requests that follow, never to one half read. 0 means no limit of that kind: the default for a chunk,
+ *          which is then held to what the body may still take (Huly QB-1421). A request over a limit is answered,
+ *          never dropped, once it is known well-formed -- a malformed request stays the error it is, whatever limit
+ *          it also passes (Huly QB-1195, QB-1197): `414 URI Too Long` for the target, `431 Request Header Fields Too
+ *          Large` for a field name, a field value or the number of regular fields of a section (the header section, the
  *          trailer section), `413 Content Too Large` for the body or -- HTTP/1.1 only -- a chunk. HTTP/1.1 then
  *          closes the connection after that answer, HTTP/2 resets the stream with NO_ERROR, HTTP/3 sends
- *          STOP_SENDING with H3_NO_ERROR. The defaults are `protocol_limits`' constants; the HTTP/3 server's
+ *          STOP_SENDING with H3_NO_ERROR. The other defaults are `protocol_limits`' constants; the HTTP/3 server's
  *          body default is its own 64 MiB. Clients read responses under the defaults. HTTP/2 keeps its 1 MiB
  *          HPACK header-list cap (`qb::http2::protocol_limits::MAX_HEADER_LIST_SIZE`) under these, HTTP/3 the 1 MiB
  *          field section it advertises, a section past it answered 431 (Huly QB-1196; 64 KiB until QB-1203).
@@ -156,7 +156,7 @@ struct request_limits {
     std::size_t max_header_name_length  = protocol_limits::MAX_HEADER_NAME_LENGTH;  ///< one field name, in bytes (431)
     std::size_t max_header_value_length = protocol_limits::MAX_HEADER_VALUE_LENGTH; ///< one field value, in bytes (431)
     std::size_t max_headers_count       = protocol_limits::MAX_HEADERS_COUNT;       ///< regular fields per section (431)
-    std::size_t max_chunk_size          = protocol_limits::MAX_CHUNK_SIZE;          ///< one chunk, HTTP/1.1 (413)
+    std::size_t max_chunk_size          = 0;                                        ///< one chunk, HTTP/1.1 (413): none of its own
     std::size_t max_body_size           = protocol_limits::MAX_BODY_SIZE;           ///< the whole body, in bytes (413)
 
     /// The same limits with every 0 ("none") read as the largest size, so each check stays one comparison.
@@ -736,8 +736,9 @@ private:
     }
 
     /// llhttp's on_chunk_header, where a chunk's size line ends: the chunk's framing credit (Huly QB-1280). A request's chunk past
-    /// the chunk limit is refused 413 before a byte of it is read (QB-1248), once its size line's own verdict is settled -- a framing
-    /// refused is 400 wherever a bound stands: credit_chunk() pauses llhttp for it, as at the last chunk, and finish_parse() answers.
+    /// the chunk limit, or past what the body may still take (QB-1421), is refused 413 before a byte of it is read (QB-1248), once its
+    /// size line's own verdict is settled -- a framing refused is 400 wherever a bound stands: credit_chunk() pauses llhttp for it, as
+    /// at the last chunk, and finish_parse() answers.
     static int
     on_chunk_header(http_t *parser) noexcept {
         return self_of(parser)->credit_chunk(parser->content_length);
@@ -1599,8 +1600,11 @@ Parser<MessageType>::finish_parse(http_errno_t result) noexcept {
         from = error_pos;
         if (settle_framing(from, 0) != 0) {
             result = static_cast<http_errno_t>(error = HPE_USER);
-        } else if (content_length != 0) { // a chunk past the chunk limit, its size line sound: 413 before a byte of it (QB-1248)
-            refuse_with_status(static_cast<http_t *>(this), "HTTP chunk exceeds configured chunk size limit", HTTP_STATUS_PAYLOAD_TOO_LARGE);
+        } else if (content_length != 0) { // a chunk past a limit, its size line sound: 413 before a byte of it (Huly QB-1248, QB-1421)
+            refuse_with_status(static_cast<http_t *>(this),
+                               content_length > _limits.max_chunk_size ? "HTTP chunk exceeds configured chunk size limit"
+                                                                       : "HTTP body exceeds configured size limit",
+                               HTTP_STATUS_PAYLOAD_TOO_LARGE);
             result = static_cast<http_errno_t>(error = HPE_CB_CHUNK_HEADER); // what llhttp answers for its callback's refusal
         } else {
             http_resume(static_cast<http_t *>(this));
@@ -1635,13 +1639,14 @@ Parser<MessageType>::finish_parse(http_errno_t result) noexcept {
 /// on_chunk_header()'s job (Huly QB-1280): the chunk whose size line just ended earns 16 octets of framing and twice its
 /// declared size, spent where the line is settled (settle_framing()): Go's rule for a chunked body's overhead
 /// (net/http/internal/chunked.go). The last chunk has no data to settle its line at, and a request's chunk past the chunk
-/// limit must not reach its data: llhttp is paused, and finish_parse() settles the line where the pause stands.
+/// limit, or past what the body's bound leaves, must not reach its data: llhttp is paused, and finish_parse() settles the
+/// line where the pause stands.
 template <typename MessageType>
 int
 Parser<MessageType>::credit_chunk(std::uint64_t size) noexcept {
     _framing_credit = chunk_framing_credit + 2 * static_cast<std::size_t>(std::min<std::uint64_t>(size, SIZE_MAX / 4));
     if constexpr (MessageType::type == HTTP_REQUEST)
-        if (size > _limits.max_chunk_size) [[unlikely]]
+        if (size > std::min(_limits.max_chunk_size, _body_bound - std::min(_body_bytes_seen, _body_bound))) [[unlikely]]
             return HPE_PAUSED;
     return size != 0 ? 0 : HPE_PAUSED;
 }

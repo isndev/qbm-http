@@ -625,8 +625,8 @@ A client kept in static storage is destroyed at process exit AFTER its thread's 
 - Assigning a C++-constructed `qb::json` with invalid UTF-8 to `Body` throws for const and rvalue JSON alike and clears partial output; a routed `Context::json` handler becomes a 500 instead of terminating the process.
 - HTTP/2 / HTTP/3 are TLS-only with ALPN; no plaintext h2c. HTTP/2 client `connect(nullptr)` for fire-and-forget.
 - `request_limits` defaults to `max_url_length` 8 KiB, `max_header_name_length` 1 KiB,
-  `max_header_value_length` 8 KiB, `max_headers_count` 100, `max_chunk_size` 16 MiB (HTTP/1.1)
-  and `max_body_size` 100 MiB. The HTTP/3 server starts with a 64 MiB body limit.
+  `max_header_value_length` 8 KiB, `max_headers_count` 100, `max_chunk_size` 0 (HTTP/1.1: no limit
+  of its own, a chunk is held to what the body may still take) and `max_body_size` 100 MiB. The HTTP/3 server starts with a 64 MiB body limit.
 - The request limits are the server's `set_request_limits(qb::http::request_limits)` on HTTP/1.1, HTTP/2, HTTP/3 and
   the dual stack alike (0 = none; read live, so they apply to requests that arrive after the call; defaults the
   `protocol_limits` constants -- a 100 MiB body, 64 MiB on h3, which also bounds a field section at the 1 MiB it

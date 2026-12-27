@@ -4417,10 +4417,9 @@ TEST(Http1ClientTest, ASwitchWithNoRequestInFlightRetiresTheConnection) {
     drain_client_callbacks();
 }
 
-// What qb writes, qb reads, at the default limits (Huly QB-1248): a chunked body past the 16 MiB chunk limit -- which the
-// serializers write as one chunk, the chunk serializer as frames of at most the limit -- goes from a qb client to a qb
-// server and back. With the chunk limit checked at the chunk-size line and the serializer writing one chunk, the
-// server answered 413 and the client failed the response.
+// What qb writes, qb reads, at the default limits (Huly QB-1248): a chunked body past 16 MiB -- which the serializers write
+// as one chunk, the chunk serializer as frames of 64 KiB -- goes from a qb client to a qb server and back. So does one that
+// comes as a single chunk, which is what qb 3.3.0's client writes (Huly QB-1421).
 namespace http1_chunked_round_trip_test {
 constexpr std::size_t kSize = qb::http::protocol_limits::MAX_CHUNK_SIZE + 5;
 
@@ -4450,7 +4449,7 @@ Session::Session(Server &server)
     : session(server) {}
 } // namespace http1_chunked_round_trip_test
 
-TEST(Http1ClientTest, AChunkedBodyPastTheChunkLimitGoesFromQbToQbBothWays) {
+TEST(Http1ClientTest, AChunkedBodyPast16MiBGoesFromQbToQbBothWays) {
     using namespace http1_chunked_round_trip_test;
     qb::http::test::ServerThread<Server> thread([](Server &server) {
         if (server.transport().listen_v4(0, "127.0.0.1") != 0)
@@ -4468,6 +4467,15 @@ TEST(Http1ClientTest, AChunkedBodyPastTheChunkLimitGoesFromQbToQbBothWays) {
     auto sized    = qb::http::run_sync(client->push_request(std::move(upload)));
     EXPECT_EQ(sized.status(), qb::http::status::OK) << "the server refused a qb client's chunked body";
     EXPECT_EQ(sized.body().template as<std::string>(), std::to_string(kSize));
+
+    char line[32];
+    std::snprintf(line, sizeof line, "%zx\r\n", kSize);
+    raw_socket old(thread.port());
+    old.send_all(std::string("POST /size HTTP/1.1\r\nHost: a\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n") + line
+                 + std::string(kSize, 'o') + "\r\n0\r\n\r\n");
+    const auto answer = old.read_until("\r\n\r\n" + std::to_string(kSize));
+    EXPECT_EQ(answer.rfind("HTTP/1.1 200 ", 0), 0u) << "the server refused a body in one chunk: " << answer;
+    EXPECT_NE(answer.find("\r\n\r\n" + std::to_string(kSize)), std::string::npos) << answer;
 
     auto big = qb::http::run_sync(client->push_request(request(qb::http::method::GET, "/big")));
     EXPECT_EQ(big.status(), qb::http::status::OK) << "the client refused a qb server's chunked body";
