@@ -291,7 +291,7 @@ These write the request line / status line, the headers, and the body to the out
 
 `out << qb::http::MessageHead{msg}` writes the start line and the header section and nothing after them — no body, no last-chunk — with the same validation. The HTTP/1.1 server session serializes every `HEAD` response that way, whatever framing headers it carries, and it is the head to write before a body you stream yourself as `Chunk`s.
 
-<!-- src: qbm/http/src/qbm/http/message_base.h:394-400; qbm/http/src/qbm/http/request.h:439; qbm/http/src/qbm/http/response.h:642 -->
+<!-- src: qbm/http/src/qbm/http/message_base.h:399-405; qbm/http/src/qbm/http/request.h:439; qbm/http/src/qbm/http/response.h:642 -->
 
 ## After the upgrade: WebSocket
 
