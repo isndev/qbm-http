@@ -4671,6 +4671,29 @@ TEST(HTTP2ServerProtocol, AContentLengthOverTheServerCapIsAnswered413BeforeTheBo
     EXPECT_FALSE(last_rst_stream_error(io.output, 1).has_value()) << "the request at the cap is untouched";
 }
 
+// A request keeps the limits it began under, its body's and its trailers': a change applies to the requests that follow
+// (Huly QB-1437). A body accepted on its declared length was refused half read.
+TEST(HTTP2ServerProtocol, ARequestKeepsTheLimitsItBeganUnder) {
+    CappedHttp2FakeIO    io;
+    CappedServerProtocol protocol(io);
+    io.limits.max_body_size = 8;
+    do_handshake(protocol, io);
+
+    open_capped_post(protocol, io, 1, 8);
+    io.limits.max_body_size           = 4;
+    io.limits.max_header_value_length = 1;
+    push_frame(io, FrameType::DATA, 0, 1, {'0', '1', '2', '3', '4', '5', '6', '7'});
+    push_frame(io, FrameType::HEADERS, qb::protocol::http2::FLAG_END_HEADERS | qb::protocol::http2::FLAG_END_STREAM, 1,
+               encode_hpack_headers({{"x-check", "sum"}}));
+    drive(protocol, io);
+    EXPECT_EQ(io.request_count, 1) << "accepted on its declared length, refused half read";
+    EXPECT_FALSE(last_rst_stream_error(io.output, 1).has_value());
+
+    open_capped_post(protocol, io, 3, 5); // the next one, under the new limits
+    EXPECT_EQ(io.request_count, 1);
+    EXPECT_FALSE(emitted_header_blocks(io.output, 3).empty());
+}
+
 // The cap is the server's: read live, so the next request is judged under a new value; 0 means none.
 TEST(HTTP2ServerProtocol, TheServerCapIsReadLiveAndZeroMeansNone) {
     CappedHttp2FakeIO    io;

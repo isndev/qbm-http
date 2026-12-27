@@ -1187,6 +1187,9 @@ private:
         /// The size of the section being read, as RFC 9114 §4.2.2 counts it, against detail::max_field_section_size
         /// (Huly QB-1196).
         std::uint64_t field_section_size = 0;
+        /// The limits of the message, read as its header section begins, normalized: a server's request keeps them to its
+        /// end, a change applies to the requests that follow (Huly QB-1437). A client's body limit is read live (body_limit()).
+        qb::http::request_limits limits;
         /// What the last sweep saw of this stream: read and written by the sweep alone (cleanup_idle_streams(), Huly QB-1304).
         struct {
             std::chrono::steady_clock::time_point since{};          ///< the sweep that last saw it move, or saw its turn begin
@@ -1793,16 +1796,28 @@ private:
         });
     }
 
-    // A client reads its response limit. Servers and older transport owners expose the HTTP/3 hook.
-    [[nodiscard]] std::uint64_t
-    body_limit() const {
+    /// The limits of a message that begins: those in force, and the body limit its owner sets, the largest size for none.
+    [[nodiscard]] qb::http::request_limits
+    limits_of_a_message_begun() const {
+        auto        limits = request_limits_in_force();
+        std::size_t body   = 0;
+        if constexpr (requires { _owner.max_http3_body_size(); }) // servers, and older transport owners
+            body = _owner.max_http3_body_size();
+        limits.max_body_size = body != 0 ? body : std::numeric_limits<std::size_t>::max();
+        return limits;
+    }
+
+    /// The body limit of the message on @p st, the largest size for none: a client's response limit, read now, or the one the
+    /// request began under.
+    [[nodiscard]] std::size_t
+    body_limit(stream_state const &st) const {
         if constexpr (requires { _owner.max_body_size(); }) {
-            if (_role == role::client)
-                return _owner.max_body_size();
+            if (_role == role::client) {
+                const std::size_t limit = _owner.max_body_size();
+                return limit != 0 ? limit : std::numeric_limits<std::size_t>::max();
+            }
         }
-        if constexpr (requires { _owner.max_http3_body_size(); })
-            return _owner.max_http3_body_size();
-        return 0;
+        return st.limits.max_body_size;
     }
 
     static int
@@ -1817,8 +1832,7 @@ private:
                 return 0; // reset already: the rest of what the peer had in flight is dropped
             }
             const auto current_size = me->_role == role::server ? st.request.body().size() : st.response.body().size();
-            const auto limit        = me->body_limit();
-            if (limit != 0 && current_size + datalen > limit) {
+            if (current_size + datalen > me->body_limit(st)) {
                 // Refuse the STREAM, not the connection. This callback used to fail, which
                 // fails nghttp3_conn_read_stream2, and read_stream() answers that by closing the
                 // connection: every other exchange multiplexed on it went down with the
@@ -1860,7 +1874,9 @@ private:
     static int
     begin_headers_cb(nghttp3_conn *, int64_t stream_id, void *conn_user_data, void *) {
         return guard_callback(conn_user_data, [&]() -> int {
-            auto &st          = self(conn_user_data)->state_for(static_cast<std::uint64_t>(stream_id));
+            auto *me          = self(conn_user_data);
+            auto &st          = me->state_for(static_cast<std::uint64_t>(stream_id));
+            st.limits         = me->limits_of_a_message_begun();
             st.response_begun = true; // a header section, interim or final: a response begun on a client's stream (QB-1284)
             st.incoming_headers.release();
             st.incoming_header_fields     = 0;
@@ -1894,8 +1910,8 @@ private:
             }
             // The field limits are of regular fields, as HTTP/1.1 and HTTP/2 apply them: pseudo-headers are the request
             // line, whose `:path` has the target's limit below.
-            const auto limits = me->request_limits_in_force();
-            const bool pseudo = header_name.front() == ':';
+            const auto &limits = st.limits;
+            const bool  pseudo = header_name.front() == ':';
             // The section is bounded too: its size as RFC 9114 §4.2.2 counts it -- every field's name and value, and 32
             // bytes -- against the SETTINGS_MAX_FIELD_SECTION_SIZE the connection advertises, which nghttp3 does not
             // enforce (Huly QB-1196: 1.18.0 delivered sections of 72 KiB to 800 KiB past the 64 KiB then advertised). A
@@ -1988,12 +2004,9 @@ private:
             }
             // A request declaring a body over the server's cap is answered before a byte of it is read, as
             // HTTP/1.1 and HTTP/2 answer it (Huly QB-168).
-            if (me->_role == role::server && st.expected_content_length) {
-                const auto limit = me->body_limit();
-                if (limit != 0 && *st.expected_content_length > limit) {
-                    me->answer_refused_request(static_cast<std::uint64_t>(stream_id), st, qb::http::status::PAYLOAD_TOO_LARGE);
-                    return 0;
-                }
+            if (me->_role == role::server && st.expected_content_length && *st.expected_content_length > st.limits.max_body_size) {
+                me->answer_refused_request(static_cast<std::uint64_t>(stream_id), st, qb::http::status::PAYLOAD_TOO_LARGE);
+                return 0;
             }
             return 0;
         });

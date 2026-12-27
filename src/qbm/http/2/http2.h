@@ -752,8 +752,8 @@ public:
     /**
      * @brief Protocol hook: the request limits, the server's `request_limits()` read live (Huly QB-168, QB-94).
      *
-     * Read by both protocols this session can run: HTTP/2 when a request's header block ends and on every
-     * DATA frame, the HTTP/1.1 fallback when a request begins. A server without the setting keeps the
+     * Read by both protocols this session can run: HTTP/2 when a request's header block ends, for the whole of that
+     * request (Huly QB-1437), the HTTP/1.1 fallback when a request begins. A server without the setting keeps the
      * defaults, `protocol_limits`' constants. Public because the protocols detect it through a
      * `requires`-expression, which would not see a private member.
      */

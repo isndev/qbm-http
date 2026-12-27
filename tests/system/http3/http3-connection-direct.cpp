@@ -2118,6 +2118,39 @@ TEST(Http3ConnectionDirect, ServerAnswersAPathOverItsLimitWith414) {
     expect_answered(pair, 4, qb::http::status::URI_TOO_LONG);
 }
 
+/**
+ * @test A request keeps the limits it began under, its body's and its trailers'
+ * @brief Huly QB-1437: the limits were read again at each field and each piece of the body: a body accepted on its declared
+ *        length was refused half read. A change applies to the requests that follow, as on HTTP/1.1.
+ */
+TEST(Http3ConnectionDirect, ARequestKeepsTheLimitsItBeganUnder) {
+    struct ChangingOwner : LimitedServerOwner {
+        [[nodiscard]] std::uint64_t
+        max_http3_body_size() const noexcept {
+            return limits.max_body_size;
+        }
+    };
+    ChangingOwner             owner;
+    connection<ChangingOwner> server{owner, 1, connection<ChangingOwner>::role::server};
+    ASSERT_TRUE(server.bind_local_streams());
+    const auto post = [](std::string const &length) {
+        return h3_headers_frame(
+            0, {{":method", "POST"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/upload"}, {"content-length", length}});
+    };
+    owner.limits.max_body_size = 8;
+    ASSERT_TRUE(server.read_stream(0, post("8"), false));
+    owner.limits.max_body_size           = 4;
+    owner.limits.max_header_value_length = 1;
+    ASSERT_TRUE(server.read_stream(0, h3_data_frame("01234567"), false));
+    ASSERT_TRUE(server.read_stream(0, h3_headers_frame(0, {{"x-check", "sum"}}), true));
+    EXPECT_EQ(owner.requests.size(), 1u) << "accepted on its declared length, refused half read";
+    EXPECT_TRUE(owner.stops.empty());
+
+    ASSERT_TRUE(server.read_stream(4, post("8"), false)); // the next one, under the new limits
+    EXPECT_EQ(owner.requests.size(), 1u);
+    EXPECT_TRUE(stopped_without_error(owner, 4));
+}
+
 TEST(Http3ConnectionDirect, ServerAnswersFieldsOverTheLimitsWith431) {
     qb::http::request_limits limits;
     limits.max_header_name_length  = 8;

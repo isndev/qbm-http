@@ -1509,7 +1509,8 @@ public:
      *        no limit of that kind.
      *
      * Same call on the HTTP/1.1, HTTP/2 and dual-stack servers. Read live: a request whose header section
-     * ends after the call is judged under the new limits. A request over a limit is answered on its stream --
+     * begins after the call is judged under the new limits, to its end (Huly QB-1437). A request over a limit is
+     * answered on its stream --
      * `414 URI Too Long` for its `:path`, `431 Request Header Fields Too Large` for a field name, a field value
      * or the number of fields of its header or trailer section, `413 Content Too Large` for a declared
      * `content-length` or for DATA that passes the body limit -- then STOP_SENDING with `H3_NO_ERROR` asks the

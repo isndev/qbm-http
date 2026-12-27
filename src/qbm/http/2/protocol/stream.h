@@ -28,6 +28,7 @@
 #include <qb/system/container/unordered_set.h> // for qb::unordered_set (previously picked up transitively via listener.h)
 #include <qb/system/time.h>                    // for qb::duration (canonical time-span type)
 
+#include "../../1.1/protocol/base.h" // request_limits, what a server reads a request under
 #include "../../request.h"
 #include "../../response.h"
 #include "./frames.h" // For Http2PriorityData, ErrorCode, frame constants, DEFAULT_SETTINGS_INITIAL_WINDOW_SIZE
@@ -342,9 +343,10 @@ struct Http2StreamedBody {
 struct Http2ServerStream : public Http2StreamBase {
     // Application-specific members for server side. The request's method and URI are assembled_request's own:
     // a `method` string, a `request_uri` and an `application_tracking_id` nothing read sat here until Huly QB-1215.
-    qb::http::Request assembled_request;          ///< Request being assembled
-    bool              request_dispatched = false; ///< Request has been dispatched
-    bool              response_sent      = false; ///< Tracks if initial HEADERS frame for response was sent
+    qb::http::Request        assembled_request; ///< Request being assembled
+    qb::http::request_limits limits;            ///< The server's as the request began, normalized: its body and its trailers' (Huly QB-1437)
+    bool                     request_dispatched = false; ///< Request has been dispatched
+    bool                     response_sent      = false; ///< Tracks if initial HEADERS frame for response was sent
 
     /// The request is completed by a frame after the HEADERS that created the stream -- a CONTINUATION, its body, its
     /// trailers -- so its dispatch restarts the Rapid Reset guard's window (window_start); completed by that HEADERS, its

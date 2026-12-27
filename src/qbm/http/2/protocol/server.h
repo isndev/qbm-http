@@ -537,7 +537,7 @@ public:
             this->conditionally_send_connection_window_update(); // its connection credit comes back, as on the 413 path
             return;
         }
-        if (body_pipe.size() + data_event.payload.data_payload.size() > max_request_body_size()) [[unlikely]] {
+        if (body_pipe.size() + data_event.payload.data_payload.size() > stream.limits.max_body_size) [[unlikely]] {
             // Answered, not reset: 413 on the stream, then NO_ERROR (refuse_request, Huly QB-168), before the
             // frame is appended. Its bytes are dropped with the rest; its connection credit comes back as a
             // closed stream's does.
@@ -2254,20 +2254,6 @@ private:
     }
 
     /**
-     * @brief The request body limit alone (`set_max_body_size`, Huly QB-168), read on every DATA frame: the largest
-     *        size when it is 0, which means none.
-     */
-    [[nodiscard]] std::size_t
-    max_request_body_size() noexcept {
-        if constexpr (requires(IO_Handler &io) { io.http_request_limits(); }) {
-            const std::size_t cap = this->_io.http_request_limits().max_body_size;
-            return cap == 0 ? std::numeric_limits<std::size_t>::max() : cap;
-        } else {
-            return qb::http::protocol_limits::MAX_BODY_SIZE;
-        }
-    }
-
-    /**
      * @brief Answer a request refused for a limit on its own stream (Huly QB-168, QB-94): @p status with an
      *        empty body and END_STREAM, then RST_STREAM(NO_ERROR), which asks the client to stop sending
      *        what is left of the request without an error -- a complete response sent before the request
@@ -2474,12 +2460,15 @@ private:
         _current_header_block_fragment.clear(); // Clear for next use
         stream.expecting_continuation = false;
 
-        // The server's request limits (Huly QB-94), read once per block: a field name, a field value or a field
-        // count over them is answered 431, a `:path` over its own 414 -- once the block is known well-formed, a
-        // malformed one staying the stream error it is.
-        const qb::http::request_limits limits             = request_limits_in_force();
-        std::size_t                    fields             = 0;
-        bool                           fields_over_limits = over_header_list_size;
+        // The server's request limits (Huly QB-94), read as the request begins and kept for its body and its trailers: a
+        // change applies to the requests that follow (Huly QB-1437). A field name, a field value or a field count over
+        // them is answered 431, a `:path` over its own 414 -- once the block is known well-formed, a malformed one
+        // staying the stream error it is.
+        if (!is_trailers_block)
+            stream.limits = request_limits_in_force();
+        const qb::http::request_limits &limits             = stream.limits;
+        std::size_t                     fields             = 0;
+        bool                            fields_over_limits = over_header_list_size;
 
         if (!is_trailers_block) { // Main headers (request)
             stream.headers_received_main = true;
@@ -2653,7 +2642,7 @@ private:
 
             if (stream.end_stream_received) { // end_stream_received would have been set by on(HeadersFrame) if END_STREAM was on the header
                 this->dispatch_complete_request(stream.id, stream);
-            } else if (stream.expected_content_length && *stream.expected_content_length > max_request_body_size()) [[unlikely]] {
+            } else if (stream.expected_content_length && *stream.expected_content_length > limits.max_body_size) [[unlikely]] {
                 // A declared body over the cap is answered before a byte of it is read, like HTTP/1.1's
                 // (Huly QB-168): 413 on the stream, then NO_ERROR. A block that also ends the stream is a
                 // content-length mismatch above, malformed before it is too large.
