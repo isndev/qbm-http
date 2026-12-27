@@ -19,12 +19,14 @@
  */
 #pragma once
 
+#include <cassert>
 #include <cstddef>
 #include <exception>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
+#include <qb/io/async/listener.h>
 #include <qb/utility/owned_callable.h>
 #include "../logger.h"
 
@@ -57,6 +59,20 @@ contained([[maybe_unused]] char const *const client, Fn &&fn, [[maybe_unused]] c
 inline void
 escaped(char const *const client) noexcept {
     contained(client, [] { throw; });
+}
+
+/**
+ * @brief Stops a Debug build where a client is destroyed directly by a callback of its own (Huly QB-1363).
+ * @details The call that runs the callback goes on with the client: undefined behaviour, as in 3.3.0. A client whose
+ *          callback owned the last reference never comes here under one: it is held to the end of the call. `std::exit()`
+ *          from a callback is legal, and ends the thread's loop before the clients in static storage.
+ * @param calls The callbacks of the client on the stack.
+ */
+inline void
+assert_not_destroyed_by_its_callback([[maybe_unused]] std::size_t const calls) noexcept {
+    assert((calls == 0 || qb::io::async::detail::thread_loop().phase != qb::io::async::detail::thread_loop_phase::alive)
+           && "an HTTP client was destroyed by its own callback: let the callback own the last reference, or call disconnect() and "
+              "destroy the client once the callback has returned");
 }
 
 /**

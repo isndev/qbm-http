@@ -205,7 +205,7 @@ These are the levers that matter, grounded in how the types are built rather tha
 <!-- src: qbm/http/src/qbm/http/1.1/http.h:1657-1709; qbm/http/src/qbm/http/1.1/client.cpp:139-152,178-209; qbm/http/src/qbm/http/response.cpp:382-405; qbm/http/src/qbm/http/middleware/compression.h:423-463 -->
 
 - **Set the timeout before the push.** On all three persistent clients, each request keeps the limit in force when accepted, including each batch member. A coroutine pushes at the first await. Time spent queued, connecting and retrying counts. A later `set_request_timeout()` changes only future requests. Zero or less gives them no limit.
-  <!-- src: qbm/http/src/qbm/http/1.1/client.h:337-343; qbm/http/src/qbm/http/2/client.h:647-653; qbm/http/src/qbm/http/3/client.h:605-611 -->
+  <!-- src: qbm/http/src/qbm/http/1.1/client.h:340-346; qbm/http/src/qbm/http/2/client.h:650-656; qbm/http/src/qbm/http/3/client.h:607-613 -->
 
 ### Never block the event loop
 

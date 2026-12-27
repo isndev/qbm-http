@@ -435,8 +435,9 @@ public:
      * @note Ownership: a client a @c std::shared_ptr owns may drop its last reference from its own callbacks -- a
      *       response's, a failure's, a connect callback --: the dispatch that runs the callback holds it to its end, and it
      *       is released on the next loop turn (kept, when that deferral cannot be allocated, until the next entry releases
-     *       it). A client owned otherwise and destroyed from its own callback is undefined behaviour, as in 3.3.0
-     *       (Huly QB-1284).
+     *       it). A client destroyed directly from its own callback is undefined behaviour, as in 3.3.0: let the callback
+     *       own the last reference, or call `disconnect()` and destroy the client once the callback has returned. A Debug
+     *       build of the module stops there and says so (Huly QB-1363).
      */
     explicit Client(std::string const &base_uri);
     /**
@@ -446,8 +447,9 @@ public:
      * @note Ownership: a client a @c std::shared_ptr owns may drop its last reference from its own callbacks -- a
      *       response's, a failure's, a connect callback --: the dispatch that runs the callback holds it to its end, and it
      *       is released on the next loop turn (kept, when that deferral cannot be allocated, until the next entry releases
-     *       it). A client owned otherwise and destroyed from its own callback is undefined behaviour, as in 3.3.0
-     *       (Huly QB-1284).
+     *       it). A client destroyed directly from its own callback is undefined behaviour, as in 3.3.0: let the callback
+     *       own the last reference, or call `disconnect()` and destroy the client once the callback has returned. A Debug
+     *       build of the module stops there and says so (Huly QB-1363).
      */
     explicit Client(qb::io::uri const &uri);
     /**

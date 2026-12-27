@@ -673,4 +673,20 @@ TEST_F(Http2ClientStaticExitOnceDeathTest, ACoroutineParkedOnARequestAndExitFrom
     EXPECT_EXIT(run_h2(h2::coroutine, site::coroutine), ::testing::ExitedWithCode(0), stderr_is(verdict(0, 0, 0, 0, 0, 0, 0), abandoned(2)));
 }
 
+// The call that runs a callback goes on with its client: one the callback destroys directly, no shared owner holding it, is
+// undefined behaviour, and a Debug build of the module says so (Huly QB-1363). std::exit() from the callback is legal.
+TEST(Http2ClientDeathTest, AClientDestroyedByItsOwnCallbackStopsADebugBuildAndExitDoesNot) {
+    qb::io::async::init(); // the thread's loop, as in any program that has a client
+    auto plain = std::make_unique<qb::http2::Client>("https://127.0.0.1:1/");
+#ifndef NDEBUG
+    EXPECT_DEATH((void) plain->connect([&plain](bool, std::string const &) { plain.reset(); }), "destroyed by its own callback");
+#endif
+    EXPECT_EXIT(
+        {
+            static auto kept = std::move(plain);
+            (void) kept->connect([](bool, std::string const &) { std::exit(0); });
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+
 } // namespace http2_client_static_exit_test

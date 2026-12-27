@@ -456,7 +456,7 @@ The transformation belongs to the path you choose. With `QB_HAS_COMPRESSION`, HT
 On a persistent HTTP/1.1 client, time spent compressing the body counts toward the request timeout.
 Each request keeps the limit set at its push, including each batch member. For coroutines the push occurs at
 the first await. A later `set_request_timeout()` affects only future requests. Zero or less gives them no limit.
-<!-- src: qbm/http/src/qbm/http/1.1/client.h:337-343; qbm/http/src/qbm/http/1.1/client.cpp:139-164,891-896 -->
+<!-- src: qbm/http/src/qbm/http/1.1/client.h:340-346; qbm/http/src/qbm/http/1.1/client.cpp:139-164,892-897 -->
 
 ## Pitfalls
 

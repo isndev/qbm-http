@@ -366,6 +366,7 @@ Client::Client(qb::io::uri const &uri) {
 }
 
 Client::~Client() {
+    qb::http::detail::assert_not_destroyed_by_its_callback(_callback_depth);
     // The destruction contract of the three HTTP clients (Huly QB-1246): every request in flight or queued hears once, every
     // connect() still waiting hears `false` once -- disconnect() below answers both --, and from `_destroying` on nothing is
     // accepted, armed or connected: a request pushed from one of those callbacks is answered inside its push, a connect()

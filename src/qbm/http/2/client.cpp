@@ -183,6 +183,7 @@ Client::Client(const qb::io::uri &uri)
 
 Client::~Client() {
     LOG_HTTP_DEBUG_PA(_client_id, "HTTP/2 Client destructor called");
+    qb::http::detail::assert_not_destroyed_by_its_callback(static_cast<std::size_t>(_callback_depth));
     // The destruction contract of the three HTTP clients (Huly QB-1246): every request in flight or queued hears once, every
     // connect() still waiting hears `false` once, and from `_destroying` on nothing is accepted, armed or connected -- a request
     // pushed from one of those callbacks is answered inside its push, a connect() refused by its return value alone. In static

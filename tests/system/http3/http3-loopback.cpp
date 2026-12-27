@@ -2646,6 +2646,22 @@ TEST_F(Http3LoopbackTest, AClientWithNoSharedOwnerIsToldOnceInsideTheCallOfAnAtt
     EXPECT_EQ(told.size(), 1u) << "told again by the loop";
 }
 
+// The call that runs a callback goes on with its client: one the callback destroys directly, no shared owner holding it, is
+// undefined behaviour, and a Debug build of the module says so (Huly QB-1363). std::exit() from the callback is legal.
+TEST(Http3LoopbackDeathTest, AClientDestroyedByItsOwnCallbackStopsADebugBuildAndExitDoesNot) {
+    qb::io::async::init(); // the thread's loop, as in any program that has a client
+    auto plain = std::make_unique<qb::http3::Client>("https://255.255.255.255:1");
+#ifndef NDEBUG
+    EXPECT_DEATH((void) plain->connect([&plain](bool, std::string const &) { plain.reset(); }), "destroyed by its own callback");
+#endif
+    EXPECT_EXIT(
+        {
+            static auto kept = std::move(plain);
+            (void) kept->connect([](bool, std::string const &) { std::exit(0); });
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+
 // The awaiter of the coroutine connect() asks connect() when it is awaited. Awaited from a callback of a close -- a
 // coroutine resumed by a loop pumped there, or started by hand, as here -- it completes `false`, "HTTP/3 connection is
 // closing", without waiting for a connection, and nothing is queued for it: connect(callback) queues an attempt for the

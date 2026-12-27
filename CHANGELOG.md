@@ -260,8 +260,9 @@ All notable changes to the qbm-http module are documented here. The format is ba
 - **The HTTP/3 client's ownership against its own callbacks is written at its constructors (Huly QB-1284).** A client
   that a `std::shared_ptr` owns, as `make_client()` gives it, may drop its last reference from its own callbacks: a
   response's, a failure's, a connect callback. The client lives until that callback has returned, and is released on
-  the next loop turn, or at its next entry when that deferral cannot be allocated. A client owned otherwise and
-  destroyed from its own callback is undefined behaviour, as in 3.3.0.
+  the next loop turn, or at its next entry when that deferral cannot be allocated. A client destroyed directly from
+  its own callback is undefined behaviour, as in 3.3.0; a Debug build of the module stops there and says so, for the
+  three clients (Huly QB-1363).
 
 - **A server's lifetime against its own callbacks is written down, the same for HTTP/1.1, HTTP/2 and HTTP/3 (Huly
   QB-1284).** Do not destroy a server from inside its own handlers, hooks, middleware, cancel or completion callbacks,

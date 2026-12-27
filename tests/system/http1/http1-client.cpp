@@ -2240,6 +2240,22 @@ TEST(Http1ClientTest, AClientWithNoSharedOwnerRefusesEachConnectOnceInsideTheCal
     EXPECT_FALSE(plain.connect(nullptr));
 }
 
+// The call that runs a callback goes on with its client: one the callback destroys directly, no shared owner holding it, is
+// undefined behaviour, and a Debug build of the module says so (Huly QB-1363). std::exit() from the callback is legal.
+TEST(Http1ClientDeathTest, AClientDestroyedByItsOwnCallbackStopsADebugBuildAndExitDoesNot) {
+    qb::io::async::init(); // the thread's loop, as in any program that has a client
+    auto plain = std::make_unique<qb::http1::Client>("http://127.0.0.1:1/");
+#ifndef NDEBUG
+    EXPECT_DEATH((void) plain->connect([&plain](bool, std::string const &) { plain.reset(); }), "destroyed by its own callback");
+#endif
+    EXPECT_EXIT(
+        {
+            static auto kept = std::move(plain);
+            (void) kept->connect([](bool, std::string const &) { std::exit(0); });
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+
 // Regression: a user response callback is invoked from the protocol's noexcept
 // onMessage dispatch. Before the invoke_user_callback chokepoint, an exception
 // thrown by the callback escaped that noexcept boundary and called

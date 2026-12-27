@@ -227,6 +227,9 @@ public:
      *          its thread's event loop (`listener::current`, which `exit()` destroys first): the callbacks then run
      *          there, where nothing can be asked of the loop any more -- no timer, no connection (Huly QB-1246). The
      *          coroutine forms need nothing: the coroutines parked on them were destroyed with the loop.
+     * @note A client destroyed directly from its own callback is undefined behaviour, as in 3.3.0: let the callback own the
+     *       last reference, or call `disconnect()` and destroy the client once the callback has returned. A Debug build of
+     *       the module stops there and says so (Huly QB-1363).
      */
     ~Client();
 
