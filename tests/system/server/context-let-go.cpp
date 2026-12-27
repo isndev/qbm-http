@@ -20,7 +20,10 @@
 #include <algorithm>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -251,4 +254,112 @@ TYPED_TEST(ContextLetGo, BesideASessionThatOutlivesItsServer) {
     this->stream.reset();
     this->kept.reset();
     EXPECT_EQ(this->ends(), 1);
+}
+
+// A handler that hands the connection of its own request over, before it returns: the session has not kept the context yet,
+// and nothing of the connection's end reaches the request later. It is cancelled as the handler returns, for the reason any
+// extraction gives, and its context let go of there -- the program still holding the session (Huly QB-1402). One the handler
+// answered or suppressed is not cancelled, and none of its answer leaves: the connection is its next owner's.
+namespace context_let_go_test {
+
+template <typename Protocol>
+class HandedOverByItsHandler : public ::testing::Test {
+protected:
+    using Session = typename Protocol::Session;
+    using Ctx     = qb::http::Context<Session>;
+
+    enum class then { nothing, suppressed, answers, streams };
+
+    std::shared_ptr<Session>                           session; // outlives the server
+    std::unique_ptr<typename Protocol::Server>         server;
+    std::optional<typename Session::transport_io_type> taken;
+    std::weak_ptr<Ctx>                                 asked;
+    int                                                ended = 0;
+    std::optional<std::string>                         reason;
+    std::optional<std::pair<int, std::string>>         answer;
+
+    void
+    SetUp() override {
+        qb::io::async::init();
+        ASSERT_TRUE(qb::http::test::certs_available());
+    }
+    void
+    handle(std::shared_ptr<Ctx> const &ctx, then const what) {
+        ctx->add_lifecycle_hook([this](Ctx &self, HookPoint const point) {
+            if (point != HookPoint::REQUEST_COMPLETE)
+                return;
+            ++ended;
+            if (self.is_cancelled())
+                reason = self.cancellation_reason();
+        });
+        asked   = ctx;
+        session = ctx->session();
+        if (what == then::suppressed)
+            ctx->suppress_response();
+        auto transfer = server->extractSession(session->id());
+        ASSERT_TRUE(transfer.second);
+        taken = std::move(transfer.first);
+        EXPECT_FALSE(ctx->is_cancelled()) << "its handler is still running";
+        if (what == then::answers)
+            ctx->text("the handler's");
+        if (what == then::streams) {
+            const auto stream = ctx->begin_stream();
+            ASSERT_NE(stream, nullptr);
+            static_cast<void>(stream->write("the handler's"));
+            stream->end();
+        }
+    }
+    void
+    run(then const what) {
+        server = std::make_unique<typename Protocol::Server>();
+        server->router().get("/over", [this, what](std::shared_ptr<Ctx> ctx) { handle(ctx, what); });
+        server->router().compile();
+        const auto origin = Protocol::listen(*server);
+        auto       client = std::make_shared<typename Protocol::Client>(origin);
+        client->set_verify_peer(false);
+        ASSERT_TRUE(client->push_request(
+            qb::http::Request{qb::http::method::GET, qb::io::uri(origin + "/over")},
+            [this](qb::http::Response const &got) { answer.emplace(got.status().code(), got.body().template as<std::string>()); }));
+        ASSERT_TRUE(pump([this] { return taken.has_value(); }));
+        EXPECT_EQ(ended, 1) << "the session its program still holds keeps the context";
+        EXPECT_TRUE(asked.expired());
+        if (what == then::nothing)
+            EXPECT_EQ(reason, "Session extracted");
+        else
+            EXPECT_EQ(reason, std::nullopt);
+        EXPECT_FALSE(pump([this] { return answer.has_value(); }, 50ms)) << "the session answered on a connection it gave away";
+        if constexpr (!std::is_same_v<Protocol, Http2>) { // the next owner's bytes are the only ones the client reads
+            constexpr std::string_view bytes = "HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\nthe next owner's";
+            ASSERT_EQ(taken->write(bytes.data(), bytes.size()), static_cast<int>(bytes.size()));
+            ASSERT_TRUE(pump([this] { return answer.has_value(); }));
+            EXPECT_EQ(*answer, (std::pair<int, std::string>{200, "the next owner's"}));
+        }
+        taken->close();
+        session.reset();
+        EXPECT_EQ(ended, 1);
+        client.reset();
+        server.reset();
+        static_cast<void>(pump([] { return false; }, 20ms));
+    }
+};
+
+using HandedOver = ::testing::Types<Http1, Http2, Http1OnHttp2>; // a QUIC connection is not handed over
+TYPED_TEST_SUITE(HandedOverByItsHandler, HandedOver, Names);
+
+} // namespace context_let_go_test
+
+TYPED_TEST(HandedOverByItsHandler, ARequestLeftUnansweredIsCancelled) {
+    this->run(TestFixture::then::nothing);
+}
+
+TYPED_TEST(HandedOverByItsHandler, ARequestWhoseResponseIsSuppressedIsLetGo) {
+    this->run(TestFixture::then::suppressed);
+}
+
+TYPED_TEST(HandedOverByItsHandler, AnAnswerGivenAfterwardsDoesNotLeave) {
+    this->run(TestFixture::then::answers);
+}
+
+TYPED_TEST(HandedOverByItsHandler, AStreamBegunAfterwardsDoesNotLeave) {
+    this->run(TestFixture::then::streams);
 }

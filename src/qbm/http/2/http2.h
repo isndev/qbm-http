@@ -195,8 +195,9 @@ private:
     /// it wished (Huly QB-1248). Alive from the drain's deadline; stopped by
     /// connection_left().
     std::unique_ptr<qb::http::detail::loop_timer> _drain_delivery;
-    /// The connection ended, or left this session (connection_left()): its HTTP/2 protocol is no longer live to it.
-    bool _connection_left{false};
+    /// Why the connection is this session's no more -- it ended, or an extraction took it (connection_left()) --, once it is:
+    /// its HTTP/2 protocol is no longer live to it, and a request whose handler was still running then is cancelled for it.
+    std::optional<qb::http::detail::cancel_cause> _connection_left{};
     /// The lifetimes of the two protocols above (`watched`): expired once the object the pointer named is gone.
     std::weak_ptr<void> _http1_lifetime, _http2_lifetime;
     bool                _reclaiming_completed_contexts{false};
@@ -456,8 +457,8 @@ private:
     /// extracted the session arms no other -- and no tick is due any more, the sweep's nor the bound of the drain's
     /// last delivery. The timer objects stay (a tick may be what runs this).
     void
-    connection_left() noexcept {
-        _connection_left    = true;
+    connection_left(qb::http::detail::cancel_cause const cause) noexcept {
+        _connection_left    = cause;
         _stream_sweep_armed = false;
         if (_stream_sweep)
             _stream_sweep->setTimeout(qb::duration::zero());
@@ -1131,10 +1132,14 @@ private:
         if (_connection_left) // the hook extracted the session, or its connection ended: the request is no longer its own
             return;
         _http1_head  = request.method() == qb::http::method::HEAD;
-        auto context = _contexts[constants::HTTP11_STREAM_ID] = router().route(this->shared_from_this(), std::move(request));
+        auto context = router().route(this->shared_from_this(), std::move(request));
         if (!context) {
             LOG_HTTP_WARN_PA(this->id(), "HTTP/1.1 request not routed, disconnecting.");
             end_session(qb::http::DisconnectedReason::Undefined); // Consider a more specific reason like NoRouteFound
+        } else if (_connection_left) {
+            context->cancel(*_connection_left); // under the handler, as a stream's below (Huly QB-1402)
+        } else {
+            _contexts[constants::HTTP11_STREAM_ID] = std::move(context);
         }
     }
 
@@ -1167,7 +1172,7 @@ public:
             if (routed.stream_ended)
                 context->cancel(routed.reason);
             else
-                context->cancel(qb::http::detail::cancel_cause::session_disconnected);
+                context->cancel(*_connection_left);
         } else {
             // Only store valid contexts
             _contexts[stream_id] = std::move(context);
@@ -1237,7 +1242,7 @@ public:
     on(qb::io::async::event::extracted &&) {
         LOG_HTTP_DEBUG_PA(this->id(), "HTTP/2 session extracted.");
         this->stop(); // the watcher stops at once: this loop must not report the socket once another io_handler has it
-        connection_left();
+        connection_left(qb::http::detail::cancel_cause::session_extracted);
         cancel_all_streams(); // the producers are told first: the cancellation of a context then resets nothing (Huly QB-86)
         while (!_contexts.empty()) {
             auto contexts = std::exchange(_contexts, {});                                   // out of the session first: a hook a
@@ -1276,7 +1281,7 @@ public:
         } else {
             LOG_HTTP_INFO_PA(this->id(), "Disconnected. Reason code: " << e.reason);
         }
-        connection_left();
+        connection_left(qb::http::detail::cancel_cause::session_disconnected);
         cancel_all_streams(); // the producers are told first (Huly QB-86)
         while (!_contexts.empty()) {
             auto contexts = std::exchange(_contexts, {});

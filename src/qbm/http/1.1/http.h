@@ -199,6 +199,9 @@ private:
     bool _draining{false};   ///< The server drains (http1_begin_drain()): the last request received is answered `close`
     bool _drain_cut{false};  ///< Closed by the drain while idle: it reports DisconnectedReason::ServerDraining
     bool _reading_held{false}; ///< The queue passed its bound: the session suspended its reading until it drains (queue_request())
+    /// Why the connection is this session's no more -- it ended, or an extraction took it --, once it is. A request whose handler
+    /// was still running then is not the session's yet: start_request() cancels it, as HTTP/2 does (Huly QB-1402).
+    std::optional<qb::http::detail::cancel_cause> _connection_left{};
     /// The active context's incremental body while its head is out and its end() is not (Huly QB-86). Weak: the
     /// producer owns the stream; a stream dropped without end() aborts, which reaches stream_abort().
     std::weak_ptr<ResponseStream<Derived>> _stream{};
@@ -314,6 +317,11 @@ private:
                 return;
             }
 
+            if (_connection_left) [[unlikely]] {    // under the handler: nothing answers the request any more (Huly QB-1402)
+                context->cancel(*_connection_left); // a no-op for one it answered or suppressed
+                _ready_response.reset();
+                return;
+            }
             _context = std::move(context);
             drain_ready_response();
         } catch (const std::exception &e) {
@@ -558,6 +566,7 @@ private:
         // registered in the current backend until the session destructor runs,
         // causing spurious read events to fire in the wrong handler.
         this->stop();
+        _connection_left = qb::http::detail::cancel_cause::session_extracted;
         if (_stream_live) // the transport leaves under a response it cut: whoever ends its stream must not say it is whole
             mark_cut_tls_stream();
         cancel_live_stream();
@@ -579,6 +588,7 @@ private:
      */
     void
     on(qb::io::async::event::disconnected &&e) {
+        _connection_left = qb::http::detail::cancel_cause::session_disconnected;
         if (_stream_live) // whoever ended the connection, a streamed response is cut: TLS says so, before any handler runs
             end_cut_tls_stream();
         // The close that follows the last response (close_after_response()) ends without a reason of the io's own: it is
@@ -805,7 +815,7 @@ public:
     /// so a response that ends up buffered keeps the timing of any other.
     [[nodiscard]] bool
     stream_can_answer(ContextType &ctx) {
-        if (_stream_live || _closing)
+        if (_stream_live || _closing || _connection_left)
             return false;
         if (_context)
             return _context.get() == &ctx;
