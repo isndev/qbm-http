@@ -1478,14 +1478,13 @@ All notable changes to the qbm-http module are documented here. The format is ba
   it, so a `POST_RESPONSE_SEND` hook may call `clear_protocols()` during a drain.
 
 - **Security: the HTTP/2 server's Rapid Reset guard counts the streams a client opened, not its highest stream id, and
-  the resets it provokes (Huly QB-1244; CVE-2023-44487, CVE-2025-8671).** The guard ends a connection with
-  `GOAWAY(ENHANCE_YOUR_CALM)` once more than `MAX_RAPID_RESETS` (100) resets count against its client and pass half of
-  the streams it opened. 3.3.0 halved the highest client stream id instead. A stream now counts as opened when its
-  request is dispatched, or when its client cancels it before the request is complete and that reset counts. One the
-  protocol refuses itself (413, 414, 431, malformed) does not. A reset that the client's own frame provokes on a
-  dispatched request (`DATA` or `HEADERS` after its END_STREAM, a `WINDOW_UPDATE` that takes the window past 2^31-1)
-  now follows the same rule. The server's own resets (a handler that throws, a response HTTP/2 cannot carry) never
-  count. The next entry gives the rule.
+  the resets it provokes (Huly QB-1244).** The guard ends a connection with `GOAWAY(ENHANCE_YOUR_CALM)` once more than
+  `MAX_RAPID_RESETS` (100) resets count against its client and pass half of the streams it opened. A stream counts as
+  opened when its request is dispatched, or when its client cancels it before the request is complete and that reset
+  counts. One the protocol refuses itself (413, 414, 431, malformed) does not. A reset that the client's own frame
+  provokes on a dispatched request (`DATA` or `HEADERS` after its END_STREAM, a `WINDOW_UPDATE` that takes the window
+  past 2^31-1) now follows the same rule. The server's own resets (a handler that throws, a response HTTP/2 cannot
+  carry) never count. The next entry gives the rule.
 
 - **The HTTP/2 server's Rapid Reset guard spares a client that cancels the requests it gave up on (Huly QB-1282).**
   3.3.0 counted every reset, so it could close the connection of a client that cancels its requests at a deadline. A
@@ -1517,31 +1516,28 @@ All notable changes to the qbm-http module are documented here. The format is ba
   `H3_REQUEST_CANCELLED` (Huly QB-1241).
 
 - **Security: the HTTP/2 server bounds the resets it sends on closed streams, closes a refused stream's id, frees the
-  slot of a handler that throws, and makes a `WINDOW_UPDATE` of 0 and a short `PRIORITY` stream errors (Huly QB-1270;
-  CVE-2019-9514 on closed streams).** A `DATA` or `HEADERS` on a closed stream draws `RST_STREAM`: at most
-  `MAX_QUEUED_CONTROL_REPLIES` (1000) now between two streams the client opens, then `GOAWAY(ENHANCE_YOUR_CALM)`. A
-  stream refused with `REFUSED_STREAM` shares that budget and closes its id: a frame sent on it before the client saw
-  the refusal no longer ends the connection. A handler that throws as the last `DATA` completes an upload no longer
-  holds a slot until the idle sweep (30 s). A `WINDOW_UPDATE` of 0 and a `PRIORITY` that is not 5 octets reset their
-  stream (`PROTOCOL_ERROR`, `FRAME_SIZE_ERROR`), where 3.3.0 ended the connection; on an idle stream or stream 0 they
-  still do, with `GOAWAY`.
+  slot of a handler that throws, and makes a `WINDOW_UPDATE` of 0 and a short `PRIORITY` stream errors (Huly QB-1270).**
+  A `DATA` or `HEADERS` on a closed stream draws `RST_STREAM`: at most `MAX_QUEUED_CONTROL_REPLIES` (1000) now between
+  two streams the client opens, then `GOAWAY(ENHANCE_YOUR_CALM)`. A stream refused with `REFUSED_STREAM` shares that
+  budget and closes its id: a frame sent on it before the client saw the refusal no longer ends the connection. A
+  handler that throws as the last `DATA` completes an upload no longer holds a slot until the idle sweep (30 s). A
+  `WINDOW_UPDATE` of 0 and a `PRIORITY` that is not 5 octets reset their stream (`PROTOCOL_ERROR`, `FRAME_SIZE_ERROR`),
+  where 3.3.0 ended the connection; on an idle stream or stream 0 they still do, with `GOAWAY`.
 
-- **Security: the HTTP/2 server bounds the resets it sends before a request is dispatched (Huly QB-1270;
-  CVE-2019-9514).** These resets (a malformed request or trailer section, a stream error on an upload, a request
-  answered 413, 414 or 431) share the budget of the entry above: at most `MAX_QUEUED_CONTROL_REPLIES` (1000) between
-  two streams the client opens, then `GOAWAY(ENHANCE_YOUR_CALM)`. 3.3.0 did not count them. A request that is
-  dispatched starts the count again. A client that does not read its answers is also held to the count of the entry
-  below.
+- **Security: the HTTP/2 server bounds the resets it sends before a request is dispatched (Huly QB-1270).** These resets
+  (a malformed request or trailer section, a stream error on an upload, a request answered 413, 414 or 431) share the
+  budget of the entry above: at most `MAX_QUEUED_CONTROL_REPLIES` (1000) between two streams the client opens, then
+  `GOAWAY(ENHANCE_YOUR_CALM)`. A request that is dispatched starts the count again. A client that does not read its
+  answers is also held to the count of the entry below.
 
-- **Security: the HTTP/2 guard of the replies a peer solicits counts those still queued in the output -- PONGs,
-  SETTINGS ACKs and resets: a peer that reads nothing is closed at a thousand, one that reads never is by this count
-  (Huly QB-1270; CVE-2019-9512, CVE-2019-9515, CVE-2019-9514).** A reply the peer solicits (`PONG`, `SETTINGS` ACK,
-  reset) now counts until the socket has taken its last byte. With `MAX_QUEUED_CONTROL_REPLIES` (1000) queued, the
-  connection ends with `GOAWAY(ENHANCE_YOUR_CALM)`. 3.3.0 counted the first two only, between two frames that made
-  progress: a connection that only pinged was closed at its 1001st `PING`. It is now served if it reads. Replies
-  waiting behind a large response count, and so do all those to one read. An io without `bytes_written()` has them
-  forgiven once its output is empty. On the client, a frame other than `PRIORITY` on an idle stream, even ids included,
-  is `GOAWAY(PROTOCOL_ERROR)`.
+- **Security: the HTTP/2 guard of the replies a peer solicits counts those still queued in the output -- PONGs, SETTINGS
+  ACKs and resets: a peer that reads nothing is closed at a thousand, one that reads never is by this count (Huly
+  QB-1270).** A reply the peer solicits (`PONG`, `SETTINGS` ACK, reset) now counts until the socket has taken its last
+  byte. With `MAX_QUEUED_CONTROL_REPLIES` (1000) queued, the connection ends with `GOAWAY(ENHANCE_YOUR_CALM)`. A
+  connection that only pings, closed at its 1001st `PING` by 3.3.0, is served if it reads. Replies waiting behind a
+  large response count, and so do all those to one read. An io without `bytes_written()` has them forgiven once its
+  output is empty. On the client, a frame other than `PRIORITY` on an idle stream, even ids included, is
+  `GOAWAY(PROTOCOL_ERROR)`.
 
 - **The HTTP/2 client serves on when a response it resets has more frames in flight, sends a GOAWAY for the errors its
   frame layer reports, bounds its log of HEADERS on closed streams and names its own reason once (Huly QB-1270).** When
@@ -1552,15 +1548,14 @@ All notable changes to the qbm-http module are documented here. The format is ba
   <reason>", without "Server sent GOAWAY:" before it. `HEADERS` on closed streams are logged at the first, then at each
   power of two of their count.
 
-- **Security: the HTTP/2 client and server bound the frames that make no progress and draw no reply (Huly QB-1270;
-  CVE-2019-9518).** Each such frame takes a token from a bucket of
-  `qb::http2::protocol_limits::NO_PROGRESS_FRAME_BURST` (10000) that regains `NO_PROGRESS_FRAME_RATE` (330) a second;
-  with none left the connection ends with `GOAWAY(ENHANCE_YOUR_CALM)`. They are: an empty `DATA`, `HEADERS` or
-  `CONTINUATION` that ends nothing, a `DATA` of padding alone, a `PRIORITY`, a frame of an unknown type, an ACK that
-  answers nothing, a `GOAWAY` after the first and, on a stream the client reset, a `HEADERS`, an empty `DATA` and a
-  stream error. A repeated `GOAWAY` that changes nothing no longer reaches your `on(Http2GoAwayEvent)`, and not every
-  `GOAWAY` without error is logged at `WARN`. `DATA` past the window left on a stream the client reset is a
-  `FLOW_CONTROL_ERROR`.
+- **Security: the HTTP/2 client and server bound the frames that make no progress and draw no reply (Huly QB-1270).**
+  Each such frame takes a token from a bucket of `qb::http2::protocol_limits::NO_PROGRESS_FRAME_BURST` (10000) that
+  regains `NO_PROGRESS_FRAME_RATE` (330) a second; with none left the connection ends with `GOAWAY(ENHANCE_YOUR_CALM)`.
+  They are: an empty `DATA`, `HEADERS` or `CONTINUATION` that ends nothing, a `DATA` of padding alone, a `PRIORITY`, a
+  frame of an unknown type, an ACK that answers nothing, a `GOAWAY` after the first and, on a stream the client reset, a
+  `HEADERS`, an empty `DATA` and a stream error. A repeated `GOAWAY` that changes nothing no longer reaches your
+  `on(Http2GoAwayEvent)`, and not every `GOAWAY` without error is logged at `WARN`. `DATA` past the window left on a
+  stream the client reset is a `FLOW_CONTROL_ERROR`.
 
 - **Nothing is written after the GOAWAY that ends an HTTP/2 connection, and a GOAWAY that raises its last-stream-id is
   a connection error (Huly QB-1270).** A response, a trailer section or a reset your program sends after that `GOAWAY`
@@ -1766,13 +1761,12 @@ All notable changes to the qbm-http module are documented here. The format is ba
   `Content-Disposition`, `ETag`, `Last-Modified`, `Cache-Control` and `Expires`. What a middleware writes after
   `next()` on the cancelled request is kept. A buffered stream that has already ended keeps its answer.
 
-- **A request's `Cookie` header is read as a browser sends it: pairs split on `;` alone, a malformed pair dropped
-  instead of the header, so a cookie another host plants can no longer replace, hide or wipe a prefixed one (Huly
-  QB-95).** 3.3.0 read this header with Set-Cookie's grammar, and one malformed pair emptied the jar. Now `;` alone
-  separates; spaces and tabs around a name or a value go; a value between `"` loses the two quotes and nothing in it is
-  unescaped; every other byte stays. A pair is dropped alone when it has no `=`, an empty or `$`-prefixed name, a
-  control character other than tab, a name over 1024 bytes or a value over 4096. A header over `max_cookie_header_size`
-  (16 KiB) leaves the jar empty. The jar ignores case and keeps the first pair: read a `__Host-` cookie with
+- **A request's `Cookie` header is read as a browser sends it: pairs split on `;` alone, and a malformed pair dropped
+  instead of the header (Huly QB-95).** 3.3.0 read this header with Set-Cookie's grammar. Now `;` alone separates;
+  spaces and tabs around a name or a value go; a value between `"` loses the two quotes and nothing in it is unescaped;
+  every other byte stays. A pair is dropped alone when it has no `=`, an empty or `$`-prefixed name, a control character
+  other than tab, a name over 1024 bytes or a value over 4096. A header over `max_cookie_header_size` (16 KiB) leaves
+  the jar empty. The jar ignores case and keeps the first pair: read a `__Host-` cookie with
   `Request::cookie_value_exact(name)`. `parse_cookie_pairs()` lists every pair in order.
 
 - **An HTTP/2 request may carry a `host` field that names `:authority`, as RFC 9113 §8.3.1 lets an intermediary retain
@@ -1885,13 +1879,12 @@ All notable changes to the qbm-http module are documented here. The format is ba
   percent-encode it. The set is `qb::io::is_request_path_character()`, which `qb::io::uri::origin_form()` and
   `absolute_form()` read a path with; the spelling compared is `qb::http::utility::decode_raw_path_octets()`.
 
-- **One request could terminate any qb HTTP/2 server: a `Cookie` header the parser refuses escaped the server's
-  `noexcept` frame handlers (Huly QB-1174, security).** In 3.3.0 a `Cookie` that the parser refuses ended the process
-  of an HTTP/2 server: a name over 1024 bytes, a value over 4096, a control character, a header over 16 KiB. The
-  request is now served without that cookie, or without any for a header over `max_cookie_header_size` (16 KiB, all
-  lines together); the entry above gives the rules. The HTTP/3 server, which read no `Cookie`, now fills the jar too.
-  `Request::parse_cookie_header()` reads every `Cookie` line, not only the first, the first value of a name winning,
-  and no line of a trailer section.
+- **Security: an HTTP/2 server serves a request whose `Cookie` header the parser refuses, without that cookie (Huly
+  QB-1174).** The parser refuses a name over 1024 bytes, a value over 4096, a control character, a header over 16 KiB.
+  The request is served without that cookie, or without any for a header over `max_cookie_header_size` (16 KiB, all
+  lines together); the entry on a request's `Cookie` header gives the rules. The HTTP/3 server, which read no `Cookie`,
+  now fills the jar too. `Request::parse_cookie_header()` reads every `Cookie` line, not only the first, the first value
+  of a name winning, and no line of a trailer section.
 
 - **An HTTP/1.1 or HTTP/2 session extracted from its server runs its extraction handler: its watcher stops and the
   contexts it was answering are cancelled (Huly QB-1182).** In 3.3.0 `extractSession()`, which a WebSocket upgrade
