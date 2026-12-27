@@ -103,7 +103,7 @@ public:
         auto alive = std::weak_ptr<bool>(_alive);
         qb::io::async::tcp::connect<typename Transport::transport_io_type>(
             uri,
-            [this, alive, timeout](auto &&socket, std::error_code const &code) {
+            [this, alive](auto &&socket, std::error_code const &code) {
                 auto guard = alive.lock();
                 if (!guard || !*guard) {
                     return;
@@ -120,8 +120,7 @@ public:
                 }
                 this->transport() = std::forward<decltype(socket)>(socket);
                 this->start();
-                this->setTimeout(timeout);
-                _owner.handle_connection_success();
+                _owner.handle_connection_success(); // no limit runs from here but a request's: send() arms it (Huly QB-1369)
             },
             timeout, verify_peer);
     }
@@ -1422,9 +1421,9 @@ Client::handle_timeout() noexcept {
         return;
     }
     if (_is_connecting && !_is_connected) {
-        // Read by nothing (Huly QB-1284): a connection's timeout is off until its connect completes, and the completion
-        // arms it in the call that sets this client connected or fails it; a retired connection's is disarmed by its
-        // disconnect(). The connect's deadline is qb-io's, failed through handle_connection_failure(), `unavailable`.
+        // Read by nothing (Huly QB-1284): a connection's timeout is off until a request is sent on it, once this client is
+        // connected; a retired connection's is disarmed by its disconnect(). The connect's deadline is qb-io's, failed
+        // through handle_connection_failure(), `unavailable`.
         handle_connection_failure("Connection timeout", qb::http::client_errc::unavailable);
         return;
     }

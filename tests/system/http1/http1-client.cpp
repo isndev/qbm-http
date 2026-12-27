@@ -796,6 +796,23 @@ TEST(Http1ClientTest, ConnectCallbackAndSequentialRequestsReuseOneConnection) {
     EXPECT_EQ(server.request_count(), 2);
 }
 
+// The connect's limit ends with the connect: a connection nothing was sent on yet is kept past it.
+TEST(Http1ClientTest, AConnectionNothingWasSentOnOutlivesTheConnectTimeout) {
+    LoopbackHttp1Server server;
+    auto                client = qb::http1::make_client(server.url("/"));
+    client->set_auto_reconnect(false);
+    client->set_connect_timeout(2s);
+    ASSERT_TRUE(qb::http::run_sync(client->connect()));
+
+    const auto connected_at = std::chrono::steady_clock::now();
+    while (client->is_connected() && std::chrono::steady_clock::now() - connected_at < 2500ms)
+        qb::io::async::listener::current.run_once_for(20ms);
+    EXPECT_TRUE(client->is_connected());
+    auto response = qb::http::run_sync(client->push_request(request(qb::http::method::GET, "/ping")));
+    EXPECT_EQ(response.status(), qb::http::status::OK);
+    EXPECT_EQ(server.connection_count(), 1);
+}
+
 TEST(Http1ClientTest, CoroutineConnectAndSinglePostRequest) {
     LoopbackHttp1Server server;
     auto                client = qb::http1::make_client(server.url("/"));

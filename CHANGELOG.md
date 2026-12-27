@@ -485,6 +485,11 @@ All notable changes to the qbm-http module are documented here. The format is ba
   now returns `false` and its callback hears `false`, once; a request or a batch pushed is answered 503,
   `client_errc::unavailable`, inside the call. Build the client with `qb::http2::make_client()`.
 
+- **A connection the HTTP/1.1 client has not used yet stays open past the connect timeout (Huly QB-1369).** The timer of
+  that timeout stayed armed once connected, until the first request: a connection opened ahead of time was closed after
+  30 s by default, with no callback told. With `set_auto_reconnect(false)`, the first request was then refused. The
+  timeout now ends with the connect, as on the two other clients.
+
 - **The connect timeout of the HTTP/1.1 client counts from the call (Huly QB-1284).** A `connect()` made while the
   previous connection closes used to have the whole timeout again once that close was done. The wait counts now, as on
   the two other clients. A `connect()` that joins an attempt under way shares its deadline.
