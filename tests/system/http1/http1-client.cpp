@@ -6283,8 +6283,9 @@ TEST(Http1ClientTest, AMessageBoundAllowsTheFullUploadAndRefusesExcessBodyOrHead
                 socket.send_all(last);
             const auto answer = socket.read_until(size == 1024 ? "\r\n\r\n1024" : "\r\n\r\n");
             EXPECT_EQ(answer.rfind(status, 0), 0u) << answer;
-            if (size == 1024)
+            if (size == 1024) {
                 EXPECT_TRUE(answer.ends_with("\r\n\r\n1024")) << answer;
+            }
         }
     }
     raw_socket socket{server.port()};
