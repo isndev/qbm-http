@@ -12,6 +12,8 @@
  */
 #include "message_base.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <functional>
 #include <string>
 #include "utility.h"
@@ -78,24 +80,48 @@ store_received_trailer(internal::MessageBase &message, std::string_view name, st
 }
 
 received_lines
-received_trailer_lines(internal::MessageBase const &message, std::string_view const name, std::vector<std::string> const &lines) noexcept {
+received_trailer_lines(internal::MessageBase const &message, std::string_view const name, std::vector<std::string> const &lines) {
     if (!message._trailers.get())
         return {};
-    return {&message._trailers.received(), name, &lines};
-}
-
-bool
-received_lines::is_received(std::size_t const line) const noexcept {
-    const auto text_of = [](std::string_view const said) noexcept {
+    constexpr auto text_of = [](std::string_view const said) noexcept {
         return std::hash<std::string_view>{}(said);
     };
-    const auto  text = text_of((*lines)[line]);
-    std::size_t came = 0; // how many of the section's said this, less the lines behind that say it: the last ones are its own
-    for (auto const &one : *received)
-        came += one.text == text && utility::iequals(one.name, name) ? 1u : 0u;
-    for (std::size_t behind = line + 1; came != 0 && behind < lines->size(); ++behind)
-        came -= text_of((*lines)[behind]) == text ? 1u : 0u;
-    return came != 0;
+    auto const &received = message._trailers.received();
+    const auto  is_named = [name](auto const &one) noexcept {
+        return utility::iequals(one.name, name);
+    };
+    const auto count = static_cast<std::size_t>(std::count_if(received.begin(), received.end(), is_named));
+
+    received_lines answer;
+    if (count == 0)
+        return answer;
+    if (count <= lines.size()) { // as they were stored, the last ones: so they stay until the program edits the field
+        auto line = lines.end() - static_cast<std::ptrdiff_t>(count);
+        if (std::all_of(received.begin(), received.end(), [&](auto const &one) { return !is_named(one) || text_of(*line++) == one.text; })) {
+            answer.from = lines.size() - count;
+            return answer;
+        }
+    }
+    std::vector<std::size_t> came; // the texts of the section's lines of this name
+    came.reserve(count);
+    for (auto const &one : received)
+        if (is_named(one))
+            came.push_back(one.text);
+    std::vector<std::pair<std::size_t, std::size_t>> said; // each line's text and place
+    said.reserve(lines.size());
+    for (std::size_t line = 0; line < lines.size(); ++line)
+        said.emplace_back(text_of(lines[line]), line);
+    std::sort(came.begin(), came.end(), std::greater<>{});
+    std::sort(said.begin(), said.end(), std::greater<>{}); // the lines of one text together, the last one first
+    answer.moved.resize(lines.size());
+    auto next = said.begin();
+    for (const auto text : came) {
+        while (next != said.end() && next->first > text)
+            ++next;
+        if (next != said.end() && next->first == text)
+            answer.moved[next++->second] = true;
+    }
+    return answer;
 }
 } // namespace detail
 } // namespace qb::http

@@ -28,6 +28,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <ctime>
 #include <memory>
 #include <random>
 #include <stdexcept>
@@ -553,6 +554,32 @@ TEST(RateLimitClient, ATrailersLineStaysOneWhereverItIsMoved) {
     EXPECT_EQ(told([](lines &all) { std::reverse(all.begin(), all.begin() + 2); }), "198.51.100.4");
     EXPECT_EQ(told([](lines &all) { all.insert(all.end(), "192.0.2.1"); }), "192.0.2.1");
     EXPECT_EQ(told([](lines &all) { all.assign(1, "192.0.2.1"); }), "192.0.2.1");
+}
+
+/// @test What a request costs to read grows as its lines do, whoever moved them: the client writes as many as the limits let it.
+/// @brief Huly QB-1436: each line's answer read all the lines behind it. A hundred trailer lines of 8 KiB took 28 ms a request.
+TEST(RateLimitClient, ATrailerSectionOfManyLinesIsReadOnce) {
+    using namespace rate_limit_client_test;
+    RateLimitOptions options;
+    options.trust_forwarded_headers();
+    for (const bool edited : {false, true}) {
+        SCOPED_TRACE(edited);
+        qb::http::Request request;
+        request.add_header("X-Forwarded-For", "198.51.100.4");
+        request.add_header("X-Forwarded-For", "203.0.113.7");
+        for (int line = 0; line < 20000; ++line)
+            qb::http::detail::store_received_trailer(request, "x-forwarded-for", "6.6.6.6");
+        auto &lines = request.headers().find("X-Forwarded-For")->second;
+        if (edited)
+            std::rotate(lines.begin(), lines.begin() + 2, lines.end()); // the proxies' two are the last ones now
+        auto session = std::make_shared<MockSessionWithIp>();
+        session->_ip = kProxy;
+        // Processor time: a stop of the machine counts for nothing. Read twice at most, 20 000 lines take milliseconds; read again for
+        // each of them, 400 million texts, and that is seconds in the fastest build.
+        const auto began = std::clock();
+        EXPECT_EQ(client_of(options, session, request), "203.0.113.7");
+        EXPECT_LT(static_cast<double>(std::clock() - began) / CLOCKS_PER_SEC, 1.0);
+    }
 }
 
 /// @test An IPv6 client is the subnet of its address, one carried in IPv6 the IPv4 address it carries.

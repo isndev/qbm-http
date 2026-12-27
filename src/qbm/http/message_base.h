@@ -30,8 +30,7 @@ struct MessageBase;
 namespace detail {
 struct received_lines;
 void           store_received_trailer(internal::MessageBase &message, std::string_view name, std::string_view value);
-received_lines received_trailer_lines(internal::MessageBase const &message, std::string_view name,
-                                      std::vector<std::string> const &lines) noexcept;
+received_lines received_trailer_lines(internal::MessageBase const &message, std::string_view name, std::vector<std::string> const &lines);
 } // namespace detail
 
 /**
@@ -185,7 +184,7 @@ struct MessageBase
 private:
     friend void                             qb::http::detail::store_received_trailer(MessageBase &, std::string_view, std::string_view);
     friend qb::http::detail::received_lines qb::http::detail::received_trailer_lines(MessageBase const &, std::string_view,
-                                                                                     std::vector<std::string> const &) noexcept;
+                                                                                     std::vector<std::string> const &);
     /// The trailer section (trailers()): null for a message that carries none.
     TrailerSection _trailers;
 
@@ -343,20 +342,15 @@ public:
 } // namespace internal
 
 namespace detail {
-/// The lines of one field name that came in the trailer section (received_trailer_lines()). It reads the message: a view.
+/// The lines of one field name that came in the trailer section (received_trailer_lines()), by their places among them.
 struct received_lines {
-    std::vector<internal::TrailerSection::received_line> const *received = nullptr; ///< null: the message has no trailer section
-    std::string_view                                            name;
-    std::vector<std::string> const                             *lines = nullptr;
+    std::size_t       from = static_cast<std::size_t>(-1); ///< every line from this place on
+    std::vector<bool> moved;                               ///< and these, once the program's edits moved some
 
-    /// Whether the line at place @p line of `lines` came in the trailer section.
     [[nodiscard]] bool
     hold(std::size_t const line) const noexcept {
-        return received != nullptr && is_received(line);
+        return line >= from || (line < moved.size() && moved[line]);
     }
-
-private:
-    [[nodiscard]] QB_NOINLINE QB_COLD bool is_received(std::size_t line) const noexcept;
 };
 
 /**
@@ -373,9 +367,10 @@ void store_received_trailer(internal::MessageBase &message, std::string_view nam
 /// store_received_trailer() added them behind the header section's. As many lines as the section had of a text, the last ones
 /// that say it: a program may take lines off or put its own in, in front or behind, and what it writes in `trailers()` changes
 /// nothing here. A line of its own that says what the trailer's said is not told apart, and is a trailer's once that one is
-/// gone. For a reader of a field that only the header section may carry (RFC 9110 section 6.5.1, Huly QB-1436).
+/// gone. For a reader of a field that only the header section may carry (RFC 9110 section 6.5.1, Huly QB-1436). Each line is
+/// read twice at most, however many the client sent; it allocates, and may throw for it, only where the lines were edited.
 [[nodiscard]] received_lines received_trailer_lines(internal::MessageBase const &message, std::string_view name,
-                                                    std::vector<std::string> const &lines) noexcept;
+                                                    std::vector<std::string> const &lines);
 } // namespace detail
 
 /**
