@@ -6596,6 +6596,29 @@ TEST_F(Http3LoopbackTest, ARateLimitCountsAnHttp3ClientByItsAddress) {
     server->close();
 }
 
+namespace http3_session_lifetime_test {
+
+void
+expect_late_response_untouched(qb::http3::DefaultSession &session) {
+    constexpr std::uint64_t sentinel = 99;
+    ASSERT_NE(session.id(), sentinel);
+    qb::http::Response late{qb::http::status::CREATED};
+    late.stream_id = sentinel;
+    late.set_header("x-kept", "yes");
+    late.body() = "nobody's";
+
+    session << late;
+    EXPECT_EQ(late.stream_id, sentinel);
+    EXPECT_EQ(late.status(), qb::http::status::CREATED);
+    EXPECT_EQ(late.body().as<std::string>(), "nobody's");
+    EXPECT_FALSE(late.has_header("content-length"));
+    ASSERT_EQ(late.headers().size(), 1u);
+    EXPECT_EQ(late.headers().begin()->first, "x-kept");
+    EXPECT_EQ(late.headers().begin()->second, std::vector<std::string>{"yes"});
+}
+
+} // namespace http3_session_lifetime_test
+
 /**
  * @test A session its program keeps past its server tells no address, and drops what is written on it
  * @brief Huly QB-1433: the session leaves the server's table with its stream. The server told its end to the sessions of the
@@ -6626,9 +6649,7 @@ TEST_F(Http3LoopbackTest, ASessionKeptPastItsServerTellsNoAddress) {
     server.reset();
     EXPECT_EQ(kept->ip(), "");
     EXPECT_EQ(kept->port(), 0);
-    qb::http::Response late;
-    late.body() = "nobody's";
-    *kept << late;
+    http3_session_lifetime_test::expect_late_response_untouched(*kept);
     kept.reset();
     client->disconnect();
 }
@@ -6642,15 +6663,14 @@ TEST_F(Http3LoopbackTest, ASessionMadeByHandReadsNothingOfItsServerOnceItIsGone)
     auto       server = qb::http3::make_server();
     const auto sign   = server->life();
     const auto kept   = std::make_shared<qb::http3::DefaultSession>(*server);
-    kept->bind_http3_stream(1, 0);
+    kept->bind_http3_stream(1, 4);
     ASSERT_TRUE(*sign);
     server.reset();
     EXPECT_FALSE(*sign);
     EXPECT_EQ(kept->ip(), "");
     EXPECT_EQ(kept->port(), 0);
     kept->cancel_context("its program's");
-    qb::http::Response late;
-    *kept << late;
+    http3_session_lifetime_test::expect_late_response_untouched(*kept);
     EXPECT_EQ(kept->out().size(), 0u);
 }
 
