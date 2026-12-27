@@ -58,7 +58,7 @@ enum class cancel_cause : std::uint8_t {
     session_extracted,    ///< the transport left for another handler
     request_replaced,     ///< the HTTP/1.1 fallback of an HTTP/2 session took another request
     stream_closed,        ///< the HTTP/3 stream closed under its request
-    request_stopped,      ///< the HTTP/3 client asked for no answer: STOP_SENDING
+    request_stopped,      ///< the HTTP/3 client gave its request up: STOP_SENDING, or the reset of its half
     response_aborted,     ///< the streamed response was aborted, or dropped before its end
     head_unsent,          ///< the head of a streamed response did not leave
     end_unsent            ///< the end of a streamed response did not leave

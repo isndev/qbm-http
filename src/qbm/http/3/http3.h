@@ -1310,14 +1310,14 @@ protected:
         }
         if (auto const *found = find_session(ev.connection_id, ev.id)) {
             const auto session = *found; // the cancellation runs the program's code
-            // Closed by a reset this side did not make -- the client's RESET_STREAM of its half, or the reset its
-            // STOP_SENDING drew where the transport does not tell the stop at its receipt --: the client's cancellation
-            // (Huly QB-1288), read before the cancellation of the context answers anything. A request whose stop was
-            // heard at its receipt left the map then, counted there.
+            // Closed by a reset this side did not make -- the client's, or the one its STOP_SENDING drew where the transport
+            // does not tell the stop at its receipt --: the client's cancellation (Huly QB-1288), read before the context's
+            // answers anything, and told in the stop's words (Huly QB-1367). A stop heard first took the request away then.
             const bool clients =
                 ev.reason == qb::io::quic::stream_close_reason::reset && !session->given_up_here(); // sessions: request streams alone
             const bool premature = clients && session->premature_cancellation();
-            session->cancel_context(qb::http::detail::cancel_cause::stream_closed, !ev.one_half);
+            using qb::http::detail::cancel_cause;
+            session->cancel_context(clients ? cancel_cause::request_stopped : cancel_cause::stream_closed, !ev.one_half);
             erase_session(ev.connection_id, ev.id);
             if (clients)
                 count_client_cancellation(ev.connection_id, premature);
