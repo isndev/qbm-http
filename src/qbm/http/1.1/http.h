@@ -623,10 +623,12 @@ private:
         // (Huly QB-86), and the request ends cancelled, as on HTTP/2 and HTTP/3 (Huly QB-1284).
         if (_stream_live)
             cancel_live_stream();
-        if (const auto context = _context; context && !context->is_completed()) {
-            LOG_HTTP_DEBUG_PA(this->id(), "Cancelling the request its connection left incomplete.");
-            // held across it: a hook it runs may extract the session (Huly QB-1246)
-            context->cancel(qb::http::detail::cancel_cause::session_disconnected);
+        if (const auto context = _context) { // held across its cancellation: a hook it runs may extract the session (Huly QB-1246)
+            if (!context->is_completed()) {
+                LOG_HTTP_DEBUG_PA(this->id(), "Cancelling the request its connection left incomplete.");
+                context->cancel(qb::http::detail::cancel_cause::session_disconnected);
+            }
+            _context.reset(); // the request ends with its connection, however long its program keeps the session (Huly QB-1432)
         }
         clear_queue();
         _ready_response.reset();

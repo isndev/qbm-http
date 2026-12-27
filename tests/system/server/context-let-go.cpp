@@ -256,6 +256,27 @@ TYPED_TEST(ContextLetGo, BesideASessionThatOutlivesItsServer) {
     EXPECT_EQ(this->ends(), 1);
 }
 
+// A session the program keeps past its connection holds no request: the context is let go of as the connection ends, by
+// either side, and its last hook runs there, not when the program is done with the session (Huly QB-1432).
+TYPED_TEST(ContextLetGo, ByAConnectionThatEndsUnderASessionItsProgramKeeps) {
+    using deed = typename TestFixture::deed;
+    for (const bool by_its_client : {false, true}) {
+        SCOPED_TRACE(by_its_client ? "the client leaves" : "the server disconnects");
+        ASSERT_NO_FATAL_FAILURE(this->request(HookPoint::REQUEST_COMPLETE, deed::drops_its_own));
+        const auto                                     session = this->kept->session();
+        const std::weak_ptr<typename TestFixture::Ctx> asked   = this->kept;
+        this->kept.reset();
+        if (by_its_client)
+            this->client.reset();
+        else
+            TypeParam::disconnect(*this->server, *session);
+        EXPECT_TRUE(pump([this] { return this->ends() == 1; }));
+        EXPECT_TRUE(asked.expired());
+        this->TearDown();
+        EXPECT_EQ(this->ends(), 1);
+    }
+}
+
 // A handler that hands the connection of its own request over, before it returns: the session has not kept the context yet,
 // and nothing of the connection's end reaches the request later. It is cancelled as the handler returns, for the reason any
 // extraction gives, and its context let go of there -- the program still holding the session (Huly QB-1402). One the handler

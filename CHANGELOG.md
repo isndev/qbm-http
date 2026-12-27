@@ -1860,6 +1860,12 @@ All notable changes to the qbm-http module are documented here. The format is ba
   context cancelled, and the cancellation hooks run. Your session class needs no change; when its own `on()` hides the
   handler, the server calls `http1_extracted()` or `http2_extracted()`.
 
+- **An HTTP/1.1 request ends with its connection, however long the program keeps the session (Huly QB-1402, QB-1432).**
+  In 3.3.0 the session kept the request's context as long as itself: `REQUEST_COMPLETE` ran, and the request was freed,
+  once the program had let the session go. Both now happen as the connection ends. A request whose own handler ends the
+  connection or extracts the session is cancelled as that handler returns, on HTTP/1.1 and for an HTTP/1.1 request to an
+  HTTP/2 server; 3.3.0 did not tell it. One already answered, or let go by `suppress_response()`, is not cancelled.
+
 - **A request past the bound its session set with `set_max_message_size()` is answered `413 Content Too Large` (Huly
   QB-1380).** The answer leaves, and the connection closes, as soon as the length the request declares, or the chunks
   received, pass the bound. 3.3.0 received the whole request, then closed without an answer.
