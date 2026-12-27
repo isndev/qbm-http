@@ -5110,7 +5110,8 @@ TEST_F(Http3LoopbackTest, AnAddressRefusedByTlsEndsTheConnectAndTheNextIsNotDial
     ASSERT_TRUE(pump([&] { return calls != 0; }, 2s)) << "the refusal waited for the address's share";
     EXPECT_EQ(calls, 1);
     EXPECT_EQ(connected, 0);
-    EXPECT_NE(error.find("certificate"), std::string::npos) << "another failure than the certificate's: " << error;
+    // CRYPTO_ERROR (0x100) and the alert unknown_ca (48): the certificate's refusal, and this client's (RFC 9001 §4.8).
+    EXPECT_NE(error.find("(304, this client's QUIC transport code)"), std::string::npos) << "another failure than the certificate's: " << error;
     EXPECT_EQ(qb::http3::ClientTestPeer::attempts(*client) - before, 1u) << "a refusal by TLS was taken for an address that did not answer";
     client->disconnect();
     server->close();
