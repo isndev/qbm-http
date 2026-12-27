@@ -6565,6 +6565,43 @@ TEST_F(Http3LoopbackTest, ARateLimitCountsAnHttp3ClientByItsAddress) {
     server->close();
 }
 
+/**
+ * @test A session its program keeps past its server tells no address, and drops what is written on it
+ * @brief Huly QB-1433: the session leaves the server's table with its stream. The server told its end to the sessions of the
+ *        table alone: one a program had kept read the server that was gone.
+ */
+TEST_F(Http3LoopbackTest, ASessionKeptPastItsServerTellsNoAddress) {
+    const auto                                                  port   = next_port();
+    auto                                                        server = qb::http3::make_server();
+    std::shared_ptr<qb::http3::DefaultSession>                  kept;
+    std::weak_ptr<qb::http::Context<qb::http3::DefaultSession>> asked;
+    server->router().get("/", [&](std::shared_ptr<qb::http::Context<qb::http3::DefaultSession>> ctx) {
+        kept  = ctx->session();
+        asked = ctx;
+        ctx->text("served");
+    });
+    server->router().compile();
+    ASSERT_TRUE(server->listen(qb::io::uri(https_origin(port)), cert_path(), key_path()));
+    auto client = qb::http3::make_client(https_origin(port));
+    client->set_verify_peer(false);
+    auto answered = std::make_shared<bool>(false);
+    ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri(https_origin(port) + "/")},
+                                     [answered](qb::http::Response const &) { *answered = true; }));
+    ASSERT_TRUE(pump([&] { return *answered && kept && kept.use_count() == 1; }, 10s))
+        << "the server still holds the session of a stream that ended";
+    EXPECT_EQ(kept->ip(), "127.0.0.1") << "its connection lives: the address is still told";
+    EXPECT_GT(kept->port(), 0);
+
+    server.reset();
+    EXPECT_EQ(kept->ip(), "");
+    EXPECT_EQ(kept->port(), 0);
+    qb::http::Response late;
+    late.body() = "nobody's";
+    *kept << late;
+    kept.reset();
+    client->disconnect();
+}
+
 #ifdef QB_HAS_COMPRESSION
 // A streamed static body the client accepts a coding for is coded on the fly on HTTP/3 too (Huly QB-1208): the head
 // says `Content-Encoding: gzip` and declares no length (FIN ends the body), and the bytes inflate to the file.

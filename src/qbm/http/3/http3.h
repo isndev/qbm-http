@@ -175,7 +175,8 @@ public:
     using Router       = qb::http::Router<Derived>;
 
 private:
-    Handler                     *_server         = nullptr;
+    Handler                     *_server = nullptr;
+    std::weak_ptr<void>          _server_life; ///< expired once the server is gone: a session its program keeps outlives it (Huly QB-1433)
     std::uint64_t                _connection_id  = 0;
     std::uint64_t                _stream_id      = 0;
     qb::http::Method             _request_method = qb::http::Method::UNINITIALIZED;
@@ -229,10 +230,11 @@ private:
         }
     };
 
-    /// The client's address; none for a session bound to no connection, whose id 0 would name another's.
+    /// The client's address; none for a session bound to no connection, whose id 0 would name another's, nor once the server
+    /// is gone: the server tells its end to the sessions it still holds, and one left it with its stream (Huly QB-1433).
     [[nodiscard]] std::optional<qb::io::endpoint>
     peer_endpoint() const noexcept {
-        if (!_server || _connection_id == 0)
+        if (!_server || _connection_id == 0 || _server_life.expired())
             return std::nullopt;
         return static_cast<qb::io::async::quic::endpoint const *>(_server)->peer_endpoint(_connection_id);
     }
@@ -250,7 +252,8 @@ public:
     session() = delete;
 
     explicit session(Handler &server)
-        : _server(&server) {}
+        : _server(&server)
+        , _server_life(server.life()) {}
 
     /// A server destroyed under a live stream releases its producer (Huly QB-86).
     ~session() {
@@ -507,7 +510,7 @@ public:
      */
     auto &
     operator<<(qb::http::Response &response) {
-        if (!_server || _stream_closed) [[unlikely]]
+        if (!_server || _stream_closed || _server_life.expired()) [[unlikely]]
             return _out; // its stream has closed, or its server is gone and the connection with it: nothing to write on
         response.stream_id = _stream_id;
         _work_done         = true; // a buffered response handed: work done (premature_cancellation(), Huly QB-1288)
@@ -792,6 +795,8 @@ private:
     // after_dispatch_events DEFERS the reap while this is >0; dispatch(stream_data) reaps once
     // the outermost read unwinds.
     int _read_depth = 0;
+    /// The server's life, watched by its sessions (life()).
+    std::shared_ptr<void> _life = std::make_shared<char>();
     /// What listen() started the endpoint with (http3_transport_settings()).
     std::optional<qb::io::quic::settings> _listen_settings;
     /// Asks the transport again for what it refused a connection (settle_refusals()): made with a generation's first
@@ -1477,9 +1482,17 @@ protected:
 public:
     server() = default;
     ~server() {
+        _life.reset(); // first: a session its program keeps past its stream reads nothing of the server from here
         for (auto const &[connection_id, sessions] : _sessions)
             for (auto const &[stream_id, session] : sessions)
                 session->server_ended();
+    }
+
+    /// Session hook: expired once this server is destroyed. A session leaves the server's table with its stream, and its
+    /// program may keep it longer than the server (Huly QB-1433).
+    [[nodiscard]] std::weak_ptr<void>
+    life() const noexcept {
+        return _life;
     }
 
     [[nodiscard]] Router &
