@@ -1764,7 +1764,7 @@ TEST_F(Http3OwnStreams, ACriticalStreamStoppedAndAnotherResetInOneBatchAskOneClo
     const auto port      = qb::http::test::ephemeral_udp_port();
     auto       served_by = std::make_unique<CountedOpens>(), asked_by = std::make_unique<CountedOpens>();
     auto      *server_backend = served_by.get(), *client_backend = asked_by.get();
-    client_backend->hidden = {2};
+    client_backend->hidden = {2, 3}; // its own reset and stop: ngtcp2 before 1.24.0 closes the stopped stream at once
     auto server            = server_on(port, 100, std::move(served_by));
     ASSERT_TRUE(server);
     auto client = client_of(port);
