@@ -1,4 +1,5 @@
 // Client deadlines on a stepped loop. The peers deliver a timer event that was already due.
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <utility>
@@ -238,6 +239,46 @@ struct ClientTestPeer {
         client.disconnect();
     }
 
+    // Every waiting request is past its limit when the queue is released, and the callback of each pushes another: none runs
+    // inside the callback of the one before.
+    static void
+    released_all_due(Client &client, bool by_a_response) {
+        constexpr int queue = 50;
+        int           depth = 0, deepest = 0, timed_out = 0;
+        const auto    push_again = [&](qb::http::Response const &response) {
+            deepest = std::max(deepest, ++depth);
+            timed_out += response.status().code() == 408;
+            client.set_request_timeout(0s);
+            EXPECT_TRUE(client.push_request(qb::http::Request{qb::io::uri("/again")}, [](auto) {}));
+            --depth;
+        };
+        client._connection = std::make_unique<Connection>();
+        if (by_a_response) {
+            client._is_connected = true;
+            client.set_request_timeout(0s);
+            ASSERT_TRUE(client.push_request(qb::http::Request{qb::io::uri("/active")}, push_again));
+        } else {
+            client._is_connecting = true;
+        }
+        client.set_request_timeout(10s);
+        for (int i = 0; i < queue; ++i)
+            ASSERT_TRUE(client.push_request(qb::http::Request{qb::io::uri("/waits")}, push_again));
+        for (auto *waits = client._pending_requests.first(); waits; waits = waits->waits_behind)
+            waits->created_at -= 11s;
+        if (by_a_response) {
+            qb::http::Response response;
+            response.keep_alive = true;
+            client.handle_response(std::move(response));
+        } else {
+            client.handle_connection_success();
+        }
+        for (int i = 0; i < 8 && timed_out != queue; ++i)
+            qb::io::async::run(EVRUN_NOWAIT);
+        EXPECT_EQ(timed_out, queue);
+        EXPECT_EQ(deepest, 1);
+        client.disconnect();
+    }
+
     static void
     awaited(Client &client) {
         client_deadlines_test::awaited(
@@ -291,6 +332,11 @@ TEST(Http1Deadlines, TheActiveRequestAndTheQueueKeptForReconnectionKeepTheirLimi
 TEST(Http1Deadlines, TheSingleAndBatchAwaitersTakeTheirLimitAtTheFirstAwait) {
     qb::io::async::init();
     ClientTestPeer::awaited(*make_client("http://127.0.0.1:9"));
+}
+TEST(Http1Deadlines, TheCallbacksOfAQueueAllDueDoNotRunInsideOneAnother) {
+    qb::io::async::init();
+    for (bool by_a_response : {false, true})
+        ClientTestPeer::released_all_due(*make_client("http://127.0.0.1:9"), by_a_response);
 }
 } // namespace qb::http1
 

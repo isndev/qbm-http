@@ -927,10 +927,15 @@ Client::process_pending_requests() {
             break;
         auto expired = _pending_requests.take_first();
         ++_failed_requests;
-        give(*expired, [&] {
-            return create_error_response(qb::http::status::REQUEST_TIMEOUT, "HTTP/1.1 request timeout while pending",
-                                         qb::http::client_errc::timeout);
-        });
+        // Answered by the client itself: reached from a callback that pushes, the next one due waits for the client's turn.
+        // Heard there, a queue all due ran its callbacks one inside the other (Huly QB-1368).
+        give(
+            *expired,
+            [&] {
+                return create_error_response(qb::http::status::REQUEST_TIMEOUT, "HTTP/1.1 request timeout while pending",
+                                             qb::http::client_errc::timeout);
+            },
+            from::the_client);
         // The callback may have sent the next request or closed this connection.
         if (_active_request || _pending_requests.empty() || !can_send())
             return;
