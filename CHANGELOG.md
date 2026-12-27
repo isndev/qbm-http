@@ -16,10 +16,10 @@ All notable changes to the qbm-http module are documented here. The format is ba
 - **The end of a connection carries its error, a response an HTTP client made itself carries the failure it was made
   for, and the HTTP/1.1 clients can give up the TLS truncation check (Huly QB-1284).** `Response::failure`, a
   `std::error_code`, is empty for a server's response. One the client made holds the error that cut the connection
-  (`std::errc::connection_reset`, `qb::io::ssl::error::stream_truncated`) or a `qb::http::client_errc`. Test it, not
-  the text. `qb::http::safe_to_send_again(failure)` is `true` only when no server processed the request.
+  (`std::errc::connection_reset`, `qb::io::ssl::error::stream_truncated`) or a `qb::http::client_errc`. Test it, not the
+  text. `qb::http::safe_to_send_again(failure)` is `true` only when no server processed the request.
   `qb::http::event::disconnected` gains `error_code` and `message`; reason 0, `ByUser`, is also the peer's end: read
-  `error_code`. The event is 224 octets, was 4; a `Response` is 16 larger. A body delimited by the close fails over TLS
+  `error_code`. The event is 224 octets, was 4; a `Response` is 24 larger. A body delimited by the close fails over TLS
   without `close_notify` (under Changed). To accept it: `set_ignore_tls_truncation()`, `tls_truncation::ignore()` as a
   verb's last argument, `RedirectOptions::ignore_tls_truncation`. An HTTP/1.1 response whose `Content-Encoding` cannot
   be decoded is 502, was 400. `ws::CloseResult::clean` is new. Structured bindings of these structs must name every
@@ -112,15 +112,14 @@ All notable changes to the qbm-http module are documented here. The format is ba
   protocol that reads another one there writes nothing. If it has `http2_refused_block_open()`, this is called when a
   refused header block stays open.
 
-- **An HTTP/2 IO handler may keep the clock the bucket of the frames that make no progress reads (Huly QB-1270).**
-  `qb::protocol::http2::keeps_no_progress_clock`: a handler with `std::int64_t no_progress_clock_seconds() const` is
-  read by `Http2Protocol::refuse_no_progress_frame()` instead of `std::chrono::steady_clock`, a clock that reads
-  earlier counting one second. The test suite's fake handlers keep one, so that the bucket's refill is tested by
-  stepping time rather than by sleeping through it; every qb-io session reads the steady clock, as before. The server's
-  Rapid Reset guard ages its requests by the same clock (Huly QB-1282), as the difference of two whole-second readings
-  -- a request less than one second old is within `RAPID_RESET_WINDOW_SECONDS` for sure, one less than two by the
-  readings' phase -- so such a clock counts monotonic seconds: one that jumps ahead ages every request past the window,
-  one stepped back keeps every request young.
+- **An HTTP/2 IO handler may keep the clock that two guards of the protocol read (Huly QB-1270).** The guards are the
+  bucket of the frames that make no progress and the server's Rapid Reset guard, which now ages a request (Huly
+  QB-1282); the entries of both are under Fixed. They read `std::chrono::steady_clock`, unless your IO handler has
+  `std::int64_t no_progress_clock_seconds() const` (`qb::protocol::http2::keeps_no_progress_clock`), for example to step
+  the time in a test. In the bucket, a clock that reads earlier counts one second. The Rapid Reset guard takes the
+  difference of two whole-second readings: a request less than one second old is within `RAPID_RESET_WINDOW_SECONDS` for
+  sure, one less than two by the readings' phase. So such a clock counts monotonic seconds: one that jumps ahead ages
+  every request past the window, one stepped back keeps every request young.
 
 - **`Http2GoAwayEvent::sent` says who sent an HTTP/2 GOAWAY (Huly QB-1270).** The client and server protocols dispatch
   `qb::protocol::http2::Http2GoAwayEvent` for the `GOAWAY` they receive and for the one with an error that they send.
@@ -128,6 +127,20 @@ All notable changes to the qbm-http module are documented here. The format is ba
   Changed). The event also gains `responses_begun`, the client's streams above the last identifier on which a response
   had begun. The constructor's new trailing parameter is `false` by default, so code that builds the event as before
   compiles. A structured binding of the event must name its five members. Rebuild what includes the struct.
+
+- **`Http2StreamErrorEvent` says who ended an HTTP/2 stream, and two events are new (Huly QB-1284).**
+  `qb::protocol::http2::Http2StreamErrorEvent` gains four members. `sent`: this endpoint reset the stream. `body_limit`:
+  it did so for a response body past its limit. `own_request`: it did so for its own request, whose trailer section it
+  could not send. `response_begun`: the peer reset a stream on which a response had begun. The constructor's new
+  trailing parameters are `false` by default, so code that builds the event as before compiles. A structured binding of
+  the event must name its seven members. Rebuild what includes the struct. An IO handler of `ClientHttp2Protocol` that
+  has an `on()` for them is also told `Http2StreamLeftEvent`, when a stream has left the client's map, and
+  `Http2StreamLimitEvent`, when the server's limit of concurrent streams changes: `max_concurrent_streams`, `0xFFFFFFFF`
+  for none.
+
+- **A WebSocket client type that declares `on(qb::io::async::event::eos &&)` is told when everything it wrote has left
+  (Huly QB-1284).** Concerned: a type `T` of yours that derives from `qb::http::ws::WebSocket<T, Transport>`. 3.3.0
+  never called this handler. If your type already declares one, it now runs.
 
 ### Changed
 
@@ -237,17 +250,6 @@ All notable changes to the qbm-http module are documented here. The format is ba
   sees changes. When a stream was reset, 3.3.0 walked its requests in flight to find the request. The client now looks
   it up by its stream: one entry read, whatever their number. A timeout and a push that throws do the same. Two
   requests on streams of one number, from two connections, are found as before.
-
-- **A push of the HTTP/2 client taken back reads what it queued, and nothing pushed before it (Huly QB-1284).** This
-  concerns a `push_request()` or `push_requests()` that throws, which takes back what it queued (under Fixed). The
-  client looks for it from the last request pushed and stops at the first one pushed earlier, so its cost does not grow
-  with the queue or with the requests in flight. The streams of a batch's members in flight are reset in the order of
-  their pushes, the latest first. There is nothing to write in a program.
-
-- **A push of an HTTP/2 or HTTP/3 client taken back reads the answers owed only when one may be owed to it (Huly
-  QB-1284).** This too concerns a push that throws (the entry above). The answers the client still owes are read only
-  for a request found neither waiting nor in flight, or for a batch no longer registered: only those can be owed one.
-  What is taken back, and what a callback hears, stays the same.
 
 - **Requests of the HTTP/2 client whose bodies wait for the connection's window send first to wait, first served, and a
   WINDOW_UPDATE of the connection reads the streams that hold data (Huly QB-1284).** The body that has waited longest
@@ -414,9 +416,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
 - **`Request` and `Response` build a message with no body without making one: their constructors are overloads, not one
   form with two defaulted arguments (Huly QB-1270).** Every call that compiled still does, and means the same.
   `Response{status}`, `Request{method, uri}`, `Request{uri}` and the forms with headers alone no longer make an empty
-  `Body` to move it into the message. With g++ 14 and `-fsanitize=address`, they no longer raise `-Wmaybe-uninitialized`
-  in `qb/system/allocator/pipe.h`; libstdc++'s own `<regex>` still does. A server's request costs about 110 instructions
-  less, of some 48 000 for a browser's `GET` (g++ 14).
+  `Body` to move it into the message.
 
 - **A connection the HTTP/2 server or client ends for a flood is closed at once (Huly QB-1270).** qb-io now closes a
   connection this side ends after its peer: it reads what the peer still sends for `linger()`, up to 16 MiB (qb's
@@ -490,18 +490,17 @@ All notable changes to the qbm-http module are documented here. The format is ba
   path is 15 instructions shorter. The check itself is new since 3.3.0: an HTTP/1.1 request without a `Host`, and any
   request with two of them or a malformed one, is answered `400` (the entry on the `Host` field, above).
 
-- **An HTTP/3 connection copies a received field once, when it keeps it, and keeps a section once (Huly QB-1203, points
-  2 and 3).** There is nothing to write in a program. A field dropped for the limits is no longer copied. A section is
-  released as soon as it is read, not when its stream closes: a request with 56 KB of fields, its body still to come,
-  holds under 84 KB, where it held 130 KB.
+- **An HTTP/3 connection copies a received field once, when it keeps it, and keeps a section once (Huly QB-1203).**
+  There is nothing to write in a program. A field dropped for the limits is no longer copied. A section is released as
+  soon as it is read, not when its stream closes: while a request's body is still to come, its fields are held once, in
+  the request, where 3.3.0 held them twice.
 
-- **The HTTP/3 field-section bound is 1 MiB, the bound HTTP/2 puts on a header list (Huly QB-1203, point 1; the
-  maintainer's decision of 2026-11-03).** 3.3.0 advertised 64 KiB as `SETTINGS_MAX_FIELD_SECTION_SIZE` and enforced
-  nothing. Client and server now advertise and enforce 1 MiB: the server answers `431` to a longer section. A
-  well-formed request within the default request limits, 100 fields of 8 KiB, stays under it, so the bound concerns a
-  server whose limits you raise. A stream keeps its section while its body comes: with QUIC's 100 concurrent streams, a
-  connection's sections can hold some 90 MB under the default limits. A peer that advertises less is sent no longer
-  section than it reads.
+- **The HTTP/3 field-section bound is 1 MiB, the bound HTTP/2 puts on a header list (Huly QB-1203).** 3.3.0 advertised
+  64 KiB as `SETTINGS_MAX_FIELD_SECTION_SIZE` and enforced nothing. Client and server now advertise and enforce 1 MiB:
+  the server answers `431` to a longer section. A well-formed request within the default request limits, 100 fields of 8
+  KiB, stays under it, so the bound concerns a server whose limits you raise. A stream keeps its section while its body
+  comes: with QUIC's 100 concurrent streams, a connection's sections can hold some 90 MB under the default limits. A
+  peer that advertises less is sent no longer section than it reads.
 
 - **The HTTP/2 server's request path allocates 14 blocks and 5 KiB less a request (Huly QB-1215).** There is nothing to
   write in a program: this leaves the header-list bound, the limits and the 431, 414 and 413 answers as they were. The
@@ -805,12 +804,6 @@ All notable changes to the qbm-http module are documented here. The format is ba
   `has_open_request_stream()`, and may declare a new callback, `on_http3_stream_released()`, told once the state of a
   closed stream is gone.
 
-- **A streamed HTTP/3 response's `POST_RESPONSE_SEND` hook runs with its session held until it has returned (Huly
-  QB-1284).** This concerns the hook that runs at the end of a streamed response, or after the head that answers a
-  `HEAD`: a deferred call runs it, with no call of the server under it. A hook that closed its own connection there, or
-  called `drain()` with a zero deadline, went on with its context's session gone. The session now lives until the hook
-  has returned. The hook of a response answered whole is the next entry's.
-
 - **An HTTP/3 `POST_RESPONSE_SEND` hook that ends its own connection runs to its end on a live context (Huly
   QB-1284).** This concerns a response answered whole after its handler returned, and the hooks a cancelled request
   runs. Such a hook may close its connection or the listener, call `drain()` with a zero deadline, or replace the
@@ -1086,10 +1079,11 @@ All notable changes to the qbm-http module are documented here. The format is ba
 - **A `LOG_HTTP_*` statement throws nothing of its own (Huly QB-1283).** The macros write through qb's logger, which
   builds and queues a line without a throw since this release (qb's CHANGELOG); their `QB_STDOUT_LOGGING` fallback now
   puts each statement in a `try`, as qb's own does: an exception derived from `std::exception` -- the stream's
-  construction can allocate -- stays in the statement, which cuts the line. Anything else a field throws, and the end
-  of its thread inside it, leave the statement, no handler of it entered, with either (Huly QB-1284); with nanolog, so
-  does whatever the evaluation of a field's own expression throws. So the HTTP/3 server's and the clients'
-  contained-exception lines -- literals, `what()` -- need no guard of their own in their `noexcept` frames.
+  construction can allocate -- stays in the statement, which cuts the line. So under `QB_STDOUT_LOGGING` each macro is
+  now a statement, no longer an expression: one used inside an expression, such as after a comma, no longer compiles.
+  Put it on a line of its own. Anything else a field throws, and the end of its thread inside it, leave the statement,
+  no handler of it entered, with either (Huly QB-1284); with nanolog, so does whatever the evaluation of a field's own
+  expression throws.
 
 - **The HTTP/3 connection's output pump counts the bytes it sent before an exception goes on (Huly QB-1283).**
   Concerned: a handler the QUIC endpoint calls under a send, such as `on(connection_closed)`, that throws. In 3.3.0 the
@@ -1131,12 +1125,12 @@ All notable changes to the qbm-http module are documented here. The format is ba
   client's own `disconnect()` drops what was still waiting, as before, and `on(disconnected)` is said once. A client
   that never pumps the loop from "connected" sees no difference.
 
-- **A request target the HTTP/1.1 parser cannot store is answered `503`, not `400` (Huly QB-1248).**
-  `origin::request_target_uri()` reads the target into the request's uri with qb::io::uri's in-place readers, which
-  report an allocation failure -- the copy of the target, its query map -- as a failed read whose `source()` is empty,
-  where they terminated the process before (qb CHANGELOG, Huly QB-1248). `request_target_uri()` throws `std::bad_alloc`
-  for it, and the parser answers `503` ("HTTP parser could not allocate"), as for every allocation that fails in one of
-  its callbacks. A malformed target keeps its text in `source()` and is still `400`.
+- **A request target the HTTP/1.1 parser has no memory to store is answered `503` (Huly QB-1248).** 3.3.0 ended the
+  process there. `origin::request_target_uri()` reads the target into the request's uri with qb::io::uri's in-place
+  readers, which report an allocation failure -- the copy of the target, its query map -- as a failed read whose
+  `source()` is empty (qb CHANGELOG, Huly QB-1248). The function throws `std::bad_alloc` for it, and the parser answers
+  `503` ("HTTP parser could not allocate"), as for every allocation that fails in one of its callbacks. A malformed
+  target keeps its text in `source()` and is answered `400`.
 
 - **An HTTP/3 client kept in static storage ends cleanly at process exit, and its destructor accepts nothing from the
   callbacks it runs (Huly QB-1246).** Concerned: a `static` `std::shared_ptr<qb::http3::Client>`, which `exit()`
@@ -1233,12 +1227,12 @@ All notable changes to the qbm-http module are documented here. The format is ba
   `502`. After a push that throws or a timeout, the client already sends what waits (the two entries above).
 
 - **An HTTP/2 `304` that declares the representation's length past the client's body limit is answered `304` (Huly
-  QB-1246).** Concerned: a conditional `GET` of a representation larger than the client's body limit
-  (`set_max_body_size()`, `qb::http::protocol_limits::MAX_BODY_SIZE`, 100 MiB, by default). `qb::http2::Client` judged
-  the `content-length` where it read the field, before `:status` was known: it reset the stream and answered `502`,
-  "HTTP/2 response body exceeds the client's limit of ... bytes". The length is now judged once `:status` is known, and
-  not for what carries no content: a `1xx`, a `204`, a `304`, a response to `HEAD`. A `200` that declares the same
-  length is still answered `502`.
+  QB-1246).** Concerned: a conditional `GET` of a representation larger than the client's body limit,
+  `qb::http::protocol_limits::MAX_BODY_SIZE` (100 MiB): a constant in 3.3.0, the default of `set_max_body_size()` now.
+  3.3.0's `qb::http2::Client` judged the `content-length` where it read the field, before `:status` was known: it reset
+  the stream and answered `502`, its text ending in "HTTP/2 response content-length exceeds configured limit". The
+  length is now judged once `:status` is known, and not for what carries no content: a `1xx`, a `204`, a `304`, a
+  response to `HEAD`. A `200` that declares the same length is still answered `502`.
 
 - **An HTTP/3 submission that an exception cuts short gives its request one outcome and ends the connection (Huly
   QB-1246).** Concerned: an exception -- an allocation, a hook of the transport -- that leaves the submission of a
@@ -1369,24 +1363,24 @@ All notable changes to the qbm-http module are documented here. The format is ba
   sent on the session is dropped and the sweep does nothing; 3.3.0 used the freed protocol, or acted on a connection
   that had another owner. A protocol you install later is never taken for the cleared one.
 
-- **The last delivery of an HTTP/2 server's drain has its bound whatever the client takes (Huly QB-91, found under
-  QB-1248).** At the deadline of a drain, an HTTP/2 connection gets its final `GOAWAY`, if it had none, and closes once
-  that is delivered. The delivery is now bounded by the linger (`set_linger()`, 2 s by default) from the deadline. The
-  bound was the inactivity timeout, which the server's writes restart: a client that read slowly could keep its
-  session. At the bound, a session whose output is not delivered is aborted with `DisconnectedReason::ServerDraining`,
-  no longer `ByTimeout`. A delivered one is left to qb-io's lingering close, so a connection ends within two lingers of
-  the deadline. A linger of zero or less still aborts at once. A session extracted during the delivery has no bound
-  left. The `deadline` report still comes before that delivery: destroying the server then cuts the `GOAWAY`s.
+- **The last delivery of an HTTP/2 server's drain has its bound whatever the client takes (Huly QB-91, QB-1248).** At
+  the deadline of a drain, an HTTP/2 connection gets its final `GOAWAY`, if it had none, and closes once that is
+  delivered. The delivery is now bounded by the linger (`set_linger()`, 2 s by default) from the deadline. The bound was
+  the inactivity timeout, which the server's writes restart: a client that read slowly could keep its session. At the
+  bound, a session whose output is not delivered is aborted with `DisconnectedReason::ServerDraining`, no longer
+  `ByTimeout`. A delivered one is left to qb-io's lingering close, so a connection ends within two lingers of the
+  deadline. A linger of zero or less still aborts at once. A session extracted during the delivery has no bound left.
+  The `deadline` report still comes before that delivery: destroying the server then cuts the `GOAWAY`s.
 
 - **An HTTP/1.1 or HTTP/2 server session keeps the first reason it ended with (Huly QB-1248).** qb-io's `disconnect()`
   updates the reason at each call. A session already ended could be disconnected again before its release, by its
   inactivity timeout, the drain's deadline or a response completed from a callback, and reported that later reason. It
-  now reports the first. A `disconnect()` your own code makes still updates it. The inactivity timeout no longer acts
-  on a session that has ended, nor on one in qb-io's lingering close, its output delivered; an HTTP/1.1 session type's
-  own `on(event::timeout)` is not called there either. An extraction now stops the session's own inactivity timer; a
-  `use<S>::timeout` or a `with_timeout` base your session type adds keeps ticking (3.3.0 could stop that one instead).
-  The session names its timer `inactivity_timer_t`: a session type that declares this name no longer compiles (its
-  entry under Changed).
+  now reports the first. A `disconnect()` your own code makes still updates it. The inactivity timeout no longer acts on
+  a session that has ended, nor on one in qb-io's lingering close, its output delivered; an HTTP/1.1 session type's own
+  `on(event::timeout)` is not called there either. An extraction now stops the session's own inactivity timer; a
+  `use<S>::timeout` or a `with_timeout` base your session type adds keeps ticking. 3.3.0 stopped none of them. The
+  session names its timer `inactivity_timer_t`: a session type that declares this name no longer compiles (its entry
+  under Changed).
 
 - **The HTTP/1.1 clients read a body of exactly their limit, and name the limit when a body passes it (Huly QB-1248).**
   Both clients answered a body of exactly 100 MiB, their default limit, with a 502 "Connection closed": qb-io's generic
@@ -1402,11 +1396,11 @@ All notable changes to the qbm-http module are documented here. The format is ba
   frames of 64 KiB, `qb::http::chunk_frame_size`. `ResponseStream::chunk_overhead()` counts them all, so a piece that
   `ResponseStream` admits never passes the session's write cap.
 
-- **A `Transfer-Encoding` that ends in an empty list element is refused `400`, by decision (Huly QB-1248).**
-  `Transfer-Encoding: chunked,` is answered `400` with `Connection: close`, and the connection closes; 3.3.0 closed it
-  without an answer. RFC 9110 §5.6.1.2 lets a recipient ignore an empty list element. qb refuses it, as it refuses a
-  `Content-Length` given twice: two parsers in a chain could read the value differently. If a client of yours sends
-  one, remove the trailing comma. `,chunked` ends in `chunked` and is read as chunked. See `readme/15-http-parsing.md`.
+- **A `Transfer-Encoding` that ends in an empty list element is refused `400` (Huly QB-1248).** `Transfer-Encoding:
+  chunked,` is answered `400` with `Connection: close`, and the connection closes; 3.3.0 closed it without an answer.
+  RFC 9110 §5.6.1.2 lets a recipient ignore an empty list element. qb refuses it, as it refuses a `Content-Length` given
+  twice: two parsers in a chain could read the value differently. If a client of yours sends one, remove the trailing
+  comma. `,chunked` ends in `chunked` and is read as chunked. See `readme/15-http-parsing.md`.
 
 - **An HTTP/1.1 client closes at once the connection of a response a bound cut (Huly QB-1248 with QB-1270).** qb now
   closes a connection that this side ends after its peer, and reads what the peer still sends for up to `linger()`. A
@@ -1416,14 +1410,6 @@ All notable changes to the qbm-http module are documented here. The format is ba
   that the client's error names as a cut (`cut_by()`): a header or trailer section past its limits, no memory for the
   response, a connection error in a body, TLS ended without `close_notify`. A response that failed otherwise, such as
   by a malformed length, closes after its peer.
-
-- **A request pushed from the failure callback of a response a bound cut goes to a new connection (Huly QB-1248).** The
-  persistent client called the failure callback before it retired the connection. `is_connected()` was still true
-  there, and the next request, pushed by the callback or already queued, was written to the closing connection and
-  failed with 502 "Connection closed". The connection is now retired first, as for every other end. With automatic
-  reconnection, both requests go to a new connection. Without it, the pushed request is refused inside the push with
-  503 "HTTP/1.1 client is not connected". The queued one fails once with 503: "HTTP/1.1 client is not connected" when
-  the callback itself switched reconnection off, "Connection lost" when it was off before.
 
 - **An HTTP/1.0 message with `Transfer-Encoding` closes its connection after it (Huly QB-1248).** HTTP/1.0 defines no
   transfer coding, so RFC 9112 §6.1 asks a recipient to close after such a message. 3.3.0 kept the connection when the
@@ -1456,10 +1442,10 @@ All notable changes to the qbm-http module are documented here. The format is ba
   other than 0, is now refused at the end of its header section: `400` with `Connection: close`, then the close, and
   nothing it carried is served. One with neither field, or a length of 0, is routed as before.
 
-- **An HTTP/2 connection preface whose target names a resource is answered `400` (Huly QB-1248).** The start of a
-  cleartext HTTP/2 connection, `PRI * HTTP/2.0`, is answered `400` for its target. One whose target names a resource,
-  `PRI /x HTTP/2.0`, closed the connection without an answer. It is now answered `400` with `Connection: close` too,
-  the connection closes, and what follows is dropped. The HTTP/1.1 server still reads no HTTP/2 over cleartext.
+- **The start of a cleartext HTTP/2 connection is answered `400` by the HTTP/1.1 server (Huly QB-1248).** 3.3.0 closed
+  the connection without an answer. `PRI * HTTP/2.0`, and a `PRI` whose target names a resource, `PRI /x HTTP/2.0`, are
+  now answered `400` with `Connection: close`, the connection closes, and what follows is dropped. The HTTP/1.1 server
+  still reads no HTTP/2 over cleartext.
 
 - **`chunked` named twice is `400` by the parser's own scan too (Huly QB-1248).** The server's answer to such a request
   comes from llhttp, which refuses it first ("Every malformed request is answered `400`"). This entry concerns only a
@@ -1468,12 +1454,12 @@ All notable changes to the qbm-http module are documented here. The format is ba
   `chunked` (`gzip, chunked`).
 
 - **Every refusal of the HTTP/1.1 parser keeps the reason it gave (Huly QB-1279).** This concerns a program that reads
-  `http_get_error_reason()` after a failed parse. For the refusals the parser makes at the end of the header section,
-  of the target, of a trailer field or of a chunk header, llhttp wrote its own text over qb's, as `User callback
-  error`. The parser's own reason is now kept (`fail_with_reason()`): the version, the `Host` field, a length past the
-  body limit, an unsupported coding, a target that names no resource, a trailer field that is forbidden or past its
-  limit, a chunk past the chunk limit. A failed parser keeps it until `reset()`. The error code (`HPE_USER` or an
-  `HPE_CB_*`) and the status the peer is answered (`refusal_status()`) do not change.
+  `http_get_error_reason()` after a failed parse. In 3.3.0 llhttp wrote its own text, such as `User callback error`,
+  over the parser's reason for a refusal such as a declared length past the body limit, an unsupported coding or a
+  forbidden trailer field. The parser's own reason is now kept (`fail_with_reason()`), for these and for the refusals
+  that are new in this version: the version, the `Host` field, a target that names no resource. A failed parser keeps it
+  until `reset()`. The status of an unsupported coding is now `501` and that of a forbidden trailer field `400`
+  (`refusal_status()`); both were 0.
 
 - **The HTTP/2 server's error GOAWAY reaches a client that was still sending, and a server that keeps writing into a
   connection `qb::http2::Client` ended is no longer left blocked (Huly QB-1270, after QB-1060; qb-io's close of a
@@ -1539,17 +1525,15 @@ All notable changes to the qbm-http module are documented here. The format is ba
   behind the body is judged again when it leaves, with the same reset. A request refused before anything is sent gives
   its stream id back to the next one.
 
-- **The HTTP/2 server resets every response it refuses itself with `INTERNAL_ERROR` (Huly QB-1273; the maintainer's
-  decision of 2026-11-06).** A client that reads the code of the reset sees `INTERNAL_ERROR` (`0x2`) for each response
-  `send_response()` refuses for what it holds. In 3.3.0 it was `PROTOCOL_ERROR` for a forbidden or invalid field, an
-  invalid or conflicting `content-length` and a refused trailer section, and `ENHANCE_YOUR_CALM` for a body past
-  `MAX_BODY_SIZE`. Those codes blame the client, whose request was well-formed. As before, nothing of the response is
-  sent and the connection serves the next request.
+- **The HTTP/2 server resets every response it refuses itself with `INTERNAL_ERROR` (Huly QB-1273).** A client that
+  reads the code of the reset sees `INTERNAL_ERROR` (`0x2`) for each response `send_response()` refuses for what it
+  holds. In 3.3.0 it was `PROTOCOL_ERROR` for a forbidden or invalid field, an invalid or conflicting `content-length`
+  and a refused trailer section, and `ENHANCE_YOUR_CALM` for a body past `MAX_BODY_SIZE`. Those codes blame the client,
+  whose request was well-formed. As before, nothing of the response is sent and the connection serves the next request.
 
 - **The HTTP/2 server resets a response whose body contradicts its `content-length` with `INTERNAL_ERROR`, not
-  `PROTOCOL_ERROR` (Huly QB-1265; the maintainer's decision of 2026-11-03).** This is one of the refusals of the entry
-  above: the body's size differs from the `content-length` your response declares. HTTP/3 resets the same case with
-  `H3_REQUEST_CANCELLED` (Huly QB-1241).
+  `PROTOCOL_ERROR` (Huly QB-1265).** This is one of the refusals of the entry above: the body's size differs from the
+  `content-length` your response declares. HTTP/3 resets the same case with `H3_REQUEST_CANCELLED` (Huly QB-1241).
 
 - **Security: the HTTP/2 server bounds the resets it sends on closed streams, closes a refused stream's id, frees the
   slot of a handler that throws, and makes a `WINDOW_UPDATE` of 0 and a short `PRIORITY` stream errors (Huly QB-1270).**
@@ -1570,7 +1554,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   ACKs and resets: a peer that reads nothing is closed at a thousand, one that reads never is by this count (Huly
   QB-1270).** A reply the peer solicits (`PONG`, `SETTINGS` ACK, reset) now counts until the socket has taken its last
   byte. With `MAX_QUEUED_CONTROL_REPLIES` (1000) queued, the connection ends with `GOAWAY(ENHANCE_YOUR_CALM)`. A
-  connection that only pings, closed at its 1001st `PING` by 3.3.0, is served if it reads. Replies waiting behind a
+  connection that only pings, closed at its 1000th `PING` by 3.3.0, is served if it reads. Replies waiting behind a
   large response count, and so do all those to one read. An io without `bytes_written()` has them forgiven once its
   output is empty. On the client, a frame other than `PRIORITY` on an idle stream, even ids included, is
   `GOAWAY(PROTOCOL_ERROR)`.
@@ -1630,12 +1614,11 @@ All notable changes to the qbm-http module are documented here. The format is ba
   `nghttp3_conn_is_drained2` from nghttp3 1.16.
 
 - **The HTTP/3 server resets a response it cannot submit with `H3_REQUEST_CANCELLED`, not `H3_MESSAGE_ERROR` (Huly
-  QB-1241; the maintainer's decision of 2026-11-03).** A client that reads the code of the reset sees `0x010c` instead
-  of `0x010e` when `submit_response()` refuses a response, for instance one whose body contradicts its
-  `content-length`. The old code says that the client's message was malformed; its request was not. The refusals added
-  in this version use the same code: a response with `te` (Huly QB-1191), a section past the client's
-  `SETTINGS_MAX_FIELD_SECTION_SIZE` (Huly QB-1204), a name its nghttp3 cannot decode (Huly QB-1210). The module's
-  client answers `502` for either code, and the connection serves on.
+  QB-1241).** A client that reads the code of the reset sees `0x010c` instead of `0x010e` when `submit_response()`
+  refuses a response, for instance one whose body contradicts its `content-length`. The old code says that the client's
+  message was malformed; its request was not. The refusals added in this version use the same code: a response with `te`
+  (Huly QB-1191), a section past the client's `SETTINGS_MAX_FIELD_SECTION_SIZE` (Huly QB-1204), a name its nghttp3
+  cannot decode (Huly QB-1210). The module's client answers `502` for either code, and the connection serves on.
 
 - **The HTTP/2 server ignores a frame on a pushed stream that has ended, and a client that cancels pushes is no Rapid
   Reset (Huly QB-1239).** A pushed stream is forgotten once it ends. A `WINDOW_UPDATE` or a `RST_STREAM` that the
@@ -1658,14 +1641,14 @@ All notable changes to the qbm-http module are documented here. The format is ba
   trailer section that holds one is now refused before anything is sent: the client answers `503`, the server resets
   the stream. The rule is `detail::sent_field_name_fits()`. Shorten the name.
 
-- **HTTP/3: a response carrying `te` is refused, a message past the peer's field-section bound is never sent, a
-  response too large is discarded with `H3_REQUEST_CANCELLED`, and the late end of a refused or answered stream no
-  longer closes the connection (Huly QB-1204, points 2 to 5).** Four changes on HTTP/3. The client refuses a response
-  that carries `te`, with `H3_MESSAGE_ERROR` on its stream, as the HTTP/2 client does. A request or a response whose
-  header or trailer section passes the peer's `SETTINGS_MAX_FIELD_SECTION_SIZE` is not sent: the client answers `503`,
-  the server resets the stream; there is no bound until the peer's SETTINGS arrive. A response past the client's limits
-  is reset with `H3_REQUEST_CANCELLED`, no longer `H3_MESSAGE_ERROR`. What still arrives in a later read on a stream
-  refused or answered early (413, 414, 431) is discarded; 3.3.0 closed the connection when that end contradicted the
+- **HTTP/3: a response carrying `te` is refused, a message past the peer's field-section bound is never sent, a response
+  too large is discarded with `H3_REQUEST_CANCELLED`, and the late end of a refused or answered stream no longer closes
+  the connection (Huly QB-1204).** Four changes on HTTP/3. The client refuses a response that carries `te`, with
+  `H3_MESSAGE_ERROR` on its stream, as the HTTP/2 client does. A request or a response whose header or trailer section
+  passes the peer's `SETTINGS_MAX_FIELD_SECTION_SIZE` is not sent: the client answers `503`, the server resets the
+  stream; there is no bound until the peer's SETTINGS arrive. A response past the client's limits is reset with
+  `H3_REQUEST_CANCELLED`, no longer `H3_MESSAGE_ERROR`. What still arrives in a later read on a stream refused or
+  answered early (413, 414, 431) is discarded; 3.3.0 closed the connection when that end contradicted the
   `content-length`.
 
 - **The HTTP/2 client advertises the header-list bound it enforces, and a response past it fails its request instead of
@@ -1675,11 +1658,12 @@ All notable changes to the qbm-http module are documented here. The format is ba
   next one. 3.3.0 closed the connection with `GOAWAY(COMPRESSION_ERROR)`, and every request on it failed. A list past
   16 times the bound still closes it.
 
-- **A field a request's `connection` header names never leaves in its trailer section either, on HTTP/2 and HTTP/3
-  (Huly QB-1202).** A field that `connection` names, `x-hop` for `connection: x-hop`, is left out of the header section
-  (Huly QB-1191), and now of the trailer section too: whether the `trailer` header announces it, `trailers()` holds it
-  or `ClientHttp2Protocol::send_request_trailers()` is given it. The announcement does not name it. The stream still
-  ends when nothing is left to send: with an empty block on HTTP/2, with no trailer section on HTTP/3. On
+- **A field a request's `connection` header names leaves neither in its header section nor in its trailer section, on
+  HTTP/2 and HTTP/3 (Huly QB-1202).** With `connection: x-hop`, 3.3.0's HTTP/2 client sent `x-hop` in both, and its
+  HTTP/3 client refused the request. The field is now left out of the header section (Huly QB-1191) and of the trailer
+  section: whether the `trailer` header announces it, `trailers()` holds it or
+  `ClientHttp2Protocol::send_request_trailers()` is given it. The announcement does not name it. The stream still ends
+  when nothing is left to send: with an empty block on HTTP/2, with no trailer section on HTTP/3. On
   `ClientHttp2Protocol` with explicit request trailers (its default), a request that announces fields it does not set
   now waits for `send_request_trailers()` also when its body waited for flow-control credit; 3.3.0 ended its stream
   there.
@@ -1822,14 +1806,14 @@ All notable changes to the qbm-http module are documented here. The format is ba
   the `content-length`. A request whose body may still come is answered as before. For a body that contradicts its
   length on HTTP/3, nghttp3 still closes the connection.
 
-- **An HTTP/3 field section is bounded by the size the connection advertises, 1 MiB since Huly QB-1203 -- nghttp3 does
-  not enforce `max_field_section_size` -- and a request whose section passes it is answered `431` (Huly QB-1196).**
-  3.3.0 advertised 64 KiB and read larger sections. A section now counts each name and value, pseudo-headers included,
-  and 32 bytes a field: past 1 MiB (`detail::max_field_section_size`) a well-formed request is answered `431` and a
-  response's stream is refused. No section within the default request limits reaches it. A trailer section and an
-  informational (1xx) response are each counted alone, and the fields of a 1xx response no longer join those of the
-  final one. nghttp3 bounds one field itself, a name at 256 bytes and a value at 64 KiB (a Huffman-coded one counts 8/5
-  of its coded length), and closes the connection past either. For the size, see Changed (Huly QB-1203).
+- **An HTTP/3 field section is bounded by the size the connection advertises, 1 MiB -- nghttp3 does not enforce
+  `max_field_section_size` -- and a request whose section passes it is answered `431` (Huly QB-1196).** 3.3.0 advertised
+  64 KiB and read larger sections. A section now counts each name and value, pseudo-headers included, and 32 bytes a
+  field: past 1 MiB (`detail::max_field_section_size`) a well-formed request is answered `431` and a response's stream
+  is refused. No section within the default request limits reaches it. A trailer section and an informational (1xx)
+  response are each counted alone, and the fields of a 1xx response no longer join those of the final one. nghttp3
+  bounds one field itself, a name at 256 bytes and a value at 64 KiB (a Huffman-coded one counts 8/5 of its coded
+  length), and closes the connection past either. For the size, see Changed (Huly QB-1203).
 
 - **An HTTP/3 header section may carry `proxy-authorization` and `proxy-authenticate`, as an HTTP/2 one does (Huly
   QB-1197).** Over HTTP/3, 3.3.0 refused a request with `proxy-authorization` (`H3_MESSAGE_ERROR`), its client did not
