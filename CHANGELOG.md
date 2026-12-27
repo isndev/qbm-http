@@ -485,11 +485,6 @@ All notable changes to the qbm-http module are documented here. The format is ba
   `std::as_const(body).raw()`, which create nothing. `Body::operator=(qb::allocator::pipe<char> &&)` is new and moves a
   pipe of your own in. A browser's HTTP/2 request asks for 8 KiB less on the server.
 
-- **The HTTP/1.1 Host check tests a four-octet field name with one 32-bit load (Huly QB-1218, follow-up of QB-1186).**
-  There is nothing to write in a program: the check gives the same verdict for every input, and MSVC's header-complete
-  path is 15 instructions shorter. The check itself is new since 3.3.0: an HTTP/1.1 request without a `Host`, and any
-  request with two of them or a malformed one, is answered `400` (the entry on the `Host` field, above).
-
 - **An HTTP/3 connection copies a received field once, when it keeps it, and keeps a section once (Huly QB-1203).**
   There is nothing to write in a program. A field dropped for the limits is no longer copied. A section is released as
   soon as it is read, not when its stream closes: while a request's body is still to come, its fields are held once, in
@@ -1391,25 +1386,20 @@ All notable changes to the qbm-http module are documented here. The format is ba
   what cut it, as it may under a limit of none or one raised past the cap. If your program compares this text with
   "Connection closed", change it.
 
-- **A streamed chunked response's admission counts every frame its piece leaves as (Huly QB-1248).** Response streaming
-  is new in this version, so no 3.3.0 program is concerned. The chunk serializer writes a piece past 64 KiB as several
-  frames of 64 KiB, `qb::http::chunk_frame_size`. `ResponseStream::chunk_overhead()` counts them all, so a piece that
-  `ResponseStream` admits never passes the session's write cap.
-
 - **A `Transfer-Encoding` that ends in an empty list element is refused `400` (Huly QB-1248).** `Transfer-Encoding:
   chunked,` is answered `400` with `Connection: close`, and the connection closes; 3.3.0 closed it without an answer.
   RFC 9110 §5.6.1.2 lets a recipient ignore an empty list element. qb refuses it, as it refuses a `Content-Length` given
   twice: two parsers in a chain could read the value differently. If a client of yours sends one, remove the trailing
   comma. `,chunked` ends in `chunked` and is read as chunked. See `readme/15-http-parsing.md`.
 
-- **An HTTP/1.1 client closes at once the connection of a response a bound cut (Huly QB-1248 with QB-1270).** qb now
-  closes a connection that this side ends after its peer, and reads what the peer still sends for up to `linger()`. A
-  response cut by the client's body limit or qb-io's read cap is the exception: the server is still sending it, and
-  could stay blocked in its write when the client's thread runs no loop, as after `qb::http::run_sync()`. Both HTTP/1.1
-  clients set a linger of zero: the connection closes at once, and the server's next write fails. So does every end
-  that the client's error names as a cut (`cut_by()`): a header or trailer section past its limits, no memory for the
-  response, a connection error in a body, TLS ended without `close_notify`. A response that failed otherwise, such as
-  by a malformed length, closes after its peer.
+- **An HTTP/1.1 client closes at once the connection of a response a bound cut (Huly QB-1248).** qb now closes a
+  connection that this side ends after its peer, and reads what the peer still sends for up to `linger()`. A response
+  cut by the client's body limit or qb-io's read cap is the exception: the server is still sending it, and could stay
+  blocked in its write when the client's thread runs no loop, as after `qb::http::run_sync()`. Both HTTP/1.1 clients set
+  a linger of zero: the connection closes at once, and the server's next write fails. So does every end that the
+  client's error names as a cut (`cut_by()`): a header or trailer section past its limits, no memory for the response, a
+  connection error in a body, TLS ended without `close_notify`. A response that failed otherwise, such as by a malformed
+  length, closes after its peer.
 
 - **An HTTP/1.0 message with `Transfer-Encoding` closes its connection after it (Huly QB-1248).** HTTP/1.0 defines no
   transfer coding, so RFC 9112 §6.1 asks a recipient to close after such a message. 3.3.0 kept the connection when the
@@ -1462,29 +1452,13 @@ All notable changes to the qbm-http module are documented here. The format is ba
   (`refusal_status()`); both were 0.
 
 - **The HTTP/2 server's error GOAWAY reaches a client that was still sending, and a server that keeps writing into a
-  connection `qb::http2::Client` ended is no longer left blocked (Huly QB-1270, after QB-1060; qb-io's close of a
-  connection an endpoint ends).** The server session still ends at once with an error `GOAWAY`. When the frame was
-  written whole, the loop now closes the socket after the client, so a client that was still sending reads the
-  `GOAWAY`; on Windows it read a reset. A `GOAWAY` queued behind output the client has not taken is still dropped, and
-  a connection ended for a flood closes at once (its entry under Changed). `qb::http2::Client`, after `disconnect()` or
-  a `GOAWAY` of its own, kept its half-closed socket until its next connection or its destruction, and a server that
-  went on writing could block. It now holds none, and the server's writes fail within qb-io's bound.
-
-- **The test suite builds with MSVC 19.52 again (Huly QB-1109).** Test suite only: no shipped code changes. MSVC 19.52
-  refuses `tests/system/server/tls-operations.cpp` under `/WX` with C4864, for a class declared inside a lambda's body.
-  The class is now declared at the test's scope.
-
-- **The flood case of `qbm-http-test-system-http2-control-replies` holds on macOS (Huly QB-1270).** Test suite only:
-  the server is unchanged. `AClientThatNeverReadsIsCutOnceAThousandRepliesAreQueued` could read nothing on macOS, where
-  a loopback socket that refused a write takes more a moment later. The client now first asks for a response of 32 MiB
-  and reads only its head, so that every reply waits behind it on every system.
-
-- **A streamed response's trailer section is held to the client's `SETTINGS_MAX_HEADER_LIST_SIZE`, as a buffered
-  response's is (Huly QB-86 with Huly QB-1240).** Response streaming is new in this version, so no 3.3.0 program is
-  concerned. `end_streamed_response()` refuses a trailer section (`end()` with `trailers()`) past the bound then in
-  force as it refuses a forbidden trailer field: the stream is reset with `INTERNAL_ERROR` and the context cancelled. A
-  section that waits behind the body is judged again when it leaves, by the bound in force then; past it, the stream is
-  reset after the `DATA`. A refused section is never encoded.
+  connection `qb::http2::Client` ended is no longer left blocked (Huly QB-1270).** The server session still ends at once
+  with an error `GOAWAY`. When the frame was written whole, the loop now closes the socket after the client, so a client
+  that was still sending reads the `GOAWAY`; on Windows it read a reset. A `GOAWAY` queued behind output the client has
+  not taken is still dropped, and a connection ended for a flood closes at once (its entry under Changed).
+  `qb::http2::Client`, after `disconnect()` or a `GOAWAY` of its own, kept its half-closed socket until its next
+  connection or its destruction, and a server that went on writing could block. It now holds none, and the server's
+  writes fail within qb-io's bound.
 
 - **The HTTP/2 and HTTP/1.1 sessions read their real write-buffer cap, and a streamed HTTP/2 response takes no end once
   its connection is closing (Huly QB-86).** A tcp session can now read and set its write-buffer cap, 200 MiB by default
@@ -1493,11 +1467,6 @@ All notable changes to the qbm-http module are documented here. The format is ba
   and HTTP/2 sessions, returns that cap, and an HTTP/2 flush stops under it. A stream reads the cap when it begins:
   lower it before. An HTTP/3 stream keeps `QB_MAX_WRITE_BUFFER_SIZE`. Once an HTTP/2 connection has ended with a
   `GOAWAY`, a producer's `end()` is refused, as its `write()` is.
-
-- **An HTTP/2 session no longer reads its protocol after a hook cleared it (Huly QB-86, a residual found by QB-1212's
-  sanitizer run).** Response streaming is new in this version, so no 3.3.0 program is concerned. The write pass and the
-  end of a stream resume the streams that wait for the socket. They now read the protocol only while the io still runs
-  it, so a `POST_RESPONSE_SEND` hook may call `clear_protocols()` during a drain.
 
 - **Security: the HTTP/2 server's Rapid Reset guard counts the streams a client opened, not its highest stream id, and
   the resets it provokes (Huly QB-1244).** The guard ends a connection with `GOAWAY(ENHANCE_YOUR_CALM)` once more than
@@ -1756,14 +1725,6 @@ All notable changes to the qbm-http module are documented here. The format is ba
   the hundredth) is now named by a warning in the log; as before, it allows no origin. With libc++, a compilation
   refused memory ends the program, in `std::regex` itself.
 
-- **A cancelled context whose stream was begun but whose head never left answers a well-formed 503: no body, and none
-  of the representation headers that head declared (Huly QB-101).** Response streaming is new in this version, so no
-  3.3.0 program is concerned. When such a stream is cancelled before its head has left (it is buffered, or a
-  `PRE_RESPONSE_SEND` hook cancels inside `begin_stream()`), the `503` drops the body with `Content-Type`,
-  `Content-Length`, `Transfer-Encoding`, `Content-Encoding`, `Content-Range`, `Content-Language`, `Content-Location`,
-  `Content-Disposition`, `ETag`, `Last-Modified`, `Cache-Control` and `Expires`. What a middleware writes after
-  `next()` on the cancelled request is kept. A buffered stream that has already ended keeps its answer.
-
 - **A request's `Cookie` header is read as a browser sends it: pairs split on `;` alone, and a malformed pair dropped
   instead of the header (Huly QB-95).** 3.3.0 read this header with Set-Cookie's grammar. Now `;` alone separates;
   spaces and tabs around a name or a value go; a value between `"` loses the two quotes and nothing in it is unescaped;
@@ -1885,22 +1846,6 @@ All notable changes to the qbm-http module are documented here. The format is ba
   watcher now stops and the contexts are cancelled at the extraction: a handler still at work for that session sees its
   context cancelled, and the cancellation hooks run. Your session class needs no change; when its own `on()` hides the
   handler, the server calls `http1_extracted()` or `http2_extracted()`.
-
-- **The WebSocket loopback fixture binds 127.0.0.1 and keeps the OS error of a refused bind: the report names address,
-  port and code instead of "failed" on an address it had not bound, and the hardening scenarios stop instead of driving
-  their client at port 0 (Huly QB-1125).** Test fixtures only; no shipped code changes. `WsServerThread` listened on
-  every interface. It now binds `127.0.0.1`, reads `get_last_errno()` at once, reports the address, the port and the
-  code of a refused bind, and exposes `listening()`.
-
-- **The WebSocket handoff test no longer races its own server thread on Windows: the registerSession()==nullptr case
-  reads the dead-path flag with a 2 s bound instead of at the instant the client saw its socket dropped (13 red runs in
-  200 on MSVC before, 0 after; Huly QB-1152).** Test only. `registerSession` closes the socket before the test's
-  handler stores its flag; the test now waits up to 2 s for the flag.
-
-- **`router-error-handling` no longer hangs under TSan on macOS: its invalid-JSON case asserts the 500 in its own
-  process instead of a death test (7 hangs in 2,000 runs before, 0 after; Huly QB-1193).** Test only. The death test
-  forked while qb's log writer thread was running, which can block under TSan on macOS. The guarantee that a JSON
-  serialization error propagates instead of terminating keeps its death test in `body-codec`.
 
 - **A completion delivered after the thread's loop is destroyed is dropped (Huly QB-1246).** This concerns a program
   that ends an HTTP or WebSocket operation from the destructor of a static object, after the main thread's loop is
