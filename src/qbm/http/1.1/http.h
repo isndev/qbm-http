@@ -1039,7 +1039,8 @@ public:
      * field name, a field value, the number of fields (trailer fields included) or a header or trailer section
      * longer than those limits allow, `413 Content Too Large` for its body -- a declared `Content-Length` before a
      * body byte is read, a chunked body when it passes the limit -- or one chunk. Until 3.3 each closed the
-     * connection with no answer, against constants. The defaults are `qb::http::protocol_limits`' constants. With a
+     * connection with no answer, against constants. The defaults are `qb::http::protocol_limits`' constants, but for
+     * `max_chunk_size`, 0. With a
      * body limit of 0 the session's read cap (`max_read_buffer_size()`, `QB_MAX_READ_BUFFER_SIZE` unless the session
      * sets its own) is the only bound left on a body: `413` past it.
      * @param limits The limits.
