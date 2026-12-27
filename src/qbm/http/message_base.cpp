@@ -74,23 +74,28 @@ store_received_trailer(internal::MessageBase &message, std::string_view name, st
     message.trailers().add_header(std::string(name), std::string(value));
     // 3.x: the header fields keep receiving the trailer fields, after the header-section values.
     message.add_header(std::string(name), std::string(value));
-    auto const &lines = message.headers().find(name)->second;
-    message._trailers.keep_received({std::string(name), lines.size() - 1, std::hash<std::string_view>{}(lines.back())});
+    message._trailers.keep_received({std::string(name), std::hash<std::string_view>{}(value)});
 }
 
 received_lines
 received_trailer_lines(internal::MessageBase const &message, std::string_view const name, std::vector<std::string> const &lines) noexcept {
-    received_lines came;
     if (!message._trailers.get())
-        return came;
-    for (auto const &line : message._trailers.received()) { // in the order they came: the places of one name follow each other
-        if (line.at >= lines.size() || !utility::iequals(line.name, name) || std::hash<std::string_view>{}(lines[line.at]) != line.text)
-            continue;
-        if (came.first == came.last)
-            came.first = line.at;
-        came.last = line.at + 1;
-    }
-    return came;
+        return {};
+    return {&message._trailers.received(), name, &lines};
+}
+
+bool
+received_lines::is_received(std::size_t const line) const noexcept {
+    const auto text_of = [](std::string_view const said) noexcept {
+        return std::hash<std::string_view>{}(said);
+    };
+    const auto  text = text_of((*lines)[line]);
+    std::size_t came = 0; // how many of the section's said this, less the lines behind that say it: the last ones are its own
+    for (auto const &one : *received)
+        came += one.text == text && utility::iequals(one.name, name) ? 1u : 0u;
+    for (std::size_t behind = line + 1; came != 0 && behind < lines->size(); ++behind)
+        came -= text_of((*lines)[behind]) == text ? 1u : 0u;
+    return came != 0;
 }
 } // namespace detail
 } // namespace qb::http

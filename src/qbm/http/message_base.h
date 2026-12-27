@@ -49,11 +49,10 @@ namespace internal {
  */
 class TrailerSection {
 public:
-    /// A received trailer field as the header fields hold it too: its name, its place among the lines of that name, the hash of
-    /// its text as it came. What a program writes over either copy since leaves it as it is (Huly QB-1436).
+    /// A received trailer field as the header fields hold it too: its name, and the hash of its text as it came. What a program
+    /// writes over either copy since leaves it as it is (Huly QB-1436).
     struct received_line {
         std::string name;
-        std::size_t at;
         std::size_t text;
     };
 
@@ -344,14 +343,20 @@ public:
 } // namespace internal
 
 namespace detail {
-/// The lines of one field name that came in the trailer section, by their places among the lines of that name: [first, last).
+/// The lines of one field name that came in the trailer section (received_trailer_lines()). It reads the message: a view.
 struct received_lines {
-    std::size_t first = 0;
-    std::size_t last  = 0;
+    std::vector<internal::TrailerSection::received_line> const *received = nullptr; ///< null: the message has no trailer section
+    std::string_view                                            name;
+    std::vector<std::string> const                             *lines = nullptr;
+
+    /// Whether the line at place @p line of `lines` came in the trailer section.
     [[nodiscard]] bool
     hold(std::size_t const line) const noexcept {
-        return line >= first && line < last;
+        return received != nullptr && is_received(line);
     }
+
+private:
+    [[nodiscard]] QB_NOINLINE QB_COLD bool is_received(std::size_t line) const noexcept;
 };
 
 /**
@@ -365,10 +370,10 @@ struct received_lines {
 void store_received_trailer(internal::MessageBase &message, std::string_view name, std::string_view value);
 
 /// Which of @p lines, what @p message holds under @p name in its header fields, came in its trailer section:
-/// store_received_trailer() added them behind the header section's. What a program adds since stands behind them, and what it
-/// writes in `trailers()` changes nothing here. None when other texts stand in their places: a program replaced the lines. One
-/// that writes the very text of the trailer in its place is not told apart, and that line stays a trailer's. For a reader of a
-/// field that only the header section may carry (RFC 9110 section 6.5.1, Huly QB-1436).
+/// store_received_trailer() added them behind the header section's. As many lines as the section had of a text, the last ones
+/// that say it: a program may take lines off or put its own in, in front or behind, and what it writes in `trailers()` changes
+/// nothing here. A line of its own that says what the trailer's said is not told apart, and is a trailer's once that one is
+/// gone. For a reader of a field that only the header section may carry (RFC 9110 section 6.5.1, Huly QB-1436).
 [[nodiscard]] received_lines received_trailer_lines(internal::MessageBase const &message, std::string_view name,
                                                     std::vector<std::string> const &lines) noexcept;
 } // namespace detail

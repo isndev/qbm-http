@@ -23,6 +23,7 @@
  * Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
  * @ingroup Http
  */
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -523,6 +524,35 @@ TEST(RateLimitClient, ATrailersLineStaysOneWhateverTheProgramWrites) {
         options.trusted_hops(2);
         EXPECT_EQ(client_of(options, session, request), what == writes::a_line_of_its_own ? "203.0.113.7" : kProxy);
     }
+}
+
+/// @test A trailer section's line stays one wherever the program's own edits move it.
+/// @brief Huly QB-1436: it was known by its place. A line taken off before it, or put in, and the client's own was the proxy's.
+TEST(RateLimitClient, ATrailersLineStaysOneWhereverItIsMoved) {
+    using namespace rate_limit_client_test;
+    RateLimitOptions options;
+    options.trust_forwarded_headers();
+    const auto told = [&](auto const &edit) {
+        qb::http::Request request;
+        request.add_header("X-Forwarded-For", "198.51.100.4");
+        request.add_header("X-Forwarded-For", "203.0.113.7");
+        qb::http::detail::store_received_trailer(request, "x-forwarded-for", "6.6.6.6");
+        qb::http::detail::store_received_trailer(request, "x-forwarded-for", "203.0.113.7"); // what the proxy wrote, once more
+        qb::http::detail::store_received_trailer(request, "x-forwarded-for", "6.6.6.6");
+        edit(request.headers().find("X-Forwarded-For")->second);
+        auto session = std::make_shared<MockSessionWithIp>();
+        session->_ip = kProxy;
+        return client_of(options, session, request);
+    };
+    using lines = std::vector<std::string>;
+    EXPECT_EQ(told([](lines &) {}), "203.0.113.7");
+    EXPECT_EQ(told([](lines &all) { all.erase(all.begin()); }), "203.0.113.7");
+    EXPECT_EQ(told([](lines &all) { all.erase(all.begin(), all.begin() + 2); }), kProxy) << "the trailer section's alone are left";
+    EXPECT_EQ(told([](lines &all) { all.insert(all.begin(), "192.0.2.1"); }), "203.0.113.7");
+    EXPECT_EQ(told([](lines &all) { all.erase(all.begin() + 1); }), "198.51.100.4");
+    EXPECT_EQ(told([](lines &all) { std::reverse(all.begin(), all.begin() + 2); }), "198.51.100.4");
+    EXPECT_EQ(told([](lines &all) { all.insert(all.end(), "192.0.2.1"); }), "192.0.2.1");
+    EXPECT_EQ(told([](lines &all) { all.assign(1, "192.0.2.1"); }), "192.0.2.1");
 }
 
 /// @test An IPv6 client is the subnet of its address, one carried in IPv6 the IPv4 address it carries.
