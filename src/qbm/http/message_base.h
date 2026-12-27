@@ -24,6 +24,16 @@
 #include "headers.h"
 
 namespace qb::http {
+namespace internal {
+struct MessageBase;
+} // namespace internal
+namespace detail {
+struct received_lines;
+void           store_received_trailer(internal::MessageBase &message, std::string_view name, std::string_view value);
+received_lines received_trailer_lines(internal::MessageBase const &message, std::string_view name,
+                                      std::vector<std::string> const &lines) noexcept;
+} // namespace detail
+
 /**
  * @brief Internal implementation details for the HTTP module.
  */
@@ -39,6 +49,14 @@ namespace internal {
  */
 class TrailerSection {
 public:
+    /// A received trailer field as the header fields hold it too: its name, its place among the lines of that name, the hash of
+    /// its text as it came. What a program writes over either copy since leaves it as it is (Huly QB-1436).
+    struct received_line {
+        std::string name;
+        std::size_t at;
+        std::size_t text;
+    };
+
     TrailerSection() noexcept = default;
 
     TrailerSection(const TrailerSection &other)
@@ -58,7 +76,7 @@ public:
     TrailerSection &
     operator=(TrailerSection &&other) noexcept {
         if (this != &other) {
-            Headers *const previous = std::exchange(_fields, std::exchange(other._fields, nullptr));
+            Section *const previous = std::exchange(_fields, std::exchange(other._fields, nullptr));
             if (previous) [[unlikely]] {
                 destroy(previous);
             }
@@ -87,6 +105,17 @@ public:
         return *_fields;
     }
 
+    /// What came in the section, kept beside it by keep_received(); none for a section its program wrote.
+    [[nodiscard]] std::vector<received_line> const &
+    received() const noexcept {
+        return _fields->received;
+    }
+    /// Keeps @p line beside the section, which exists.
+    void
+    keep_received(received_line &&line) {
+        _fields->received.push_back(std::move(line));
+    }
+
     /// Drops the section: the message carries no trailer field any more.
     void
     reset() noexcept {
@@ -96,12 +125,15 @@ public:
     }
 
 private:
-    [[nodiscard]] QB_NOINLINE QB_COLD static Headers *create();
-    [[nodiscard]] QB_NOINLINE QB_COLD static Headers *clone(const Headers &fields);
-    QB_NOINLINE QB_COLD static void                   destroy(Headers *fields) noexcept;
+    struct Section : Headers {
+        std::vector<received_line> received;
+    };
+    [[nodiscard]] QB_NOINLINE QB_COLD static Section *create();
+    [[nodiscard]] QB_NOINLINE QB_COLD static Section *clone(const Section &fields);
+    QB_NOINLINE QB_COLD static void                   destroy(Section *fields) noexcept;
     QB_NOINLINE QB_COLD void                          assign(const TrailerSection &other);
 
-    Headers *_fields = nullptr; ///< Owned; null while the message carries no trailer section.
+    Section *_fields = nullptr; ///< Owned; null while the message carries no trailer section.
 };
 
 /**
@@ -152,6 +184,9 @@ struct MessageBase
     bool keep_alive{false};
 
 private:
+    friend void                             qb::http::detail::store_received_trailer(MessageBase &, std::string_view, std::string_view);
+    friend qb::http::detail::received_lines qb::http::detail::received_trailer_lines(MessageBase const &, std::string_view,
+                                                                                     std::vector<std::string> const &) noexcept;
     /// The trailer section (trailers()): null for a message that carries none.
     TrailerSection _trailers;
 
@@ -309,6 +344,16 @@ public:
 } // namespace internal
 
 namespace detail {
+/// The lines of one field name that came in the trailer section, by their places among the lines of that name: [first, last).
+struct received_lines {
+    std::size_t first = 0;
+    std::size_t last  = 0;
+    [[nodiscard]] bool
+    hold(std::size_t const line) const noexcept {
+        return line >= first && line < last;
+    }
+};
+
 /**
  * @brief Stores a field of a received trailer section in @p message: in its `trailers()` and, for
  *        3.x source compatibility, in its header fields after the header-section values (Huly
@@ -319,11 +364,13 @@ namespace detail {
  */
 void store_received_trailer(internal::MessageBase &message, std::string_view name, std::string_view value);
 
-/// How many of @p lines, what @p message holds under @p name in its header fields, came in its trailer section: the last
-/// ones, store_received_trailer() adds them behind the header section's. None when they do not end with the trailer's: a
-/// program wrote those lines since. For a reader of a field that only the header section may carry (RFC 9110 section 6.5.1).
-[[nodiscard]] std::size_t received_trailer_lines(internal::MessageBase const &message, std::string_view name,
-                                                 std::vector<std::string> const &lines);
+/// Which of @p lines, what @p message holds under @p name in its header fields, came in its trailer section:
+/// store_received_trailer() added them behind the header section's. What a program adds since stands behind them, and what it
+/// writes in `trailers()` changes nothing here. None when other texts stand in their places: a program replaced the lines. One
+/// that writes the very text of the trailer in its place is not told apart, and that line stays a trailer's. For a reader of a
+/// field that only the header section may carry (RFC 9110 section 6.5.1, Huly QB-1436).
+[[nodiscard]] received_lines received_trailer_lines(internal::MessageBase const &message, std::string_view name,
+                                                    std::vector<std::string> const &lines) noexcept;
 } // namespace detail
 
 /**

@@ -328,12 +328,10 @@ struct Numbered : MockSessionWithIp {
     }
 };
 
-/// The identifier @p options reads for a request of @p session that carries @p headers, and @p trailer behind its body.
+/// The identifier @p options reads for @p request, one of @p session.
 template <typename Session>
 std::string
-client_of(RateLimitOptions const &options, std::shared_ptr<Session> session,
-          std::vector<std::pair<std::string, std::string>> const &headers = {},
-          std::vector<std::pair<std::string, std::string>> const &trailer = {}) {
+client_of(RateLimitOptions const &options, std::shared_ptr<Session> session, qb::http::Request request) {
     std::string               id;
     qb::http::Router<Session> router;
     router.get("/r", [&](std::shared_ptr<qb::http::Context<Session>> ctx) {
@@ -341,15 +339,24 @@ client_of(RateLimitOptions const &options, std::shared_ptr<Session> session,
         ctx->complete();
     });
     router.compile();
-    qb::http::Request request;
     request.method() = qb::http::method::GET;
     request.uri()    = qb::io::uri("/r");
+    router.route(session, std::move(request));
+    return id;
+}
+
+/// The one it reads for a request that carries @p headers, and @p trailer behind its body.
+template <typename Session>
+std::string
+client_of(RateLimitOptions const &options, std::shared_ptr<Session> session,
+          std::vector<std::pair<std::string, std::string>> const &headers = {},
+          std::vector<std::pair<std::string, std::string>> const &trailer = {}) {
+    qb::http::Request request;
     for (auto const &[name, value] : headers)
         request.add_header(name, value);
     for (auto const &[name, value] : trailer)
         qb::http::detail::store_received_trailer(request, name, value);
-    router.route(session, std::move(request));
-    return id;
+    return client_of(options, std::move(session), std::move(request));
 }
 
 std::string
@@ -477,15 +484,45 @@ TEST(RateLimitClient, ATrailerFieldTellsNoClient) {
 /// @brief Huly QB-1436: as many lines as the trailer section has were taken off, the program's own with them.
 TEST(RateLimitClient, ALineTheProgramWroteIsNoTrailers) {
     using namespace rate_limit_client_test;
+    RateLimitOptions options;
+    options.trust_forwarded_headers();
     qb::http::Request request;
     request.add_header("X-Forwarded-For", "203.0.113.7");
     qb::http::detail::store_received_trailer(request, "x-forwarded-for", "6.6.6.6");
-    const auto count = [&request] {
-        return qb::http::detail::received_trailer_lines(request, "X-Forwarded-For", request.headers().at("X-Forwarded-For"));
-    };
-    EXPECT_EQ(count(), 1u);
     request.set_header("X-Forwarded-For", "203.0.113.9");
-    EXPECT_EQ(count(), 0u);
+    auto session = std::make_shared<MockSessionWithIp>();
+    session->_ip = kProxy;
+    EXPECT_EQ(client_of(options, session, request), "203.0.113.9");
+}
+
+/// @test A trailer section's line stays one whatever the program writes beside it, in the trailers or behind it.
+/// @brief Huly QB-1436: it was told by the texts of `trailers()`. Once the program had written there, or added a line of its own,
+///        the client's trailer field was read as the proxy's.
+TEST(RateLimitClient, ATrailersLineStaysOneWhateverTheProgramWrites) {
+    using namespace rate_limit_client_test;
+    RateLimitOptions options;
+    options.trust_forwarded_headers();
+    enum class writes { nothing, over_the_trailer, no_trailers, a_line_of_its_own };
+    for (const auto what : {writes::nothing, writes::over_the_trailer, writes::no_trailers, writes::a_line_of_its_own}) {
+        SCOPED_TRACE(static_cast<int>(what));
+        qb::http::Request received;
+        received.add_header("X-Forwarded-For", "203.0.113.7");
+        qb::http::detail::store_received_trailer(received, "x-forwarded-for", "6.6.6.6");
+        qb::http::detail::store_received_trailer(received, "x-forwarded-for", "7.7.7.7");
+        qb::http::Request request = received; // a copy tells the same
+        if (what == writes::over_the_trailer)
+            request.trailers().set_header("X-Forwarded-For", "checked");
+        if (what == writes::no_trailers)
+            request.trailers() = {};
+        if (what == writes::a_line_of_its_own)
+            request.add_header("X-Forwarded-For", "203.0.113.9");
+        auto session = std::make_shared<MockSessionWithIp>();
+        session->_ip = kProxy;
+        options.trusted_hops(1);
+        EXPECT_EQ(client_of(options, session, request), what == writes::a_line_of_its_own ? "203.0.113.9" : "203.0.113.7");
+        options.trusted_hops(2);
+        EXPECT_EQ(client_of(options, session, request), what == writes::a_line_of_its_own ? "203.0.113.7" : kProxy);
+    }
 }
 
 /// @test An IPv6 client is the subnet of its address, one carried in IPv6 the IPv4 address it carries.

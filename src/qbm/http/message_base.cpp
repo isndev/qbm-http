@@ -12,31 +12,32 @@
  */
 #include "message_base.h"
 
-#include <algorithm>
+#include <functional>
 #include <string>
+#include "utility.h"
 
 namespace qb::http {
 namespace internal {
 
-Headers *
+TrailerSection::Section *
 TrailerSection::create() {
-    return new Headers();
+    return new Section();
 }
 
-Headers *
-TrailerSection::clone(const Headers &fields) {
-    return new Headers(fields);
+TrailerSection::Section *
+TrailerSection::clone(const Section &fields) {
+    return new Section(fields);
 }
 
 void
-TrailerSection::destroy(Headers *fields) noexcept {
+TrailerSection::destroy(Section *fields) noexcept {
     delete fields;
 }
 
 void
 TrailerSection::assign(const TrailerSection &other) {
     // The copy is made first: a throwing allocation leaves this section as it was.
-    Headers *const copy = other._fields ? clone(*other._fields) : nullptr;
+    Section *const copy = other._fields ? clone(*other._fields) : nullptr;
     if (_fields) {
         destroy(_fields);
     }
@@ -73,18 +74,23 @@ store_received_trailer(internal::MessageBase &message, std::string_view name, st
     message.trailers().add_header(std::string(name), std::string(value));
     // 3.x: the header fields keep receiving the trailer fields, after the header-section values.
     message.add_header(std::string(name), std::string(value));
+    auto const &lines = message.headers().find(name)->second;
+    message._trailers.keep_received({std::string(name), lines.size() - 1, std::hash<std::string_view>{}(lines.back())});
 }
 
-std::size_t
-received_trailer_lines(internal::MessageBase const &message, std::string_view const name, std::vector<std::string> const &lines) {
-    if (!message.has_trailers())
-        return 0;
-    auto const &fields = message.trailers().headers();
-    auto const  sent   = fields.find(name);
-    if (sent == fields.cend() || sent->second.size() > lines.size()
-        || !std::equal(sent->second.crbegin(), sent->second.crend(), lines.crbegin()))
-        return 0;
-    return sent->second.size();
+received_lines
+received_trailer_lines(internal::MessageBase const &message, std::string_view const name, std::vector<std::string> const &lines) noexcept {
+    received_lines came;
+    if (!message._trailers.get())
+        return came;
+    for (auto const &line : message._trailers.received()) { // in the order they came: the places of one name follow each other
+        if (line.at >= lines.size() || !utility::iequals(line.name, name) || std::hash<std::string_view>{}(lines[line.at]) != line.text)
+            continue;
+        if (came.first == came.last)
+            came.first = line.at;
+        came.last = line.at + 1;
+    }
+    return came;
 }
 } // namespace detail
 } // namespace qb::http

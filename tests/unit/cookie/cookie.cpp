@@ -1394,6 +1394,14 @@ TEST(RequestCookieHeader, CookieValueExactReadsTheFirstPairOfThatExactName) {
     qb::http::detail::store_received_trailer(trailer, "cookie", "__Host-csrf=forged");
     trailer.parse_cookie_header();
     EXPECT_EQ(trailer.cookie_value_exact("__Host-csrf"), "");
+    trailer.trailers() = {}; // nor once the program wrote over its trailers, or added a line of its own (Huly QB-1436)
+    trailer.parse_cookie_header();
+    EXPECT_EQ(trailer.cookie_value_exact("__Host-csrf"), "");
+    trailer.add_header("cookie", "added=1");
+    trailer.parse_cookie_header();
+    EXPECT_EQ(trailer.cookie_value_exact("__Host-csrf"), "");
+    EXPECT_EQ(trailer.cookies().size(), 2u) << "the header section's and the program's";
+    EXPECT_EQ(trailer.cookie_value_exact("added"), "1");
 
     Request refused; // a header the parse refused (over max_cookie_header_size) yields no cookie, by name or by jar
     refused.add_header("cookie", "__Host-csrf=real");

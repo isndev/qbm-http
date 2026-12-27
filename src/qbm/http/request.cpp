@@ -34,31 +34,28 @@
 
 namespace qb::http {
 
-std::size_t
-Request::header_section_cookie_lines(std::vector<std::string> const &lines) const {
-    // The header section's lines only. A received trailer field is ALSO added to the header fields, after the
-    // header section's values of its name (store_received_trailer), and a cookie is never taken from a trailer
-    // section: RFC 9110 §6.5.1 forbids trusting a trailer field as a header field.
-    return lines.size() - detail::received_trailer_lines(*this, "Cookie", lines);
-}
-
 void
 Request::parse_cookie_header() {
     _cookies.clear();
     const auto lines = this->_headers.find("Cookie");
     if (lines == this->_headers.cend())
         return;
-    const std::size_t count = header_section_cookie_lines(lines->second);
+    // Not the trailer section's lines. A received trailer field is ALSO added to the header fields, after the header section's
+    // values of its name (store_received_trailer), and a cookie is never taken from a trailer section: RFC 9110 §6.5.1 forbids
+    // trusting a trailer field as a header field.
+    const auto        trailers = detail::received_trailer_lines(*this, "Cookie", lines->second);
+    const std::size_t count    = lines->second.size();
     try {
         // The cap is the header's, as if its lines were joined with "; ": splitting it does not lift it.
         std::size_t joined = 0;
         for (std::size_t i = 0; i < count; ++i)
-            if (!lines->second[i].empty())
+            if (!trailers.hold(i) && !lines->second[i].empty())
                 joined += (joined ? 2 : 0) + lines->second[i].size();
         if (joined > max_cookie_header_size)
             throw std::runtime_error("Cookie header exceeds maximum allowed size of 16KB");
         for (std::size_t i = 0; i < count; ++i)
-            _cookies.add_line(lines->second[i]); // as in one line, where a name's first value is kept, the first line wins
+            if (!trailers.hold(i))
+                _cookies.add_line(lines->second[i]); // as in one line, where a name's first value is kept, the first line wins
     } catch (...) {
         _cookies.clear(); // a refused header yields no cookie, not the lines before the refused one
         throw;
@@ -72,9 +69,9 @@ Request::cookie_value_exact(std::string_view const name) const {
     const auto lines = this->_headers.find("Cookie");
     if (lines == this->_headers.cend())
         return {};
-    const std::size_t count = header_section_cookie_lines(lines->second);
-    for (std::size_t i = 0; i < count; ++i) {
-        if (lines->second[i].empty())
+    const auto trailers = detail::received_trailer_lines(*this, "Cookie", lines->second); // none of them is a cookie's
+    for (std::size_t i = 0; i < lines->second.size(); ++i) {
+        if (trailers.hold(i) || lines->second[i].empty())
             continue;
         try {
             for (auto &[pair_name, value] : parse_cookie_pairs(std::string_view(lines->second[i]), false))

@@ -3430,8 +3430,8 @@ TEST(Http1ProtocolFraming, NoOctetOfATrailerSectionNorOfTheHeaderSectionBeforeIt
 
 // The octets a request queued behind the one being answered holds (Huly QB-1280), which the session counts against the
 // queue's bound: its object and its slot in the queue, its target, its body at what its buffer holds, each field's name and
-// value -- a trailer field twice, the message keeping it in its trailers() and, for 3.x, in its header fields --, each
-// cookie's name twice and its value, each query value and its key, and for every one of those entries the charge of its
+// value -- a trailer field twice, the message keeping it in its trailers() and, for 3.x, in its header fields, and its name
+// once more --, each cookie's name twice and its value, each query value and its key, and for every one of those entries the charge of its
 // node and strings.
 TEST(Http1ProtocolFraming, TheOctetsAQueuedRequestHoldsAreItsTargetItsBodyItsFieldsItsCookiesAndItsQuery) {
     using Server = qb::protocol::http::server<RefusingServerFakeIO>;
@@ -3445,10 +3445,10 @@ TEST(Http1ProtocolFraming, TheOctetsAQueuedRequestHoldsAreItsTargetItsBodyItsFie
     ASSERT_EQ(io.last_request->uri().queries().size(), 3u);
     ASSERT_EQ(io.last_request->body().raw().capacity(), 4096u) << "\"hello\" in a buffer of the pipe's first size";
     // The request's object and slot; the target and the buffer of "hello"; Host h, Cookie k=v; long=val, X-Some field,
-    // Transfer-Encoding chunked, X-Trailer tv twice: six entries; the cookies k=v and long=val: two; the query a=1, a=3,
+    // Transfer-Encoding chunked, X-Trailer tv twice and its name once more: six entries; the cookies k=v and long=val: two; the query a=1, a=3,
     // b=22 and c, which qb::io::uri gives an empty value: four -- 320 octets an entry.
     EXPECT_EQ(Server::held_octets(*io.last_request), sizeof(qb::http::Request) + 320 + 22u + 4096 + (4 + 1) + (6 + 13) + (6 + 5) + (17 + 7)
-                                                         + 2 * (9 + 2) + (2 * 1 + 1) + (2 * 4 + 3) + 2 * (1 + 1) + (1 + 2) + (1 + 0)
+                                                         + 2 * (9 + 2) + 9 + (2 * 1 + 1) + (2 * 4 + 3) + 2 * (1 + 1) + (1 + 2) + (1 + 0)
                                                          + 12 * 320);
     // A request of no body is counted at none for it: its body has no buffer.
     feed(io, "GET / HTTP/1.1\r\nHost: h\r\n\r\n");

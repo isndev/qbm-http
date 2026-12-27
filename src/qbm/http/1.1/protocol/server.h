@@ -146,15 +146,17 @@ public:
     /// The octets @p queued holds while it waits behind the one being answered (Huly QB-1280): its object (request_charge), its
     /// target, its body at what its buffer holds -- 4 KiB from its first octet, the buffer's first size, doubled as it grows;
     /// a body of none has no buffer --, each field value with its name -- a trailer field twice, the message keeping it in its
-    /// trailers() and, for 3.x, in its header fields --, each cookie its jar parsed with its name twice (the jar's key, the
-    /// cookie's) and each query value with its key, every one of those entries with an entry_charge.
+    /// trailers() and, for 3.x, in its header fields, and its name once more, by which it knows where the field came --, each cookie its jar
+    /// parsed with its name twice (the jar's key, the cookie's) and each query value with its key, every one of those entries with an
+    /// entry_charge.
     [[nodiscard]] static std::size_t
     held_octets(request const &queued) noexcept {
-        auto octets = request_charge + queued.uri().source().size() + (queued.body().empty() ? 0u : queued.body().raw().capacity());
-        for (auto const *fields : {&queued.headers(), &queued.trailers().headers()})
+        auto        octets   = request_charge + queued.uri().source().size() + (queued.body().empty() ? 0u : queued.body().raw().capacity());
+        const auto &trailers = queued.trailers().headers();
+        for (auto const *fields : {&queued.headers(), &trailers})
             for (auto const &[name, values] : *fields)
                 for (auto const &value : values)
-                    octets += name.size() + value.size() + entry_charge;
+                    octets += (fields == &trailers ? 2 : 1) * name.size() + value.size() + entry_charge;
         for (auto const &[name, cookie] : queued.cookies().all())
             octets += 2 * name.size() + cookie.value().size() + entry_charge;
         for (auto const &[key, values] : queued.uri().queries())

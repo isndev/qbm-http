@@ -46,9 +46,6 @@ private:
     /** @brief A collection of cookies parsed from the `Cookie` header of the request. */
     CookieJar _cookies;
 
-    /// How many of @p lines, the `Cookie` fields, the header section sent: the trailer section's come after them.
-    [[nodiscard]] std::size_t header_section_cookie_lines(std::vector<std::string> const &lines) const;
-
 public:
     /**
      * @brief Default constructor.
