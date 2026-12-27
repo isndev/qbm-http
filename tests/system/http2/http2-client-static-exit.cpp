@@ -673,17 +673,45 @@ TEST_F(Http2ClientStaticExitOnceDeathTest, ACoroutineParkedOnARequestAndExitFrom
     EXPECT_EXIT(run_h2(h2::coroutine, site::coroutine), ::testing::ExitedWithCode(0), stderr_is(verdict(0, 0, 0, 0, 0, 0, 0), abandoned(2)));
 }
 
-// The call that runs a callback goes on with its client: one the callback destroys directly, no shared owner holding it, is
-// undefined behaviour, and a Debug build of the module says so (Huly QB-1363). std::exit() from the callback is legal.
-TEST(Http2ClientDeathTest, AClientDestroyedByItsOwnCallbackStopsADebugBuildAndExitDoesNot) {
+// A client no shared owner holds is refused everything: a connect(), a request, a batch, whatever else is wrong with them.
+// Each answer is the last thing its call does, so its callback may destroy the client (Huly QB-1363).
+TEST(Http2ClientDeathTest, AClientNoSharedOwnerHoldsMayBeDestroyedByAnyOfItsAnswers) {
     qb::io::async::init(); // the thread's loop, as in any program that has a client
-    auto plain = std::make_unique<qb::http2::Client>("https://127.0.0.1:1/");
-#ifndef NDEBUG
-    EXPECT_DEATH((void) plain->connect([&plain](bool, std::string const &) { plain.reset(); }), "destroyed by its own callback");
-#endif
+    std::unique_ptr<qb::http2::Client> plain;
+    int                                heard    = 0;
+    const auto                         destroys = [&plain, &heard](auto const &...) {
+        ++heard;
+        plain.reset();
+    };
+    const auto destroyed_by = [&plain, &heard](char const *const call, auto const &ask) {
+        SCOPED_TRACE(call);
+        plain = std::make_unique<qb::http2::Client>("https://127.0.0.1:1/");
+        heard = 0;
+        ask(*plain);
+        EXPECT_EQ(heard, 1);
+        EXPECT_EQ(plain, nullptr);
+    };
+    const auto request = [](char const *const target) {
+        return qb::http::Request{qb::io::uri(target)};
+    };
+    destroyed_by("connect", [&](qb::http2::Client &client) { EXPECT_FALSE(client.connect(destroys)); });
+    destroyed_by("a request", [&](qb::http2::Client &client) { (void) client.push_request(request("/ok"), destroys); });
+    destroyed_by("a request for another origin",
+                 [&](qb::http2::Client &client) { (void) client.push_request(request("https://elsewhere.test/"), destroys); });
+    destroyed_by("a request past the bound", [&](qb::http2::Client &client) {
+        client.set_max_pending_requests(0);
+        (void) client.push_request(request("/ok"), destroys);
+    });
+    destroyed_by("a batch", [&](qb::http2::Client &client) { (void) client.push_requests({request("/ok")}, destroys); });
+    destroyed_by("an empty batch", [&](qb::http2::Client &client) { (void) client.push_requests({}, destroys); });
+}
+
+// std::exit() from a callback is legal: it ends the thread's loop before the clients in static storage (Huly QB-1363).
+TEST(Http2ClientDeathTest, ExitFromTheCallbackOfAClientInStaticStorage) {
+    qb::io::async::init();
     EXPECT_EXIT(
         {
-            static auto kept = std::move(plain);
+            static auto kept = std::make_unique<qb::http2::Client>("https://127.0.0.1:1/");
             (void) kept->connect([](bool, std::string const &) { std::exit(0); });
         },
         ::testing::ExitedWithCode(0), "");

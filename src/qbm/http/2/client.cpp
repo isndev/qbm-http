@@ -183,7 +183,7 @@ Client::Client(const qb::io::uri &uri)
 
 Client::~Client() {
     LOG_HTTP_DEBUG_PA(_client_id, "HTTP/2 Client destructor called");
-    qb::http::detail::assert_not_destroyed_by_its_callback(static_cast<std::size_t>(_callback_depth));
+    qb::http::detail::assert_not_destroyed_by_its_callback(static_cast<std::size_t>(_callback_depth)); // what the header promises
     // The destruction contract of the three HTTP clients (Huly QB-1246): every request in flight or queued hears once, every
     // connect() still waiting hears `false` once, and from `_destroying` on nothing is accepted, armed or connected -- a request
     // pushed from one of those callbacks is answered inside its push, a connect() refused by its return value alone. In static
@@ -798,6 +798,19 @@ Client::push_request(qb::http::Request request, ResponseCallback callback) {
         return true;
     }
 
+    // Moved, a callable of the program may run the program's code (keep()). It may let go of the last owner of this client,
+    // which lives to the end of the call: its request is then answered by the client's end (Huly QB-1284).
+    const auto owner = weak_from_this().lock();
+    if (!owner) {
+        // connect() refuses a client nobody shares: queued, the request waited for a connection nothing starts, to its timeout
+        // or the client's end. Answered as connect() answers there: its callback may delete the client.
+        ++_failed_requests;
+        qb::http::detail::contained("HTTP/2", [&] {
+            call_and_end(callback, create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/2 client no longer available",
+                                                         qb::http::client_errc::unavailable));
+        });
+        return true;
+    }
     if (auto error = prepare_request(request)) {
         ++_failed_requests;
         answer_by_itself(callback, std::move(*error));
@@ -812,19 +825,6 @@ Client::push_request(qb::http::Request request, ResponseCallback callback) {
         return false;
     }
 
-    // Moved, a callable of the program may run the program's code (keep()). It may let go of the last owner of this client,
-    // which lives to the end of the call: its request is then answered by the client's end (Huly QB-1284).
-    const auto owner = weak_from_this().lock();
-    if (!owner) {
-        // connect() refuses a client nobody shares: queued, the request waited for a connection nothing starts, to its timeout
-        // or the client's end. Answered as connect() answers there: its callback may delete the client.
-        ++_failed_requests;
-        qb::http::detail::contained("HTTP/2", [&] {
-            call_and_end(callback, create_error_response(qb::http::status::SERVICE_UNAVAILABLE, "HTTP/2 client no longer available",
-                                                         qb::http::client_errc::unavailable));
-        });
-        return true;
-    }
     auto context = std::unique_ptr<RequestContext>(
         new RequestContext{.request = std::move(request), .callback = {}, .created_at = {}, .timeout = _request_timeout, .id = 0});
     keep(context->callback, callback);
@@ -881,6 +881,8 @@ Client::push_requests(std::vector<qb::http::Request> requests, BatchResponseCall
             }
             const qb::http::detail::destruction_answers::answer answering{_destroy_answers};
             notify(_destroying, "HTTP/2", [&] { call_now([&] { call_and_end(callback, std::vector<qb::http::Response>{}); }); });
+        } else if (callback && !owner) { // as push_request() there
+            qb::http::detail::contained("HTTP/2", [&] { call_and_end(callback, std::vector<qb::http::Response>{}); });
         } else if (callback) { // an answer the client gives by itself: now, or on its turn
             answer_by_itself(callback, std::vector<qb::http::Response>{});
         }

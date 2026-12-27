@@ -463,9 +463,9 @@ public:
     /// Every request in flight or queued hears once (503, "Client destroyed"), every connect() still waiting hears `false` once. From
     /// one of those callbacks a request pushed, alone or in a batch, is answered inside the push (503), and a connect() is refused: it
     /// returns false and its callback is never called. A callback that throws is logged. Nothing is armed: safe in static storage.
-    /// A client destroyed directly from its own callback is undefined behaviour, as in 3.3.0: let the callback own the last reference,
-    /// or call `disconnect()` and destroy the client once the callback has returned. A Debug build of the module stops there and says
-    /// so (Huly QB-1363).
+    /// Any callback of the client may destroy it: one that lets go of the last shared owner ends the client once the call that runs it
+    /// has returned, and a client no shared owner holds is refused every connect(), request and batch, each answer the last thing its
+    /// call does (Huly QB-1363).
     ~Client();
     Client(const Client &)            = delete; // non-copyable and non-movable: the base class supports neither
     Client &operator=(const Client &) = delete;
