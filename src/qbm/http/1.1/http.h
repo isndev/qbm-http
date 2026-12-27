@@ -1533,12 +1533,13 @@ public:
     using http_protocol = http::protocol<session<Func, Transport>>;
 
 private:
-    qb::http::detail::kept_callable_t<Func> _func;
-    Request                                 _request;
-    http_protocol                          *_http_protocol = nullptr; ///< Typed handle, for the EOF delivery of a close-delimited response
-    bool                                    _answered      = false;   ///< The callback ran; it never runs twice
-    bool                                    _flushing_eof  = false;   ///< Inside the EOF delivery, which a disposal is already tearing down
-    bool _in_callback   = false; ///< The callback runs, or ends: a loop torn down from it leaves the session alone
+    static_assert(qb::detail::owns_callable<Func, Reply &&>::value); // the call answer() makes
+    qb::detail::owned_callable_t<Func> _func;                        ///< The callback, the session's own
+    Request                            _request;
+    http_protocol                     *_http_protocol = nullptr; ///< Typed handle, for the EOF delivery of a close-delimited response
+    bool                               _answered      = false;   ///< The callback ran; it never runs twice
+    bool                               _flushing_eof  = false;   ///< Inside the EOF delivery, which a disposal is already tearing down
+    bool                               _in_callback = false; ///< The callback runs, or ends: a loop torn down from it leaves the session alone
     bool _truncation_ok = false; ///< set_tls_truncation(): a close-delimited TLS body needs no close_notify (Huly QB-1284)
 
     /// Run the callback, at most once.
@@ -1584,7 +1585,7 @@ public:
      * @param request HTTP request to send
      */
     session(Func &&func, Request &request)
-        : _func(std::forward<Func>(func))
+        : _func(qb::detail::to_own<Func>(func))
         , _request(std::move([](auto &req) -> auto & {
             if (!req.has_header("User-Agent"))
                 req.set_header("User-Agent", default_user_agent);
@@ -1794,42 +1795,47 @@ using HTTPS = session<Func, qb::io::transport::stcp>;
 [[nodiscard]] std::string host_header_value(const qb::io::uri &uri);
 
 namespace detail {
+/// Sends @p request for one of the verbs. A name the request may not own is refused here, before the session is made of it: the
+/// message that says what to write is the only error.
 template <typename _Func>
 void
 _execute_async_request_internal(Request request, _Func &&func, qb::duration timeout, const char *method_name_for_log, bool verify_peer = true,
                                 tls_truncation truncation = tls_truncation::check()) {
-    if (!request.has_header("host")) {
-        request.set_header("host", host_header_value(request.uri()));
-    }
-    const auto scheme   = request.uri().scheme();
-    const bool is_https = origin::scheme_eq(scheme, "https");
-    if (!is_https && !origin::scheme_eq(scheme, "http")) {
-        detail::call_at_once<_Func>(func,
-                                    async::Reply{std::move(request), made_by_the_client(qb::http::status::BAD_REQUEST, client_errc::refused)});
-        return;
-    }
+    static_assert(qb::detail::owns_callable<_Func, async::Reply &&>::value);
+    if constexpr (qb::detail::ownable_callable<_Func, async::Reply &&>) {
+        if (!request.has_header("host")) {
+            request.set_header("host", host_header_value(request.uri()));
+        }
+        const auto scheme   = request.uri().scheme();
+        const bool is_https = origin::scheme_eq(scheme, "https");
+        if (!is_https && !origin::scheme_eq(scheme, "http")) {
+            detail::call_at_once<_Func>(
+                func, async::Reply{std::move(request), made_by_the_client(qb::http::status::BAD_REQUEST, client_errc::refused)});
+            return;
+        }
 #if !QB_HAS_SSL
-    if (is_https) {
-        detail::call_at_once<_Func>(
-            func, async::Reply{std::move(request), made_by_the_client(qb::http::status::SERVICE_UNAVAILABLE, client_errc::unavailable)});
-        return;
-    }
+        if (is_https) {
+            detail::call_at_once<_Func>(
+                func, async::Reply{std::move(request), made_by_the_client(qb::http::status::SERVICE_UNAVAILABLE, client_errc::unavailable)});
+            return;
+        }
 #endif
-    LOG_HTTP_DEBUG("Executing HTTP/1.1 " << method_name_for_log << " request: " << request.method() << " " << request.uri().source());
-    // The session is its own from the moment it connects: refused before, it goes, and the exception is what the caller hears
-    // (Huly QB-1284).
-    const auto start = [&](auto session) {
-        session->set_tls_truncation(truncation);
-        session->connect(timeout, verify_peer);
-        static_cast<void>(session.release());
-    };
+        LOG_HTTP_DEBUG("Executing HTTP/1.1 " << method_name_for_log << " request: " << request.method() << " " << request.uri().source());
+        // The session is its own from the moment it connects: refused before, it goes, and the exception is what the caller hears
+        // (Huly QB-1284).
+        const auto start = [&](auto session) {
+            session->set_tls_truncation(truncation);
+            session->connect(timeout, verify_peer);
+            static_cast<void>(session.release());
+        };
 #if QB_HAS_SSL
-    if (is_https) {
-        start(std::make_unique<async::HTTPS<_Func>>(std::forward<_Func>(func), request));
-        return;
-    }
+        if (is_https) {
+            start(std::make_unique<async::HTTPS<_Func>>(std::forward<_Func>(func), request));
+            return;
+        }
 #endif
-    start(std::make_unique<async::HTTP<_Func>>(std::forward<_Func>(func), request));
+        start(std::make_unique<async::HTTP<_Func>>(std::forward<_Func>(func), request));
+    }
 }
 } // namespace detail
 
@@ -1839,11 +1845,11 @@ _execute_async_request_internal(Request request, _Func &&func, qb::duration time
  * @brief Sends a generic HTTP/1.1 request asynchronously.
  * @tparam _Func Callable type for the response callback. Signature: void(qb::http::async::Reply&&)
  * @param request The HTTP request object, its method set.
- * @param func The callable, kept until it has been called: a temporary is moved in, one given by name is copied, and
- *        `std::ref(func)` shares it. One given by name that cannot be copied, or whose class is polymorphic and not
- *        `final` (a copy could be its base alone), is referenced: keep it alive, or move it. One that says it can be
- *        copied and cannot -- it owns a `std::vector` of `std::unique_ptr` -- does not compile when it is given by name:
- *        `std::move(func)` gives it, `std::ref(func)` shares it.
+ * @param func The callable, which the request owns until it has been called: a temporary is moved in, one given by name is
+ *        copied, and `std::ref(func)` shares yours, to be kept alive until it has been called. A name whose copy may not be
+ *        the same callable does not compile, and the message says what to write: a type that does not copy, a
+ *        `std::function`, a `mutable` lambda with a capture, a call operator that is not const on an object with a state,
+ *        a polymorphic class that is not `final`, a CRTP base, a class that shares itself.
  * @param timeout Connect and inactivity timeout (a `qb::duration`); zero, the default, disables it.
  * @param verify_peer Whether TLS verifies the server's certificate (every verb takes it).
  */

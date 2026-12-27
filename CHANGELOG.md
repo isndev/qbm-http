@@ -184,12 +184,12 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 - **Upgrade note: a one-shot verb keeps a copy of a callback given by name (Huly QB-1284).** After `auto callback =
   ...; qb::http::GET(request, callback);`, 3.3.0 kept a reference to `callback` and read it when the answer came. The
-  eight verbs now copy it, and move a temporary in. A function object or a `mutable` lambda given by name no longer
-  shares its state with yours: pass `std::ref(callback)` to share it. A type that wrongly says it can be copied, such
-  as a closure that holds a `std::vector<std::unique_ptr<T>>`, no longer compiles by name: `std::move` it or `std::ref`
-  it. A type that cannot be copied, or whose class is polymorphic and not `final`, is still kept by reference: keep it
-  alive until it is called, or move it. The verbs that follow redirects, the persistent clients, the WebSocket client,
-  routes, hooks and drains copy a name, as before.
+  eight verbs now own what they call later: a temporary is moved in, a name is copied, and `std::ref(callback)` shares
+  yours, to be kept alive until it is called. A name whose copy may not be the same callable no longer compiles, as for
+  qb-io's `connect()`. Write `std::move(callback)` or `std::ref(callback)` for a type that does not copy, a
+  `std::function`, a `mutable` lambda with a capture or an object whose call operator is not const. Write
+  `std::ref(callback)` for a polymorphic class that is not `final`, a CRTP base or a class that shares itself. The verbs
+  that follow redirects, the persistent clients, the WebSocket client, routes, hooks and drains copy a name, as before.
 
 - **Requests of the HTTP/2 client that time out together are answered oldest first; the client arms its request timeout
   from two requests, and a firing reads the requests that are due (Huly QB-1284).** In 3.3.0 requests in flight that

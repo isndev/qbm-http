@@ -1,10 +1,11 @@
 /**
  * @file qbm/http/tests/system/http1/named-completion.cpp
- * @brief Which call operator of its completion a one-shot HTTP/1.1 request calls (Huly QB-1284).
+ * @brief What a one-shot HTTP/1.1 request owns of its completion, and which call operator it calls (Huly QB-1284, QB-1362).
  *
- * A completion given by name is kept as a copy. It is called as the name would be: an lvalue, const when the name is, at
+ * A completion given by name is owned as a copy. It is called as the name would be: an lvalue, const when the name is, at
  * the refusal made at once as at the answer that comes later. A temporary is called as one at the refusal made at once,
- * and as the object the request keeps later. Each of these is what 3.3.0 called.
+ * and as the object the request owns later. A name whose copy may not be the same callable does not compile: the table
+ * below says which, `qb::detail::owns_callable` why, and the build contract verb-name-that-changes that the verbs ask.
  *
  * @author qb - C++ Actor Framework
  * @copyright Copyright (c) 2011-2026 qb - isndev (cpp.actor)
@@ -78,20 +79,29 @@ struct EndsThatMayThrow {
 struct Base {
     virtual ~Base() = default;
     virtual void
-    operator()(Reply &&) {
+    operator()(Reply &&) const {
         called += "base";
     }
 };
 struct Final final : Base {
     void
-    operator()(Reply &&) override {
+    operator()(Reply &&) const override {
         called += "final";
     }
 };
 struct Derived : Base {
     void
-    operator()(Reply &&) override {
+    operator()(Reply &&) const override {
         called += "derived";
+    }
+};
+
+/// Says its word, which a call leaves as it is.
+struct Saying {
+    std::string word;
+    void
+    operator()(Reply &&) const {
+        called += word;
     }
 };
 
@@ -148,9 +158,11 @@ protected:
     }
 };
 
-// What a verb that kept a reference keeps of a completion, for each way to give it one: the table qb and its modules share.
-template <typename Given, typename Kept>
-inline constexpr bool keeps = std::is_same_v<qb::http::detail::kept_callable_t<Given>, Kept>;
+// Whether a verb owns a completion, for each way to give it one, and as what: the rule qb and its modules share.
+template <typename Given, typename Owned>
+inline constexpr bool owns = qb::detail::ownable_callable<Given, Reply &&> && std::is_same_v<qb::detail::owned_callable_t<Given>, Owned>;
+template <typename Given>
+inline constexpr bool refuses = !qb::detail::ownable_callable<Given, Reply &&>;
 
 struct NeverCopied : Counting {
     NeverCopied()                    = default;
@@ -186,26 +198,28 @@ struct alignas(4096) Wide {
     operator()(Reply &&) {}
 };
 
-static_assert(keeps<Counting, Counting> && keeps<Counting &, Counting>);
-static_assert(keeps<Counting const &, Counting const> && keeps<Counting const, Counting const>);
-static_assert(keeps<Counting volatile &, Counting volatile &> && keeps<Counting const volatile &, Counting const volatile &>);
-static_assert(keeps<void (&)(Reply &&), void (&)(Reply &&)> && keeps<void (&)(Reply &&) noexcept, void (&)(Reply &&) noexcept>);
-static_assert(keeps<void (*&)(Reply &&), void (*)(Reply &&)> && keeps<void (*)(Reply &&), void (*)(Reply &&)>);
-static_assert(keeps<void (*const &)(Reply &&), void (*const)(Reply &&)>);
-static_assert(keeps<std::reference_wrapper<Counting>, std::reference_wrapper<Counting>>);
-static_assert(keeps<std::reference_wrapper<Counting> &, std::reference_wrapper<Counting>>);
-static_assert(keeps<std::reference_wrapper<Counting> const &, std::reference_wrapper<Counting> const>);
-static_assert(keeps<std::reference_wrapper<Counting> const, std::reference_wrapper<Counting> const>);
-static_assert(keeps<std::reference_wrapper<Abstract> &, std::reference_wrapper<Abstract>>);
-static_assert(keeps<NeverCopied &, NeverCopied &> && keeps<NeverCopied const &, NeverCopied const &>);
-static_assert(keeps<ExplicitlyCopied &, ExplicitlyCopied> && keeps<ExplicitlyCopied const &, ExplicitlyCopied const>);
-static_assert(keeps<CopyItCannotMake &, CopyItCannotMake> && keeps<CopyItCannotMake, CopyItCannotMake>);
-static_assert(keeps<CopiedFromAName &, CopiedFromAName> && keeps<CopiedFromAName const &, CopiedFromAName const &>);
-static_assert(keeps<TakesAnyName &, TakesAnyName> && keeps<TakesAnyName const &, TakesAnyName const &>);
-static_assert(keeps<Abstract &, Abstract &> && keeps<Abstract const &, Abstract const &>);
-static_assert(keeps<Base &, Base &> && keeps<Base const &, Base const &> && keeps<Base, Base>);
-static_assert(keeps<Final &, Final> && keeps<Final const &, Final const> && keeps<Final, Final>);
-static_assert(keeps<Wide &, Wide> && keeps<Wide const &, Wide const> && keeps<Wide, Wide>);
+static_assert(owns<Saying, Saying> && owns<Saying &, Saying>);
+static_assert(owns<Saying const &, Saying const> && owns<Saying const, Saying const>);
+static_assert(refuses<Saying volatile &> && refuses<Saying const volatile &>);
+static_assert(owns<Counting, Counting> && refuses<Counting &>);
+static_assert(owns<std::function<void(Reply &&)>, std::function<void(Reply &&)>> && refuses<std::function<void(Reply &&)> &>);
+static_assert(owns<void (&)(Reply &&), void (&)(Reply &&)> && owns<void (&)(Reply &&) noexcept, void (&)(Reply &&) noexcept>);
+static_assert(owns<void (*&)(Reply &&), void (*)(Reply &&)> && owns<void (*)(Reply &&), void (*)(Reply &&)>);
+static_assert(owns<void (*const &)(Reply &&), void (*const)(Reply &&)>);
+static_assert(owns<std::reference_wrapper<Counting>, std::reference_wrapper<Counting>>);
+static_assert(owns<std::reference_wrapper<Counting> &, std::reference_wrapper<Counting>>);
+static_assert(owns<std::reference_wrapper<Counting> const &, std::reference_wrapper<Counting> const>);
+static_assert(owns<std::reference_wrapper<Counting> const, std::reference_wrapper<Counting> const>);
+static_assert(owns<std::reference_wrapper<Abstract> &, std::reference_wrapper<Abstract>>);
+static_assert(refuses<NeverCopied &> && refuses<NeverCopied const &>);
+static_assert(owns<ExplicitlyCopied &, ExplicitlyCopied> && owns<ExplicitlyCopied const &, ExplicitlyCopied const>);
+static_assert(owns<CopyItCannotMake, CopyItCannotMake> && refuses<CopyItCannotMake &>);
+static_assert(owns<CopiedFromAName &, CopiedFromAName> && refuses<CopiedFromAName const &>);
+static_assert(refuses<TakesAnyName &> && refuses<TakesAnyName const &>);
+static_assert(refuses<Abstract &> && refuses<Abstract const &>);
+static_assert(owns<Base, Base> && refuses<Base &> && refuses<Base const &>);
+static_assert(owns<Final, Final> && owns<Final &, Final>);
+static_assert(owns<Wide, Wide> && owns<Wide &, Wide> && owns<Wide const &, Wide const>);
 
 } // namespace named_completion_test
 
@@ -224,10 +238,26 @@ TEST_F(NamedCompletion, ATemporaryIsCalledAsOneAtOnceAndAsTheOneKeptLater) {
     EXPECT_EQ(called_as(std::move(unchanging)), (As{"const &&", "const &"}));
 }
 
-TEST_F(NamedCompletion, IsCopiedAndLeftAsItWas) {
+TEST_F(NamedCompletion, IsOwnedByTheRequestAndOutlivesItsName) {
+    EXPECT_EQ(heard([] {
+                  auto completion = std::make_unique<Saying>(Saying{"a word of this scope, longer than a string keeps in itself"});
+                  qb::http::GET(refused_by_the_loop(), *completion);
+                  completion->word = "changed after the call";
+              }),
+              "a word of this scope, longer than a string keeps in itself");
+}
+
+TEST_F(NamedCompletion, IsSharedThroughARef) {
     Counting completion;
-    EXPECT_EQ(called_as(completion), (As{"1", "1"}));
-    EXPECT_EQ(completion.calls, 0);
+    EXPECT_EQ(called_as(std::ref(completion)), (As{"1", "2"}));
+    EXPECT_EQ(completion.calls, 2);
+}
+
+TEST_F(NamedCompletion, IsHandedOverByAMove) {
+    Counting at_once, later;
+    EXPECT_EQ(heard([&] { qb::http::REQUEST(refused_at_once(), std::move(at_once)); }), "1");
+    EXPECT_EQ(heard([&] { qb::http::GET(refused_by_the_loop(), std::move(later)); }), "1");
+    EXPECT_EQ(later.calls, 0);
 }
 
 TEST_F(NamedCompletion, WithOneOperatorForALvalueOnly) {
@@ -240,11 +270,14 @@ TEST_F(NamedCompletion, AFunction) {
     EXPECT_EQ(called_as(&free_function), (As{"function", "function"}));
 }
 
-TEST_F(NamedCompletion, WhichNothingCopiesIsTheOneTheNameNames) {
+TEST_F(NamedCompletion, WhichNothingCopiesIsSharedThroughARef) {
     NeverCopied completion;
-    EXPECT_EQ(called_as(completion), (As{"1", "2"}));
-    CopiedFromAName const unchanging;
-    EXPECT_EQ(called_as(unchanging), (As{"const &", "const &"}));
+    EXPECT_EQ(called_as(std::ref(completion)), (As{"1", "2"}));
+}
+
+TEST_F(NamedCompletion, WhichANameThatIsNotConstCopies) {
+    CopiedFromAName completion;
+    EXPECT_EQ(called_as(completion), (As{"const &", "const &"}));
 }
 
 TEST_F(NamedCompletion, WhoseCopyIsExplicit) {
@@ -257,9 +290,9 @@ TEST_F(NamedCompletion, WhoseEndMayThrow) {
     EXPECT_EQ(called_as(completion), (As{"&", "&"}));
 }
 
-TEST_F(NamedCompletion, IsTheObjectTheNameNamesWhereACopyCouldBeItsBaseAlone) {
+TEST_F(NamedCompletion, OfAPolymorphicClassIsCopiedWhenFinalAndSharedThroughARefOtherwise) {
     Final   last;
     Derived derived;
     EXPECT_EQ(called_as(last), (As{"final", "final"}));
-    EXPECT_EQ(called_as(static_cast<Base &>(derived)), (As{"derived", "derived"}));
+    EXPECT_EQ(called_as(std::ref(static_cast<Base &>(derived))), (As{"derived", "derived"}));
 }

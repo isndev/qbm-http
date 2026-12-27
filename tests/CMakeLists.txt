@@ -89,15 +89,23 @@ endif ()
 # static_assert: the name is the one qb-io's extractSession() reads for the timer it stops. Each unit beside its control,
 # the same unit without the declaration, the target of the entry's name. Registered by hand, as the entry above is: such
 # an entry runs a build, not a test executable.
-function(qhttp_build_contract NAME SOURCE)
+function(qhttp_build_contract NAME SOURCE MESSAGE)
     qb_add_build_contract(MODULE qbm-http NAME ${NAME} SOURCE ${SOURCE} LINK qbm-http
                           CONTROL_DEFINITION QBM_HTTP_CONTRACT_CONTROL
-                          MESSAGE "a session type cannot declare one of its own")
+                          MESSAGE "${MESSAGE}")
 endfunction()
-qhttp_build_contract(inactivity-timer-name-h1 unit/build-contracts/inactivity-timer-name/reserved-h1.cpp)
+qhttp_build_contract(inactivity-timer-name-h1 unit/build-contracts/inactivity-timer-name/reserved-h1.cpp
+                     "a session type cannot declare one of its own")
 if (QB_HAS_SSL) # the HTTP/2 server session runs over TLS
-    qhttp_build_contract(inactivity-timer-name-h2 unit/build-contracts/inactivity-timer-name/reserved-h2.cpp)
+    qhttp_build_contract(inactivity-timer-name-h2 unit/build-contracts/inactivity-timer-name/reserved-h2.cpp
+                         "a session type cannot declare one of its own")
 endif ()
+# A one-shot verb owns its callback, or refuses it: a name its call changes does not compile, nor one that does not copy, and
+# the refusal is the only error (Huly QB-1362).
+qhttp_build_contract(verb-name-that-changes unit/build-contracts/owned-callable/name-that-changes.cpp
+                     "a call may change this one")
+qhttp_build_contract(verb-name-that-does-not-copy unit/build-contracts/owned-callable/name-that-does-not-copy.cpp
+                     "this one does not copy")
 qhttp_test(unit http1-parse-limits     unit/http1/http1-parse-limits.cpp     EXTRA_LABELS http1)
 qhttp_test(unit http1-request-smuggling unit/http1/http1-request-smuggling.cpp EXTRA_LABELS http1)
 qhttp_test(unit http1-serialization unit/http1/http1-serialization.cpp EXTRA_LABELS http1)

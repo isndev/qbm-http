@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include <qb/utility/owned_callable.h>
 #include "../logger.h"
 
 namespace qb::http::detail {
@@ -74,30 +75,14 @@ notify(bool const destroying, char const *const client, Fn &&fn) {
     std::forward<Fn>(fn)();
 }
 
-/**
- * @brief What a function keeps of a callable it calls after it has returned (Huly QB-1284).
- *
- * A callable given as a temporary or by `std::move` is moved in. One given by name is copied: the caller's object may
- * be gone before the answer -- a lambda named in a function that returns; in an actor, almost every call. `std::ref`
- * shares the caller's object. A const name is kept const. Kept by reference, as through 3.3.0, to be kept alive or
- * moved in: a name whose type cannot be built from it (a function is one), so that what compiled compiles; and one
- * whose class is polymorphic and not final, for a copy could be a slice. Only for a function that kept a reference to
- * every name through 3.3.0: one that copied there keeps `std::decay_t`. The same text in the three modules.
- */
-template <typename F>
-using kept_callable_t =
-    std::conditional_t<std::is_lvalue_reference_v<F>
-                           && (!std::is_constructible_v<std::remove_reference_t<F>, F>
-                               || (std::is_polymorphic_v<std::remove_cvref_t<F>> && !std::is_final_v<std::remove_cvref_t<F>>) ),
-                       F, std::remove_reference_t<F>>;
-
-/// Calls @p callable at once, for a function that would keep it: a copy of a name, called as the name is; a temporary itself.
+/// Calls @p callable at once, for a function that would own it (`qb/utility/owned_callable.h`): the copy it would keep of a
+/// name, called as the name is; a temporary itself.
 template <typename Callable, typename... Args>
 void
 call_at_once(std::remove_reference_t<Callable> &callable, Args &&...args) {
     if constexpr (std::is_lvalue_reference_v<Callable>) {
-        kept_callable_t<Callable> kept(callable);
-        kept(std::forward<Args>(args)...);
+        qb::detail::owned_callable_t<Callable> owned(qb::detail::to_own<Callable>(callable));
+        owned(std::forward<Args>(args)...);
     } else {
         static_cast<Callable &&>(callable)(std::forward<Args>(args)...);
     }

@@ -1548,8 +1548,9 @@ TEST(Http1ClientFailure, ARefusalPushedBackFromTheClosuresEndIsHeardOnTheClients
 
 // ------------------------------------------------------------------- whose callable a one-shot verb calls (Huly QB-1284)
 // A one-shot verb, or the redirect follower, has returned when it calls its callable, and the scope that made the request
-// has usually ended by then: the request keeps a callable of its own, moved from a temporary, copied from a name. It is the
-// caller's object only where the caller says so, with std::ref, or where that object cannot be copied.
+// has usually ended by then: the request owns its callable, moved from a temporary, copied from a name. It is the caller's
+// object only where the caller says so, with std::ref. A verb refuses a name whose copy may not be the same callable (Huly
+// QB-1362, tests/unit/build-contracts/owned-callable); the redirect follower copies every name, as it always has.
 namespace http1_client_failure_test {
 
 /// The eight verbs, by the name each is called by.
@@ -1592,12 +1593,12 @@ struct Door {
                     return qb::http::PATCH(std::move(request), std::forward<Callable>(callable), 30s, false, options...);
             }
         };
-        if (!follows)
-            with();
-        else if constexpr (std::is_constructible_v<std::decay_t<Callable>, Callable>)
+        if (follows)
             with(qb::http::RedirectOptions{});
+        else if constexpr (qb::detail::ownable_callable<Callable, qb::http::async::Reply &&>)
+            with();
         else
-            FAIL() << "a verb that follows redirects owns its callable: it takes no name that cannot be copied";
+            FAIL() << "a verb refuses this name: give it std::ref or std::move";
     }
 };
 
@@ -1718,9 +1719,7 @@ protected:
     std::optional<ScriptPeer> peer;
 };
 
-/// The verbs alone: they used to keep a callable given by name by reference, and still do where a copy would not be it.
-class OneShotDoorsThatBorrowed : public OneShotDoors {};
-/// The verbs that follow redirects: they have always copied it.
+/// The verbs that follow redirects: they have always copied a name, whatever its class.
 class OneShotDoorsThatCopied : public OneShotDoors {};
 
 /// A function of the program, given by its name.
@@ -1732,10 +1731,10 @@ a_function(qb::http::async::Reply &&reply) {
 
 } // namespace http1_client_failure_test
 
+using http1_client_failure_test::ConstantCounter;
 using http1_client_failure_test::Counter;
 using http1_client_failure_test::MovedCounter;
 using http1_client_failure_test::OneShotDoors;
-using http1_client_failure_test::OneShotDoorsThatBorrowed;
 using http1_client_failure_test::OneShotDoorsThatCopied;
 using http1_client_failure_test::Tally;
 
@@ -1758,16 +1757,15 @@ TEST_P(OneShotDoors, ACallableGivenByNameHearsTheAnswerAfterItsScope) {
 }
 
 TEST_P(OneShotDoors, ACallableGivenByNameIsCopiedOnceAndATemporaryIsMoved) {
-    Tally   named;
-    Counter callable{named};
+    Tally           named;
+    ConstantCounter callable{named};
     door.send(request(), callable);
     EXPECT_EQ(named.copies, 1);
     EXPECT_EQ(named.moves, 0) << "a type with no move is copied again there";
     answered(named, 1);
-    EXPECT_EQ(callable.heard, 0) << "the caller's own object heard the answer";
 
-    Tally                                            constant;
-    http1_client_failure_test::ConstantCounter const unchanging{constant}; // copied as a plain object: once, and moved from there on
+    Tally                 constant;
+    ConstantCounter const unchanging{constant}; // copied as a plain object: once, and moved from there on
     door.send(request(), unchanging);
     EXPECT_EQ(constant.copies, 1);
     answered(constant, 1);
@@ -1800,33 +1798,37 @@ TEST_P(OneShotDoors, StdRefSharesTheCallersCallable) {
     EXPECT_EQ(tally.copies + tally.moves, 0);
 }
 
-TEST_P(OneShotDoorsThatBorrowed, ANamedCallableThatCannotBeCopiedIsTheOneCalled) {
+TEST_P(OneShotDoors, StdRefSharesACallableThatCannotBeCopied) {
     Tally        tally;
     MovedCounter callable{tally};
-    door.send(request(), callable);
+    door.send(request(), std::ref(callable));
     answered(tally, 1);
     EXPECT_EQ(callable.heard, 1);
     EXPECT_EQ(tally.moves, 0) << "the caller's object was moved from";
 }
 
-// A copy made through a reference to a base would answer as the base: the caller's object is the one called.
-TEST_P(OneShotDoorsThatBorrowed, ABaseReferenceGivenByNameIsAnsweredByTheDerivedClass) {
+// A copy made through a reference to a base would answer as the base: shared, the caller's whole object is the one called.
+TEST_P(OneShotDoors, StdRefOfABaseIsAnsweredByTheDerivedClass) {
     using http1_client_failure_test::Base;
     using http1_client_failure_test::Derived;
     Tally   tally;
     Derived callable{tally};
     Base   &base = callable;
-    door.send(request(), base);
+    door.send(request(), std::ref(base));
     answered(tally, 1);
     EXPECT_EQ(callable.heard, 1);
     EXPECT_EQ(tally.copies, 0);
+}
 
-    Tally   named;
-    Derived whole{named}; // nothing derives from it: its copy is whole
-    door.send(request(), whole);
-    answered(named, 1);
-    EXPECT_EQ(whole.heard, 0);
-    EXPECT_EQ(named.copies, 1);
+// What the call changes is the copy: the program's own object is left as it was.
+TEST_P(OneShotDoorsThatCopied, ACallableItsCallChangesIsCopiedOnceAndLeftAsItWas) {
+    Tally   tally;
+    Counter callable{tally};
+    door.send(request(), callable);
+    EXPECT_EQ(tally.copies, 1);
+    EXPECT_EQ(tally.moves, 0) << "a type with no move is copied again there";
+    answered(tally, 1);
+    EXPECT_EQ(callable.heard, 0) << "the caller's own object heard the answer";
 }
 
 // Theirs is a copy whatever its class: the program's own object may be gone when the answer comes.
@@ -1860,8 +1862,6 @@ door_name(::testing::TestParamInfo<OneShotDoors::ParamType> const &info) {
 
 INSTANTIATE_TEST_SUITE_P(Http1ClientFailure, OneShotDoors, http1_client_failure_test::doors(::testing::Bool()),
                          http1_client_failure_test::door_name);
-INSTANTIATE_TEST_SUITE_P(Http1ClientFailure, OneShotDoorsThatBorrowed, http1_client_failure_test::doors(::testing::Values(false)),
-                         http1_client_failure_test::door_name);
 INSTANTIATE_TEST_SUITE_P(Http1ClientFailure, OneShotDoorsThatCopied, http1_client_failure_test::doors(::testing::Values(true)),
                          http1_client_failure_test::door_name);
 
@@ -1874,22 +1874,24 @@ TEST(Http1ClientFailure, ARefusedSchemeIsHeardByTheCallableTheRequestKeeps) {
     for (bool const follows : {false, true}) {
         SCOPED_TRACE(follows ? "redirects followed" : "the verb alone");
         http1_client_failure_test::Door const door{1, false, follows};
-        Tally                                 tally;
-        Counter                               callable{tally};
+        Tally                                 named;
+        ConstantCounter                       callable{named};
         door.send(refused(), callable);
-        EXPECT_TRUE(http1_client_failure_test::pump_until([&tally] { return tally.answers == 1 && tally.alive == 1; }));
-        EXPECT_EQ(tally.status, 400);
-        EXPECT_EQ(tally.copies, 1);
-        EXPECT_EQ(callable.heard, 0);
-        door.send(refused(), std::ref(callable));
-        EXPECT_TRUE(http1_client_failure_test::pump_until([&tally] { return tally.answers == 2; }));
-        EXPECT_EQ(callable.heard, 1);
-        EXPECT_EQ(tally.copies, 1);
+        EXPECT_TRUE(http1_client_failure_test::pump_until([&named] { return named.answers == 1 && named.alive == 1; }));
+        EXPECT_EQ(named.status, 400);
+        EXPECT_EQ(named.copies, 1);
+        Tally   shared;
+        Counter mine{shared};
+        door.send(refused(), std::ref(mine));
+        EXPECT_TRUE(http1_client_failure_test::pump_until([&shared] { return shared.answers == 1; }));
+        EXPECT_EQ(mine.heard, 1);
+        EXPECT_EQ(shared.copies + shared.moves, 0);
     }
 }
 
-// What else has a name: a function, a constant, a std::function.
-TEST(Http1ClientFailure, AFunctionAConstantAndAStdFunctionAreGivenByName) {
+// What else has a name: a function, a constant. A std::function calls what it holds as an object it may change: it is handed
+// over.
+TEST(Http1ClientFailure, AFunctionAndAConstantAreGivenByNameAndAStdFunctionIsHandedOver) {
     qb::io::async::init();
     const auto port = http1_client_failure_test::closed_port();
     ASSERT_NE(port, 0) << "no port to close";
@@ -1910,7 +1912,7 @@ TEST(Http1ClientFailure, AFunctionAConstantAndAStdFunctionAreGivenByName) {
             };
             door.send(request(), http1_client_failure_test::a_function);
             door.send(request(), callback);
-            door.send(request(), function);
+            door.send(request(), std::move(function));
         }
         EXPECT_TRUE(http1_client_failure_test::pump_until([&] {
             return http1_client_failure_test::answers_of_a_function == 1 && constant == 1 && held == 1;

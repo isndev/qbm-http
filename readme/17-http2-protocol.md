@@ -273,7 +273,7 @@ The persistent client is `qb::http2::Client`, created through `qb::http2::make_c
 ### Callback API
 
 ```cpp
-// src: qbm/http/tests/system/http2/http2-client.cpp:428-437, 520-535 (client pattern)
+// src: qbm/http/tests/system/http2/http2-client.cpp:428-437, 546-561 (client pattern)
 #include <qbm/http/http.h>
 #include <qb/io/async.h>
 

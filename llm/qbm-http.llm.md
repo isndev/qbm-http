@@ -543,8 +543,8 @@ can re-enter cancellation or submit another request without re-notifying the fai
 
 ```cpp
 // One-shot callback (HTTP/1.1). Self-deleting heap session; callback fires exactly once (never when its loop ends first).
-// Given by name it is copied (std::ref(cb) shares it; a type that cannot be copied, or a polymorphic class that is not final, is kept by reference: keep it alive, or move it).
-// One that says it can be copied and cannot (it owns a std::vector of std::unique_ptr) does not compile by name: std::move it, or std::ref it.
+// The request owns it: a temporary is moved in, a name is copied, std::ref(cb) shares yours (keep it alive until it is called).
+// A name whose copy may not be the same callable does not compile. It does not copy, a std::function, a mutable lambda with a capture: std::move it, or std::ref it. A polymorphic class not final: std::ref it.
 qb::http::GET(std::move(req), [](qb::http::async::Reply&& reply) {     // also POST/PUT/DEL/HEAD/OPTIONS/PATCH/REQUEST
     if (reply.response.status() == qb::http::status::OK)
         use(reply.response.body().as<std::string_view>());
