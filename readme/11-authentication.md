@@ -247,7 +247,7 @@ admin_gate->with_auth_required(true)
           .with_user_context_key("user")
           .with_roles({"administrator"});   // any-of by default; pass true for all-of
 
-router.use(admin_gate);                     // gate every route declared after this
+router.use(admin_gate);                     // gates every route of the router, wherever it is declared
 
 router.get("/admin", [](auto ctx) {
     auto user = ctx->template get<qb::http::auth::User>("user");  // std::optional<User>

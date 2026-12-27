@@ -2,7 +2,7 @@
 
 > **Audience:** Adopter · **Status:** stable · **Verified-against:** qbm-http @ qb 3.3.0 (C++20 default, C++23 supported)
 
-How an HTTP request fails, what the client sees, and where you intervene: status codes on the response, the `AsyncTaskResult::ERROR` task outcome and the router error chain, contained handler exceptions, and the protocol-level `not_ok()` framing-error path that closes a malformed connection before routing ever runs.
+How an HTTP request fails, what the client sees, and where you intervene: status codes on the response, the `AsyncTaskResult::ERROR` task outcome and the router error chain, contained handler exceptions, and the protocol-level refusal that answers a malformed request and closes its connection before routing ever runs.
 
 **Prerequisites:** [The middleware model](./07-middleware.md), [The request context](./10-request-context.md) — **See also:** [Standard middleware](./08-standard-middleware.md), [Custom middleware](./09-custom-middleware.md), [Validation](./12-validation.md)
 
@@ -11,7 +11,7 @@ How an HTTP request fails, what the client sees, and where you intervene: status
 There are two distinct failure surfaces in qbm-http, and they are handled by entirely separate machinery:
 
 - **Application-level errors** happen *after* a request has been parsed and matched to a route. A task in the chain (middleware or handler) sets a status on `ctx->response()` and signals an outcome through `ctx->complete(AsyncTaskResult)`. The `Context` either finalizes the response as-is or diverts to a user-supplied **error chain**. This is the layer you customize.
-- **Protocol-level framing errors** happen *before* routing. The llhttp-based parser (or the WebSocket/HTTP/2 framer) rejects a malformed or oversized message by calling `not_ok()` on the protocol object, which tears down the connection. There is no `Context`, no route, and no error chain — the connection simply closes. HTTP/3 refuses the **stream** for what the module itself checks (a field count or length over the limits, an unknown method, a forbidden trailer: a reset with `H3_MESSAGE_ERROR`, RFC 9114 §4.1.2, the other requests on the connection untouched) and closes the connection only for what nghttp3's own validator rejects, the library's contract — see [the HTTP/3 page](19-http3-protocol.md).
+- **Protocol-level framing errors** happen *before* routing. The HTTP/1.1 session answers a refused request with `400`, `413`, `414`, `431`, `501` or `505` and `Connection: close`. It closes after delivery. No context or error chain runs. HTTP/3 refuses the **stream** for what the module itself checks (a field count or length over the limits, an unknown method, a forbidden trailer: a reset with `H3_MESSAGE_ERROR`, RFC 9114 §4.1.2, the other requests on the connection untouched) and closes the connection only for what nghttp3's own validator rejects, the library's contract — see [the HTTP/3 page](19-http3-protocol.md).
 
 This page covers status codes, the four ways to produce an error response, the `AsyncTaskResult::ERROR` flow and `ErrorHandlingMiddleware`, how unhandled exceptions are contained, and the `not_ok()` boundary. The single most important rule, established in [the middleware model](./07-middleware.md): **every task must eventually call `ctx->complete(...)`** (or, for `(ctx, next)` functional middleware, `next()`), including on the error path — a task that returns without completing hangs the request.
 
@@ -201,7 +201,7 @@ Several behaviors produce error responses without any error chain:
 
 ## The framing-error path: `not_ok()`
 
-Everything above assumes a parsed request and a `Context`. When the bytes on the wire are not a valid HTTP message, there is no context to fail — the protocol layer rejects the connection itself.
+Everything above assumes a parsed request and a `Context`. When the bytes on the wire are not a valid HTTP message, there is no context to fail — the protocol layer answers and closes by itself.
 
 For HTTP/1.1, the parser enforces security limits and structural rules. A violation makes a parser callback fail the message (`fail_with_reason`, or `refuse_with_status` with the status that answers it): the parse returns `HPE_USER`, or llhttp's own `HPE_CB_*` code for a callback it checks itself, and `http_get_error_reason()` reads the reason the parser gave (Huly QB-1279: llhttp wrote its own over it after those callbacks). A request the server can answer -- a limit, a target, `Host`, its version, its framing, or any malformed request (`400`) -- is handed to the session, which answers it with `Connection: close` and closes the connection (see [HTTP parsing](./15-http-parsing.md)); anything else surfaces in `getMessageSize()` as a call to `this->not_ok()` (`qbm/http/src/qbm/http/1.1/protocol/base.h`), the qb-io `AProtocol` signal that the byte stream is unrecoverable, and the connection is closed. Enforced limits include:
 
@@ -222,7 +222,7 @@ The other protocols follow the same `not_ok()` discipline at their own framers:
 - **HTTP/2** — application handler exceptions are contained in `dispatch_complete_request`, which wraps the synchronous dispatch in `try/catch` (it is reached from `noexcept` frame handlers) and, on catch, sends `RST_STREAM(INTERNAL_ERROR)` with `close_context=false` and keeps the connection alive. (`qbm/http/src/qbm/http/2/protocol/server.h`.)
 - **HTTP/3** — request callbacks always fire exactly once: with the server `Response` on success, or a synthesized error `Response` (`SERVICE_UNAVAILABLE` on shutdown, `REQUEST_TIMEOUT` on timeout, `BAD_GATEWAY` on stream close, `CLIENT_CLOSED_REQUEST` on cancel). (`qbm/http/src/qbm/http/3/client.cpp`.)
 
-You do not write `not_ok()` handling — it is the framework's. What you should know is that **framing errors never reach your router**, so do not look for them in your error chain; they manifest as a closed connection (and, where wired, an `on(error)` event). HTTP/2, secure WebSocket (WSS), and HTTP/3 are feature-gated (`QB_HAS_SSL`, and `QBM_HTTP_HAS_HTTP3` for HTTP/3); their framers only exist in builds with those gates enabled.
+You do not write `not_ok()` handling — it is the framework's. What you should know is that **framing errors never reach your router**, so do not look for them in your error chain; they show as an error answer of the session's and a closed connection (and, where wired, an `on(error)` event). HTTP/2, secure WebSocket (WSS), and HTTP/3 are feature-gated (`QB_HAS_SSL`, and `QBM_HTTP_HAS_HTTP3` for HTTP/3); their framers only exist in builds with those gates enabled.
 
 ## Pitfalls
 
@@ -232,7 +232,7 @@ You do not write `not_ok()` handling — it is the framework's. What you should 
 - **Expecting global middleware on the error chain.** It is prepended to 404/405 but not to the error chain. Add logging or other cross-cutting tasks to the error chain explicitly.
 - **Signaling `ERROR` from inside the error chain.** It will not re-enter the chain; the context forces a 500 to avoid an error loop (`FATAL_SPECIAL_HANDLER_ERROR` covers the equivalent case for special handlers). Keep error handlers simple and unlikely to fail.
 - **Throwing when you mean a specific status.** An escaping exception always defaults to 500. If you want a 403 or 422, set the status and call `complete(AsyncTaskResult::ERROR)` instead of throwing.
-- **Looking for framing errors in your error chain.** Oversized headers, smuggling attempts, and malformed frames close the connection via `not_ok()` before any `Context` exists. They are invisible to application-level error handling by design.
+- **Looking for framing errors in your error chain.** Oversized headers, smuggling attempts, and malformed frames are refused, and the connection closed, before any `Context` exists. They are invisible to application-level error handling by design.
 
 ## See also
 

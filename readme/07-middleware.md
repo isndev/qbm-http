@@ -85,7 +85,7 @@ router.use(
     "OptionalName");
 
 // Object form — a shared_ptr to an IMiddleware:
-router.use(std::make_shared<MyMiddleware<Session>>(...));
+router.use(std::make_shared<MyMiddleware<Session>>(arg1, arg2));
 
 // In-place construction — forwards args to MyMiddleware's constructor:
 router.use<MyMiddleware<Session>>(arg1, arg2);
@@ -113,7 +113,7 @@ Request
   -> route handler
 ```
 
-Compilation happens in `router.compile()` (or lazily on the first `route()` call). Any change to routes or middleware resets the compiled flag, so re-registering after serving requires a recompile. <!-- src: qbm/http/src/qbm/http/routing/router.h:616-619, 246 -->
+Compilation happens in `router.compile()` (or lazily on the first `route()` call). A change through `Router` resets the compiled flag. The next `route()` recompiles. After a change through a retained `RouteGroup` or `Controller`, call `compile()` yourself. <!-- src: qbm/http/src/qbm/http/routing/router.h:74,245-246,616-619 -->
 
 ### Short-circuiting: `AsyncTaskResult`
 
@@ -318,13 +318,13 @@ Effective chain for `GET /api/users`: `AccessLog -> RequireApiKey -> users handl
 
 ## Pitfalls
 
-- **Forgetting to complete hangs the request.** Every `IMiddleware::process` (and every async callback it spawns) must reach exactly one `ctx->complete(...)`. Functional middleware may call `next()` instead, which completes `CONTINUE` for you. A path that returns without completing leaves the chain parked forever. <!-- src: qbm/http/src/qbm/http/routing/async_task.h:53-65 -->
+- **Forgetting to complete hangs the request.** Every `IMiddleware::process` (and every async callback it spawns) must reach exactly one `ctx->complete(...)`. Functional middleware may call `next()` instead, which completes `CONTINUE` for you. A path that returns without completing leaves the chain parked until the connection times out. <!-- src: qbm/http/src/qbm/http/routing/async_task.h:53-65 -->
 - **Calling `complete()` from `cancel()`.** The `Context` drives cancellation itself; a `complete()` in your `cancel()` override double-drives the chain. Use `cancel()` only to release resources. <!-- src: qbm/http/src/qbm/http/routing/async_task.h:76-78 -->
 - **Per-request state on the middleware object.** Instances are shared across concurrent requests on a listener. Store request-scoped data in `ctx->set(...)`/`Slot<T>`, never in member fields. <!-- src: qbm/http/src/qbm/http/routing/async_task.h:39-42 -->
 - **Post-`next()` code with async downstream work.** The synchronous deferral has already closed by the time an async downstream task finishes. Use a `PRE_RESPONSE_SEND` lifecycle hook for send-time mutations.
 - **Post-`next()` code over a streamed downstream.** The head left at `begin_stream()`; a mutation after `next()` reaches nothing the peer receives. Use a `PRE_RESPONSE_SEND` hook.
 - **Expecting global middleware on the error chain.** It is not prepended there. Add error logging / shared headers explicitly to the chain you pass to `set_error_task_chain`.
-- **Recompiling after serving.** Mutating routes or middleware resets the compiled flag; `route()` auto-compiles on next use, but call `router.compile()` deliberately when you finish setup.
+- **Changing a group or controller.** Call `router.compile()` again after editing a retained group or controller. Only the router itself resets the compiled flag.
 
 ## See also
 

@@ -53,7 +53,7 @@ A path pattern is split into `/`-delimited segments. Each segment is one of thre
 2. **Parameter** — a segment beginning with `:`, capturing exactly one segment under the given name: `/users/:id` captures `id`. The name must be non-empty.
 3. **Wildcard** — a segment beginning with `*`, capturing the entire remainder of the path (including embedded slashes): `/files/*path`. A wildcard **must be the last segment** in the pattern, and the name must be non-empty.
 
-Capture names must be unique within a single pattern. A `:` or `*` with no name, an empty segment, a misplaced wildcard, or two conflicting captures at the same tree level all throw `std::invalid_argument` — raised from `add_route`, which surfaces during `compile()`.
+Capture names must be unique within a single pattern. A `:` or `*` with no name, a misplaced wildcard, or two conflicting captures at the same tree level all throw `std::invalid_argument` — raised from `add_route`, which surfaces during `compile()`.
 
 <!-- src: qbm/http/src/qbm/http/routing/radix_tree.h:341-449 -->
 
@@ -84,16 +84,16 @@ The assembled order for any endpoint is **parent middleware → this node's midd
 
 <!-- src: qbm/http/src/qbm/http/routing/router_core.h:205-240; qbm/http/src/qbm/http/routing/route.h:320-346; qbm/http/src/qbm/http/routing/handler_node.h:262-274 -->
 
-`compile()` **must** be called after all routes, groups, controllers, and middleware are defined and before serving requests. Two safety nets back this up:
+Call `compile()` after setup to catch definition errors before the first request. The router also tracks changes made through its own methods.
 
 - Definition mutations made through the `Router` facade (`add_route`, `group`, `controller`, `use`, …) set
   `_is_compiled = false`. Mutating a retained `RouteGroup` or `Controller` directly does not notify the router; call
   `compile()` explicitly after such a change.
-- `route()` auto-compiles on first use if you forgot. Relying on this is fine for tests, but compile explicitly at startup in production so a malformed pattern fails fast rather than on the first request.
+- `route()` compiles before matching whenever `_is_compiled` is false.
 
 Calling `compile()` again recompiles from scratch — it is idempotent and safe to re-run after adding routes.
 
-<!-- src: qbm/http/src/qbm/http/routing/router.h:309,326,595-621 -->
+<!-- src: qbm/http/src/qbm/http/routing/router.h:74,309,326,595-621 -->
 
 ### Request dispatch
 
@@ -150,7 +150,7 @@ server->router()
     });
 
 server->router().compile();                                 // build the radix tree once
-server->listen(qb::io::uri("http://0.0.0.0:8080"));         // begin accepting connections
+if (!server->listen(qb::io::uri("http://0.0.0.0:8080"))) return;
 ```
 
 Every handler **must** eventually call a terminal: `ctx->complete(AsyncTaskResult)` (default `AsyncTaskResult::COMPLETE`) or one of the terminal response helpers (`json`, `text`, `html`, `redirect`, `no_content`, `bad_request`, …) — each of those ends in `complete(AsyncTaskResult::COMPLETE)` for you. Forget it and the request hangs. The `Context::status(code)` setter is the exception: it sets the status, returns `Context&`, and does **not** terminate, so you can chain it ahead of a terminal call.
@@ -177,7 +177,7 @@ server->router().get("/files/:bucket/*path", [](auto ctx) {
 });
 ```
 
-Values arrive URI-decoded: a request to `/notes/My%20Note` matched by `/notes/:title` yields `title == "My Note"`. The parameter keys are `string_view`s into the route pattern held by the router, so the router must outlive the context — which it does by construction.
+Values arrive URI-decoded: a request to `/notes/My%20Note` matched by `/notes/:title` yields `title == "My Note"`. The parameter keys are `string_view`s into the route names, which the context keeps alive with its route: they are valid as long as the context.
 
 `[`, `]` and `|` and their percent-encodings name one route (Huly QB-1187). A browser may send those three unencoded in a path (the server accepts them, `qb::io::is_request_path_character()`), another client may encode them: the router decodes `%5B`, `%5D` and `%7C`, in either case of hex digit, in the request path and in each static segment of the route pattern before it matches, so `/doc/[1]|a` and `/doc/%5B1%5D%7Ca` reach the route registered as either; a capture's name is kept as written, and `ctx->route_pattern()` reports the decoded spelling. No other escape is decoded before matching: `%2F` stays inside its segment, and `%257C` is `%7C` once decoded, never `|`. `uri().path()` keeps what the client sent. The static files compare the prefix they strip the same way.
 
@@ -194,8 +194,7 @@ auto& router = server->router();
 
 // Replace the default 404. Global (root-group) middleware still runs before it.
 router.set_not_found_handler([](auto ctx) {
-    ctx->response().status() = qb::http::status::NOT_FOUND;
-    ctx->json(qb::json{{"error", "not found"}});
+    ctx->json(qb::json{{"error", "not found"}}, qb::http::status::NOT_FOUND);
 });
 
 // Install an error chain, invoked when a task calls complete(AsyncTaskResult::ERROR).
@@ -229,12 +228,12 @@ Matching `GET /users/alice/profile` against that tree:
 
 ## Pitfalls
 
-- **Spell the method type `qb::http::method`, and `DELETE` as `DEL`.** The canonical name `qb::http::method` is a type alias for `class Method`, so both names resolve to the same type. Values are static members: `qb::http::method::GET`, `::POST`, `::PUT`, `::PATCH`, `::OPTIONS`, `::HEAD`. `DELETE` is exposed as `qb::http::method::DEL` because `DELETE` is a reserved identifier on some platforms (`DELETE_METHOD` is a longer alias).
-- **Compile after the last mutation.** Adding any route or middleware resets `_is_compiled`. If you add routes after a manual `compile()`, compile again. The auto-compile in `route()` masks the mistake only until something fails to compile.
+- **Spell the method type `qb::http::method`, and `DELETE` as `DEL`.** The canonical name `qb::http::method` is a type alias for `class Method`, so both names resolve to the same type. Values are static members: `qb::http::method::GET`, `::POST`, `::PUT`, `::PATCH`, `::OPTIONS`, `::HEAD`. `DELETE` is exposed as `qb::http::method::DEL` because `DELETE` is a macro of the Windows headers (`DELETE_METHOD` is a longer alias).
+- **Compile after setup.** A change through `Router` triggers compilation on the next request. If you change a retained group or controller, call `compile()` yourself.
 - **Wildcards are terminal.** `/*rest/more` is rejected. Put the wildcard last, or use a parameter for an interior segment.
 - **Every handler must terminate the context.** A handler or `ICustomRoute::process` that never calls `ctx->complete(...)` (or a terminal helper) leaves the request hanging. Functional middleware may instead call `next()`. A `cancel()` implementation must **not** call `complete()` — the context owns cancellation.
 - **Never store per-request state on a task.** Compiled tasks are shared across concurrent requests. Keep state on the `Context` (string-keyed `set/get` or typed `Slot<T>`), never on the task object.
-- **Don't include or instantiate `RouterCore`/`RadixTree`.** They are internal and intentionally excluded from `routing.h` and `<qbm/http/http.h>`. Use `Router` and, only if you must reach the engine, `Router::get_router_core_weak_ptr()`.
+- **Use `Router` for routing.** Its headers bring in `RouterCore` and `RadixTree` transitively. Both are internal implementation details.
 - **`session()` may be null.** The context holds the session by `weak_ptr`; a client can disconnect mid-flight. Code reachable in lifecycle hooks or late callbacks must null-check before sending.
 
 ## See also

@@ -150,7 +150,7 @@ Lifecycle hooks are covered in [The request context](./10-request-context.md); `
 
 If your middleware does asynchronous work, the coroutine form expresses it directly. Pass a `task<void>(ctx)` lambda **directly** to `router.use(...)` — the router auto-detects the coroutine return type via the `CoroMiddlewareHandler` concept and wraps it automatically. No separate wrapper call is needed:
 
-<!-- src: qbm/http/src/qbm/http/routing/coro_task.h:75-82, qbm/http/src/qbm/http/routing/router.h:154-160 -->
+<!-- src: qbm/http/src/qbm/http/routing/coro_task.h:81-84, qbm/http/src/qbm/http/routing/router.h:163-166 -->
 
 ```cpp
 #include <qbm/http/http.h>
@@ -359,7 +359,7 @@ api->use<MyRateLimitMiddleware<Session>>();         // then this
 api->get("/users/:id", my_handler);
 ```
 
-After registering routes and middleware, the router must be compiled (`router.compile()`) before it serves traffic; see [Routing overview](./03-routing-overview.md).
+Call `router.compile()` after setup to catch errors before the first request. The router also compiles on first use. See [Routing overview](./03-routing-overview.md).
 
 ## Pitfalls
 
@@ -368,7 +368,7 @@ After registering routes and middleware, the router must be compiled (`router.co
 - **Post-`next()` code with async downstream tasks.** Code after `next()` runs synchronously when `next()` returns, which for an asynchronous downstream chain is *before* the response exists. Use a `PRE_RESPONSE_SEND` lifecycle hook for mutations that must land at send time.
 - **Using a terminal response helper and then continuing.** `ctx->json(...)`, `text`, `html`, `redirect`, `no_content`, `bad_request`, `unauthorized`, `forbidden`, `not_found`, and `internal_server_error` each call `complete(AsyncTaskResult::COMPLETE)` internally — they are terminal. Set any custom headers and body *before* calling them, and do not call `next()` afterward. Only `status()` is non-terminal and chainable.
 - **Capturing a raw `Context*` across async boundaries.** Capture the `std::shared_ptr<Context>` by value so the context stays alive; a raw pointer or reference becomes a use-after-free if the request finalizes first.
-- **Treating `use()` order as cosmetic.** It is the execution order. An auth check registered after the handler it protects does nothing.
+- **Middleware order.** Middleware runs in registration order before every route on the node. A gate also covers routes declared before `use()`. To leave a route open, put the gate on a group and declare the open route outside it.
 - **Throwing from a coroutine and expecting your own `complete()` to still fire.** Once an exception escapes the coroutine body, the wrapper has already emitted `500` + `ERROR`. Catch and translate inside the body if you want a different status.
 
 ## See also

@@ -130,7 +130,7 @@ auto svc = std::make_shared<UserService>();
 std::shared_ptr<UserController> users =
     router.controller<UserController>("/users", svc);
 
-router.compile();   // flatten the tree — required before serving
+router.compile();   // catch definition errors before the first request
 ```
 
 - `C` is your controller type. The signature is constrained — on both `Router` and `RouteGroup` by `requires DerivedFrom<C, Controller<SessionType>>` — so a non-controller type fails to compile.
@@ -154,7 +154,7 @@ A controller composes with [route groups](./05-route-groups.md). Mount it on a g
 ```cpp
 auto api = router.group("/api/v1");
 api->use<AuthMiddleware>();                       // applies to everything under /api/v1
-api->controller<UserController>("/users", svc);   // -> /api/v1/users/...
+auto users = api->controller<UserController>("/users", svc);   // -> /api/v1/users/...
 router.compile();
 ```
 
@@ -242,8 +242,8 @@ private:
 };
 
 // Two independent instances, two independent counters.
-router.controller<CounterController>("/a", std::string{"A"});
-router.controller<CounterController>("/b", std::string{"B"});
+auto a = router.controller<CounterController>("/a", std::string{"A"});
+auto b = router.controller<CounterController>("/b", std::string{"B"});
 router.compile();
 ```
 
@@ -251,7 +251,7 @@ That shared mutable state is exactly why controllers carry a concurrency contrac
 
 ## How a controller compiles
 
-<!-- src: qbm/http/src/qbm/http/routing/controller.h:376-405 -->
+<!-- src: qbm/http/src/qbm/http/routing/controller.h:392-414 -->
 
 You rarely touch this, but the mechanics explain a few behaviors worth knowing. During `router.compile()`, each controller's `compile_tasks_and_register` runs once:
 
@@ -268,7 +268,7 @@ You rarely touch this, but the mechanics explain a few behaviors worth knowing. 
 - **`del`, not `delete`.** The DELETE verb method is `del()`. `delete` is a C++ keyword and cannot be a method name.
 - **Handlers must call `complete()` (or `cancel()`).** Each handler must signal terminal status on its `Context`, exactly as standalone route handlers do. A handler that returns without completing leaves the request hanging. For deferred work, capture the `std::shared_ptr<Context>` into the async task and call `complete()` from the continuation — the controller test suite drives precisely this pattern.
 - **Member-function binding is controller-scoped.** `get(path, this, &Class::method)` captures `this`, so it is written inside `initialize_routes()` (or another controller method). The pointed-to method may be synchronous or a coroutine.
-- **Compile after every controller is mounted.** Mount all controllers, groups, and global middleware first, then call `compile()` once. Mounting a controller after `compile()` invalidates the compiled tree; you must compile again before those routes resolve.
+- **Compile after setup.** A new mount through `Router` triggers compilation on the next request. A mount through a retained group needs an explicit `compile()`.
 - **A throwing controller constructor throws from `controller<>()`.** The instance is built eagerly at mount time. Wrap the `controller<>()` call, not `compile()`, if construction can fail.
 
 ## See also

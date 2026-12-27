@@ -50,7 +50,7 @@ using RouteHandlerFn = std::function<void(std::shared_ptr<Context<SessionType>> 
 
 The handler receives everything it needs through `ctx`: the request, the response to populate, the session, and the extracted path parameters. There is no return value — the handler signals its outcome by calling `ctx->complete(...)`. (A handler may instead return `qb::io::async::task<void>` and `co_await` async work inline; that coroutine flavour is registered through the same verb method and covered under [Coroutine routes](#coroutine-routes).)
 
-**Every handler must eventually call `ctx->complete(...)`.** Until it does, the request is parked and no response is sent. The argument is a `qb::http::AsyncTaskResult`; for a route handler that produced the response, that is `AsyncTaskResult::COMPLETE` (the default), so `ctx->complete()` with no argument is the common case. The response-builder helpers on `Context` (`ctx->json(...)`, `ctx->text(...)`, `ctx->html(...)`, `ctx->no_content()`, `ctx->redirect(...)`, `ctx->bad_request(...)`, and so on) each finalize the response *and* call `complete()` for you, so they are the terminal statement of a handler — see [The request context](./10-request-context.md).
+**A callback handler must finish the request.** Call `ctx->complete(...)` or use a terminal helper. Until it does, the request is parked and no response is sent. The argument is a `qb::http::AsyncTaskResult`; for a route handler that produced the response, that is `AsyncTaskResult::COMPLETE` (the default), so `ctx->complete()` with no argument is the common case. The response-builder helpers on `Context` (`ctx->json(...)`, `ctx->text(...)`, `ctx->html(...)`, `ctx->no_content()`, `ctx->redirect(...)`, `ctx->bad_request(...)`, and so on) each finalize the response *and* call `complete()` for you, so they are the terminal statement of a handler — see [The request context](./10-request-context.md).
 
 If a handler kicks off asynchronous work (a `qb::io::async::callback`, an actor message round-trip, a database query), it must capture `ctx` (it is already a `shared_ptr`, so it keeps the context alive) and call `complete()` from inside that continuation, not before it returns. See [Asynchronous routes](#asynchronous-routes) below.
 
@@ -58,9 +58,9 @@ If a handler kicks off asynchronous work (a `qb::io::async::callback`, an actor 
 
 The fastest way to define a route is a lambda. It conforms to `RouteHandlerFn` automatically:
 
-<!-- src: derived from examples/06-modules/http/02-routing.cpp (setup_routes) -->
+<!-- src: qbm/http/src/qbm/http/routing/router.h:131-144; qbm/http/src/qbm/http/1.1/http.h:1319-1323 -->
 ```cpp
-#include <qbm/http/http.h>  // Router, Context, status, method, Server — the whole qbm-http surface
+#include <qbm/http/http.h>  // Router, Context, status, method, Server
 
 class ApiServer : public qb::Actor, public qb::http::Server<> {
 public:
@@ -77,8 +77,8 @@ public:
             ctx->json(created, qb::http::status::CREATED);  // 201, sets Content-Type, completes
         });
 
-        router().compile();  // mandatory before serving — see Routing overview
-        co_return listen({"tcp://0.0.0.0:8080"}) && (start(), true);
+        router().compile();  // catch route errors before serving
+        co_return listen({"tcp://0.0.0.0:8080"});   // binds and starts
     }
 };
 ```
@@ -96,7 +96,7 @@ Router<SessionType> &get(std::string path, Obj *obj, M member);  // (path, this,
 
 Pass the object pointer and a pointer-to-member; the member must be callable with `std::shared_ptr<Context<SessionType>>`. Both synchronous and coroutine members work — the overload forwards to the unified verb, which auto-detects the flavour:
 
-<!-- src: examples/06-modules/http/02-routing.cpp:102 (registration) + derived member -->
+<!-- src: qbm/http/src/qbm/http/routing/router.h:137-143 -->
 ```cpp
 router().get("/users/:id", this, &ApiServer::handle_get_user);
 
@@ -186,7 +186,7 @@ A path pattern is a `/`-separated sequence of three segment kinds (full grammar 
 | Parameter | `:id` | one segment | `/users/42` → `id = "42"` |
 | Wildcard | `*rest` | the remainder of the path, slashes included | `/files/docs/a.pdf` → `rest = "docs/a.pdf"` |
 
-A parameter (`:name`) matches exactly one path segment. A wildcard (`*name`) matches everything left, including embedded slashes, and **must be the last segment** in the pattern. Each capture name must be unique within a pattern. A `:` or `*` with no name, an empty segment, or a name collision throws `std::invalid_argument` — the pattern is parsed and validated when the tree is built, so the throw fires from `compile()` (or from the auto-compile on the first `route()`), not from the verb call that declared the route.
+A parameter (`:name`) matches exactly one path segment. A wildcard (`*name`) matches everything left, including embedded slashes, and **must be the last segment** in the pattern. Each capture name must be unique within a pattern. A `:` or `*` with no name or a name collision throws `std::invalid_argument` — the pattern is parsed and validated when the tree is built, so the throw fires from `compile()` (or from the auto-compile on the first `route()`), not from the verb call that declared the route.
 
 Read captured values off the context with `path_param`:
 
@@ -199,7 +199,7 @@ template <class T> [[nodiscard]] T path_param_or(std::string_view name, T fallba
 
 The raw form returns the captured string, or a static empty string when the name was not part of the matched pattern — so it never throws for a missing key. The value is always a decoded `std::string`; convert it yourself (`qb::to_number<T>(...)`, which returns `std::optional<T>` and never throws) and validate, since a client can send any value the pattern shape allows, or use `path_param<T>` / `path_param_or<T>` to parse and supply a fallback in one call.
 
-<!-- src: derived from examples/06-modules/http/02-routing.cpp:101-115 (route shapes) -->
+<!-- src: qbm/http/src/qbm/http/routing/radix_tree.h:596-615 -->
 ```cpp
 // One path parameter.
 router().get("/users/:id", [](auto ctx) {
@@ -272,7 +272,7 @@ The request is held open until that `complete()` runs. If your async path can fa
 
 A handler that returns `qb::io::async::task<void>` is registered through the **same** verb method — no wrapper, no separate API. The verb auto-detects the coroutine flavour via the `CoroRouteHandler` concept and drives the coroutine for you: `co_await` async work inline, and when the body returns the framework calls `complete(AsyncTaskResult::COMPLETE)` automatically if you did not complete it yourself. Exceptions thrown from the body are translated to a `500` with `AsyncTaskResult::ERROR`.
 
-<!-- src: examples/06-modules/http/09-coroutine-handlers.cpp:59-64 -->
+<!-- src: qbm/http/src/qbm/http/routing/coro_task.h:124-132; qbm/http/src/qbm/http/routing/context.h:790 -->
 ```cpp
 #include <qbm/http/http.h>
 #include <qbm/http/coro.h>  // co_await qb::http::GET (coroutine client) + run_sync
@@ -281,14 +281,14 @@ A handler that returns `qb::io::async::task<void>` is registered through the **s
 router().get("/delay/:ms", [](auto ctx) -> qb::io::async::task<void> {
     const auto ms = ctx->template path_param_or<int>("ms", 100);
     co_await qb::io::async::sleep(std::chrono::milliseconds(ms));
-    ctx->json(qb::json{{"slept_ms", ms}});  // implicit complete() on co_return
+    ctx->json(qb::json{{"slept_ms", ms}});  // json() completes the request here
     co_return;
 });
 ```
 
 A coroutine handler can `co_await` the coroutine HTTP client to call an upstream and relay the result — note the reply exposes the response via `.response`:
 
-<!-- src: examples/06-modules/http/09-coroutine-handlers.cpp:70-76 -->
+<!-- src: qbm/http/src/qbm/http/routing/coro_task.h:124-132; qbm/http/src/qbm/http/1.1/http.h:2085-2090 -->
 ```cpp
 router().get("/proxy", [](auto ctx) -> qb::io::async::task<void> {
     auto reply               = co_await qb::http::GET(qb::http::Request{{"http://localhost:8080/hello"}});
@@ -301,7 +301,7 @@ router().get("/proxy", [](auto ctx) -> qb::io::async::task<void> {
 
 The member-function overload accepts coroutine members too — the same `(path, this, &T::method)` form, where the member returns `qb::io::async::task<void>`:
 
-<!-- src: examples/06-modules/http/09-coroutine-handlers.cpp:89,103-108 -->
+<!-- src: qbm/http/src/qbm/http/routing/coro_task.h:124-132; qbm/http/src/qbm/http/routing/router.h:137-143 -->
 ```cpp
 router().get("/member", this, &CoroutineServer::handle_member);
 
@@ -317,18 +317,18 @@ Coroutine handlers run on the listener's thread-local `qb::io::async` scheduler,
 
 ## Compiling routes
 
-Defining routes only builds the tree. Before the router can match anything, call `compile()` once, after all routes, groups, controllers, and middleware are declared:
+Call `compile()` at the end of setup to catch bad patterns before the first request.
 
-<!-- src: examples/06-modules/http/02-routing.cpp:62 -->
+<!-- src: qbm/http/src/qbm/http/routing/router.h:595-605,616-619 -->
 ```cpp
 router().compile();
 ```
 
-`compile()` flattens the node hierarchy, resolves the inherited middleware chain for each endpoint, and populates the `RadixTree`. Any later mutation (adding a route, group, or middleware) marks the router un-compiled; `route()` auto-compiles on first use if you forgot, but relying on that hides definition errors that an explicit `compile()` would surface. Call it explicitly at the end of setup. See [Routing overview](./03-routing-overview.md) for the full compile model.
+`compile()` flattens the node hierarchy, resolves the inherited middleware chain for each endpoint, and populates the `RadixTree`. Changes through `Router` trigger compilation on the next `route()`. Changes through a retained group or controller need an explicit `compile()`. Compile at the end of setup to catch definition errors early. See [Routing overview](./03-routing-overview.md) for the full compile model.
 
 ## Pitfalls
 
-- **Forgetting `ctx->complete(...)`.** The request hangs indefinitely with no response. Every code path through a handler — including early returns and error branches — must reach a `complete()` or a response helper that calls it. The helpers (`json`, `text`, `no_content`, `redirect`, `bad_request`, …) are the safe default.
+- **Forgetting `ctx->complete(...)`.** The request hangs, with no response, until the connection times out. Every code path through a handler — including early returns and error branches — must reach a `complete()` or a response helper that calls it. The helpers (`json`, `text`, `no_content`, `redirect`, `bad_request`, …) are the safe default.
 - **Calling `complete()` from `ICustomRoute::cancel()`.** `cancel()` must not complete the context; the `Context` is already finalizing. Use it only to release resources.
 - **Storing per-request state on a handler object.** A compiled handler task is shared across concurrent requests. Keep request-scoped data on the `Context` (typed slots), not in `ICustomRoute` members.
 - **Completing before async work finishes.** If you start a `qb::io::async::callback` or send an actor message, do not call `complete()` in the handler body — call it from the continuation, or the response goes out before the work is done.
