@@ -574,8 +574,8 @@ TEST(RateLimitClient, ATrailerSectionOfManyLinesIsReadOnce) {
             std::rotate(lines.begin(), lines.begin() + 2, lines.end()); // the proxies' two are the last ones now
         auto session = std::make_shared<MockSessionWithIp>();
         session->_ip = kProxy;
-        // Processor time: a stop of the machine counts for nothing. Read twice at most, 20 000 lines take milliseconds; read again for
-        // each of them, 400 million texts, and that is seconds in the fastest build.
+        // Processor time, to which a stop of the machine adds nothing; real time on Windows, whose clock() counts that. Read twice at
+        // most, 20 000 lines take 0.15 s in the slowest build; read again for each, 400 million texts, seconds in the fastest.
         const auto began = std::clock();
         EXPECT_EQ(client_of(options, session, request), "203.0.113.7");
         EXPECT_LT(static_cast<double>(std::clock() - began) / CLOCKS_PER_SEC, 1.0);
