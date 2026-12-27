@@ -1336,6 +1336,12 @@ public:
     explicit base(IO_Handler &io)
         : qb::io::async::AProtocol<IO_Handler>(io) {}
 
+#if defined(__GNUC__) && !defined(__clang__)
+    // g++ 14 at -O3 folds this function for a request and for a response into one body and inlines it into both callers: the
+    // smaller protocol is then told to read past its end, as the larger (-Warray-bounds; Huly QB-1435). No octet of it is.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Warray-bounds"
+#endif
     /**
      * @brief Calculate the size of a complete HTTP message
      * @return Size of the complete message if available, 0 otherwise
@@ -1507,6 +1513,9 @@ public:
 
         return full_size;
     }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
     /// Deliver a close-delimited response body on connection EOF: a response with no Content-Length and no Transfer-Encoding
     /// (RFC 9112 §6.3) has its body delimited by the connection close; getMessageSize() buffered it (returning 0) rather than
