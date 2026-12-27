@@ -13,11 +13,11 @@ Six rules decide whether generated qbm-http code is correct; everything else is 
    cookies and multipart are always available. HTTPS, HTTP/2, WebSocket (`ws://` included),
    JWT and `qb::http::auth` need `QB_HAS_SSL`; HTTP/3 needs `QBM_HTTP_HAS_HTTP3`. Gate on
    those two, never on the private `QBM_HTTP_HAS_SSL`.
-2. **`router().compile()` after every route is declared, before serving.** Routes added after
-   compilation are not routed.
+2. **Call `router().compile()` at the end of setup to catch route errors early.** Changes through `Router` trigger
+   compilation on the next request. After editing a retained group or controller, call `compile()` yourself.
 3. **Every task completes exactly once.** A handler, `IMiddleware::process`,
    `ICustomRoute::process` or async callback must call `ctx->complete(...)` on every path or
-   the request hangs; functional middleware may call `next()` instead. A `cancel()` override
+   the request stays pending until disconnection or timeout. Functional middleware may call `next()` instead. A `cancel()` override
    must never call `ctx->complete()`. Capture `ctx` (a `shared_ptr`) into async callbacks,
    complete from the callback, and guard on `ctx->is_cancelled()`. A handler that streams its
    body (`ctx->begin_stream()`) completes through `stream->end()`; `complete()` is ignored while its stream is open.
@@ -59,7 +59,7 @@ Six rules decide whether generated qbm-http code is correct; everything else is 
 - [The request context](https://raw.githubusercontent.com/isndev/qbm-http/main/readme/10-request-context.md): qb::http::Context<Session> is the per-request object the router hands to every middleware and handler: it carries the request and response, the matched path parameters, a typed scratchpad shared across the chain, and the complete() / cancel
 - [Authentication system](https://raw.githubusercontent.com/isndev/qbm-http/main/readme/11-authentication.md): The qb::http::auth triad — Options, User, and Manager — issues and verifies JSON Web Tokens, turns a valid token into a typed principal, and feeds the two authentication middleware that gate your routes.
 - [Request validation](https://raw.githubusercontent.com/isndev/qbm-http/main/readme/12-validation.md): A composable pipeline for sanitizing and validating the body, query parameters, headers, and path parameters of an incoming request — JSON-Schema-subset rules for bodies, typed-and-coerced rule sets for parameters, in-place string sanitizer
-- [Error handling strategies](https://raw.githubusercontent.com/isndev/qbm-http/main/readme/13-error-handling.md): How an HTTP request fails, what the client sees, and where you intervene: status codes on the response, the AsyncTaskResult::ERROR task outcome and the router error chain, contained handler exceptions, and the protocol-level not_ok() framin
+- [Error handling strategies](https://raw.githubusercontent.com/isndev/qbm-http/main/readme/13-error-handling.md): How an HTTP request fails, what the client sees, and where you intervene: status codes on the response, the AsyncTaskResult::ERROR task outcome and the router error chain, contained handler exceptions, and the protocol-level refusal that an
 - [Asynchronous HTTP client](https://raw.githubusercontent.com/isndev/qbm-http/main/readme/14-async-http-client.md): Make non-blocking outbound HTTP/1.1, HTTP/2, and HTTP/3 requests over the qb-io event loop — through one-shot callbacks, single-shot coroutine awaiters, or a persistent connection-reusing client.
 - [HTTP message parsing and framing](https://raw.githubusercontent.com/isndev/qbm-http/main/readme/15-http-parsing.md): How raw bytes off a qb-io socket become a qb::http::Request or qb::http::Response: the llhttp-backed qb::http::Parser, the qb::protocol::http framing layer that drives it, and the security limits that gate every message.
 - [Advanced topics: streaming, connection lifecycle, performance, actor composition](https://raw.githubusercontent.com/isndev/qbm-http/main/readme/16-advanced-topics.md): How qbm-http handles chunked bodies, persistent connections and protocol upgrades, where the performance levers are, and how an HTTP server composes with the rest of your qb actor system.
@@ -69,7 +69,7 @@ Six rules decide whether generated qbm-http code is correct; everything else is 
 - [WebSocket (RFC 6455)](https://raw.githubusercontent.com/isndev/qbm-http/main/readme/20-websocket.md): Upgrade an HTTP/1.1 connection to a full-duplex RFC 6455 WebSocket — server-side handshake validation, the CRTP/callback client, automatic ping keepalive, strict framing, and WSS over TLS.
 - [WebSocket coroutines](https://raw.githubusercontent.com/isndev/qbm-http/main/readme/21-websocket-coroutines.md): Write a WebSocket conversation as a single straight-line coroutine — co_await the connect, each inbound frame, and the close handshake — instead of scattering the logic across CRTP on(...) callbacks.
 - [Observability: request ids, observers, access logs and metrics](https://raw.githubusercontent.com/isndev/qbm-http/main/readme/22-observability.md): What a server says about the requests it answers, and how it says it without paying for it on the requests nobody observes: a request id carried from the client to the logs, router observers that see every request once at each end, a one-li
-- [qbm-http documentation map](https://raw.githubusercontent.com/isndev/qbm-http/main/readme/README.md): This is the table of contents for the qbm-http narrative documentation: twenty-two numbered pages covering HTTP/1.1, HTTP/2, HTTP/3, WebSocket, routing, middleware, authentication, and validation, ordered as a learning path.
+- [qbm-http documentation map](https://raw.githubusercontent.com/isndev/qbm-http/main/readme/README.md): This is the table of contents for the qbm-http narrative documentation: twenty-three numbered pages covering HTTP/1.1, HTTP/2, HTTP/3, WebSocket, routing, middleware, authentication, and validation, ordered as a learning path.
 - [Changelog](https://raw.githubusercontent.com/isndev/qbm-http/main/CHANGELOG.md): All notable changes to the qbm-http module are documented here.
 - [Contributing to qbm-http](https://raw.githubusercontent.com/isndev/qbm-http/main/CONTRIBUTING.md): qbm-http is a module of the qb actor framework.
 - [Security policy](https://raw.githubusercontent.com/isndev/qbm-http/main/SECURITY.md): qbm-http is a module of the qb actor framework.
