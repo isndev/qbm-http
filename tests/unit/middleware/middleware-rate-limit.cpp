@@ -328,11 +328,12 @@ struct Numbered : MockSessionWithIp {
     }
 };
 
-/// The identifier @p options reads for a request of @p session that carries @p headers.
+/// The identifier @p options reads for a request of @p session that carries @p headers, and @p trailer behind its body.
 template <typename Session>
 std::string
 client_of(RateLimitOptions const &options, std::shared_ptr<Session> session,
-          std::vector<std::pair<std::string, std::string>> const &headers = {}) {
+          std::vector<std::pair<std::string, std::string>> const &headers = {},
+          std::vector<std::pair<std::string, std::string>> const &trailer = {}) {
     std::string               id;
     qb::http::Router<Session> router;
     router.get("/r", [&](std::shared_ptr<qb::http::Context<Session>> ctx) {
@@ -345,6 +346,8 @@ client_of(RateLimitOptions const &options, std::shared_ptr<Session> session,
     request.uri()    = qb::io::uri("/r");
     for (auto const &[name, value] : headers)
         request.add_header(name, value);
+    for (auto const &[name, value] : trailer)
+        qb::http::detail::store_received_trailer(request, name, value);
     router.route(session, std::move(request));
     return id;
 }
@@ -437,13 +440,37 @@ TEST(RateLimitClient, AValueThatIsNoAddressTellsNone) {
     EXPECT_EQ(told("203.0.113.7:51234"), "203.0.113.7");
     EXPECT_EQ(told("[2001:db8::7]:51234"), "2001:db8::7");
     EXPECT_EQ(told("[2001:db8::7]"), "2001:db8::7");
+    EXPECT_EQ(told("203.0.113.7:65535"), "203.0.113.7");
     EXPECT_EQ(told("2001:DB8:0:0::7"), "2001:db8::7") << "one address, one identifier";
     for (const char *value :
          {"unknown", "_hidden", "203.0.113", "203.0.113.7:", "203.0.113.7:x", "203.0.113.7:123456", "[2001:db8::7", "[2001:db8::7]x", "[]", ":",
-          "2001:db8::7::1", "6.6.6.6 203.0.113.7", "fe80::1%en0"})
+          "[2001:db8::7]x80", "[2001:db8::7]:", "[2001:db8::7]:+80", "203.0.113.7:65536", "203.0.113.7:-1", "2001:db8::7::1",
+          "6.6.6.6 203.0.113.7", "fe80::1%en0"})
         EXPECT_EQ(told(value), kProxy) << value;
     EXPECT_EQ(told(std::string(300, '1')), kProxy) << "no value is refused for its length: it is no address";
     EXPECT_EQ(told(std::string("203.0.113.7\0.6", 14)), kProxy);
+}
+
+/// @test The address is the header section's: a field of the same name the client sent behind its body tells nothing.
+/// @brief Huly QB-1436: a trailer field stands behind the header section's lines, and the rightmost line is the one read.
+TEST(RateLimitClient, ATrailerFieldTellsNoClient) {
+    using namespace rate_limit_client_test;
+    RateLimitOptions options;
+    options.trust_forwarded_headers();
+    const auto told = [&](std::vector<std::string> const &lines, std::vector<std::string> const &trailer) {
+        std::vector<std::pair<std::string, std::string>> headers, behind;
+        for (auto const &line : lines)
+            headers.emplace_back("X-Forwarded-For", line);
+        for (auto const &line : trailer)
+            behind.emplace_back("x-forwarded-for", line);
+        auto session = std::make_shared<MockSessionWithIp>();
+        session->_ip = kProxy;
+        return client_of(options, session, headers, behind);
+    };
+    EXPECT_EQ(told({"203.0.113.7"}, {"6.6.6.6"}), "203.0.113.7");
+    EXPECT_EQ(told({"6.6.6.6", "203.0.113.7"}, {"7.7.7.7", "8.8.8.8"}), "203.0.113.7");
+    EXPECT_EQ(told({}, {"6.6.6.6"}), kProxy) << "the proxy wrote none";
+    EXPECT_EQ(told({"203.0.113.7"}, {}), "203.0.113.7");
 }
 
 /// @test An IPv6 client is the subnet of its address, one carried in IPv6 the IPv4 address it carries.

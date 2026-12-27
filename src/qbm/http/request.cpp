@@ -39,13 +39,7 @@ Request::header_section_cookie_lines(std::vector<std::string> const &lines) cons
     // The header section's lines only. A received trailer field is ALSO added to the header fields, after the
     // header section's values of its name (store_received_trailer), and a cookie is never taken from a trailer
     // section: RFC 9110 §6.5.1 forbids trusting a trailer field as a header field.
-    std::size_t count = lines.size();
-    if (has_trailers()) {
-        const auto &trailer_fields = trailers().headers();
-        if (const auto trailer_lines = trailer_fields.find("Cookie"); trailer_lines != trailer_fields.cend())
-            count -= std::min(count, trailer_lines->second.size());
-    }
-    return count;
+    return lines.size() - std::min(lines.size(), detail::received_trailer_lines(*this, "Cookie"));
 }
 
 void

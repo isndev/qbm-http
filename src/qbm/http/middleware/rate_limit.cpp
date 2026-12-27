@@ -14,7 +14,9 @@
  */
 #include "./rate_limit.h"
 
+#include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstring>
 #include <stdexcept>
 #include <string_view>
@@ -56,10 +58,12 @@ without_port(std::string_view element) noexcept {
     }
     if (port.empty())
         return element;
-    port.remove_prefix(1);
-    if (port.empty() || port.size() > 5 || port.find_first_not_of("0123456789") != std::string_view::npos)
+    unsigned   number = 0;
+    auto const last   = port.data() + port.size();
+    if (port.front() != ':' || port.size() == 1)
         return {};
-    return element;
+    auto const read = std::from_chars(port.data() + 1, last, number);
+    return read.ec == std::errc{} && read.ptr == last && number <= 65535 ? element : std::string_view{};
 }
 
 /// The identifier of @p address, IPv6 ones by their first @p prefix bits.
@@ -124,10 +128,12 @@ RateLimitOptions::forwarded_client(qb::http::Request const &request) const {
     const auto lines = request.headers().find(_forwarded_header);
     if (lines == request.headers().end())
         return {};
-    // From the right: the last proxy added the last address. An empty element counts for nothing (RFC 9110 section 5.6.1).
-    std::size_t hop = 0;
-    for (auto line = lines->second.rbegin(); line != lines->second.rend(); ++line) {
-        std::string_view rest{*line};
+    // From the right: the last proxy added the last address. An empty element counts for nothing (RFC 9110 section 5.6.1). The
+    // lines of a trailer section stand behind the header section's (store_received_trailer()): no proxy wrote them (Huly QB-1436).
+    std::size_t hop  = 0;
+    std::size_t line = lines->second.size() - std::min(lines->second.size(), detail::received_trailer_lines(request, _forwarded_header));
+    while (line-- > 0) {
+        std::string_view rest{lines->second[line]};
         while (!rest.empty()) {
             const auto       comma   = rest.rfind(',');
             std::string_view element = comma == std::string_view::npos ? rest : rest.substr(comma + 1);

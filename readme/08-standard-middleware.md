@@ -181,7 +181,8 @@ With `trust_forwarded_headers(true)`, one header is read, the one the proxy writ
 
 - `forwarded_header(name)` names it, `X-Forwarded-For` by default. Behind Cloudflare or Akamai name `CF-Connecting-IP` or `True-Client-IP`: they are read only when named, because a proxy that does not write a header lets the client's own through (3.3.0 read them first, whatever the proxy). `Forwarded` (RFC 7239) is refused: its values are not addresses.
 - `trusted_hops(n)` says how many proxies each request comes through, each adding on the right the address it was reached from. The client is the n-th address from the right, the header's lines read as one list; what stands on its left was written by the client. It is Express's `trust proxy` given a number, and what nginx's `real_ip_recursive` finds by its list of trusted addresses.
-- An element may carry a port (`192.0.2.1:80`, `[2001:db8::1]:80`). A list too short, or an element that is no address, tells no client: the request is counted under the address of the connection.
+- An element may carry a port (`192.0.2.1:80`, `[2001:db8::1]:80`). A list too short, or one whose n-th element from the right is no address, tells no client: the request is counted under the address of the connection. The elements on its right are counted, not read, and an empty one is not counted.
+- The lines are the header section's. A field of that name behind the body, in the trailer section, is the client's own and is not read.
 
 An IPv6 client is counted by its **/64**, the subnet one subscriber is given and takes any address of; `ipv6_prefix(bits)` changes it, 128 counting each address by itself. An IPv4 address carried in IPv6 (`::ffff:192.0.2.1`) is the IPv4 one. `options.client_id_of(address)` gives the identifier of an address, and `reset_client()` takes either. A session that tells no address is counted by its connection, and a request without a session under `"unknown_client"`.
 

@@ -444,8 +444,8 @@ public:
     void
     process(ContextPtr ctx) override {
         // Security: Validate client ID length to prevent memory DoS
-        const std::string client_id_raw = _options->extract_client_id(*ctx);
-        if (client_id_raw.length() > rate_limit_security::MAX_CLIENT_ID_LENGTH) {
+        const std::string client_id = _options->extract_client_id(*ctx);
+        if (client_id.length() > rate_limit_security::MAX_CLIENT_ID_LENGTH) {
             // Reject requests with excessively long client IDs
             ctx->response().status() = qb::http::status::BAD_REQUEST;
             ctx->response().body()   = "Invalid client identifier";
@@ -453,9 +453,6 @@ public:
             ctx->complete(AsyncTaskResult::COMPLETE);
             return;
         }
-
-        // Use truncated client ID for tracking if needed
-        const std::string client_id = client_id_raw.substr(0, rate_limit_security::MAX_CLIENT_ID_LENGTH);
 
         const auto now = std::chrono::steady_clock::now();
 

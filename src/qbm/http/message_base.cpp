@@ -73,5 +73,14 @@ store_received_trailer(internal::MessageBase &message, std::string_view name, st
     // 3.x: the header fields keep receiving the trailer fields, after the header-section values.
     message.add_header(std::string(name), std::string(value));
 }
+
+std::size_t
+received_trailer_lines(internal::MessageBase const &message, std::string const &name) {
+    if (!message.has_trailers())
+        return 0;
+    auto const &fields = message.trailers().headers();
+    auto const  lines  = fields.find(name);
+    return lines != fields.cend() ? lines->second.size() : 0;
+}
 } // namespace detail
 } // namespace qb::http
