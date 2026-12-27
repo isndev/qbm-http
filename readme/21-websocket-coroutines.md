@@ -35,10 +35,10 @@ Destroying an actually suspended task destroys its awaiter and makes that waiter
 
 Two facts follow from that shared machinery, and together they are the whole lifetime story for a WebSocket coroutine running under `qb::Main`.
 
-**The awaiter is not cancellation-aware.** It registers no `on_cancel` hook, so `Actor::kill()` neither wakes nor unwinds a coroutine parked on `receive()` or `close_async()`. What *does* resolve it is the transport: once the session is disconnected, `receive()` completes immediately with `IncomingFrame::Kind::Disconnected` instead of parking, so a `while` loop over `receive()` terminates on its own the moment the peer or your own `disconnect()` ends the stream.
+**The awaiter is not cancellation-aware.** It registers no `on_cancel` hook, so `Actor::kill()` neither wakes nor unwinds a coroutine parked on `receive()` or `close_async()`. What *does* resolve it is the transport: once the session is disconnected, `receive()` completes immediately with `IncomingFrame::Kind::Disconnected` instead of parking, so break the loop on `Kind::Close` or `Kind::Disconnected`. Otherwise the loop can spin without suspending.
 <!-- src: qbm/http/src/qbm/http/ws/coro.h:494-510 (receive: buffered frame, else a Disconnected frame once _disconnected, else park) -->
 
-**`coro_session::run()` is spawned outside your actor's scope.** The base drives the upgrade and then hands `run()` to `qb::io::async::coro_scheduler()` — the current thread's scheduler, which is the `VirtualCore`'s — capturing a `std::shared_ptr<Self>` so the session outlives every suspension inside the body. Like a coroutine route handler, it is therefore **not** counted by `has_active_coroutines()` and **not** cancelled by `kill()`; it ends when `run()` ends, and an uncaught exception in it sends a `1011` Close and drops the transport.
+**`coro_session::run()` is spawned outside your actor's scope.** The base drives the upgrade and then hands `run()` to `qb::io::async::coro_scheduler()` — the current thread's scheduler, which is the `VirtualCore`'s — capturing a `std::shared_ptr<Self>` so the session outlives every suspension inside the body. Like a coroutine route handler, it is therefore **not** counted by `has_active_coroutines()` and **not** cancelled by `kill()`; it ends when `run()` ends, and an uncaught exception queues a `1011` Close and immediately drops the transport. The peer may miss the frame.
 <!-- src: qbm/http/src/qbm/http/ws/coro.h:727-770 (spawn_run_loop: shared_ptr capture, scheduler spawn, 1011 on throw) -->
 
 The practical consequence for shutdown: to stop a WebSocket coroutine, **disconnect the session**; `kill()` alone will not reach it. See [An HTTP server is an actor](./00-http-in-an-actor.md#shutting-down).
@@ -115,7 +115,7 @@ if (c.ok) {
 }
 ```
 
-For `wss://`, use the secure alias. It is identical apart from the TLS transport and requires `QB_HAS_SSL`:
+For `wss://`, use the secure alias with `QB_HAS_SSL`. The coroutine overload always verifies the peer and has no `verify_peer` argument. The local example needs a trusted certificate for `localhost`. An untrusted self-signed certificate gives `ok == false`.
 
 ```cpp
 qb::http::ws::coro_client_secure ws;
@@ -230,7 +230,7 @@ The single sharpest rule of the server session: **`run()` must eventually return
 
 To keep `*this` valid across every suspension point inside `run()`, the base captures the session's `shared_ptr` from the server registry when it spawns the loop. That keeps the session alive for the entire life of the coroutine — which is what you want at each `co_await`, but it also means a `run()` that never returns silently keeps that `shared_ptr` alive and leaks the session. Always provide a terminal branch on a `Close` or `Disconnected` frame, as in the echo example above. <!-- src: qbm/http/src/qbm/http/ws/coro.h:727-770 -->
 
-If `run()` throws, the base catches it, makes a best-effort `1011` (`CloseStatus::UnexpectedReason`) Close to notify the peer, and disconnects; any secondary failure during that shutdown is swallowed because the transport may already be gone. <!-- src: qbm/http/src/qbm/http/ws/coro.h:743-768 -->
+If `run()` throws, the base tries to queue a `1011` Close (`CloseStatus::UnexpectedReason`). It calls `disconnect()` without waiting for delivery. <!-- src: qbm/http/src/qbm/http/ws/coro.h:743-768 -->
 
 The client (`coro_client`) is a stack-owned object with deleted copy and move; it has no such retention model. You own its lifetime directly — keep it alive for as long as the coroutine that drives it is suspended on one of its awaiters.
 
