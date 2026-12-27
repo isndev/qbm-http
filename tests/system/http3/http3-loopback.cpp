@@ -2259,7 +2259,8 @@ struct ClientTestPeer {
     static bool
     dial(Client &client, std::vector<qb::io::endpoint> candidates, ConnectionCallback callback,
          std::chrono::steady_clock::time_point began = std::chrono::steady_clock::now()) {
-        return client.dial(std::move(candidates), callback ? std::make_unique<Client::connect_place>(std::move(callback)) : nullptr, began);
+        return client.dial(std::move(candidates), callback ? std::make_unique<Client::connect_place>(std::move(callback)) : nullptr,
+                           client.deadline_from(began));
     }
     /// start_attempt() with nothing left of the connect timeout -- where the timer of a share that fired at the deadline
     /// finds it --: how many of @p candidates it dialled.
@@ -8293,6 +8294,7 @@ TEST_F(Http3LoopbackTest, AConnectHeldBackHasOneTimeoutForItsWaitAndItsAttempt) 
             ok_again = ok;
             answered = std::chrono::steady_clock::now();
         }));
+        client->set_connect_timeout(30s);                            // for the next one: this one has its deadline (Huly QB-1373)
         server->close();                                             // nobody answers the attempt
         std::this_thread::sleep_for(std::chrono::milliseconds(700)); // the wait: the close runs once this callback returns
     });

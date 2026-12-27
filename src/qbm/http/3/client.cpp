@@ -422,11 +422,11 @@ Client::set_verify_peer(bool value) noexcept {
 
 bool
 Client::connect(ConnectionCallback callback) {
-    return connect_from(callback, std::chrono::steady_clock::time_point{});
+    return connect_until(callback, deadline_from(std::chrono::steady_clock::now()));
 }
 
 bool
-Client::connect_from(ConnectionCallback &callback, std::chrono::steady_clock::time_point asked) {
+Client::connect_until(ConnectionCallback &callback, std::chrono::steady_clock::time_point deadline) {
     if (_destroying) {
         // Refused, by the return value alone: the callback of a connect() a client being destroyed refuses is never called (QB-1246)
         _destroy_answers.refuse(callback);
@@ -459,7 +459,7 @@ Client::connect_from(ConnectionCallback &callback, std::chrono::steady_clock::ti
         if (!_connect_after_close) {
             // One timeout from here, the moment connect() is asked: the wait for that teardown, then the attempt. The
             // attempt was stamped where it started, and had the whole timeout once more (Huly QB-1246).
-            _connect_asked_at = std::chrono::steady_clock::now();
+            _asked_deadline = deadline;
         }
         _connect_after_close = true;
         return true;
@@ -473,9 +473,8 @@ Client::connect_from(ConnectionCallback &callback, std::chrono::steady_clock::ti
     // The host is resolved here, as the TCP connector of the two other clients resolves it (a blocking lookup, every address
     // of the family the URI names, in the resolver's order): the QUIC endpoint dials an address, as every QUIC stack's core
     // does, and until 3.4 this client handed it the name -- a host name never connected (Huly QB-1246). One connect timeout
-    // covers the lookup and every address, stamped before the lookup -- or where the connect() this attempt was held
+    // covers the lookup and every address, read before the lookup -- or where the connect() this attempt was held
     // back for was asked (start_deferred_connect()).
-    const auto                    began = asked == std::chrono::steady_clock::time_point{} ? std::chrono::steady_clock::now() : asked;
     std::vector<qb::io::endpoint> candidates;
     std::error_code               resolution; // the resolver's answer for a name that resolved to no address (Huly QB-1284)
     try {
@@ -483,7 +482,7 @@ Client::connect_from(ConnectionCallback &callback, std::chrono::steady_clock::ti
     } catch (...) {
         // the lookup could not allocate its answer: no address
     }
-    return dial(std::move(candidates), std::move(place), began, resolution);
+    return dial(std::move(candidates), std::move(place), deadline, resolution);
 }
 
 std::optional<bool>
@@ -511,7 +510,7 @@ Client::ended_in_flight() const noexcept {
 }
 
 bool
-Client::dial(std::vector<qb::io::endpoint> candidates, std::unique_ptr<connect_place> place, std::chrono::steady_clock::time_point began,
+Client::dial(std::vector<qb::io::endpoint> candidates, std::unique_ptr<connect_place> place, std::chrono::steady_clock::time_point deadline,
              std::error_code const &resolution) {
     auto              owner = weak_from_this().lock();
     const auto *const waits = place ? _connection_callbacks.push_back(std::move(place)) : nullptr;
@@ -520,7 +519,7 @@ Client::dial(std::vector<qb::io::endpoint> candidates, std::unique_ptr<connect_p
     _h3_ready               = false;
     _closed_for             = {}; // a new connection: what this one ends is judged anew (QB-1284)
     _remote_shutdown        = false;
-    _connect_deadline       = _connect_timeout > qb::duration::zero() ? began + _connect_timeout : std::chrono::steady_clock::time_point{};
+    _connect_deadline       = deadline;
     _connect_next           = 0;
     _refused_at_start       = 0;
     _connect_candidates     = std::move(candidates);
@@ -815,7 +814,7 @@ Client::dispatch(qb::io::async::quic::backend_replaced const &) noexcept {
     _owed_epoch = _connect_epoch;
     _end_owed   = !schedule_replaced_end();
     // From here, and until that turn: not connected -- a request pushed is queued, a connect() held as during a teardown
-    // (connect_from()) --, and the old engine reached by no path: each tests `_h3` first.
+    // (connect_until()) --, and the old engine reached by no path: each tests `_h3` first.
     _ended_by_replacement = true;
     if (_h3)
         _h3->mark_closing(); // nor by a turn it asked of the loop
@@ -891,9 +890,9 @@ void
 Client::start_deferred_connect() {
     if (_connect_after_close) {
         give_up_deferred_connects(); // not given up: their callbacks wait for the attempt started here, and hear its outcome
-        // (an attempt that cannot start fails them with everything else that waits). Its timeout counts from the ask.
+        // (an attempt that cannot start fails them with everything else that waits). Its deadline is that of the ask.
         ConnectionCallback none;
-        (void) connect_from(none, _connect_asked_at);
+        (void) connect_until(none, _asked_deadline);
     }
 }
 

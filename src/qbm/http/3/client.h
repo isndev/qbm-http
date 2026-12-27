@@ -212,7 +212,7 @@ private:
     std::size_t                           _connect_next    = 0;
     std::uint64_t                         _connect_attempt = 0; ///< Counts the attempts: the one a share's timer was armed for
     std::chrono::steady_clock::time_point _connect_deadline{};  ///< When the connect() under way gives up: connect_is_bounded()
-    std::chrono::steady_clock::time_point _connect_asked_at{};  ///< When a connect() held back was asked: its timeout counts from there
+    std::chrono::steady_clock::time_point _asked_deadline{};    ///< When the connect() held back gives up, set as it was asked
     // The answers this client owes, in the order it came to owe them (Huly QB-1246). An answer the client gives by itself
     // -- a refusal, a connect() on a connected client, an empty batch, a cancellation, a coroutine push completed at
     // once -- is given inside the call only when no callback of this client is on the stack and nothing is owed; an
@@ -828,9 +828,14 @@ private:
     }
     /// Arm the one-shot connect-timeout callback, for what is left of the connect timeout.
     void arm_connect_timeout();
-    /// connect() once the host is resolved: dials @p candidates in turn, under the connect timeout counted from @p began.
+    /// The deadline of a connect() asked at @p asked, by the timeout set now; zero with none.
+    [[nodiscard]] std::chrono::steady_clock::time_point
+    deadline_from(std::chrono::steady_clock::time_point asked) const noexcept {
+        return _connect_timeout > qb::duration::zero() ? asked + _connect_timeout : std::chrono::steady_clock::time_point{};
+    }
+    /// connect() once the host is resolved: dials @p candidates in turn, until @p deadline (deadline_from()).
     /// @p place holds the callback of that connect(), none when it is null.
-    bool dial(std::vector<qb::io::endpoint> candidates, std::unique_ptr<connect_place> place, std::chrono::steady_clock::time_point began,
+    bool dial(std::vector<qb::io::endpoint> candidates, std::unique_ptr<connect_place> place, std::chrono::steady_clock::time_point deadline,
               std::error_code const &resolution = {});
     /// Dials the next address that takes an attempt, and arms its share; false when none is left.
     [[nodiscard]] bool start_attempt();
@@ -845,8 +850,8 @@ private:
     void end_replaced_connection(std::uint64_t epoch);
     /// Gives up that connect(): a disconnect() came after it, or the destructor. Its callbacks hear `false` with the close.
     void give_up_deferred_connects();
-    /// connect(), its timeout counted from @p asked when that is a time: the moment a connect() held back was asked.
-    [[nodiscard]] bool connect_from(ConnectionCallback &callback, std::chrono::steady_clock::time_point asked);
+    /// connect(), until @p deadline (deadline_from()): that of a connect() held back was set as it was asked.
+    [[nodiscard]] bool connect_until(ConnectionCallback &callback, std::chrono::steady_clock::time_point deadline);
     /// Whether connect() is answered where it stands, @p callback told: this client is connected (@c true), or the end of a
     /// replaced connection is owed still (@c false). No value: it has to wait, or to dial.
     [[nodiscard]] std::optional<bool> connect_answered(ConnectionCallback &callback);

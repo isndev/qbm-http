@@ -751,7 +751,7 @@ struct ClientTestPeer {
     static bool
     dial(Client &client, std::vector<qb::io::endpoint> candidates, ConnectionCallback callback) {
         return client.dial(std::move(candidates), callback ? std::make_unique<Client::connect_place>(std::move(callback)) : nullptr,
-                           std::chrono::steady_clock::now());
+                           client.deadline_from(std::chrono::steady_clock::now()));
     }
 };
 } // namespace qb::http3
