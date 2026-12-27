@@ -218,7 +218,7 @@ qhttp_test(unit options-algorithm unit/auth/options-algorithm.cpp    REQUIRES ss
 
 # --- http2 pure-logic (UN-GATED from the legacy SSL bucket) ---
 qhttp_test(unit http2-frame-layer      unit/http2/http2-frame-layer.cpp      EXTRA_LABELS http2)
-qhttp_test(unit http2-server-protocol  unit/http2/http2-server-protocol.cpp  EXTRA_LABELS http2)
+qhttp_test(unit http2-server-protocol  unit/http2/http2-server-protocol.cpp  EXTRA_LABELS http2 TIMEOUT 180) # 55 s alone: g++ 14, Debug, ASan + UBSan
 qhttp_test(unit http2-client-protocol  unit/http2/http2-client-protocol.cpp  EXTRA_LABELS http2)
 # What crosses the client's reset of a response body past MAX_BODY_SIZE (Huly QB-1270): 100 MiB through the harness,
 # so a binary of its own, labelled `huge-body` like the others (`ctest -LE huge-body` drops it).
