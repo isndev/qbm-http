@@ -1876,7 +1876,10 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 - **A request past the bound its session set with `set_max_message_size()` is answered `413 Content Too Large` (Huly
   QB-1380).** The answer leaves, and the connection closes, as soon as the length the request declares, or the chunks
-  received, pass the bound. 3.3.0 received the whole request, then closed without an answer.
+  received, pass the bound. The bound is on the body of a chunked request, whether one read brings it or several, and on
+  the header section and the body together of a request that declares its length. A header section longer than the bound
+  is answered `431 Request Header Fields Too Large` (Huly QB-1435). 3.3.0 counted a chunked request whole, its header
+  section and its framing included. It received the whole request, then closed without an answer.
 
 - **A SETTINGS frame moves the windows of the HTTP/2 streams once, after its acknowledgement (Huly QB-1380).** A frame
   may carry `SETTINGS_INITIAL_WINDOW_SIZE` several times. 3.3.0's server and client moved every stream's window at each
