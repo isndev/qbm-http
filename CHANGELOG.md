@@ -1066,11 +1066,12 @@ All notable changes to the qbm-http module are documented here. The format is ba
 - **The HTTP/2 client and server session name the error their connection ended with, and a WebSocket coroutine's
   `close_async()` says whether the close was clean (Huly QB-1284).** Where 3.3.0 said `Connection lost`, the HTTP/2
   client's failures now say `Connection lost: <message>` when the connection ended with an error. The server session
-  logs that error, and logs at INFO the closes it made itself: a program that reads these lines must take the new ones.
-  `ws::CloseResult`, from `coro_client::close_async()` and `coro_session::close_async()`, has a new field, `clean`:
-  true only once both Close frames were exchanged, this side's written, before the transport ended. `ok` keeps its
-  meaning, and is true for a reset or a FIN too: test `clean` to tell them apart. `close_async()` has no deadline of
-  its own: where the peer never answers, `disconnect()` completes it, not `clean`.
+  logs that error, and logs at INFO the closes it made itself: a program that reads these lines must take the new
+  ones. `ws::CloseResult`, from `coro_client::close_async()` and `coro_session::close_async()`, has a new field,
+  `clean`: true only once both Close frames were exchanged, this side's written, before the transport ended. `ok`
+  keeps its meaning, and is true for a reset or a FIN too: test `clean` to tell them apart. When the peer closes
+  first, `close_async()` completes once this side's Close has left. It has no deadline of its own: where the peer
+  never answers, `disconnect()` completes it, not `clean`.
 
 - **A `LOG_HTTP_*` statement throws nothing of its own (Huly QB-1283).** The macros write through qb's logger, which
   builds and queues a line without a throw since this release (qb's CHANGELOG); their `QB_STDOUT_LOGGING` fallback now
@@ -1728,11 +1729,12 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 - **A request's `Cookie` header is read as a browser sends it: pairs split on `;` alone, and a malformed pair dropped
   instead of the header (Huly QB-95).** 3.3.0 read this header with Set-Cookie's grammar. Now `;` alone separates;
-  spaces and tabs around a name or a value go; a value between `"` loses the two quotes and nothing in it is unescaped;
-  every other byte stays. A pair is dropped alone when it has no `=`, an empty or `$`-prefixed name, a control character
-  other than tab, a name over 1024 bytes or a value over 4096. A header over `max_cookie_header_size` (16 KiB) leaves
-  the jar empty. The jar ignores case and keeps the first pair: read a `__Host-` cookie with
-  `Request::cookie_value_exact(name)`. `parse_cookie_pairs()` lists every pair in order.
+  spaces and tabs around a name or a value go; a value between `"` loses the two quotes and nothing in it is
+  unescaped; every other byte stays. A pair is dropped alone when it has no `=`, an empty or `$`-prefixed name, a
+  control character other than tab, a name over 1024 bytes or a value over 4096. A header over
+  `max_cookie_header_size` (16 KiB) leaves the jar empty: it is the only one for which `parse_cookies(header, false)`
+  and `parse_cookie_header()` still throw `std::runtime_error`. The jar ignores case and keeps the first pair: read a
+  `__Host-` cookie with `Request::cookie_value_exact(name)`. `parse_cookie_pairs()` lists every pair in order.
 
 - **An HTTP/2 request may carry a `host` field that names `:authority`, as RFC 9113 §8.3.1 lets an intermediary retain
   one, and a response may carry a `host` field (Huly QB-1189).** 3.3.0 reset every HTTP/2 request with a `host` field,
