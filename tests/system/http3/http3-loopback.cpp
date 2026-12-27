@@ -744,63 +744,83 @@ TEST_F(Http3LoopbackTest, BatchRequestsPreserveOrder) {
     server->close();
 }
 
+namespace http3_batch_timeout_test {
+
+// Record the success during the read, even if the timer fires in the same loop turn.
+class BatchClient : public qb::http3::Client {
+public:
+    using qb::http3::Client::Client;
+    using qb::http3::Client::dispatch;
+    bool saw_success_before_timeout = false;
+
+protected:
+    void
+    dispatch(qb::io::async::quic::event::stream_data const &ev) override {
+        qb::http3::Client::dispatch(ev);
+        const auto [total, successful, failed] = get_stats();
+        if (total == 2 && successful == 1 && failed == 0 && get_active_request_count() == 1)
+            saw_success_before_timeout = true;
+    }
+};
+
+} // namespace http3_batch_timeout_test
+
 TEST_F(Http3LoopbackTest, BatchKeepsEmptySuccessWhenAnotherRequestTimesOut) {
-    const auto port   = next_port();
-    auto       server = qb::http3::make_server();
-    server->router().get("/empty", [](auto ctx) {
-        ctx->response().status() = qb::http::status::NO_CONTENT;
-        ctx->complete();
-    });
-    bool stalled = false;
-    server->router().get("/stall", [&stalled](auto) {
-        // Keep this stream open so only this request times out.
-        stalled = true;
-    });
-    server->router().compile();
-
-    ASSERT_TRUE(server->listen(qb::io::uri(https_origin(port)), cert_path(), key_path()));
-
-    std::atomic<bool>               done{false};
-    std::vector<qb::http::Response> responses;
-    auto                            client = qb::http3::make_client(https_origin(port));
-    client->set_verify_peer(false);
-    ASSERT_TRUE(connected(*client));
-
-    // The timeout runs from the push, for both: a host that holds the loop for all of it ends the first request as well, and
-    // the batch is asked again with twice the time.
-    std::uint64_t batches = 0;
     for (auto timeout = kHeldTimeout; timeout <= 8 * kHeldTimeout; timeout *= 2) {
-        done    = false;
-        stalled = false;
+        SCOPED_TRACE(timeout.count());
+        int        calls   = 0;
+        bool       stalled = false;
+        const auto port    = next_port();
+        auto       server  = qb::http3::make_server();
+        server->router().get("/empty", [](auto ctx) {
+            ctx->response().status() = qb::http::status::NO_CONTENT;
+            ctx->complete();
+        });
+        server->router().get("/stall", [&](auto) { stalled = calls == 0; });
+        server->router().compile();
+        ASSERT_TRUE(server->listen(qb::io::uri(https_origin(port)), cert_path(), key_path()));
+
+        std::vector<qb::http::Response> responses;
+        auto                            client = std::make_shared<http3_batch_timeout_test::BatchClient>(https_origin(port));
+        client->set_verify_peer(false);
+        ASSERT_TRUE(connected(*client));
         client->set_request_timeout(timeout);
         std::vector<qb::http::Request> requests;
         requests.emplace_back(qb::io::uri("/empty"));
         requests.emplace_back(qb::io::uri("/stall"));
         ASSERT_TRUE(client->push_requests(std::move(requests), [&](std::vector<qb::http::Response> res) {
+            ++calls;
             responses = std::move(res);
-            done      = true;
         }));
-        ++batches;
-        pump([&] { return done.load(); });
-        ASSERT_TRUE(done.load());
-        if (stalled && !responses.empty() && responses[0].status() != qb::http::status::REQUEST_TIMEOUT)
-            break;
+        ASSERT_TRUE(pump([&] { return calls != 0; }));
+        const auto [total, successful, failed] = client->get_stats();
+        client->disconnect();
+        server->close();
+
+        ASSERT_EQ(calls, 1);
+        ASSERT_EQ(responses.size(), 2u);
+        ASSERT_EQ(total, 2u);
+        ASSERT_EQ(responses[1].status(), qb::http::status::REQUEST_TIMEOUT);
+        ASSERT_EQ(responses[1].failure, qb::http::client_errc::timeout);
+
+        // Only two real timeouts with no recorded success justify a longer wait.
+        if (!client->saw_success_before_timeout && successful == 0) {
+            ASSERT_EQ(failed, 2u);
+            ASSERT_EQ(responses[0].status(), qb::http::status::REQUEST_TIMEOUT);
+            ASSERT_EQ(responses[0].failure, qb::http::client_errc::timeout);
+            ASSERT_LT(timeout, 8 * kHeldTimeout) << "the empty response never reached the client in time";
+            continue;
+        }
+
+        EXPECT_TRUE(client->saw_success_before_timeout);
+        EXPECT_TRUE(stalled) << "the request that timed out never reached the server";
+        EXPECT_EQ(responses[0].status(), qb::http::status::NO_CONTENT);
+        EXPECT_FALSE(responses[0].failure);
+        EXPECT_TRUE(responses[0].body().empty());
+        EXPECT_EQ(successful, 1u);
+        EXPECT_EQ(failed, 1u);
+        break;
     }
-
-    EXPECT_TRUE(stalled) << "the request that timed out never reached the server";
-    ASSERT_EQ(responses.size(), 2u);
-    EXPECT_EQ(responses[0].status(), qb::http::status::NO_CONTENT);
-    EXPECT_TRUE(responses[0].body().empty());
-    EXPECT_EQ(responses[1].status(), qb::http::status::REQUEST_TIMEOUT);
-
-    auto [total, successful, failed] = client->get_stats();
-    EXPECT_EQ(total, 2u * batches);
-    EXPECT_EQ(successful + failed, total);
-    EXPECT_GE(successful, 1u);
-    EXPECT_GE(failed, batches);
-
-    client->disconnect();
-    server->close();
 }
 
 TEST_F(Http3LoopbackTest, BatchAwaiterPreservesMixedResponses) {
