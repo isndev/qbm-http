@@ -263,7 +263,7 @@ All setters are `noexcept` and take effect on subsequent connects/requests:
 | `set_verify_peer(bool)` | `true` | set `false` only for self-signed dev certs |
 | `set_max_concurrent_streams(std::size_t)` | `100` | concurrent in-flight requests |
 | `set_max_body_size(std::size_t)` | 64 MiB | caps response bodies (0 = none). Read it with `max_body_size()` or `max_http3_body_size()`. A larger body resets the stream |
-| `set_connect_timeout(qb::duration)` | 30 s | |
+| `set_connect_timeout(qb::duration)` | 30 s | Future connects only. Zero or less means no connect deadline: QUIC's handshake timeout is then the one bound. |
 | `set_request_timeout(qb::duration)` | 60 s | Future requests only. Zero or less means no request deadline. |
 | `set_auto_reconnect(bool)` | `true` | |
 

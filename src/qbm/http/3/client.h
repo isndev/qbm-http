@@ -211,7 +211,7 @@ private:
     std::vector<qb::io::endpoint>         _connect_candidates;
     std::size_t                           _connect_next    = 0;
     std::uint64_t                         _connect_attempt = 0; ///< Counts the attempts: the one a share's timer was armed for
-    std::chrono::steady_clock::time_point _connect_deadline{};  ///< When the connect() under way gives up; zero with no timeout
+    std::chrono::steady_clock::time_point _connect_deadline{};  ///< When the connect() under way gives up: connect_is_bounded()
     std::chrono::steady_clock::time_point _connect_asked_at{};  ///< When a connect() held back was asked: its timeout counts from there
     // The answers this client owes, in the order it came to owe them (Huly QB-1246). An answer the client gives by itself
     // -- a refusal, a connect() on a connected client, an empty batch, a cancellation, a coroutine push completed at
@@ -599,7 +599,7 @@ public:
     set_max_body_size(std::size_t value) noexcept {
         _max_body_size = value;
     }
-    /// Set the connection-establishment timeout (zero disables it).
+    /// Set the connection-establishment timeout (zero disables it). A connect() under way keeps the one it began with.
     void
     set_connect_timeout(qb::duration value) noexcept {
         _connect_timeout = value;
@@ -820,6 +820,12 @@ private:
     bool ask_turn() noexcept;
     /// The client's turn: what was owed as it starts is heard, in order.
     void run_turn() noexcept;
+    /// Whether the connect() under way has a deadline, by the timeout read as it began: a set_connect_timeout() meanwhile is
+    /// for the next one, as on HTTP/2 (Huly QB-1373).
+    [[nodiscard]] bool
+    connect_is_bounded() const noexcept {
+        return _connect_deadline != std::chrono::steady_clock::time_point{};
+    }
     /// Arm the one-shot connect-timeout callback, for what is left of the connect timeout.
     void arm_connect_timeout();
     /// connect() once the host is resolved: dials @p candidates in turn, under the connect timeout counted from @p began.

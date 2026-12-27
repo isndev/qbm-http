@@ -5049,6 +5049,38 @@ TEST_F(Http3LoopbackTest, WithNoConnectTimeoutAnAddressQuicGivesUpGivesWayToTheN
     server->close();
 }
 
+// The connect timeout is the one of the moment the connect() began, as on HTTP/2 (Huly QB-1373). Set while the first
+// address was tried, one gave a connect() that had none a deadline in the past: the next address was never dialled.
+TEST_F(Http3LoopbackTest, AConnectTimeoutSetDuringAConnectIsForTheNextOne) {
+    const auto port   = next_port();
+    const auto silent = next_port();
+    auto       server = qb::http3::make_server();
+    server->router().compile();
+    ASSERT_TRUE(server->listen(qb::io::uri(https_origin(port)), cert_path(), key_path()));
+
+    int         calls = 0, connected = -1;
+    std::string error;
+    auto        client = qb::http3::make_client(https_origin(port));
+    client->set_verify_peer(false);
+    client->set_connect_timeout(qb::duration::zero());
+    auto quic              = client->settings();
+    quic.handshake_timeout = 300ms;
+    client->set_settings(quic);
+    ASSERT_TRUE(qb::http3::ClientTestPeer::dial(*client, {qb::io::endpoint("127.0.0.1", silent), qb::io::endpoint("127.0.0.1", port)},
+                                                [&](bool ok, std::string const &message) {
+                                                    ++calls;
+                                                    connected = ok ? 1 : 0;
+                                                    error     = message;
+                                                }));
+    client->set_connect_timeout(5s);
+    quic.handshake_timeout = 10s;
+    client->set_settings(quic); // read where an address is dialled: the first is under way
+    ASSERT_TRUE(pump([&] { return calls != 0; }, 8s));
+    EXPECT_EQ(connected, 1) << "the timeout set meanwhile ended the connect() under way: " << error;
+    client->disconnect();
+    server->close();
+}
+
 // A refusal is an answer, and final (Huly QB-1246): an address whose server answers and is refused -- here by TLS, its
 // certificate not verified -- ends the connect() there. Only an address that did not answer leaves its place to the
 // next: the second address, the same server, is never dialled.

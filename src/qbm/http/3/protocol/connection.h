@@ -2896,7 +2896,8 @@ public:
         st.body_submitted = true;
         (void) nghttp3_conn_set_stream_user_data(_conn, static_cast<int64_t>(stream_id), &st);
         if (trailers && nghttp3_conn_submit_trailers(_conn, static_cast<int64_t>(stream_id), trailers->nva.data(), trailers->nva.size()) != 0) {
-            shutdown_stream_write(stream_id); // submitted without them, it would leave with the next drain
+            // Submitted without them, it would leave with the next drain; with its half only shut, its client heard no end.
+            (void) cancel_response(stream_id);
             return false;
         }
         drain_submitted();

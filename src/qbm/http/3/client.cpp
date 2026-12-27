@@ -547,7 +547,7 @@ Client::dial(std::vector<qb::io::endpoint> candidates, std::unique_ptr<connect_p
         }
         LOG_HTTP_WARN_PA(_client_id, "HTTP/3 connection to " << _host << " cannot start: the host resolves to no address"
                                                              << (resolution ? " (" + resolution.message() + ")" : std::string()));
-    } else if (_connect_timeout > qb::duration::zero() && std::chrono::steady_clock::now() >= _connect_deadline) {
+    } else if (connect_is_bounded() && std::chrono::steady_clock::now() >= _connect_deadline) {
         failure = "HTTP/3 connection timeout"; // the lookup outlasted it: nothing is dialled
     } else if (!start_attempt()) {
         failure = "Unable to start QUIC connection";
@@ -609,7 +609,7 @@ Client::start_attempt() {
         // with nothing left of it.
         const std::size_t left      = _connect_candidates.size() - _connect_next + 1; // this address and those after it
         qb::duration      remaining = qb::duration::zero(), share = qb::duration::zero();
-        if (_connect_timeout > qb::duration::zero()) {
+        if (connect_is_bounded()) {
             remaining = std::chrono::duration_cast<qb::duration>(_connect_deadline - std::chrono::steady_clock::now());
             share     = qb::io::tcp::connect_attempt_budget(remaining, left);
         }
@@ -1891,7 +1891,7 @@ Client::has_pending_or_active_work() const noexcept {
 
 void
 Client::arm_connect_timeout() {
-    if (_destroying || _connect_timeout <= qb::duration::zero()) {
+    if (_destroying || !connect_is_bounded()) {
         return; // nothing is armed for a client being destroyed (Huly QB-1246)
     }
     auto       weak_self = weak_from_this();
@@ -2172,7 +2172,7 @@ Client::dispatch(qb::io::async::quic::event::connection_closed const &ev) {
     using qb::io::quic::disconnect_reason;
     if (_is_connecting && _connect_next < _connect_candidates.size()
         && (ev.reason == disconnect_reason::transport_error || ev.reason == disconnect_reason::idle_timeout)
-        && (_connect_timeout <= qb::duration::zero() || std::chrono::steady_clock::now() < _connect_deadline)) {
+        && (!connect_is_bounded() || std::chrono::steady_clock::now() < _connect_deadline)) {
         // QUIC gave this address up before its share ended -- its own handshake timeout, ten seconds unless the settings say
         // otherwise, or a datagram the network refused. That is no answer of a peer (a refusal by TLS, or by the peer, is
         // one: handshake_failed, and final): an address is left and time is left, so the next is dialled, without a word.
