@@ -96,14 +96,16 @@ struct TellsItsEnds : Http3 {
             : session(server) {}
     };
     struct Server : qb::http3::use<Server>::server<Session> {
-        std::size_t refused = 0; ///< the allocation to refuse, of the next of these events that finds the request
+        std::size_t refused = 0;     ///< the allocation to refuse, of the next of these events that finds the request
+        bool        deaf    = false; ///< hears no STOP_SENDING at its receipt, as where the transport does not tell it
 
     protected:
         using Base = qb::http3::use<Server>::server<Session>;
         using Base::dispatch;
         void
         dispatch(qb::io::async::quic::event::peer_stop_sending const &ev) override {
-            told(ev);
+            if (!deaf)
+                told(ev);
         }
         void
         dispatch(qb::io::async::quic::event::stream_closed const &ev) override {
@@ -290,6 +292,17 @@ TEST_F(CancelAllocFailureHttp3, ByTheEndOfItsStream) {
     QBM_CANCEL_ALLOC_SKIP_IN_MSVC_DEBUG();
     each_allocation_refused("HTTP/3 request stopped by the client", [&](auto &ctx) {
         server->refused = std::exchange(t_fail_in, 0);
+        ASSERT_TRUE(client->cancel_request(request));
+        static_cast<void>(pump([&] { return ctx.is_completed(); }));
+    });
+}
+// The same where the stream's close is what tells it -- the client's reset read before its stop, or a transport that does
+// not tell the stop at its receipt --: one act of the client's, one reason (Huly QB-1367).
+TEST_F(CancelAllocFailureHttp3, ByTheEndOfItsStreamWhoseStopIsNotHeard) {
+    QBM_CANCEL_ALLOC_SKIP_IN_MSVC_DEBUG();
+    each_allocation_refused("HTTP/3 request stopped by the client", [&](auto &ctx) {
+        server->refused = std::exchange(t_fail_in, 0);
+        server->deaf    = true;
         ASSERT_TRUE(client->cancel_request(request));
         static_cast<void>(pump([&] { return ctx.is_completed(); }));
     });
