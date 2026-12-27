@@ -107,6 +107,9 @@ TEST_F(ValidationSchemaTest, PatternHonoursExplicitAnchorsAndEmptyMatches) {
              {"^", "anything", true},
              {"^$", "", true},
              {"^$", "\n", false},
+             {"[a-z]+$", "a\n", false},
+             {"^[a-z]+$", "a\n", false},
+             {"^[a-z]+$", "A\na", false},
              {"$", "anything", true},
              {"^[a-z]+$", "AAAa", false},
              {"[a-z]+", "AAAa", true}
@@ -133,7 +136,12 @@ TEST_F(ValidationSchemaTest, PatternByteClassesAgreeWithRegexSearch) {
         SCOPED_TRACE(pattern);
         const std::regex oracle(pattern, std::regex_constants::ECMAScript | std::regex_constants::optimize);
         SchemaValidator  validator({{"pattern", pattern}});
-        const auto       check = [&](const std::string &value) {
+        // The library of Visual Studio 2022 takes `^` and `$` at each line of a value, which ECMAScript does only when asked:
+        // it is no reference for these, held by PatternHonoursExplicitAnchorsAndEmptyMatches above.
+        const bool by_line = std::regex_search("\na", std::regex("^a")) && (pattern.front() == '^' || pattern.back() == '$');
+        const auto check   = [&](const std::string &value) {
+            if (by_line && value.find('\n') != std::string::npos)
+                return;
             result.clear();
             const bool expected = std::regex_search(value, oracle);
             EXPECT_EQ(validator.validate(qb::json(value), result), expected);

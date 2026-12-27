@@ -580,9 +580,10 @@ TEST(MiddlewareAllocFailure, ARequestCompilesNoPattern) {
 // An origin there is no memory to judge is not told that it is refused.
 TEST(MiddlewareAllocFailure, AnOriginThereIsNoMemoryToJudgeIsNoVerdict) {
     QBM_MIDDLEWARE_ALLOC_SKIP_IN_MSVC_DEBUG();
-    // A group repeated a few hundred times: Microsoft's matcher asks for memory past the 4 KiB it has on the stack.
+    // A group repeated more than a hundred times: Microsoft's matcher asks for memory past the 4 KiB it has on the stack, and
+    // the one of Visual Studio 2022 gives up, whatever the memory, a little before two hundred.
     std::regex const  pattern(R"(^https://(?=.*page)([a-z]-?)+\.example\.test$)");
-    std::string const origin   = "https://a-page-of-" + std::string(300, 'x') + ".example.test";
+    std::string const origin   = "https://a-page-of-" + std::string(120, 'x') + ".example.test";
     std::size_t       refusals = 0;
     for (std::size_t nth = 1;; ++nth) {
         ASSERT_LT(nth, 5000u);
