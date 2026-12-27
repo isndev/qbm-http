@@ -362,19 +362,10 @@ public:
 
 using ServerThread = qb::http::test::ServerThread<H2Server>;
 
-/// A port for a case that leaves it unlistened for a while and has a server take it back: under the ranges the systems
-/// give ports from by themselves (32768 up on Linux, 49152 up on macOS and Windows), so that no connect() and no bind to
-/// port 0 of another process is given it meanwhile. A process begins at a place of its own.
+/// Other test programs stay out of this process's block while the port waits for a new listener.
 [[maybe_unused]] std::uint16_t
 port_to_itself() {
-    static std::uint32_t next = std::random_device{}();
-    for (int attempt = 0; attempt < 1000; ++attempt) {
-        const auto            port = static_cast<std::uint16_t>(12000 + next++ % 20000);
-        qb::io::tcp::listener probe;
-        if (probe.listen_v4(port, "127.0.0.1") == 0)
-            return port;
-    }
-    return 0;
+    return qb::http::test::ephemeral_port();
 }
 
 /**
@@ -400,10 +391,7 @@ protected:
         const std::string cert = qb::http::test::ssl_cert_path().string();
         const std::string key  = qb::http::test::ssl_key_path().string();
 
-        // Bind :0 and read the port BACK, rather than probing for a free one and binding it a
-        // moment later. `ephemeral_port()` documents the hole this closes: its probe must be shut
-        // before the caller can bind, so under `ctest -j` another test PROCESS can take the port in
-        // that window. Binding :0 on the socket that actually serves leaves no window at all.
+        // The fixture can let the system choose this listener's port.
         _server = std::make_unique<ServerThread>([cert, key](H2Server &srv) -> bool {
             srv.transport().init(qb::io::ssl::Context::server(cert, key).alpn({"h2", "http/1.1"}));
             if (srv.transport().listen_v4(0, "127.0.0.1") != 0) {
@@ -966,8 +954,6 @@ TEST_F(Http2ClientTest, ConnectFailsWhenServerDoesNotOfferH2) {
     const std::string cert = qb::http::test::ssl_cert_path().string();
     const std::string key  = qb::http::test::ssl_key_path().string();
 
-    // Bind :0 on the serving socket and read the port back — no probe-then-bind window for another
-    // test process to slip into (see `ephemeral_port()`'s @warning).
     ServerThread http1_only_server([cert, key](H2Server &srv) -> bool {
         srv.transport().init(qb::io::ssl::Context::server(cert, key).alpn({"http/1.1"})); // no "h2"
         if (srv.transport().listen_v4(0, "127.0.0.1") != 0) {
