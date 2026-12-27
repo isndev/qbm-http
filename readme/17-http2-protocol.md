@@ -60,7 +60,7 @@ Stream IDs are not arbitrary:
 <!-- src: qbm/http/src/qbm/http/2/http2.h:65,67,553-554,699-707; qbm/http/src/qbm/http/2/protocol/server.h:176,623-625; qbm/http/src/qbm/http/2/protocol/client.h:1516-1521,1685-1696; qbm/http/src/qbm/http/2/client.cpp:1332-1340 -->
 
 Each request and response carries its stream ID on `MessageBase::stream_id` (0 for HTTP/1.1). The session stamps the inbound request with the stream it arrived on (`request.stream_id = stream_id`) before routing; `RouterCore::route_request` then copies that value onto the response prototype when it builds the `Context`, so `ctx->response().stream_id` is already correct before your handler runs. Your handler reads it through `ctx->request().stream_id`. At `ctx->complete()` the session only *reads* `res.stream_id` to pick the stream — it does not assign it, and a response whose `stream_id` is 0 or above `uint32_t` max is dropped with an error log.
-<!-- src: qbm/http/src/qbm/http/message_base.h:166-183; qbm/http/src/qbm/http/2/http2.h:1169-1175,699-707; qbm/http/src/qbm/http/routing/router_core.h:392-394 -->
+<!-- src: qbm/http/src/qbm/http/message_base.h:165-182; qbm/http/src/qbm/http/2/http2.h:1169-1175,699-707; qbm/http/src/qbm/http/routing/router_core.h:392-394 -->
 
 ### HPACK header compression
 

@@ -204,12 +204,12 @@ llm/qbm-http.llm.api.md	jwt.h:80-80	e77bfeaeb6c4	struct JwtErrorInfo {
 llm/qbm-http.llm.api.md	jwt.h:91-91	7bccd936c589	class JwtMiddleware final : public IMiddleware<SessionType> {
 llm/qbm-http.llm.api.md	logging.h:229-229	2ed6bbecf69a	logging_middleware(typename LoggingMiddleware<SessionType>::LogFuncti...
 llm/qbm-http.llm.api.md	logging.h:57-57	77af1e5a45be	class LoggingMiddleware final : public IMiddleware<SessionType> {
-llm/qbm-http.llm.api.md	message_base.h:148-148	236b70d493e9	struct MessageBase
-llm/qbm-http.llm.api.md	message_base.h:326-326	09002bf53d92	trailers() {
-llm/qbm-http.llm.api.md	message_base.h:334-334	7b741bce3663	[[nodiscard]] const Headers &trailers() const noexcept;
-llm/qbm-http.llm.api.md	message_base.h:338-338	f6f25d6828fb	has_trailers() const noexcept {
-llm/qbm-http.llm.api.md	message_base.h:370-370	6ca18d26bd18	void store_received_trailer(internal::MessageBase &message, std::stri...
-llm/qbm-http.llm.api.md	message_base.h:399-399	232b2c4cc0ba	struct MessageHead {
+llm/qbm-http.llm.api.md	message_base.h:147-147	236b70d493e9	struct MessageBase
+llm/qbm-http.llm.api.md	message_base.h:325-325	09002bf53d92	trailers() {
+llm/qbm-http.llm.api.md	message_base.h:333-333	7b741bce3663	[[nodiscard]] const Headers &trailers() const noexcept;
+llm/qbm-http.llm.api.md	message_base.h:337-337	f6f25d6828fb	has_trailers() const noexcept {
+llm/qbm-http.llm.api.md	message_base.h:364-364	6ca18d26bd18	void store_received_trailer(internal::MessageBase &message, std::stri...
+llm/qbm-http.llm.api.md	message_base.h:394-394	232b2c4cc0ba	struct MessageHead {
 llm/qbm-http.llm.api.md	metrics.h:127-127	cfe1c5e35968	class RequestMetrics final : public IRequestObserver<SessionType> {
 llm/qbm-http.llm.api.md	metrics.h:175-175	370a5f973069	request_metrics(RequestMetricsOptions options = {}) {
 llm/qbm-http.llm.api.md	metrics.h:185-185	f32148adbd80	void add_connections(qb::metrics::snapshot &snap, std::string_view pr...
