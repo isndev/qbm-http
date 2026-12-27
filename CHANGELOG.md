@@ -1881,6 +1881,11 @@ All notable changes to the qbm-http module are documented here. The format is ba
   is answered `431 Request Header Fields Too Large` (Huly QB-1435). 3.3.0 counted a chunked request whole, its header
   section and its framing included. It received the whole request, then closed without an answer.
 
+- **An HTTP/2 or HTTP/3 request keeps the limits it began under (Huly QB-1437).** A change, `set_max_body_size()` or
+  `set_request_limits()`, applies to the requests that follow, as on HTTP/1.1. 3.3.0 read the body limit again at each
+  piece of the body, and the field limits at the trailer section. A limit lowered meanwhile refused a request already
+  accepted on its declared length.
+
 - **A SETTINGS frame moves the windows of the HTTP/2 streams once, after its acknowledgement (Huly QB-1380).** A frame
   may carry `SETTINGS_INITIAL_WINDOW_SIZE` several times. 3.3.0's server and client moved every stream's window at each
   value, and sent what it let out before the acknowledgement. The last value is now the one applied, once the frame is
