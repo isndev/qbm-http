@@ -272,7 +272,7 @@ public:
      * - with `trust_forwarded_headers()`, the address `forwarded_header()` tells, `trusted_hops()` from the right of it;
      * - the address of the connection, HTTP/3's included: one the peer has proven it receives at;
      * - `connection:` and the id of the connection, for a session that tells one and no address;
-     * - an identifier made for the session, one for each connection on HTTP/1.1 and HTTP/2;
+     * - an identifier made for the session while it lives, one for each connection on HTTP/1.1 and HTTP/2;
      * - `unknown_client`, for a request without a session.
      *
      * A header is never read unless trusted: a client that sends one, whatever it says, is counted by its connection.
