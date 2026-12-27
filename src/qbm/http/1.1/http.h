@@ -37,6 +37,7 @@
 #include <concepts>
 #include <cstddef>
 #include <deque>
+#include <memory>
 #include <optional>
 #include <string_view>
 #include <system_error>
@@ -144,6 +145,18 @@ closing_reason(bool closing, bool drain_cut, int reason, bool error, std::size_t
 [[nodiscard]] inline qb::http::event::disconnected
 forwarded_disconnection(qb::io::async::event::disconnected const &told) noexcept {
     return qb::http::event::disconnected{told.reason, told.error_code, told.message};
+}
+
+/// Has each session a server still holds hear, through @p tell, that the server ends: qb-io ends with it one the program keeps,
+/// without an event of its own (Huly QB-1433). A copy of a server holds the sessions of its source, whose server lives: it tells
+/// them nothing.
+template <typename Derived, typename Handler, typename Tell>
+void
+tell_server_end(Handler &handler, Tell const &tell) noexcept {
+    const volatile void *const ending = (Derived *) std::addressof(handler); // an address alone: Derived has ended
+    for (auto const &[id, session] : handler.sessions())
+        if (session && static_cast<const volatile void *>(std::addressof(session->server())) == ending)
+            tell(*session);
 }
 } // namespace detail
 
@@ -688,7 +701,17 @@ public:
      * context is not cancelled here: its hooks are user code, and this is a destructor.
      */
     ~session() {
-        if (_stream_live) // the transport's close follows: under a live stream it must not tell the peer the stream is whole
+        http1_server_ended();
+    }
+
+    /**
+     * @brief Server hook (Huly QB-1433): the server ends, and this session with it, however long its program keeps it. Its
+     *        producer is told, as above: it waited for the end of the session, its writes taken meanwhile. The transport's
+     *        close follows: under a live stream it must not tell the peer the stream is whole.
+     */
+    void
+    http1_server_ended() noexcept {
+        if (_stream_live)
             end_cut_tls_stream();
         cancel_live_stream();
     }
@@ -1028,6 +1051,19 @@ public:
      * the server can handle requests.
      */
     io_handler() = default;
+
+    io_handler(io_handler const &)            = default;
+    io_handler(io_handler &&)                 = default;
+    io_handler &operator=(io_handler const &) = default;
+    io_handler &operator=(io_handler &&)      = default;
+
+    /// The sessions its program keeps end with their server (session::http1_server_ended()): qb-io tells them nothing.
+    ~io_handler() {
+        qb::http::detail::tell_server_end<Derived>(*this, [](auto &session) noexcept {
+            if constexpr (requires { session.http1_server_ended(); }) // a session class written without the module's has none
+                session.http1_server_ended();
+        });
+    }
 
     /**
      * @brief Set the limits this server applies to every request it reads (Huly QB-94); 0 in any of them means

@@ -256,6 +256,33 @@ TYPED_TEST(ContextLetGo, BesideASessionThatOutlivesItsServer) {
     EXPECT_EQ(this->ends(), 1);
 }
 
+// A producer that waits on a session its program holds past its server is told, as one is whose session dies with the
+// server: it waited for the end of that session, and its writes were taken meanwhile (Huly QB-1433).
+TYPED_TEST(ContextLetGo, BesideASessionThatOutlivesItsServerWhoseProducerWaits) {
+    using deed    = typename TestFixture::deed;
+    using verdict = typename qb::http::ResponseStream<typename TypeParam::Session>::write_result;
+    ASSERT_NO_FATAL_FAILURE(this->request(HookPoint::REQUEST_COMPLETE, deed::drops_its_own));
+    this->stream = this->kept->begin_stream();
+    ASSERT_NE(this->stream, nullptr);
+    this->stream->set_watermarks(std::size_t{64} * 1024, std::size_t{32} * 1024);
+    const std::string piece(std::size_t{64} * 1024, 'p');
+    while (!this->stream->needs_drain())
+        ASSERT_EQ(this->stream->write(piece), verdict::taken);
+    int told = 0;
+    ASSERT_TRUE(this->stream->on_drain([&told] { ++told; }));
+    const auto session = this->kept->session();
+    this->server.reset();
+    EXPECT_TRUE(pump([&told] { return told != 0; })) << "the producer still waits on a server that is gone";
+    EXPECT_EQ(told, 1);
+    EXPECT_TRUE(this->stream->cancelled());
+    EXPECT_EQ(this->stream->write("a piece"), verdict::closed);
+    EXPECT_FALSE(this->kept->is_cancelled()) << "no hook of the program's runs from the end of its server";
+    this->stream.reset();
+    this->kept.reset();
+    static_cast<void>(pump([] { return false; }, 20ms));
+    EXPECT_EQ(told, 1);
+}
+
 // A session the program keeps past its connection holds no request: the context is let go of as the connection ends, by
 // either side, and its last hook runs there, not when the program is done with the session (Huly QB-1432).
 TYPED_TEST(ContextLetGo, ByAConnectionThatEndsUnderASessionItsProgramKeeps) {

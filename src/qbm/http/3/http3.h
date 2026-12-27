@@ -237,6 +237,12 @@ private:
         return !_server || !*_server_life;
     }
 
+    /// A live stream whose server lives: a session no server's table held is told nothing of the end of its own (Huly QB-1433).
+    [[nodiscard]] bool
+    stream_live() const noexcept {
+        return _stream_live && !server_gone();
+    }
+
     /// The client's address; none for a session bound to no connection, whose id 0 would name another's, nor once the server
     /// is gone.
     [[nodiscard]] std::optional<qb::io::endpoint>
@@ -273,7 +279,7 @@ public:
     server_ended() noexcept {
         _server      = nullptr;
         _stream_gone = true;
-        _stream_live = false; // its producer is told by the end of this session
+        cancel_live_stream(); // its producer waited for the end of a session its program kept (Huly QB-1433)
     }
 
     [[nodiscard]] Handler &
@@ -637,8 +643,10 @@ public:
     /// may leave after the piece was taken -- from its sends --: stream_taken() tells.
     void
     stream_write(qb::http::ResponseStream<Derived> const &, std::string_view bytes) {
-        if (_stream_live)
+        if (stream_live())
             (void) _server->write_streamed_body(_connection_id, _stream_id, bytes, &_stream_taken);
+        else
+            cancel_live_stream(); // the producer's next write is refused
     }
     /// The bytes of the stream's pieces this session took, ever (Huly QB-1284): what stream_pending() cannot tell of a
     /// write that threw, an acknowledgement told under its sends lowering it.
@@ -655,13 +663,13 @@ public:
     /// The bytes written to the stream that the peer has not acknowledged.
     [[nodiscard]] std::size_t
     stream_pending(qb::http::ResponseStream<Derived> const &) const noexcept {
-        return _stream_live ? static_cast<std::size_t>(_server->streamed_body_pending(_connection_id, _stream_id)) : 0;
+        return stream_live() ? static_cast<std::size_t>(_server->streamed_body_pending(_connection_id, _stream_id)) : 0;
     }
 
     /// Whether QUIC has no room for more of the stream now: the producer waits, as past its high watermark (Huly QB-1284).
     [[nodiscard]] bool
     stream_held_back(qb::http::ResponseStream<Derived> const &) const noexcept {
-        return _stream_live && !_stream_gone && _server->streamed_body_held_back(_connection_id, _stream_id);
+        return stream_live() && !_stream_gone && _server->streamed_body_held_back(_connection_id, _stream_id);
     }
 
     /// The hard cap of what a stream may hold unacknowledged: qb-io's write-buffer cap, the bound every protocol's
@@ -687,7 +695,7 @@ public:
     /// (H3_REQUEST_CANCELLED) and cancels the context, as HTTP/2's RST_STREAM does: the observers see one outcome.
     void
     stream_end(qb::http::ResponseStream<Derived> const &stream, bool) {
-        if (!_stream_live)
+        if (!stream_live())
             return;
         _stream_live = false;
         _stream.reset();
@@ -718,7 +726,7 @@ public:
             return;
         _stream_live = false;
         _stream.reset();
-        if (!_stream_gone) // a reset of the endpoint, from a producer's turn: its outermost call
+        if (!_stream_gone && !server_gone()) // a reset of the endpoint, from a producer's turn: its outermost call
             contained_step("streamed response's abort", [this] { _server->abandon_streamed_response(_connection_id, _stream_id); });
     }
 

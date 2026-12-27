@@ -6674,6 +6674,51 @@ TEST_F(Http3LoopbackTest, ASessionMadeByHandReadsNothingOfItsServerOnceItIsGone)
     EXPECT_EQ(kept->out().size(), 0u);
 }
 
+/**
+ * @test The stream of a session no server's table held writes on nothing once that server is gone
+ * @brief Huly QB-1433: the session still counted its stream live, and each call of its producer reached the server that was gone.
+ */
+TEST_F(Http3LoopbackTest, TheStreamOfASessionMadeByHandEndsWithItsServer) {
+    using Session = qb::http3::DefaultSession;
+    using Ctx     = qb::http::Context<Session>;
+    using verdict = qb::http::ResponseStream<Session>::write_result;
+    for (const std::string_view next : {"write", "end", "abort"}) {
+        SCOPED_TRACE(next);
+        const auto           port   = next_port();
+        auto                 server = qb::http3::make_server();
+        std::shared_ptr<Ctx> asked;
+        server->router().get("/", [&asked](std::shared_ptr<Ctx> ctx) { asked = std::move(ctx); });
+        server->router().compile();
+        ASSERT_TRUE(server->listen(qb::io::uri(https_origin(port)), cert_path(), key_path()));
+        auto client = qb::http3::make_client(https_origin(port));
+        client->set_verify_peer(false);
+        ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri(https_origin(port) + "/")}, [](qb::http::Response const &) {}));
+        ASSERT_TRUE(pump([&asked] { return asked != nullptr; }, 10s));
+
+        const auto made = std::make_shared<Session>(*server);
+        made->bind_http3_stream(asked->session()->connection_id(), asked->request().stream_id);
+        const auto own = std::make_shared<Ctx>(
+            qb::http::Request{}, qb::http::Response{}, made, [](Ctx &) {}, std::weak_ptr<qb::http::RouterCore<Session>>{});
+        const auto stream = own->begin_stream();
+        ASSERT_NE(stream, nullptr);
+        ASSERT_EQ(stream->write("a piece"), verdict::taken);
+        server.reset();
+        EXPECT_EQ(stream->pending(), 0u);
+        EXPECT_FALSE(stream->needs_drain());
+        if (next == "write") {
+            static_cast<void>(stream->write("another"));
+            EXPECT_EQ(stream->write("a third"), verdict::closed);
+            EXPECT_TRUE(stream->cancelled());
+        } else if (next == "end") {
+            stream->end();
+        } else {
+            stream->abort();
+        }
+        asked.reset();
+        client->disconnect();
+    }
+}
+
 #ifdef QB_HAS_COMPRESSION
 // A streamed static body the client accepts a coding for is coded on the fly on HTTP/3 too (Huly QB-1208): the head
 // says `Content-Encoding: gzip` and declares no length (FIN ends the body), and the bytes inflate to the file.

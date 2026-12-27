@@ -965,6 +965,26 @@ TEST_F(Http1TlsCutResponse, AServerDestroyedUnderALiveStreamEndsWithoutTheAlert)
     EXPECT_ENDS_CUT(end);
 }
 
+// A session its program keeps ends with its server too, its stream cut: what it had queued was written, and qb-io ended the
+// TLS session as one of a whole stream (Huly QB-1433).
+TEST_F(Http1TlsCutResponse, AServerDestroyedUnderALiveStreamOfASessionItsProgramKeepsEndsWithoutTheAlert) {
+    RawTlsClient client;
+    ASSERT_TRUE(client.connect(port));
+    ASSERT_TRUE(client.send(request("/chunked/server-destroyed")));
+    ASSERT_TRUE(client.read_until([](std::string const &r) { return r.find(PIECE) != std::string::npos; })) << client.received;
+    ASSERT_TRUE(held<qb::http::ssl::DefaultSecureSession>()) << "the case proves nothing: the stream was not held";
+    const auto context = held<qb::http::ssl::DefaultSecureSession>()->context();
+    ASSERT_NE(context, nullptr);
+    const auto kept = context->session();
+    ASSERT_NE(kept, nullptr);
+    server.reset();
+    EXPECT_TRUE(held<qb::http::ssl::DefaultSecureSession>()->cancelled()) << "the server's end did not tell the stream";
+    const TlsEnd end = client.read_to_end();
+    note("chunked response, the server destroyed, its session kept", end);
+    expect_cut(end);
+    EXPECT_ENDS_CUT(end);
+}
+
 // --- a session whose disconnected handler closes the transport itself -----------------------------------------------
 // The TLS session is ended before the application's handler runs: its own ssl::socket::disconnect() then says nothing.
 

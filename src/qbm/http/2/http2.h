@@ -596,8 +596,22 @@ public:
         this->set_max_message_size(std::numeric_limits<std::size_t>::max());
     }
 
+    /// Protocol hook (Huly QB-1434): the connection is this session's no more, it ended or an extraction took it: the sweep under
+    /// which it left resets no other stream.
+    [[nodiscard]] bool
+    http2_connection_left() const noexcept {
+        return _connection_left.has_value();
+    }
+
+    /// Server hook (Huly QB-1433): the server ends, and this session with it, however long its program keeps it. Its producers are
+    /// told: they waited for the end of the session, their writes taken meanwhile.
+    void
+    http2_server_ended() noexcept {
+        cancel_all_streams();
+    }
+
     ~session() {
-        cancel_all_streams(); // a server destroyed under a live stream releases its producer (Huly QB-86)
+        http2_server_ended(); // a server destroyed under a live stream releases its producer (Huly QB-86)
         LOG_HTTP_DEBUG_PA(this->id(), "HTTP/2 internal::session (server-side) destroyed.");
     }
 
@@ -1397,6 +1411,19 @@ private:
 
 public:
     io_handler() {}
+
+    io_handler(io_handler const &)            = default;
+    io_handler(io_handler &&)                 = default;
+    io_handler &operator=(io_handler const &) = default;
+    io_handler &operator=(io_handler &&)      = default;
+
+    /// The sessions its program keeps end with their server (session::http2_server_ended()): qb-io tells them nothing.
+    ~io_handler() {
+        qb::http::detail::tell_server_end<Derived>(*this, [](auto &session) noexcept {
+            if constexpr (requires { session.http2_server_ended(); }) // a session class written without the module's has none
+                session.http2_server_ended();
+        });
+    }
 
     /// The router.
     Router &
