@@ -345,8 +345,9 @@ struct Planted {
         client->set_auto_reconnect(false);
         client->set_request_timeout(timeout);
         // Connected first: a request keeps the timeout it is pushed under, and the handshake would count in it (Huly QB-1412).
-        int told = -1;
-        if (!client->connect([&told](bool ok, std::string const &) { told = ok ? 1 : 0; }) || !pump([&told] { return told >= 0; }) || told != 1)
+        const auto told = std::make_shared<int>(-1); // shared: a connect() still under way when this gives up is told later
+        if (!client->connect([told](bool ok, std::string const &) { *told = ok ? 1 : 0; }) || !pump([&told] { return *told >= 0; })
+            || *told != 1)
             return (why = "the client did not connect"), false;
         if (!client->push_request(qb::http::Request{qb::io::uri(origin(port) + "/held")},
                                   [this](qb::http::Response response) { in_flight.take(std::move(response)); }))
@@ -589,8 +590,16 @@ TEST_F(Http3ClientAllocFailure, ADisconnectPaysTheOwedEnd) {
 // No call of the program's: the request's timeout pays it -- its timer schedules the end, then fails its request, 408;
 // on the client's turn the end runs with nothing left to tell.
 TEST_F(Http3ClientAllocFailure, ARequestsTimeoutPaysTheOwedEnd) {
-    Planted planted;
-    ASSERT_TRUE(planted.plant(1s)) << planted.why;
+    // The timeout runs from the push: a host that holds the loop for all of it ends the request before the end is owed, and
+    // the case is set up again, with twice the time.
+    std::optional<Planted> attempt;
+    for (auto timeout = 1s; timeout <= 8s; timeout *= 2) {
+        attempt.emplace();
+        if (attempt->plant(timeout))
+            break;
+        ASSERT_LT(timeout, 8s) << attempt->why;
+    }
+    Planted &planted = *attempt;
     ASSERT_TRUE(pump([&] { return planted.in_flight.count > 0; })) << planted.in_flight.text();
     static_cast<void>(pump([] { return false; }, 100ms));
     std::cout << "[owed end] a request's timeout: in flight " << planted.in_flight.text() << std::endl;

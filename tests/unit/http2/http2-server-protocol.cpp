@@ -11860,7 +11860,7 @@ TEST(HTTP2ServerProtocol, AResetWhoseObserverRetiredTheProtocolLetsNoWaitingResp
     EXPECT_EQ(after, "") << "written after the reset whose observer retired the protocol";
 }
 
-/// What the output holds after its first RST_STREAM, as "type(stream)".
+/// What the output holds after its first RST_STREAM, as "type(stream)"; an output without one fails the case.
 [[nodiscard]] std::string
 frames_after_the_first_reset(const qb::allocator::pipe<char> &output) {
     std::string after;
@@ -11872,6 +11872,7 @@ frames_after_the_first_reset(const qb::allocator::pipe<char> &output) {
         }
         after += std::to_string(static_cast<int>(frame.type)) + "(" + std::to_string(frame.stream_id) + ") ";
     }
+    EXPECT_TRUE(seen) << "no RST_STREAM in the output";
     return after;
 }
 
@@ -11891,10 +11892,12 @@ TEST(HTTP2ServerProtocol, ASettingsFrameServesTheStreamsThatWaitOnceByItsLastWin
     drive(w.protocol, w.io);
     ASSERT_TRUE(w.protocol.ok());
     std::string written;
-    for (const auto &frame : parse_emitted_frames(w.io.output)) {
+    const auto  frames = parse_emitted_frames(w.io.output);
+    for (const auto &frame : frames) {
         written += std::to_string(static_cast<int>(frame.type)) + "(" + std::to_string(frame.stream_id) + ") ";
     }
-    EXPECT_EQ(written, "4(0) 0(1) 0(3) 0(5) ") << "the ACK, then one DATA frame a stream";
+    ASSERT_EQ(written, "4(0) 0(1) 0(3) 0(5) ") << "the ACK, then one DATA frame a stream";
+    EXPECT_EQ(frames[0].flags, qb::protocol::http2::FLAG_ACK) << "a SETTINGS frame of the server's own, not the ACK";
     for (const uint32_t id : {1u, 3u, 5u}) {
         EXPECT_EQ(w.sent(id), 2000u) << "stream " << id;
     }
@@ -11910,9 +11913,9 @@ TEST(HTTP2ServerProtocol, ASettingsFrameWithARefusedValueServesNoStream) {
     drive(w.protocol, w.io);
     EXPECT_FALSE(w.protocol.ok());
     EXPECT_EQ(w.sent(1) + w.sent(3) + w.sent(5), 0u);
-    for (const auto &frame : parse_emitted_frames(w.io.output)) {
-        EXPECT_EQ(static_cast<int>(frame.type), static_cast<int>(FrameType::GOAWAY)) << "no ACK for a frame refused";
-    }
+    const auto frames = parse_emitted_frames(w.io.output);
+    ASSERT_EQ(frames.size(), 1u) << "the GOAWAY alone: no ACK for a frame refused";
+    EXPECT_EQ(static_cast<int>(frames[0].type), static_cast<int>(FrameType::GOAWAY));
 }
 
 // Nor does a stream after it in the turns of a SETTINGS frame take one through a protocol the turns retired.

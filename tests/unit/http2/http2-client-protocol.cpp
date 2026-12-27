@@ -1524,8 +1524,9 @@ TEST(HTTP2ClientProtocol, ASettingsFrameFlushesAStalledBodyOnceByItsLastWindow) 
          {h2::Http2SettingIdentifier::SETTINGS_INITIAL_WINDOW_SIZE, 40}}));
     ASSERT_TRUE(protocol.ok());
     EXPECT_EQ(sum_data_payload_for_stream(io.output, 1, before), 40u);
-    EXPECT_EQ(io.output.size() - before, 9u + 9u + 40u) << "the ACK and one DATA frame";
-    EXPECT_EQ(static_cast<unsigned char>(io.output.begin()[before + 3]), 4u) << "the ACK goes first";
+    ASSERT_EQ(io.output.size() - before, 9u + 9u + 40u) << "the ACK and one DATA frame";
+    EXPECT_EQ(static_cast<unsigned char>(io.output.begin()[before + 3]), 4u) << "the SETTINGS frame goes first";
+    EXPECT_EQ(static_cast<unsigned char>(io.output.begin()[before + 4]), 1u) << "and it is the ACK";
 }
 
 // ===========================================================================

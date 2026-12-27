@@ -90,27 +90,54 @@ refused_text() {
  * bind no socket of another test, of a client or of any program is given it unasked (Huly QB-1412). Asked of the kernel, as
  * they were, any of them could be: a server's `listen()` then failed, or a connect meant to be refused found someone.
  *
- * **Never the same port twice in one process**, until all of them were used: `http2-client.cpp` takes one for its live
- * server and another that must stay closed. The first is drawn at random, so that test programs that run side by side
- * start apart; the next ones follow it. TCP and UDP share the count: a number is good for one of them, and a free TCP port
- * says nothing of the same number in UDP, which is why each has its probe.
+ * **No other test program has it either.** The range is cut in blocks, and a program takes its ports from a block it holds:
+ * a listener on the block's first port, kept until the program ends, refuses the block to every other. Drawn one by one, a
+ * port found free by two programs at once was bound by one and refused to the other (Huly QB-1438). A program that has used
+ * its block up takes another; when none is left -- more programs side by side than blocks --, it goes round those it holds.
  *
- * @throws std::runtime_error if no port of the range can be bound.
+ * **Never the same port twice in one process**, until then: `http2-client.cpp` takes one for its live server and another
+ * that must stay closed. TCP and UDP share the count: a number is good for one of them, and a free TCP port says nothing of
+ * the same number in UDP, which is why each has its probe.
+ *
+ * @throws std::runtime_error if no block can be held, or if no port of those held can be bound.
  */
 inline std::uint16_t
 unassigned_port(bool (*binds)(std::uint16_t port, const std::string &host), const std::string &host) {
-    constexpr std::uint32_t first = 20000, count = 12000;
-    static std::mutex       turn; // gtest suites may probe from more than one thread
-    static std::uint32_t    next = std::random_device{}() % count;
+    constexpr std::uint32_t first = 20000, block = 200, blocks = 60; // 20000 to 31999
+    struct Held {
+        std::unique_ptr<qb::io::tcp::listener> guard; ///< on the block's first port, which is handed to nobody
+        std::uint32_t                          at;
+    };
+    static std::mutex        turn; // gtest suites may probe from more than one thread
+    static std::vector<Held> held;
+    static std::uint32_t     next = 0; // over the ports of the blocks held, their first one left out
+
+    const auto hold_another = [] {
+        const std::uint32_t from = std::random_device{}() % blocks;
+        for (std::uint32_t tried = 0; tried < blocks; ++tried) {
+            const std::uint32_t at    = first + (from + tried) % blocks * block;
+            auto                guard = std::make_unique<qb::io::tcp::listener>();
+            if (std::none_of(held.begin(), held.end(), [at](Held const &own) { return own.at == at; })
+                && guard->listen_v4(static_cast<std::uint16_t>(at), "127.0.0.1") == 0) {
+                held.push_back(Held{std::move(guard), at});
+                return true;
+            }
+        }
+        return false;
+    };
 
     std::lock_guard<std::mutex> lock(turn);
-    for (std::uint32_t tried = 0; tried < count; ++tried) {
-        const auto port = static_cast<std::uint16_t>(first + next);
-        next            = (next + 1) % count;
+    for (std::uint32_t tried = 0; tried < blocks * block; ++tried) {
+        if (next == held.size() * (block - 1) && !hold_another())
+            next = 0; // round again
+        if (held.empty())
+            throw std::runtime_error("unassigned_port: no block of ports from 20000 to 31999 can be held on 127.0.0.1");
+        const auto port = static_cast<std::uint16_t>(held[next / (block - 1)].at + 1 + next % (block - 1));
+        ++next;
         if (binds(port, host))
             return port;
     }
-    throw std::runtime_error("unassigned_port: no port from 20000 to 31999 can be bound on " + host);
+    throw std::runtime_error("unassigned_port: no port of the blocks held can be bound on " + host);
 }
 
 /// A TCP port of @p host nothing listens on: @ref unassigned_port.

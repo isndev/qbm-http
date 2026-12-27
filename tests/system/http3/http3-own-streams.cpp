@@ -96,11 +96,24 @@ struct Outcome {
         failure = answer.failure;
     }
 
+    /// The callback of its request. A case that ends early destroys its client after this, and the client answers what it
+    /// still holds: such an answer is dropped.
+    [[nodiscard]] auto
+    taker() {
+        return [this, alive = std::weak_ptr<char>(_alive)](qb::http::Response answer) {
+            if (!alive.expired())
+                take(std::move(answer));
+        };
+    }
+
     [[nodiscard]] std::string
     text() const {
         return std::to_string(count) + " answer(s), status " + std::to_string(status) + ", body \"" + body.substr(0, 200) + "\", failure "
                + (failure ? std::string(failure.category().name()) + ":" + std::to_string(failure.value()) : std::string("none"));
     }
+
+private:
+    std::shared_ptr<char> _alive = std::make_shared<char>();
 };
 
 /// What a connect() callback was told.
@@ -191,6 +204,11 @@ public:
     int                                      sent_while_connected_held = 0;
     int                                      connected_released        = 0;
     int                                      stream_sends              = 0; ///< the stream writes asked of this backend
+    /// The streams whose ends -- the peer's STOP_SENDING, the stream's close -- are handed over in one batch: kept until each of
+    /// them has one, in however many datagrams they came.
+    std::vector<std::uint64_t>               gather_ends_of;
+    std::vector<qb::io::quic::backend_event> gathered;
+    int                                      batches_gathered = 0;
     /// The peer's STOP_SENDING never told at its receipt, as a native backend on ngtcp2 before 1.24.0 (Huly QB-1288).
     bool hide_stop_receipts = false;
     /// The connections it starts told with this ALPN instead of the one negotiated (Huly QB-1288).
@@ -305,6 +323,24 @@ public:
                     && std::find(hidden.begin(), hidden.end(), event.stream_id) != hidden.end())
                     continue;
                 handed.push_back(std::move(event));
+            }
+        }
+        if (!gather_ends_of.empty()) {
+            const auto awaited = [this](qb::io::quic::backend_event const &event) {
+                return (event.type == qb::io::quic::backend_event::kind::stream_closed
+                        || event.type == qb::io::quic::backend_event::kind::peer_stop_sending)
+                       && std::find(gather_ends_of.begin(), gather_ends_of.end(), event.stream_id) != gather_ends_of.end();
+            };
+            const auto others = std::stable_partition(handed.begin(), handed.end(), [&](auto const &event) { return !awaited(event); });
+            gathered.insert(gathered.end(), std::make_move_iterator(others), std::make_move_iterator(handed.end()));
+            handed.erase(others, handed.end());
+            if (std::all_of(gather_ends_of.begin(), gather_ends_of.end(), [this](std::uint64_t const id) {
+                    return std::any_of(gathered.begin(), gathered.end(), [id](auto const &event) { return event.stream_id == id; });
+                })) {
+                handed.insert(handed.end(), std::make_move_iterator(gathered.begin()), std::make_move_iterator(gathered.end()));
+                gathered.clear();
+                gather_ends_of.clear();
+                ++batches_gathered;
             }
         }
         for (auto const &start : handed) {
@@ -704,7 +740,7 @@ bind(Connection &connection) {
 inline bool
 served(RecordingClient &client, std::uint16_t const port) {
     Outcome outcome;
-    if (!client.push_request(get(port, "/ok"), [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }))
+    if (!client.push_request(get(port, "/ok"), outcome.taker()))
         return false;
     return pump([&] { return outcome.count > 0; }) && outcome.status == 200;
 }
@@ -741,6 +777,16 @@ struct ServerTestPeer {
         if (own == server._connections.end())
             return std::nullopt;
         return static_cast<unsigned>(own->second->cancellations().premature);
+    }
+    /// Whether the session of @p stream_id on @p connection_id is marked given up by the server; none without a session.
+    template <typename Derived, typename Session>
+    static std::optional<bool>
+    given_up_here(internal::server<Derived, Session> const &server, std::uint64_t connection_id, std::uint64_t stream_id) {
+        const auto own = server._sessions.find(connection_id);
+        if (own == server._sessions.end())
+            return std::nullopt;
+        const auto session = own->second.find(stream_id);
+        return session == own->second.end() ? std::nullopt : std::optional<bool>(session->second->given_up_here());
     }
     /// Whether the server holds the session of @p stream_id on @p connection_id (Huly QB-1288).
     template <typename Derived, typename Session>
@@ -1014,8 +1060,7 @@ TEST_F(Http3OwnStreams, AServerThatAllowsFewerThanThreeUnidirectionalStreamsFail
             told.ok  = ok;
             told.why = why;
         }));
-        ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port),
-                                         [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+        ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port), outcome.taker()));
         ASSERT_TRUE(pump([&] { return outcome.count > 0 && told.count > 0; })) << outcome.text() << "; told " << told.count;
         ASSERT_EQ(opens->connected_released, 1) << "the case proves nothing: the start was not held";
         ASSERT_GT(opens->sent_while_connected_held, 0) << "the case proves nothing: the handshake's last flight did not leave first";
@@ -1072,8 +1117,7 @@ TEST_F(Http3OwnStreams, AConnectAloneIsToldOnceAndARequestPushedLaterFailsTheSam
     EXPECT_FALSE(client->is_connected());
     EXPECT_FALSE(ClientTestPeer::holds_a_connection(*client));
     EXPECT_EQ(ClientTestPeer::attempts(*client), 1u);
-    ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port),
-                                     [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+    ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port), outcome.taker()));
     ASSERT_TRUE(pump([&] { return outcome.count > 0; }, 4s)) << outcome.text();
     EXPECT_EQ(outcome.status, 503) << outcome.text();
     EXPECT_EQ(outcome.failure, client_errc::unavailable) << outcome.text();
@@ -1092,8 +1136,7 @@ TEST_F(Http3OwnStreams, AutomaticReconnectionMakesOneConnectPerRequestAgainstSuc
     ASSERT_TRUE(server);
     Outcome outcome;
     auto    client = http3_own_streams_test::client_of(port); // automatic reconnection: on, by default
-    ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port),
-                                     [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+    ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port), outcome.taker()));
     ASSERT_TRUE(pump([&] { return outcome.count > 0; }, 4s)) << outcome.text();
     // A reconnection starts inside the turn that tells the failure: a window of 500 ms more can only miss a late one.
     static_cast<void>(pump([] { return false; }, 500ms));
@@ -1156,8 +1199,7 @@ TEST_F(Http3OwnStreams, AServerThatAllowsThreeUnidirectionalStreamsIsServed) {
         told.ok  = ok;
         told.why = why;
     }));
-    ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port),
-                                     [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+    ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port), outcome.taker()));
     ASSERT_TRUE(pump([&] { return outcome.count > 0; }, 4s)) << outcome.text();
     EXPECT_EQ(told.count, 1);
     EXPECT_TRUE(told.ok) << told.why;
@@ -1186,8 +1228,7 @@ TEST_F(Http3OwnStreams, AClientThatAllowsFewerThanThreeUnidirectionalStreamsIsCl
         Outcome outcome;
         auto    client = http3_own_streams_test::client_of(port, credit);
         client->set_auto_reconnect(false);
-        ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port),
-                                         [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+        ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port), outcome.taker()));
         ASSERT_TRUE(pump([&] { return outcome.count > 0; })) << outcome.text();
         static_cast<void>(pump([] { return false; }, 100ms));
         std::cout << "[own streams] client credit " << credit << ": request: " << outcome.text() << "; the client read the close "
@@ -1227,8 +1268,7 @@ TEST_F(Http3OwnStreams, AServerWhoseOwnStreamsNghttp3RefusesToBindClosesTheConne
     Outcome outcome;
     auto    client = http3_own_streams_test::client_of(port);
     client->set_auto_reconnect(false);
-    ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port),
-                                     [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+    ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port), outcome.taker()));
     ASSERT_TRUE(pump([&] { return outcome.count > 0; })) << outcome.text();
     std::cout << "[own streams] the server's bind refused by nghttp3: " << outcome.text() << "; the client read the close: code "
               << client->closed.code << " \"" << client->closed.phrase << "\"" << std::endl;
@@ -1264,8 +1304,7 @@ TEST_F(Http3OwnStreams, AClientWhoseOwnStreamsNghttp3RefusesToBindFailsTheConnec
         told.ok  = ok;
         told.why = why;
     }));
-    ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port),
-                                     [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+    ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port), outcome.taker()));
     ASSERT_TRUE(pump([&] { return outcome.count > 0 && told.count > 0; })) << outcome.text();
     ASSERT_TRUE(pump([&] { return server->closed.count > 0; })) << "the server read no close";
     ASSERT_EQ(opens->connected_released, 1) << "the case proves nothing: the start was not held";
@@ -1305,8 +1344,7 @@ TEST_F(Http3OwnStreams, AnyOtherFailureOfABindIsThisSidesAndClosedInternalError)
             Outcome outcome;
             auto    client = http3_own_streams_test::client_of(port, allowed);
             client->set_auto_reconnect(false);
-            ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port),
-                                             [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+            ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port), outcome.taker()));
             ASSERT_TRUE(pump([&] { return outcome.count > 0; })) << outcome.text();
             EXPECT_EQ(outcome.status, 503) << outcome.text();
             EXPECT_EQ(client->closed.code, internal_error) << client->closed.phrase;
@@ -1335,8 +1373,7 @@ TEST_F(Http3OwnStreams, AnyOtherFailureOfABindIsThisSidesAndClosedInternalError)
                 told.ok  = ok;
                 told.why = why;
             }));
-            ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port),
-                                             [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+            ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port), outcome.taker()));
             ASSERT_TRUE(pump([&] { return outcome.count > 0 && told.count > 0; })) << outcome.text();
             ASSERT_TRUE(pump([&] { return server->closed.count > 0; })) << "the server read no close";
             ASSERT_EQ(opens->connected_released, 1) << "the case proves nothing: the start was not held";
@@ -1365,16 +1402,12 @@ TEST_F(Http3OwnStreams, TheServerServesItsOtherConnectionsBesideSuchAClient) {
     auto    second = http3_own_streams_test::client_of(port, 2);
     auto    third  = http3_own_streams_test::client_of(port);
     second->set_auto_reconnect(false);
-    ASSERT_TRUE(
-        first->push_request(http3_own_streams_test::get(port), [&before](qb::http::Response response) { before.take(std::move(response)); }));
+    ASSERT_TRUE(first->push_request(http3_own_streams_test::get(port), before.taker()));
     ASSERT_TRUE(pump([&] { return before.count > 0; }, 4s)) << before.text();
-    ASSERT_TRUE(second->push_request(http3_own_streams_test::get(port),
-                                     [&refused](qb::http::Response response) { refused.take(std::move(response)); }));
-    ASSERT_TRUE(
-        third->push_request(http3_own_streams_test::get(port), [&after](qb::http::Response response) { after.take(std::move(response)); }));
+    ASSERT_TRUE(second->push_request(http3_own_streams_test::get(port), refused.taker()));
+    ASSERT_TRUE(third->push_request(http3_own_streams_test::get(port), after.taker()));
     ASSERT_TRUE(pump([&] { return refused.count > 0 && after.count > 0; }, 4s)) << refused.text() << " / " << after.text();
-    ASSERT_TRUE(
-        first->push_request(http3_own_streams_test::get(port), [&again](qb::http::Response response) { again.take(std::move(response)); }));
+    ASSERT_TRUE(first->push_request(http3_own_streams_test::get(port), again.taker()));
     ASSERT_TRUE(pump([&] { return again.count > 0; }, 4s)) << again.text();
     EXPECT_EQ(before.status, 200) << before.text();
     EXPECT_EQ(after.status, 200) << after.text();
@@ -1398,8 +1431,7 @@ TEST_F(Http3OwnStreams, AClientThatAllowsThreeUnidirectionalStreamsIsServed) {
     ASSERT_TRUE(server);
     Outcome outcome;
     auto    client = http3_own_streams_test::client_of(port, 3);
-    ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port),
-                                     [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+    ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port), outcome.taker()));
     ASSERT_TRUE(pump([&] { return outcome.count > 0; }, 4s)) << outcome.text();
     EXPECT_EQ(outcome.status, 200) << outcome.text();
     EXPECT_EQ(server->handled, 1);
@@ -1424,8 +1456,7 @@ TEST_F(Http3OwnStreams, AClientThatClosesInsideItsConnectCallbackIsNeverNamedAVi
         Outcome before, after;
         auto    other = http3_own_streams_test::client_of(port);
         if (beside_another) {
-            ASSERT_TRUE(other->push_request(http3_own_streams_test::get(port),
-                                            [&before](qb::http::Response response) { before.take(std::move(response)); }));
+            ASSERT_TRUE(other->push_request(http3_own_streams_test::get(port), before.taker()));
             ASSERT_TRUE(pump([&] { return before.count > 0; })) << before.text();
         }
         Told  told;
@@ -1442,8 +1473,7 @@ TEST_F(Http3OwnStreams, AClientThatClosesInsideItsConnectCallbackIsNeverNamedAVi
         ASSERT_TRUE(pump([&] { return told.count > 0; })) << "the connect was never told";
         static_cast<void>(pump([] { return false; }, 300ms)); // its close and the server's reading of it have crossed
         if (beside_another) {
-            ASSERT_TRUE(other->push_request(http3_own_streams_test::get(port),
-                                            [&after](qb::http::Response response) { after.take(std::move(response)); }));
+            ASSERT_TRUE(other->push_request(http3_own_streams_test::get(port), after.taker()));
             ASSERT_TRUE(pump([&] { return after.count > 0; })) << after.text();
             EXPECT_EQ(before.status, 200) << before.text();
             EXPECT_EQ(after.status, 200) << after.text();
@@ -1475,8 +1505,7 @@ TEST_F(Http3OwnStreams, AClientGoneAtOnceAfterItsRequestBesideAnotherLeavesTheOt
     ASSERT_TRUE(server);
     Outcome before, after;
     auto    other = http3_own_streams_test::client_of(port);
-    ASSERT_TRUE(
-        other->push_request(http3_own_streams_test::get(port), [&before](qb::http::Response response) { before.take(std::move(response)); }));
+    ASSERT_TRUE(other->push_request(http3_own_streams_test::get(port), before.taker()));
     ASSERT_TRUE(pump([&] { return before.count > 0; })) << before.text();
     int gone = 0, told = 0;
     for (; gone < 5 && asked->data_and_close_in_the_batch_of_their_start == 0; ++gone) {
@@ -1484,16 +1513,14 @@ TEST_F(Http3OwnStreams, AClientGoneAtOnceAfterItsRequestBesideAnotherLeavesTheOt
         {
             auto client = http3_own_streams_test::client_of(port);
             client->set_auto_reconnect(false);
-            ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port),
-                                             [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+            ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port), outcome.taker()));
             ASSERT_TRUE(pump([&] { return client->is_connected() && client->get_active_request_count() == 1; }))
                 << "the case proves nothing: the request never left";
         } // gone at once: its close follows its request
         static_cast<void>(pump([] { return false; }, 300ms)); // the server has read the close
         told += outcome.count;
     }
-    ASSERT_TRUE(
-        other->push_request(http3_own_streams_test::get(port), [&after](qb::http::Response response) { after.take(std::move(response)); }));
+    ASSERT_TRUE(other->push_request(http3_own_streams_test::get(port), after.taker()));
     ASSERT_TRUE(pump([&] { return after.count > 0; })) << after.text();
     std::cout << "[own streams] clients gone at once beside another: " << gone << ", a close in the batch of its start "
               << asked->closed_in_the_batch_of_their_start << ", with its request " << asked->data_and_close_in_the_batch_of_their_start
@@ -1534,8 +1561,7 @@ TEST_F(Http3OwnStreams, ATransportThatFailsUnderTheBindsFirstWriteFailsTheConnec
         told.ok  = ok;
         told.why = why;
     }));
-    ASSERT_TRUE(
-        client->push_request(http3_own_streams_test::get(port), [&first](qb::http::Response response) { first.take(std::move(response)); }));
+    ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port), first.taker()));
     ASSERT_TRUE(pump([&] { return first.count > 0 && told.count > 0; })) << first.text() << "; told " << told.count;
     static_cast<void>(pump([] { return false; }, 200ms));
     std::cout << "[own streams] transport failed under the bind: poisoned " << poison->poisoned << "; told " << told.count << " ok=" << told.ok
@@ -1553,8 +1579,7 @@ TEST_F(Http3OwnStreams, ATransportThatFailsUnderTheBindsFirstWriteFailsTheConnec
     EXPECT_FALSE(ClientTestPeer::holds_a_connection(*client));
     EXPECT_FALSE(client->is_open());
     EXPECT_EQ(ClientTestPeer::attempts(*client), 1u);
-    ASSERT_TRUE(
-        client->push_request(http3_own_streams_test::get(port), [&later](qb::http::Response response) { later.take(std::move(response)); }));
+    ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port), later.taker()));
     ASSERT_TRUE(pump([&] { return later.count > 0; })) << later.text();
     EXPECT_EQ(later.status, 200) << later.text();
     EXPECT_EQ(ClientTestPeer::attempts(*client), 2u) << "the request pushed later was not answered by a new connect";
@@ -1632,8 +1657,7 @@ TEST_F(Http3OwnStreams, ATransportThatFailsUnderTheBindWithAnAddressLeftIsToldOn
     ASSERT_TRUE(pump([&] { return told.count > 0; }));
     static_cast<void>(pump([] { return false; }, 300ms));
     ASSERT_GT(poison->poisoned, 0) << "the case proves nothing: no datagram was refused";
-    ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port),
-                                     [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+    ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port), outcome.taker()));
     ASSERT_TRUE(pump([&] { return outcome.count > 0; })) << outcome.text();
     std::cout << "[own streams] two addresses: told " << told.count << " ok=" << told.ok << " \"" << told.why << "\" in state "
               << static_cast<int>(state_when_told.value_or(qb::io::async::quic::endpoint::state::idle)) << " at attempt " << attempts_when_told
@@ -1671,8 +1695,7 @@ TEST_F(Http3OwnStreams, APeerThatClosesAControlStreamIsAConnectionErrorOnEachRol
             client->set_backend(std::move(backend));
             client->set_auto_reconnect(false);
             client->set_request_timeout(30s); // past every bound below: an answer that waited for it is the failure
-            ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port, "/held"),
-                                             [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+            ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port, "/held"), outcome.taker()));
             ASSERT_TRUE(pump([&] { return outcome.count > 0; })) << outcome.text() << "; stops " << probe->stops;
             std::cout << "[own streams] critical stream, server role, reset too " << also_reset << ": stops " << probe->stops << "; request "
                       << outcome.text() << "; the client read the close: code " << client->closed.code
@@ -1699,8 +1722,7 @@ TEST_F(Http3OwnStreams, APeerThatClosesAControlStreamIsAConnectionErrorOnEachRol
             auto    client = http3_own_streams_test::client_of(port);
             client->set_auto_reconnect(false);
             client->set_request_timeout(30s);
-            ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port, "/held"),
-                                             [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+            ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port, "/held"), outcome.taker()));
             ASSERT_TRUE(pump([&] { return outcome.count > 0; })) << outcome.text() << "; stops " << probe->stops;
             ASSERT_TRUE(pump([&] { return server->closed.count > 0; })) << "the server read no close";
             std::cout << "[own streams] critical stream, client role, reset too " << also_reset << ": stops " << probe->stops << "; request "
@@ -1740,7 +1762,7 @@ TEST_F(Http3OwnStreams, APeerThatResetsItsOwnCriticalStreamAloneIsAConnectionErr
             client->set_request_timeout(30s); // past the pump's bound: an answer that waited for it is the failure
             ASSERT_TRUE(served(*client, port));
             Outcome outcome;
-            ASSERT_TRUE(client->push_request(get(port, "/held"), [&outcome](qb::http::Response r) { outcome.take(std::move(r)); }));
+            ASSERT_TRUE(client->push_request(get(port, "/held"), outcome.taker()));
             ASSERT_TRUE(pump([&] { return server->held_runs == 1; }));
             if (by_the_client)
                 client->reset_stream(0, each.client_id, closed_critical_stream);
@@ -1771,13 +1793,11 @@ TEST_F(Http3OwnStreams, ACriticalStreamStoppedAndAnotherResetInOneBatchAskOneClo
     client->set_backend(std::move(asked_by));
     client->set_auto_reconnect(false);
     ASSERT_TRUE(served(*client, port));
-    server_backend->hold_incoming = true; // the datagrams of both arrive, then are read in one batch
+    server_backend->gather_ends_of = {3, 2}; // both are read, then told in one batch
     client->stop_stream(0, 3, closed_critical_stream);
     client->reset_stream(0, 2, closed_critical_stream);
-    for (int turn = 0; turn < 10; ++turn)
-        (void) qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT);
-    server_backend->release_incoming();
     ASSERT_TRUE(pump([&] { return client->closed.count > 0 && server->closed.count > 0; }));
+    ASSERT_EQ(server_backend->batches_gathered, 1) << "the case proves nothing: the stop and the reset were not told together";
     EXPECT_EQ(server_backend->closes_asked.size(), 1u);
     EXPECT_EQ(client->closed.code, closed_critical_stream);
     client->disconnect();
@@ -1800,8 +1820,7 @@ TEST_F(Http3OwnStreams, ADrainEndsWithoutItsDeadlineWhenThePeerClosesTheServersC
     auto   *probe   = backend.get();
     client->set_backend(std::move(backend));
     client->set_auto_reconnect(false);
-    ASSERT_TRUE(
-        client->push_request(http3_own_streams_test::get(port), [&served](qb::http::Response response) { served.take(std::move(response)); }));
+    ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port), served.taker()));
     ASSERT_TRUE(pump([&] { return served.count > 0; })) << served.text();
     ASSERT_EQ(served.status, 200) << served.text();
     const bool                             hears = qb::io::quic::make_native_backend()->tells_received_stop_sending();
@@ -1854,8 +1873,7 @@ TEST_F(Http3OwnStreams, AStopOfACriticalStreamIsAConnectionErrorAtItsReceiptOnEa
             client->set_backend(std::move(backend));
             client->set_auto_reconnect(false);
             client->set_request_timeout(30s);
-            ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port, "/held"),
-                                             [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+            ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port, "/held"), outcome.taker()));
             ASSERT_TRUE(pump([&] { return probe->stops > 0; })) << "the case proves nothing: no STOP_SENDING";
             const bool closed_at_receipt = pump([&] { return server->closed.count > 0; }, hears ? 2s : 500ms);
             std::cout << "[own streams] the server's " << each.name << " stream stopped, the client reading nothing: the server closed "
@@ -1886,8 +1904,7 @@ TEST_F(Http3OwnStreams, AStopOfACriticalStreamIsAConnectionErrorAtItsReceiptOnEa
             auto    client = http3_own_streams_test::client_of(port);
             client->set_auto_reconnect(false);
             client->set_request_timeout(30s);
-            ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port, "/held"),
-                                             [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+            ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port, "/held"), outcome.taker()));
             ASSERT_TRUE(pump([&] { return probe->stops > 0; })) << "the case proves nothing: no STOP_SENDING";
             const bool closed_at_receipt = pump([&] { return client->closed.count > 0; }, hears ? 2s : 500ms);
             std::cout << "[own streams] the client's " << each.name << " stream stopped, the server reading nothing: the client closed "
@@ -2046,8 +2063,7 @@ TEST_F(Http3OwnStreams, ARequestTheServerGaveUpIsNotTheClientsCancellation) {
     int answered = 0;
     for (int i = 0; i < 3 * http3_own_streams_test::limit && client->closed.count == 0; ++i) {
         Outcome outcome;
-        ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port, "/given-up"),
-                                         [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+        ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port, "/given-up"), outcome.taker()));
         ASSERT_TRUE(pump([&] { return outcome.count > 0 || client->closed.count > 0; }));
         answered += outcome.count;
     }
@@ -2077,8 +2093,7 @@ TEST_F(Http3OwnStreams, ARequestTheServerGaveUpIsNotTheClientsCancellation) {
         for (int i = 0; i < 3 * http3_own_streams_test::limit && client2->closed.count == 0; ++i) {
             Outcome outcome;
             probe->hold_incoming = true;
-            ASSERT_TRUE(client2->push_request(http3_own_streams_test::get(port2, path),
-                                              [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+            ASSERT_TRUE(client2->push_request(http3_own_streams_test::get(port2, path), outcome.taker()));
             std::optional<std::uint64_t> stream;
             ASSERT_TRUE(pump([&] { return (stream = qb::http3::ClientTestPeer::one_request_stream(*client2)).has_value(); }));
             for (int turn = 0; turn < 3; ++turn)
@@ -2320,8 +2335,7 @@ TEST_F(Http3OwnStreams, AConnectionRefusedForItsAlpnMakesNoEngineAndIsClosedOnce
         Outcome outcome;
         auto    client = http3_own_streams_test::client_of(port);
         client->set_auto_reconnect(false);
-        ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port, "/ok"),
-                                         [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+        ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port, "/ok"), outcome.taker()));
         ASSERT_TRUE(pump([&] { return client->closed.count > 0 && outcome.count > 0; })) << outcome.text();
         (void) pump([] { return false; }, 100ms);
         std::cout << "[alpn] stream data in the batch of its start " << probe->data_in_the_batch_of_their_start
@@ -2360,21 +2374,23 @@ TEST_F(Http3OwnStreams, AResetOfTheSolePeersStreamIsTheServersOwnFromTheHookOfAn
     ASSERT_EQ(server->connected_ids.size(), 2u);
     const auto id = server->connected_ids.at(1);
     Outcome    outcome;
-    ASSERT_TRUE(left->push_request(get(port, "/held"), [&outcome](qb::http::Response r) { outcome.take(std::move(r)); }));
+    ASSERT_TRUE(left->push_request(get(port, "/held"), outcome.taker()));
     ASSERT_TRUE(pump([&] { return server->held_runs == 1; }));
     const auto stream = qb::http3::ClientTestPeer::one_request_stream(*left);
     ASSERT_TRUE(stream);
-    std::size_t engines   = 0;
+    std::size_t         engines = 0;
+    std::optional<bool> marked;
     server->after_a_close = [&] {
         engines = ServerTestPeer::engines(*server);
         server->reset_stream(0, *stream, NGHTTP3_H3_REQUEST_CANCELLED);
+        marked                = ServerTestPeer::given_up_here(*server, id, *stream);
         server->after_a_close = nullptr;
     };
     gone->disconnect();
     ASSERT_TRUE(pump([&] { return outcome.count > 0; })) << "the reset asked with 0 named no connection";
     ASSERT_EQ(engines, 2u) << "the case proves nothing: the closed connection's engine was gone already";
-    for (int turn = 0; turn < 20; ++turn)
-        (void) qb::io::async::run(EVRUN_ONCE | EVRUN_NOWAIT);
+    EXPECT_EQ(marked, true) << "the server did not mark the stream it reset"; // whatever the age of the request says below
+    ASSERT_TRUE(pump([&] { return !ServerTestPeer::has_session(*server, id, *stream); })) << "the stream's end never reached the server";
     EXPECT_EQ(ServerTestPeer::premature(*server, id), 0u) << "the server's own reset was counted as the client's cancellation";
     left->disconnect();
     server->close();
@@ -2432,8 +2448,7 @@ TEST_F(Http3OwnStreams, AnAnswerHandedAfterTheCloseIsAskedIsNeverToldSent) {
     client->set_auto_reconnect(false);
     ASSERT_TRUE(http3_own_streams_test::served(*client, port));
     Outcome outcome;
-    ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port, "/close-then-answer"),
-                                     [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+    ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port, "/close-then-answer"), outcome.taker()));
     ASSERT_TRUE(pump([&] { return client->closed.count > 0 && outcome.count > 0; })) << outcome.text();
     (void) pump([] { return false; }, 50ms);
     std::cout << "[close asked] an answer handed after it: told sent " << server->sent_told << "; the client: " << outcome.text() << std::endl;
@@ -2498,8 +2513,7 @@ TEST_F(Http3OwnStreams, TheApplicationsOwnResetOrStopIsNeverTheClientsCancellati
     int reset = 0;
     for (int i = 0; i < 2 * limit && client->closed.count == 0; ++i) {
         Outcome outcome;
-        ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port, "/app-reset"),
-                                         [&outcome](qb::http::Response response) { outcome.take(std::move(response)); }));
+        ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port, "/app-reset"), outcome.taker()));
         ASSERT_TRUE(pump([&] { return outcome.count > 0 || client->closed.count > 0; }));
         reset += outcome.count;
     }
@@ -2539,8 +2553,7 @@ TEST_F(Http3OwnStreams, ARefusedConnectionsRecordEndsWithItsGeneration) {
         Outcome refused;
         auto    violator = http3_own_streams_test::client_of(port, 1);
         violator->set_auto_reconnect(false);
-        ASSERT_TRUE(violator->push_request(http3_own_streams_test::get(port),
-                                           [&refused](qb::http::Response response) { refused.take(std::move(response)); }));
+        ASSERT_TRUE(violator->push_request(http3_own_streams_test::get(port), refused.taker()));
         ASSERT_TRUE(pump([&] { return refused.count > 0; })) << refused.text();
         static_cast<void>(pump([] { return false; }, 100ms));
         ASSERT_EQ(ServerTestPeer::refused(*server), 1u) << "the case proves nothing: no refused connection recorded";
@@ -2565,8 +2578,7 @@ TEST_F(Http3OwnStreams, ARefusedConnectionsRecordEndsWithItsGeneration) {
         Outcome served;
         auto    next = http3_own_streams_test::client_of(port);
         next->set_auto_reconnect(false);
-        ASSERT_TRUE(next->push_request(http3_own_streams_test::get(port),
-                                       [&served](qb::http::Response response) { served.take(std::move(response)); }));
+        ASSERT_TRUE(next->push_request(http3_own_streams_test::get(port), served.taker()));
         ASSERT_TRUE(pump([&] { return served.count > 0; }, 8s)) << served.text();
         std::cout << "[own streams] a refused connection's generation ended (" << (replaced ? "replaced" : "listener's close")
                   << "): the next connection "

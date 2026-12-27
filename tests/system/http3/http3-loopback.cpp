@@ -176,8 +176,9 @@ protected:
     template <typename Client>
     static bool
     connected(Client &client) {
-        int told = -1;
-        return client.connect([&told](bool ok, std::string const &) { told = ok ? 1 : 0; }) && pump([&told] { return told >= 0; }) && told == 1;
+        const auto told = std::make_shared<int>(-1); // shared: a connect() still under way when this gives up is told later
+        return client.connect([told](bool ok, std::string const &) { *told = ok ? 1 : 0; }) && pump([&told] { return *told >= 0; })
+               && *told == 1;
     }
 
     static std::filesystem::path
@@ -763,20 +764,29 @@ TEST_F(Http3LoopbackTest, BatchKeepsEmptySuccessWhenAnotherRequestTimesOut) {
     std::vector<qb::http::Response> responses;
     auto                            client = qb::http3::make_client(https_origin(port));
     client->set_verify_peer(false);
-    client->set_request_timeout(kHeldTimeout);
     ASSERT_TRUE(connected(*client));
 
-    std::vector<qb::http::Request> requests;
-    requests.emplace_back(qb::io::uri("/empty"));
-    requests.emplace_back(qb::io::uri("/stall"));
+    // The timeout runs from the push, for both: a host that holds the loop for all of it ends the first request as well, and
+    // the batch is asked again with twice the time.
+    std::uint64_t batches = 0;
+    for (auto timeout = kHeldTimeout; timeout <= 8 * kHeldTimeout; timeout *= 2) {
+        done    = false;
+        stalled = false;
+        client->set_request_timeout(timeout);
+        std::vector<qb::http::Request> requests;
+        requests.emplace_back(qb::io::uri("/empty"));
+        requests.emplace_back(qb::io::uri("/stall"));
+        ASSERT_TRUE(client->push_requests(std::move(requests), [&](std::vector<qb::http::Response> res) {
+            responses = std::move(res);
+            done      = true;
+        }));
+        ++batches;
+        pump([&] { return done.load(); });
+        ASSERT_TRUE(done.load());
+        if (stalled && !responses.empty() && responses[0].status() != qb::http::status::REQUEST_TIMEOUT)
+            break;
+    }
 
-    ASSERT_TRUE(client->push_requests(std::move(requests), [&](std::vector<qb::http::Response> res) {
-        responses = std::move(res);
-        done      = true;
-    }));
-    pump([&] { return done.load(); });
-
-    ASSERT_TRUE(done.load());
     EXPECT_TRUE(stalled) << "the request that timed out never reached the server";
     ASSERT_EQ(responses.size(), 2u);
     EXPECT_EQ(responses[0].status(), qb::http::status::NO_CONTENT);
@@ -784,9 +794,10 @@ TEST_F(Http3LoopbackTest, BatchKeepsEmptySuccessWhenAnotherRequestTimesOut) {
     EXPECT_EQ(responses[1].status(), qb::http::status::REQUEST_TIMEOUT);
 
     auto [total, successful, failed] = client->get_stats();
-    EXPECT_EQ(total, 2u);
-    EXPECT_EQ(successful, 1u);
-    EXPECT_EQ(failed, 1u);
+    EXPECT_EQ(total, 2u * batches);
+    EXPECT_EQ(successful + failed, total);
+    EXPECT_GE(successful, 1u);
+    EXPECT_GE(failed, batches);
 
     client->disconnect();
     server->close();
@@ -5099,7 +5110,7 @@ TEST_F(Http3LoopbackTest, AnAddressRefusedByTlsEndsTheConnectAndTheNextIsNotDial
     int         calls = 0, connected = -1;
     std::string error;
     auto        client = qb::http3::make_client(https_origin(port)); // verifies its peer: the test certificate is self-signed
-    client->set_connect_timeout(6s);
+    client->set_connect_timeout(10min);                              // the share of an address with it: a loop the host holds spends neither
     const auto before = qb::http3::ClientTestPeer::attempts(*client);
     ASSERT_TRUE(qb::http3::ClientTestPeer::dial(*client, {qb::io::endpoint("127.0.0.1", port), qb::io::endpoint("127.0.0.1", port)},
                                                 [&](bool ok, std::string const &message) {

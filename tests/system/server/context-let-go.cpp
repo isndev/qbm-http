@@ -298,6 +298,7 @@ protected:
     int                                                ended = 0;
     std::optional<std::string>                         reason;
     std::optional<std::pair<int, std::string>>         answer;
+    std::size_t                                        output_at_handover = 0;
 
     void
     SetUp() override {
@@ -305,7 +306,7 @@ protected:
         ASSERT_TRUE(qb::http::test::certs_available());
     }
     void
-    handle(std::shared_ptr<Ctx> const &ctx, then const what) {
+    watch(std::shared_ptr<Ctx> const &ctx) {
         ctx->add_lifecycle_hook([this](Ctx &self, HookPoint const point) {
             if (point != HookPoint::REQUEST_COMPLETE)
                 return;
@@ -315,11 +316,16 @@ protected:
         });
         asked   = ctx;
         session = ctx->session();
+    }
+    void
+    handle(std::shared_ptr<Ctx> const &ctx, then const what) {
+        watch(ctx);
         if (what == then::suppressed)
             ctx->suppress_response();
         auto transfer = server->extractSession(session->id());
         ASSERT_TRUE(transfer.second);
-        taken = std::move(transfer.first);
+        taken              = std::move(transfer.first);
+        output_at_handover = session->out().size();
         EXPECT_FALSE(ctx->is_cancelled()) << "its handler is still running";
         if (what == then::answers)
             ctx->text("the handler's");
@@ -355,8 +361,7 @@ protected:
             ASSERT_TRUE(pump([this] { return answer.has_value(); }));
             EXPECT_EQ(*answer, (std::pair<int, std::string>{200, "the next owner's"}));
         }
-        if constexpr (!std::is_same_v<Protocol, Http2>)
-            EXPECT_EQ(session->out().size(), 0u) << "an answer queued on a session that has no connection left"; // Huly QB-1434
+        EXPECT_EQ(session->out().size(), output_at_handover) << "written on a session that has no connection left"; // Huly QB-1434
         taken->close();
         session.reset();
         EXPECT_EQ(ended, 1);
@@ -368,6 +373,41 @@ protected:
 
 using HandedOver = ::testing::Types<Http1, Http2, Http1OnHttp2>; // a QUIC connection is not handed over
 TYPED_TEST_SUITE(HandedOverByItsHandler, HandedOver, Names);
+
+// The connection ended under the handler: by a loop the handler turns itself, as run_sync() does, where the request was not
+// routed from the session's own read -- which would hold the end back until it returns -- but from the completion of the one
+// before it, that the program had kept. The request is cancelled as the handler returns, for that reason and not for an
+// extraction's.
+using LostUnderItsHandler = HandedOverByItsHandler<Http1>;
+TEST_F(LostUnderItsHandler, TheRequestIsCancelledAsDisconnected) {
+    std::shared_ptr<Ctx> before;
+    bool                 gone = false;
+    server                    = std::make_unique<Http1::Server>();
+    server->router().get("/before", [&before](std::shared_ptr<Ctx> ctx) { before = std::move(ctx); });
+    server->router().get("/over", [this, &gone](std::shared_ptr<Ctx> ctx) {
+        watch(ctx);
+        session->disconnect();
+        gone = pump([this] { return server->session(session->id()) == nullptr; });
+        EXPECT_FALSE(ctx->is_cancelled()) << "its handler is still running";
+    });
+    server->router().compile();
+    const auto                 origin = Http1::listen(*server);
+    qb::io::tcp::socket        raw;
+    constexpr std::string_view both = "GET /before HTTP/1.1\r\nHost: h\r\n\r\nGET /over HTTP/1.1\r\nHost: h\r\n\r\n";
+    ASSERT_EQ(raw.connect(qb::io::uri(origin)), 0);
+    ASSERT_EQ(raw.write(both.data(), both.size()), static_cast<int>(both.size()));
+    ASSERT_TRUE(pump([&before] { return before != nullptr; }));
+    before->text("the one before");
+    ASSERT_TRUE(pump([this] { return ended != 0; }));
+    EXPECT_TRUE(gone) << "the case proves nothing: the connection outlived the handler";
+    EXPECT_EQ(ended, 1);
+    EXPECT_EQ(reason, "Session disconnected");
+    EXPECT_TRUE(asked.expired()) << "the session its program still holds keeps the context";
+    before.reset();
+    session.reset();
+    server.reset();
+    static_cast<void>(pump([] { return false; }, 20ms));
+}
 
 /// Two requests that one read brings, the first of which hands its connection over: the second is in the input the session
 /// has read already.
