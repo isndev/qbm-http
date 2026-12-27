@@ -1866,6 +1866,10 @@ All notable changes to the qbm-http module are documented here. The format is ba
   connection or extracts the session is cancelled as that handler returns, on HTTP/1.1 and for an HTTP/1.1 request to an
   HTTP/2 server; 3.3.0 did not tell it. One already answered, or let go by `suppress_response()`, is not cancelled.
 
+- **A response given to an HTTP/3 session that its program kept past the server is dropped (Huly QB-1433).** The
+  server's end closes its connections: nothing is left to write on. 3.3.0 sent the response through the destroyed
+  server.
+
 - **A request past the bound its session set with `set_max_message_size()` is answered `413 Content Too Large` (Huly
   QB-1380).** The answer leaves, and the connection closes, as soon as the length the request declares, or the chunks
   received, pass the bound. 3.3.0 received the whole request, then closed without an answer.
