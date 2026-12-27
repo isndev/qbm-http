@@ -58,7 +58,7 @@ If a handler kicks off asynchronous work (a `qb::io::async::callback`, an actor 
 
 The fastest way to define a route is a lambda. It conforms to `RouteHandlerFn` automatically:
 
-<!-- src: qbm/http/src/qbm/http/routing/router.h:131-144; qbm/http/src/qbm/http/1.1/http.h:1335-1339 -->
+<!-- src: qbm/http/src/qbm/http/routing/router.h:131-144; qbm/http/src/qbm/http/1.1/http.h:1382-1386 -->
 ```cpp
 #include <qbm/http/http.h>  // Router, Context, status, method, Server
 
@@ -288,7 +288,7 @@ router().get("/delay/:ms", [](auto ctx) -> qb::io::async::task<void> {
 
 A coroutine handler can `co_await` the coroutine HTTP client to call an upstream and relay the result — note the reply exposes the response via `.response`:
 
-<!-- src: qbm/http/src/qbm/http/routing/coro_task.h:124-132; qbm/http/src/qbm/http/1.1/http.h:2101-2106 -->
+<!-- src: qbm/http/src/qbm/http/routing/coro_task.h:124-132; qbm/http/src/qbm/http/1.1/http.h:2148-2153 -->
 ```cpp
 router().get("/proxy", [](auto ctx) -> qb::io::async::task<void> {
     auto reply               = co_await qb::http::GET(qb::http::Request{{"http://localhost:8080/hello"}});
