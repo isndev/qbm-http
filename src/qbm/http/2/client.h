@@ -556,11 +556,12 @@ public:
      * @brief Send a single HTTP request (callback-style).
      * @param request HTTP request to send
      * @param callback Response handler; must be non-null. A request the client refuses at once -- another origin, the
-     *                 pending bound, a request the connection cannot take, a client with no shared owner -- is answered
-     *                 inside this call when no callback of this client is on the stack and no answer is owed; otherwise
-     *                 on the client's turn of the loop, in the order the client came to owe its answers. A callback that
-     *                 pushes back at every refusal is never called from inside its own push. Bound such a retry all the
-     *                 same, with a delay: it spins otherwise.
+     *                 pending bound, a request the connection cannot take -- is answered inside this call when no
+     *                 callback of this client is on the stack and no answer is owed; otherwise on the client's turn of
+     *                 the loop, in the order the client came to owe its answers. A callback that pushes back at every
+     *                 refusal is never called from inside its own push. Bound such a retry all the same, with a delay: it
+     *                 spins otherwise. A client with no shared owner has no turn: it answers every push inside the call
+     *                 (503), under a callback of its own too, so one that pushes back there nests without end.
      *                 With callbacks that run no loop turn of their own, no callback of a client is called inside
      *                 another one of the same client: nesting is exactly one outside the destructor -- and what a
      *                 disconnect() called from a callback ends is heard on the client's turn too.

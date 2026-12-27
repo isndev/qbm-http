@@ -261,8 +261,9 @@ All notable changes to the qbm-http module are documented here. The format is ba
   that a `std::shared_ptr` owns, as `make_client()` gives it, may drop its last reference from its own callbacks: a
   response's, a failure's, a connect callback. The client lives until that callback has returned, and is released on
   the next loop turn, or at its next entry when that deferral cannot be allocated. A client destroyed directly from
-  its own callback is undefined behaviour, as in 3.3.0; a Debug build of the module stops there and says so, for the
-  three clients (Huly QB-1363).
+  its own callback is undefined behaviour, as in 3.3.0. A Debug build of the module stops there and says so, for the
+  HTTP/1.1 and HTTP/3 clients. An HTTP/2 client that no `std::shared_ptr` owns is refused every connect, request and
+  batch, and the callback of that answer may destroy it (Huly QB-1363).
 
 - **A server's lifetime against its own callbacks is written down, the same for HTTP/1.1, HTTP/2 and HTTP/3 (Huly
   QB-1284).** Do not destroy a server from inside its own handlers, hooks, middleware, cancel or completion callbacks,
@@ -440,8 +441,9 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 - **`connect()` on the three HTTP clients returns `false` only when it refuses, and the HTTP/3 client starts the
   `connect()` asked during a close once that close has run (Huly QB-1246).** `true` means that the callback will hear
-  the outcome. `false` means that nothing starts: the client has no shared owner (use `make_client()`), and its
-  callback hears `false` inside the call; or it is being destroyed, and its callback is never called. HTTP/1.1 also
+  the outcome. `false` means that nothing starts: an HTTP/1.1 or HTTP/2 client has no shared owner (use
+  `make_client()`), or the attempt of such an HTTP/3 client cannot start, and the callback hears `false` inside the
+  call; or the client is being destroyed, and its callback is never called. HTTP/1.1 also
   answers `false` to an empty callback while an attempt is under way. The coroutine `connect()`, awaited from a
   callback of a close or a failure, completes `false` without waiting. What a client of `make_client()` answers by
   itself to a push from its own callback is heard on its next loop turn, not inside the push: bound every retry, and
