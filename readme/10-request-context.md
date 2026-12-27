@@ -66,6 +66,9 @@ After `router.compile()`, the task objects in a chain (`IAsyncTask`, middleware,
 | `request()` | `Request&` / `const Request&` | the inbound request; mutable so middleware can rewrite headers/body |
 | `response()` | `Response&` / `const Response&` | the response under construction |
 | `session()` | `std::shared_ptr<Session>` | weak-locked; **may be `nullptr`** (see above) |
+| `route_pattern()` | `std::string_view` | matched pattern, empty if no path matches |
+| `stream()` | `std::shared_ptr<ResponseStream<SessionType>>` | the current stream while held, otherwise null |
+| `stream_beginning()` | `bool` | true during the pre-send hooks for a streaming head |
 | `path_parameters()` | `PathParameters&` | all extracted `:params` and `*wildcards` |
 | `path_param(name)` | `const std::string&` | URL-decoded single parameter; static-empty string on miss |
 | `path_param<T>(name)` | `std::optional<T>` | typed parse; `nullopt` on miss or parse error |
@@ -175,7 +178,7 @@ Why prefer slots: `ctx->set<int>("k", 1)` written one place and `ctx->get<std::s
 
 ## Completing a response
 
-Every middleware, route handler, `ICustomRoute::process()`, and `IAsyncTask::execute()` **must eventually call `ctx->complete(AsyncTaskResult)` on every code path**, including inside asynchronous callbacks. If you don't, the request hangs forever — the router is waiting for the signal that this task is done. (Functional middleware may instead call `next()`, which completes `CONTINUE` for you; see [Middleware](./07-middleware.md).)
+Every middleware, route handler, `ICustomRoute::process()`, and `IAsyncTask::execute()` **must eventually call `ctx->complete(AsyncTaskResult)` on every code path**, including inside asynchronous callbacks. If you don't, the request stays pending until the connection ends or times out — the router is waiting for the signal that this task is done. (Functional middleware may instead call `next()`, which completes `CONTINUE` for you; see [Middleware](./07-middleware.md).)
 
 ```cpp
 void complete(AsyncTaskResult result = AsyncTaskResult::COMPLETE);
@@ -197,7 +200,7 @@ void complete(AsyncTaskResult result = AsyncTaskResult::COMPLETE);
 
 ### Response helpers are terminal
 
-The context exposes one-call helpers that set status, headers, and body and then finalize. **Each of these calls `complete(AsyncTaskResult::COMPLETE)` for you**, so set any custom headers or body *before* calling them — nothing you do after returns:
+`json`, `text` and `html` replace the body, Content-Type and status. Pass the status to the helper. It defaults to `200`, even if you set `response().status()` first. Set other headers before calling the helper. Each helper below completes the request.
 
 | Helper | Sets |
 | --- | --- |
@@ -238,7 +241,7 @@ If you hand the request or response off to another subsystem — most commonly a
 
 ### Streaming the body instead
 
-A handler that writes its body piece by piece calls `ctx->begin_stream()` instead of a terminal helper (`qbm/http/src/qbm/http/routing/context.h:1672`, Huly QB-86). From that call the stream owns the completion: `complete()` is ignored while it is open, and the stream completes the context at `end()`, at `abort()` or when it is dropped, so the handler never calls `complete()` itself and may hand the stream on and return. The handler owns the stream, and a stream dropped before `end()` closes the connection (a 500 when buffered). For a response that cannot be streamed, or on a session without the streaming hooks, the same calls gather the body and send it whole at `end()`. `is_streaming()` says the head already left at `begin_stream()` (`qbm/http/src/qbm/http/routing/context.h:1817`), and `streamed_bytes()` what the stream handed to the session, once it ended (`qbm/http/src/qbm/http/routing/context.h:1864`). Backpressure, framing, `HEAD` and cancellation are in [Advanced topics](./16-advanced-topics.md).
+A handler that writes its body piece by piece calls `ctx->begin_stream()` instead of a terminal helper (`qbm/http/src/qbm/http/routing/context.h:1672`, Huly QB-86). From that call the stream owns the completion: `complete()` is ignored while it is open, and the stream completes the context at `end()`, at `abort()` or when it is dropped, so the handler never calls `complete()` itself and may hand the stream on and return. The handler owns the stream, and a stream dropped before `end()` closes the connection (a 500 when buffered). For a response that cannot be streamed, or on a session without the streaming hooks, the same calls gather the body and send it whole at `end()`. `is_streaming()` says the head already left at `begin_stream()` (`qbm/http/src/qbm/http/routing/context.h:1817`), and `streamed_bytes()` the producer’s byte count before content coding and framing, once the stream ends (`qbm/http/src/qbm/http/routing/context.h:1864`). Backpressure, framing, `HEAD` and cancellation are in [Advanced topics](./16-advanced-topics.md).
 
 ## Cancellation
 

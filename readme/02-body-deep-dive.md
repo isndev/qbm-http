@@ -130,9 +130,12 @@ qb::http::Body body{"chunk-", 1, "-of-", 3};   // "chunk-1-of-3"
 | `std::vector<char> const &` | copy bytes | no |
 | `std::vector<char> &&` | copy bytes, then `vec.clear()` | yes |
 | `qb::json` (const or rvalue) | serialize via `<<` (compact `dump()`); leave body empty on failure | no for both |
+| `qb::allocator::pipe<char> &&` | move the pipe into the body | yes |
 | `Form` (copy) | serialize as `application/x-www-form-urlencoded` | no |
 | `Form &&` | serialize, then `form.clear()` | yes |
 | `Multipart const &` | serialize the full multipart wire form | no |
+
+<!-- src: qbm/http/src/qbm/http/body.cpp:184 -->
 
 ```cpp
 #include <qbm/http/http.h>
@@ -220,9 +223,9 @@ Parses `application/x-www-form-urlencoded` bytes into a [`Form`](#the-form-conta
 qb::http::Body body = std::string{"user=alice&tags=a&tags=b&flag"};
 qb::http::Form form = body.as<qb::http::Form>();
 
-form.get_first("user").value_or("");   // "alice"
-form.get("tags");                       // {"a", "b"}  (multi-valued)
-form.get_first("flag").value_or("");    // ""          (key present, empty value)
+auto user = form.get_first("user").value_or("");   // "alice"
+auto tags = form.get("tags");                       // {"a", "b"}  (multi-valued)
+auto flag = form.get_first("flag").value_or("");    // ""          (key present, empty value)
 ```
 
 ### `as<Multipart>()`
@@ -398,13 +401,13 @@ Serialization writes, for each part, `--<boundary>\r\n`, the part headers as `Na
 | Parts per message | `multipart_limits::MAX_PARTS_COUNT` | 1000 |
 | Total payload | `multipart_limits::MAX_TOTAL_SIZE` | 100 MB |
 
-<!-- src: qbm/http/src/qbm/http/multipart.h:374-413, 477 -->
+<!-- src: qbm/http/src/qbm/http/multipart.h:374-413,477; qbm/http/src/qbm/http/multipart.cpp:74 -->
 ```cpp
 #include <qbm/http/http.h>
 
 std::string boundary = qb::http::parse_boundary(req.header("Content-Type"));
-// parse_boundary returns "" when the Content-Type is not multipart/form-data,
-// and throws std::runtime_error on a syntactically invalid boundary parameter.
+// An unrelated media type or a missing or empty boundary returns "".
+// An invalid nonempty boundary throws std::runtime_error.
 qb::http::MultipartParser parser{boundary};   // ERROR state if boundary empty,
                                               // > 70 chars, or has control chars
 // wire onPartBegin / onHeaderField / onHeaderValue / onPartData / onEnd callbacks,
@@ -431,6 +434,7 @@ std::size_t uncompress(const std::string &encoding);   // returns decompressed s
 Both replace the body in place and return the new byte count. The `encoding` argument is a `Content-Encoding`-style token list; `"gzip"` and `"deflate"` are the built-in codecs, and `"zstd"` / `"br"` join them in a build of qb with `QB_WITH_ZSTD` / `QB_WITH_BROTLI` (3.3, Huly QB-79). Behavior:
 
 - `compress` with an empty body or empty encoding is a no-op (returns the current size). `identity` / `chunked` tokens select no compressor; an unknown token throws `std::runtime_error`.
+- For a nonempty body, `uncompress("identity")` throws `std::runtime_error`. `compress("identity")` leaves the body unchanged.
 - `uncompress` throws `std::runtime_error` for an unsupported encoding or when more than one compression algorithm is stacked. It also caps decompressed output at `qb::http::protocol_limits::MAX_BODY_SIZE` and throws `std::length_error` if exceeded — an explicit zip-bomb guard. `uncompress(encoding, max_size)` sets another cap, `0` for none; an HTTP/1.1 client passes its `set_max_body_size()`, while the request decompression of the compression middleware keeps the default.
 - Both run until the codec reports the stream DONE, not until the input is consumed. Since 3.3 (Huly QB-464) a body whose compressed stream ends before its end marker -- cut in transit, or truncated by the sender -- makes `uncompress` throw `std::runtime_error` instead of returning the prefix it decoded, and `compress` no longer ships a stream cut short when the codec's output outgrows the input (a large incompressible body under gzip or deflate lost its last blocks).
 

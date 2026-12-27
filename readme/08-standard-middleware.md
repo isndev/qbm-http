@@ -8,7 +8,7 @@ The middleware that ships with the module — CORS, CSRF protection, JWT, rate l
 
 ## What this page covers
 
-Each shipped middleware is a class template parameterized on your session type, paired with one or more free-function factories. Each factory returns a `std::shared_ptr` to its concrete middleware class — for example `cors_middleware<S>(...)` returns `std::shared_ptr<CorsMiddleware<S>>` — which converts to the `std::shared_ptr<IMiddleware<SessionType>>` that `Router::use` accepts. You attach an instance with `Router::use(...)`, `RouteGroup::use(...)`, or a `Controller`; the chain order and inheritance rules are described in [the middleware overview](./07-middleware.md). This page is the reference for the *configuration surface* of each one — every option, its default, and — where a duration is involved — whether it is a `qb::duration`, a `std::chrono::seconds`, or a plain string.
+Each shipped middleware is a class template parameterized on your session type, paired with one or more free-function factories. Each factory returns a `std::shared_ptr` to its concrete middleware class — for example `cors_middleware<S>(...)` returns `std::shared_ptr<CorsMiddleware<S>>` — which converts to the `std::shared_ptr<IMiddleware<SessionType>>` that `Router::use` accepts. Put `ErrorHandlingMiddleware` in the error chain. Attach ordinary middleware with `Router::use(...)`, `RouteGroup::use(...)`, or a `Controller`; the chain order and inheritance rules are described in [the middleware overview](./07-middleware.md). This page is the reference for the *configuration surface* of each one — every option, its default, and — where a duration is involved — whether it is a `qb::duration`, a `std::chrono::seconds`, or a plain string.
 
 Two corrections to keep in mind throughout:
 
@@ -85,6 +85,8 @@ router.use(qb::http::cors_middleware<MySession>(opts));
 | `cors_dev_middleware<S>()` | `CorsOptions::permissive()` — all origins, all methods, **credentials off**; development only |
 | `cors_secure_middleware<S>(allowed_origins_list)` | `CorsOptions::secure(...)` — listed origins, `{GET,POST,OPTIONS}`, credentials off, 1 h preflight cache |
 
+If you combine `origins({"*"})` with `credentials(AllowCredentials::Yes)`, the middleware reflects the request’s `Origin` and logs a warning once. Use an explicit allowlist for credentialed requests.
+
 `CorsOptions::permissive()` sets `origins({"*"})` and `credentials(AllowCredentials::No)`. The two are
 a package, and the `No` is load-bearing rather than incidental: `permissive()` is the **default** for
 `CorsMiddleware()` / `cors_middleware()` / `cors_dev_middleware()`, and a wildcard origin combined with
@@ -153,7 +155,7 @@ For full token issuance, role checks, and an `auth::User` object, prefer the [au
 ## Rate limiting
 
 - **Header:** `<qbm/http/middleware/rate_limit.h>` · **Class:** `qb::http::RateLimitMiddleware<SessionType>`
-- **Purpose:** cap requests per client identifier within a rolling window; emit `X-RateLimit-*` headers and reject over-limit requests.
+- **Purpose:** cap requests per client identifier within a fixed window that starts at the client's first request; emit `X-RateLimit-*` headers and reject over-limit requests.
 
 Configuration is `qb::http::RateLimitOptions`:
 
@@ -166,7 +168,7 @@ Configuration is `qb::http::RateLimitOptions`:
 | Client identifier | `client_id_extractor(fn)` | the socket peer IP |
 | Trust proxy headers | `trust_forwarded_headers(bool)` | `false` — **opt-in** |
 
-The window is a **`qb::duration`**, and it is honoured at the clock's own resolution: the reset, the stale-entry sweep and `X-RateLimit-Reset` compare the elapsed `now - last_reset_time` with the window without rounding it to whole milliseconds first, so a 500 µs window ends after 500 µs. The entries are kept in the order of their window's start: a due sweep -- once a minute, and at every request once the table holds 90 % of its 100 000 clients -- removes the oldest entry while its window has elapsed, two at most a request, and goes on at the next one until the oldest is not stale (Huly QB-1288). A new client is refused at the cap only when no tracked entry's window has elapsed. `evict_stale_entries_now()` removes every stale entry in its one call. <!-- src: qbm/http/src/qbm/http/middleware/rate_limit.h:485, qbm/http/src/qbm/http/middleware/rate_limit.h:517, qbm/http/src/qbm/http/middleware/rate_limit.h:627, qbm/http/src/qbm/http/middleware/rate_limit.h:685 -->
+The window is a **`qb::duration`**, and it is honoured at the clock's own resolution: the reset, the stale-entry sweep and `X-RateLimit-Reset` compare the elapsed `now - last_reset_time` with the window without rounding it to whole milliseconds first, so a 500 µs window ends after 500 µs. The entries are kept in the order of their window's start: a due sweep -- once a minute, and at every request once the table holds 90 % of its 100 000 clients -- removes the oldest entry while its window has elapsed, two at most a request, and goes on at the next one until the oldest is not stale (Huly QB-1288). At 100 000 entries, if no window has elapsed, a new client gets `503 Server capacity exceeded`. `evict_stale_entries_now()` removes every stale entry in its one call. <!-- src: qbm/http/src/qbm/http/middleware/rate_limit.h:46,485,504,534-535, qbm/http/src/qbm/http/middleware/rate_limit.h:517, qbm/http/src/qbm/http/middleware/rate_limit.h:627, qbm/http/src/qbm/http/middleware/rate_limit.h:685 -->
 
 With no `client_id_extractor`, the default extractor keys on the **socket peer IP** — the actual TCP source, which cannot be forged, so a client cannot mint a fresh bucket per request by inventing a header. It reads the forwarding headers **only** when you opt in with `trust_forwarded_headers(true)` (or when the session type exposes no `ip()`, as a test mock may not).
 
@@ -346,7 +348,7 @@ A body of more than `stream_threshold` bytes -- the whole file, or the range ask
 The answer is the one a buffered response gives: the same status and headers -- `Content-Length`, `Content-Range`, `ETag`, `Last-Modified`, `Accept-Ranges`, `Cache-Control` -- and the same bytes. Conditional requests, `Range` and `If-Range`, `416` and `HEAD` answer as before for a file under `max_file_size`; a `HEAD`, a `304` and a `416` never stream. What changes:
 
 - **`max_file_size` bounds a body read whole**, the only kind it protects memory from. A streamed body is served whatever its size, and a `HEAD` or a `Range` of a file over the cap gets the answer its `GET` would: `200`, `206` or `416`, not `413` -- unless a `PRE_RESPONSE_SEND` hook makes the `GET`'s head unstreamable, which reads it whole and refuses it, while the `HEAD` is answered at its head. A threshold above the cap still refuses, over the cap, what it reads whole. The same on HTTP/2 and HTTP/3 since their sessions stream (Huly QB-86): a file over the cap streams there too, where it was refused. <!-- src: qbm/http/src/qbm/http/middleware/static_files.h:914-915 -->
-- **The `PRE_RESPONSE_SEND` hooks see the head and an empty body**, as for any stream, with `Context::stream_beginning()` saying so: `CompressionMiddleware` sets a content coding on the stream when the client accepts one (the pieces leave compressed, the head says `Content-Encoding` and no length; Huly QB-1208, [above](#compression-middleware)), and a hook that writes a body of its own does not replace the file. Raise the threshold to keep such hooks. A hook that leaves a head a stream cannot carry gets the body read whole after all, under `max_file_size`; one that answers a status without a body leaves the file unread, and its answer carries none of the file's length, type and range.
+- **The `PRE_RESPONSE_SEND` hooks see the head and an empty body**, as for any stream, with `Context::stream_beginning()` saying so: `CompressionMiddleware` sets a content coding on the stream when the client accepts one (the pieces leave compressed, the head says `Content-Encoding` and no length; Huly QB-1208, [above](#compression)), and a hook that writes a body of its own does not replace the file. Raise the threshold to keep such hooks. A hook that leaves a head a stream cannot carry gets the body read whole after all, under `max_file_size`; one that answers a status without a body leaves the file unread, and its answer carries none of the file's length, type and range.
 - **A file that fails or shrinks under the read** after the head has left can no longer be answered: the connection closes, short of the declared length, rather than deliver a short body. A peer that leaves mid-body cancels the request, and the file is closed with the stream.
 - **A `PRE_RESPONSE_SEND` hook that cancels the request** now runs before the head leaves, inside `begin_stream()`: the answer is a 503 with no body and none of the file's representation headers (type, length, range, validators, caching). Middleware that writes its own answer after `next()` keeps it. For a body read whole the hooks run once the request is complete, where a cancellation changes nothing and the file is served.
 
@@ -431,14 +433,17 @@ Configuration is `qb::http::SecurityHeadersOptions`, a builder of optional strin
 | `Strict-Transport-Security` | `with_hsts(std::string)` / `without_hsts()` |
 | `X-Content-Type-Options: nosniff` | `with_x_content_type_options_nosniff(bool = true)` |
 | `X-Frame-Options` | `with_x_frame_options(std::string)` / `without_x_frame_options()` |
-| `Content-Security-Policy` | `with_content_security_policy(std::string)` |
-| `Content-Security-Policy-Report-Only` | `with_content_security_policy_report_only(std::string)` |
+| `Content-Security-Policy` | `with_content_security_policy(std::string)` / `without_content_security_policy()` |
+| `Content-Security-Policy-Report-Only` | `with_content_security_policy_report_only(std::string)` / `without_content_security_policy_report_only()` |
 | CSP nonce generation | `with_csp_nonce(bool = true)` — **requires `QB_HAS_SSL`** |
-| `Referrer-Policy` | `with_referrer_policy(std::string)` |
-| `Permissions-Policy` | `with_permissions_policy(std::string)` |
-| `Cross-Origin-Opener-Policy` | `with_cross_origin_opener_policy(std::string)` |
-| `Cross-Origin-Embedder-Policy` | `with_cross_origin_embedder_policy(std::string)` |
-| `Cross-Origin-Resource-Policy` | `with_cross_origin_resource_policy(std::string)` |
+| `Referrer-Policy` | `with_referrer_policy(std::string)` / `without_referrer_policy()` |
+| `Permissions-Policy` | `with_permissions_policy(std::string)` / `without_permissions_policy()` |
+| `Cross-Origin-Opener-Policy` | `with_cross_origin_opener_policy(std::string)` / `without_cross_origin_opener_policy()` |
+| `Cross-Origin-Embedder-Policy` | `with_cross_origin_embedder_policy(std::string)` / `without_cross_origin_embedder_policy()` |
+| `X-Permitted-Cross-Domain-Policies` | `with_x_permitted_cross_domain_policies(std::string)` / `without_x_permitted_cross_domain_policies()` |
+| `Cross-Origin-Resource-Policy` | `with_cross_origin_resource_policy(std::string)` / `without_cross_origin_resource_policy()` |
+
+With nonce generation enabled, read `ctx->template get<std::string>("csp_nonce")` in a generic handler. If no policy is set, the generated policy includes the nonce. A configured policy, including the one in `secure_defaults()`, goes out unchanged. To use the generated policy, call `without_content_security_policy()`.
 
 **HSTS follows the connection, not the request target** (RFC 6797 §7.1, §7.2): `Strict-Transport-Security` is sent on a response that leaves over secure transport and never over plain TCP. For an HTTP/1.1 or HTTP/2 session the middleware asks the session's transport (`is_secure()`, a compile-time property of `tcp` and `stcp`), so an ordinary origin-form request on a TLS connection — whose URI carries no scheme — gets the header, and an absolute-form `https://` target sent on a plain socket does not. A session without a transport (an HTTP/3 stream session, whose URI is rebuilt from `:scheme`, or a test double) falls back to the scheme of the request URI. <!-- src: qbm/http/src/qbm/http/middleware/security_headers.h:51-71, qbm/http/src/qbm/http/middleware/security_headers.h:337 -->
 
@@ -520,7 +525,7 @@ Four more middleware ship for flow control and instrumentation. They take callab
 | Conditional | `<qbm/http/middleware/conditional.h>` · `ConditionalMiddleware<S>` | `conditional_middleware<S>(predicate, if_middleware, else_middleware = nullptr)` | Run one of two child middleware on a `bool(Context)` predicate — the `if_middleware` branch when true, the optional `else_middleware` branch when false (continue otherwise). Throws `std::invalid_argument` if the predicate or `if_middleware` is null. |
 | Transform | `<qbm/http/middleware/transform.h>` · `TransformMiddleware<S>` | `transform_middleware<S>(request_transformer = nullptr)` | Apply a `RequestTransformer` to `ctx->request()` before the chain proceeds; a null transformer is a pass-through. |
 | Logging | `<qbm/http/middleware/logging.h>` · `LoggingMiddleware<S>` | `logging_middleware<S>(log_fn, request_level = LogLevel::Info, response_level = LogLevel::Debug)` | Log request/response at configurable `LogLevel`s via a user `LogFunction`; both lines begin with `[<id>] ` when a [request id](#request-id) is set. Throws `std::invalid_argument` on a null log function; exceptions from the user function are suppressed. |
-| Error handling | `<qbm/http/middleware/error_handling.h>` · `ErrorHandlingMiddleware<S>` | `error_handling_middleware<S>(name = "ErrorHandlingMiddleware")` | Centralised error-to-response translation; register handlers for specific status codes / exception types with fluent setters. |
+| Error handling | `<qbm/http/middleware/error_handling.h>` · `ErrorHandlingMiddleware<S>` | `error_handling_middleware<S>(name = "ErrorHandlingMiddleware")` | Register `on_status`, `on_status_range` or `on_any_error`. Use [`Router::set_error_task_chain`](./13-error-handling.md). With `use()` it completes each request before the route runs. |
 
 <!-- src: qbm/http/src/qbm/http/middleware/conditional.h:153, qbm/http/src/qbm/http/middleware/transform.h:128, qbm/http/src/qbm/http/middleware/logging.h:229, qbm/http/src/qbm/http/middleware/error_handling.h:217 -->
 
@@ -598,7 +603,7 @@ The `jwt`/`auth`/`jwt_auth`/`role_auth`/`optional_auth` tags are compiled only u
 | Compression | `<qbm/http/middleware/compression.h>` | codec work needs `QB_HAS_COMPRESSION` |
 | JWT | `<qbm/http/middleware/jwt.h>` | `QB_HAS_SSL` |
 | Authentication | `<qbm/http/middleware/auth.h>` | `QB_HAS_SSL` |
-| reCAPTCHA | `<qbm/http/middleware/recaptcha.h>` | `QB_HTTP_HAS_RECAPTCHA_MIDDLEWARE` |
+| reCAPTCHA | `<qbm/http/middleware/recaptcha.h>` | none for the header (the `make` tags: `QB_HTTP_HAS_RECAPTCHA_MIDDLEWARE`) |
 
 Because module dependencies are linked `PUBLIC`, the upstream `QB_HAS_SSL` and `QB_HAS_COMPRESSION` defines reach your translation units, so these `#ifdef` gates resolve correctly in your code. Guard SSL-only middleware accordingly:
 
@@ -615,6 +620,7 @@ router.use(qb::http::jwt_middleware<MySession>("secret"));
 | CORS preflight cache | `CorsOptions::max_age` | `qb::duration` |
 | Rate-limit window | `RateLimitOptions::window` | `qb::duration` |
 | CSRF token cookie lifetime | `CsrfOptions::cookie_max_age` | `qb::duration` |
+| Static-files stream bounds | `with_stream_idle_deadline`, the window of `with_stream_min_rate` | `qb::duration` |
 | JWT clock-skew leeway | `JwtOptions::leeway` | `std::chrono::seconds` (RFC NumericDate boundary) |
 | Auth token expiration | `auth::Options::token_expiration` | `std::chrono::seconds` |
 | Auth clock-skew tolerance | `auth::Options::clock_skew_tolerance` | `std::chrono::seconds` |
@@ -630,7 +636,7 @@ The `std::chrono::seconds` fields are at the JWT/RFC boundary, where NumericDate
 - **CSRF tokens behind a load balancer.** Every instance must sign with the same secret, or a token issued by one is refused by the next. A token bound to the session changes at login: the login's own response still carries one bound to the session before it, and the first request after it is issued a new one — a page posts after a safe request (the redirect a login answers with does it), never right after the login itself.
 - **Per-listener state.** `RateLimitMiddleware` holds mutable counters; build one instance per listener, never share across cores.
 - **SSL gates are compile-time.** JWT and auth middleware do not exist in a non-SSL build. Wrap their construction in `#ifdef QB_HAS_SSL` or your code will not compile there.
-- **`max-age` is a string in two places.** Static-files `Cache-Control` and security-headers HSTS take literal header strings, not duration objects. Only CORS `max_age` and the rate-limit `window` are `qb::duration`.
+- **`max-age` is a string in two places.** Static-files `Cache-Control` and security-headers HSTS take literal header strings, not duration objects. CORS `max_age`, the rate-limit window, CSRF `cookie_max_age` and both static-file stream time limits use `qb::duration`.
 - **Use the current time vocabulary.** Framework-native spans are `qb::duration`; the JWT/auth NumericDate boundary uses `std::chrono::seconds`; the HTTP date API uses `qb::wall_time`. The earlier capitalized time aliases and the old HTTP date-conversion helpers were retired — none of them appear in this module's API.
 
 ## See also
