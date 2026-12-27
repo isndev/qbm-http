@@ -184,8 +184,8 @@ const std::string &enc1 = req.header("Accept-Encoding", 1); // "deflate"
 qb::http::Headers headers;
 headers.set_header("Content-Type", "text/html; charset=UTF-16");
 
-headers.content_type().type();    // "text/html"
-headers.content_type().charset(); // "UTF-16"
+auto type = headers.content_type().type();    // "text/html"
+auto charset = headers.content_type().charset(); // "UTF-16"
 ```
 
 Defaults apply when the header is absent or unparseable: `application/octet-stream` for the type, `utf-8` for the charset.
@@ -254,7 +254,7 @@ bool ok = (st == qb::http::status::OK);    // false
 
 Three practical notes from `types.h`:
 
-- The DELETE verb is spelled **`qb::http::method::DEL`** (`DELETE` collides with the C++ `delete` keyword); `method::DELETE_METHOD` is a readable alias for the same value. A default-constructed `Method` is `UNINITIALIZED`.
+- The DELETE verb is spelled **`qb::http::method::DEL`** (`DELETE` is a macro of the Windows headers); `method::DELETE_METHOD` is a readable alias for the same value. A default-constructed `Method` is `UNINITIALIZED`.
 - A default-constructed `Status` is `200 OK`. `Status` constructs from an `int`, so `qb::http::Status{418}` is valid.
 - `str()`, the string conversions, `std::to_string` and `operator<<` give a `Status`'s reason phrase, the one the HTTP/1.1 status line carries: the IANA registry's text (`"Not Found"`, `"Content Too Large"` for 413), the defining document's for 306, 418 (`"I'm a teapot"`) and the unregistered codes llhttp maps, and `"Unknown Status"` for a code outside llhttp's map.
 
@@ -275,7 +275,7 @@ server->router().get("/api/data", [](auto ctx) {
     ctx->complete();                                 // hand the response back to the session
 });
 server->router().compile();                          // required before serving requests
-server->listen(qb::io::uri("http://0.0.0.0:8080"));
+if (!server->listen(qb::io::uri("http://0.0.0.0:8080"))) return;
 ```
 
 The same `Request`/`Response` objects you build by hand are the ones the session parses and serializes. Inside a handler you reach them through `ctx->request()` and `ctx->response()` on the `Context<Session>` the router constructs — see [the request context](./10-request-context.md). Serialization is provided by `qb::allocator::pipe<char>::put` specializations for `Request` and `Response` (declared in `request.h`/`response.h`), which the session invokes when writing to the socket; oversized messages throw `std::length_error` against `qb::http::protocol_limits`.

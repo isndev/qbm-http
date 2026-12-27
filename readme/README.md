@@ -2,7 +2,7 @@
 
 > **Audience:** Adopter · **Status:** stable · **Verified-against:** qbm-http @ qb 3.3.0 (C++20 default, C++23 supported)
 
-This is the table of contents for the qbm-http narrative documentation: twenty-two numbered pages covering HTTP/1.1, HTTP/2, HTTP/3, WebSocket, routing, middleware, authentication, and validation, ordered as a learning path.
+This is the table of contents for the qbm-http narrative documentation: twenty-three numbered pages covering HTTP/1.1, HTTP/2, HTTP/3, WebSocket, routing, middleware, authentication, and validation, ordered as a learning path.
 
 **Prerequisites:** working knowledge of the qb actor framework — [`qb/README.md`](https://github.com/isndev/qb/blob/main/README.md) for the shape of an actor, then [Writing actors](https://github.com/isndev/qb/blob/main/readme/4_qb_core/actor.md), [Asynchronous work inside an actor](https://github.com/isndev/qb/blob/main/readme/5_core_io_integration/async_in_actors.md) and [C++20 coroutines](https://github.com/isndev/qb/blob/main/readme/3_qb_io/coroutines.md). **See also:** the module front door [`../README.md`](../README.md) for positioning, the build/feature matrix, and a 60-second quickstart.
 
@@ -21,14 +21,14 @@ If your build lacks `QB_HAS_SSL`, the SSL-backed pages still describe the API su
 
 ## Integration in one place
 
-You consume qbm-http through the qb module loader, not `find_package`:
+Use `find_package(qbm-http CONFIG REQUIRED)` with an [installed package](../README.md). For an embedded build, use the qb module loader.
 
 <!-- src: qbm/http/README.md -->
 ```cmake
 add_subdirectory(qb)                                   # the framework first
 qb_load_modules("${CMAKE_CURRENT_SOURCE_DIR}/qbm")     # discovers and adds qbm modules
 # ...
-target_link_libraries(your_app PRIVATE qbm::http)      # PUBLIC deps: qb::core, qb::io, vendored llhttp
+target_link_libraries(your_app PRIVATE qbm::http)      # PUBLIC deps: qb::core, qb::io; llhttp is inside it
 ```
 
 ```cpp

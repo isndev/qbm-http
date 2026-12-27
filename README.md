@@ -8,9 +8,9 @@
 
 ## An HTTP server is an actor
 
-`qb::http::Server<>` is a mixin, not a runtime. It brings an acceptor and a session table; the `qb::Actor` it is mixed into brings the thread, the mailbox and the lifecycle. An HTTP/1.1 server is therefore an actor that mixes in `qb::http::Server<>`, defines routes on `router()`, compiles the router, then calls `listen` + `start`.
+`qb::http::Server<>` is a mixin, not a runtime. It brings an acceptor and a session table; the `qb::Actor` it is mixed into brings the thread, the mailbox and the lifecycle. An HTTP/1.1 server is therefore an actor that mixes in `qb::http::Server<>`, defines routes on `router()`, compiles the router, then calls `listen`, which binds and starts.
 
-<!-- src: examples/06-modules/http/02-routing.cpp:33-66 -->
+<!-- src: qbm/http/src/qbm/http/routing/router.h:131-144; qbm/http/src/qbm/http/1.1/http.h:1319-1323 -->
 
 ```cpp
 #include <qb/main.h>
@@ -36,7 +36,6 @@ public:
 
         if (!listen({"tcp://0.0.0.0:8080"}))      // qb::io::uri; returns "is listening"
             co_return false;                      // port taken: init fails, actor never starts
-        start();                                  // arm the accept watcher
         co_return true;
     }
 
@@ -58,7 +57,7 @@ Four lines carry more than they look like they do:
 
 - **`onInit()` returns a coroutine.** Routes, `compile()` and `listen()` all happen before the actor is activated, so no connection is ever accepted against a half-built router. `co_return false` fails the init and the actor is destroyed without ever handling an event — which is what you want when the port is taken.
 - **`listen()` returns "is listening", not "no error" — check it.** The bind reports a syscall-style `0` for success, so the value handed back is the negation, and it is `[[nodiscard]]` for that reason. On success the accept watcher is armed too: `listen()` binds **and** starts, the same contract as the qb-io acceptor it derives from, with `listen_no_start()` for a server that must finish wiring first. Until 3.0 it bound *without* starting, so a missing `start()` left the socket bound, the actor active and nothing ever accepted; a `start()` you already have is harmless.
-- **`router().compile()` is mandatory**, after every route is defined and before serving. Without it, nothing matches.
+- **Call `router().compile()` at the end of setup.** Otherwise the first request triggers compilation and can expose a bad pattern.
 - **`addActor<…>(0)` picks the core.** The accept watcher, every session it creates, the router, and every coroutine a handler spawns all live on that one `VirtualCore` thread. That is the whole concurrency model of the module: one request occupies its session until it completes, and while your handler is on the stack no other session on that core is read and no other actor on it is dispatched.
 
 Every step below is a callback from that one core's event loop, dispatched in the same pass as the actor's ordinary messages:
@@ -90,7 +89,7 @@ For TLS, mix in `qb::http::ssl::Server<>` instead and pass certificate and key p
 
 Return `qb::io::async::task<void>` from the *same* verb method and the router detects it, wraps it, and drives it:
 
-<!-- src: examples/06-modules/http/09-coroutine-handlers.cpp:59-64 -->
+<!-- src: qbm/http/src/qbm/http/routing/coro_task.h:124-132; qbm/http/src/qbm/http/routing/context.h:790 -->
 
 ```cpp
 router().get("/delay/:ms", [](auto ctx) -> qb::io::async::task<void> {
@@ -332,8 +331,8 @@ A module **cannot be configured standalone**: it calls `qb_register_module()` an
 
 ## Pitfalls
 
-- **Compile the router.** `router().compile()` must run after all routes are defined and before serving, or no route matches.
-- **`complete()` is mandatory.** A handler that never calls `ctx->complete()` (or `ctx->cancel()`) leaves the request hanging until the inactivity timeout fires.
+- **Compile the router.** Call `router().compile()` after all routes are defined and before serving: a route added later on a retained group or controller is not served until the next `compile()`.
+- **Finish each request.** A callback handler calls `ctx->complete()`, uses a terminal helper or cancels the request. A coroutine handler completes automatically on normal return if its request is still pending.
 - **`run_sync` inside an actor stops the core.** It is correct in a `main()`, a test fixture or a CLI, where the thread it blocks is yours. Inside a handler it freezes every actor on that `VirtualCore`, silently — the I/O layer keeps running, so a "the socket still responds" check passes and the only symptom is latency.
 - **An unwrapped `co_await` on this module's awaiters is not interruptible.** They register no cancellation hook, so `kill()` neither wakes nor unwinds a coroutine parked on one. Wrap it — `ctx.cancellable(...)`, `with_deadline(...)` — when it runs inside an actor.
 - **Feature gates are build-time.** `qb::http2`, `qb::http::ws` (WSS), and `qb::http::auth` only exist when `QB_HAS_SSL` was on; `qb::http3` only when `QBM_HTTP_HAS_HTTP3` was set. Guard optional code paths with the same macros if your project ships in both configurations.
@@ -370,6 +369,7 @@ The full guide lives under [`readme/`](./readme/README.md). Read page 00 first w
 | HTTP/3 protocol | [19-http3-protocol.md](./readme/19-http3-protocol.md) |
 | WebSocket (RFC 6455, WSS) | [20-websocket.md](./readme/20-websocket.md) |
 | WebSocket coroutines | [21-websocket-coroutines.md](./readme/21-websocket-coroutines.md) |
+| Access log, metrics and observers | [22-observability.md](./readme/22-observability.md) |
 
 Runnable examples are under `examples/06-modules/http/` — see the [qb-examples README](https://github.com/isndev/qb-examples/blob/main/README.md). The link points at the README rather than straight at the directory on purpose: that tree was reorganised by level for 3.0 (`qbm/http/` became `06-modules/http/`), and a deep link into it resolves only on the branches that already carry the new layout.
 
@@ -381,7 +381,7 @@ guessing:
 
 - **[`llms.txt`](./llms.txt)** — the index: a one-paragraph summary, the six rules that decide whether generated qbm-http code is correct, and a link
   list of every document in this repository.
-- **[`llms-full.txt`](./llms-full.txt)** — ~30k tokens: `llm/qbm-http.llm.md` (the mental model, invariants and gotchas) and `llm/qbm-http.llm.api.md` (a deterministic public-API reference, every signature verified against the headers under `src/qbm/http/`), concatenated into one fetch.
+- **[`llms-full.txt`](./llms-full.txt)** — `llm/qbm-http.llm.md` (the mental model, invariants and gotchas) and `llm/qbm-http.llm.api.md` (a deterministic public-API reference, every signature verified against the headers under `src/qbm/http/`), concatenated into one fetch.
 
 Both files are generated by `scripts/gen-llms-txt.py` from `llm/` and checked in CI
 (`scripts/doc-lint.sh` section 1d), so they cannot drift from the documentation they index.

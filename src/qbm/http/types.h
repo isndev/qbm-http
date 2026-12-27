@@ -280,7 +280,7 @@ public:
      */
     enum class Value : int {
         UNINITIALIZED = ::HTTP_UNINITIALIZED, ///< Uninitialized method.
-        DEL           = ::HTTP_DELETE,        ///< DELETE method. "DEL" is used as "DELETE" is a C++ reserved keyword.
+        DEL           = ::HTTP_DELETE,        ///< DELETE method. DEL avoids the Windows DELETE macro.
         GET           = ::HTTP_GET,           ///< GET method.
         HEAD          = ::HTTP_HEAD,          ///< HEAD method.
         POST          = ::HTTP_POST,          ///< POST method.
@@ -435,7 +435,7 @@ public:
     // Static accessors for convenient use of enum values (e.g., Method::POST).
     static constexpr Value UNINITIALIZED = Value::UNINITIALIZED; ///< @see Value::UNINITIALIZED
     static constexpr Value DEL           = Value::DEL;           ///< @see Value::DEL
-    /// Same as `DEL` — readable name for the HTTP DELETE verb (avoids the C++ `delete` keyword).
+    /// Same as `DEL` — readable name for the HTTP DELETE verb (avoids the Windows DELETE macro).
     static constexpr Value DELETE_METHOD = Value::DEL;
     static constexpr Value GET           = Value::GET;           ///< @see Value::GET
     static constexpr Value HEAD          = Value::HEAD;          ///< @see Value::HEAD

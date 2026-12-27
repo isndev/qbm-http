@@ -19,14 +19,11 @@ a handler that has to wait.
 ## The server
 
 `qb::http::Server<>` is a mixin, not a runtime. It brings an acceptor and a session table; the `qb::Actor` it is mixed
-into brings the thread, the mailbox and the lifecycle. Twelve of the fourteen shipped examples under
-`examples/06-modules/http/` are actors added to a `qb::Main` — eleven mix a server type in as a base (`Server<>` in
-`01`–`09`, `ssl::Server<>` in `11-https.cpp`, `http2::use<>::server<>` in `12-http2.cpp`), and `13-http3.cpp` owns a
-`dual_stack_server<>` member instead. The other two, `10-client.cpp` and `14-streaming-and-cookies.cpp`, are client
-programs with no engine at all: `qb::io::async::init()` then `run_until(...)` in `main()`, with their own upstream
-hosted on that same loop — which is what lets them assert the server's own counters rather than guess at them.
+into brings the thread, the mailbox and the lifecycle. You can mix a server into the actor or keep a
+`dual_stack_server<>` member. A standalone client can drive its own event loop with `qb::io::async::init()`
+and `run_until(...)` in `main()`.
 
-<!-- src: examples/06-modules/http/01-hello-server.cpp:31-134 -->
+<!-- src: qbm/http/src/qbm/http/routing/router.h:131-144; qbm/http/src/qbm/http/1.1/http.h:1319-1323 -->
 
 ```cpp
 #include <qb/main.h>
@@ -120,10 +117,9 @@ Read off it the four facts that matter:
    handler; the session holds one reference, your handler holds another. It outlives any suspension you make inside a
    handler, which is why the coroutine form below does not need the copy-everything-out discipline that the other two
    qbm modules do.
-3. **Routing runs inside a `try`/`catch` that fails the connection, not the process.** `start_request` is reached
-   synchronously from the protocol's `noexcept onMessage`, so an exception escaping your handler chain would cross a
-   `noexcept` boundary and call `std::terminate`. It is contained: the session disconnects and the server keeps
-   serving.
+3. **A handler can fail without closing the connection.** If the handler throws while the request is pending,
+   its task produces a `500` or invokes your [error chain](./13-error-handling.md). The session can serve another request.
+   If an exception escapes routing itself, `start_request` catches it and closes the connection.
    <!-- src: qbm/http/src/qbm/http/1.1/http.h:303-325 (start_request contains the throw and disconnects) -->
 4. **The response is written when the loop says so.** `complete()` serialises into the session's output pipe; the write
    watcher drains it over one or more turns, and `event::eos` fires when the last byte is gone. Only then does the
@@ -145,13 +141,13 @@ Three forms, and the choice is not stylistic.
 A handler that returns `qb::io::async::task<void>` is registered through the *same* verb method. The router detects it,
 wraps it, and drives it for you:
 
-<!-- src: examples/06-modules/http/09-coroutine-handlers.cpp:59-64 -->
+<!-- src: qbm/http/src/qbm/http/routing/coro_task.h:124-132; qbm/http/src/qbm/http/routing/context.h:790 -->
 
 ```cpp
 router().get("/delay/:ms", [](auto ctx) -> qb::io::async::task<void> {
     const auto ms = ctx->template path_param_or<int>("ms", 100);
     co_await qb::io::async::sleep(std::chrono::milliseconds(ms));
-    ctx->json(qb::json{{"slept_ms", ms}});   // implicit complete() on co_return
+    ctx->json(qb::json{{"slept_ms", ms}});   // json() completes the request here
     co_return;
 });
 ```
@@ -318,7 +314,7 @@ router().get("/proxy", [](auto ctx) -> qb::io::async::task<void> {
     co_return;
 });
 ```
-<!-- src: examples/06-modules/http/09-coroutine-handlers.cpp:70-76 -->
+<!-- src: qbm/http/src/qbm/http/routing/coro_task.h:124-132; qbm/http/src/qbm/http/1.1/http.h:2085-2090 -->
 
 A persistent client is a member of the actor, connected in `onInit()` like any other resource. Keep it behind a
 `std::shared_ptr` if a coroutine that is *not* a route handler will await on it — the factories already hand you one
@@ -386,12 +382,11 @@ finish.
 - **Calling `run_sync` from a handler.** It stops the `VirtualCore` and nothing reports it. `co_await` inside a
   coroutine route, or `Actor::spawn`, is the form that returns.
 - **Ignoring `listen()`'s return value.** It reports "is listening". `start()` afterwards arms nothing.
-- **Calling `compile()` before the last route.** The router is built once and is not safe to mutate while serving.
+- **Calling `compile()` before the last route.** Finish setup first. If you change a retained group or controller later, call `compile()` again.
 - **Assuming `kill()` cancels a route coroutine.** It does not — the route wrapper spawns outside the actor's scope.
 - **Leaving a client call's timeout at the default.** `qb::duration::zero()` means no deadline, and it holds the
   request's connection open for as long as the upstream wants.
-- **Treating `is_cancelled()` as liveness.** It is set on peer EOF and session extraction, but not on an explicit local
-  disconnect or an inactivity timeout, unless a streamed response is live.
+- **Treating `is_cancelled()` as a live socket check.** When the session handles disconnection, it cancels any unfinished request, including on timeout or local disconnect.
 - **Capturing `this` into a coroutine.** The `ctx` shared pointer is the safe handle; a raw pointer to the server
   actor is not.
 - **Blocking inside a handler for any other reason** — a synchronous file read, a third-party library, a lock. One
