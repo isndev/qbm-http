@@ -1007,14 +1007,14 @@ All notable changes to the qbm-http module are documented here. The format is ba
   Cases: the unit test `middleware-rate-limit`.
 
 - **The rate limiter counts a client by the address of its connection over HTTP/3 too, an IPv6 one by its /64, and reads
-  one header, when told to (Huly QB-1379).** An HTTP/3 session now has `ip()` and `port()`, an address its peer has
-  proven it receives at, and the access log writes it. In 3.3.0 it told none, and the limiter counted by a forwarding
-  header, or each stream apart. No header is read now unless `trust_forwarded_headers()` says so. It is then
-  `X-Forwarded-For`, all its lines as one list, and the client is the address `trusted_hops()` from the right, 1 by
-  default; a shorter list leaves the connection's address. 3.3.0 read `CF-Connecting-IP`, then `True-Client-IP`, before
-  it: behind the network that writes one of them, name it, `forwarded_header("CF-Connecting-IP")`. An IPv6 client is
-  counted by its subnet; `ipv6_prefix(128)` counts each address by itself, as 3.3.0 did. A `client_id_extractor()` is
-  asked first, as before.
+  one header, when told to (Huly QB-1379).** An HTTP/3 session has `ip()` and `port()`, an address its peer has proven
+  it receives at, and the access log writes it. 3.3.0 told none: the limiter counted by a forwarding header, or each
+  stream apart. No header is read now unless `trust_forwarded_headers()` says so: then the header section's
+  `X-Forwarded-For` lines, as one list, never a trailer field. The client is the address `trusted_hops()` from the
+  right, 1 by default, without its port (`:`, then at most 65535). A shorter list, or anything else there, leaves the
+  connection's address. 3.3.0 read `CF-Connecting-IP`, then `True-Client-IP`, first: behind the network that writes one,
+  name it, `forwarded_header("CF-Connecting-IP")`. `ipv6_prefix(128)` counts each IPv6 address by itself, as 3.3.0 did.
+  `client_id_extractor()` is asked first, as before.
 
 - **An HTTP/3 connection begins once this side's control and QPACK streams are open (Huly QB-1287).** RFC 9114 §6.2
   requires each side to allow its peer three unidirectional streams. A connection's start now opens, binds and first
