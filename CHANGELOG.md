@@ -424,12 +424,6 @@ All notable changes to the qbm-http module are documented here. The format is ba
   copy of the raw header block and four members nothing read; the request's method and URI are in `assembled_request`.
   `qbm-http-bench-http2-server-request` times it.
 
-- **Upgrade note: under `CompressionMiddleware`, a static file larger than `StaticFilesOptions::stream_threshold` is no
-  longer compressed on HTTP/1.1 (Huly QB-101).** This note is superseded in the same release, and there is nothing to
-  do. Such a file is streamed (next entry), and a streamed body is now coded on the fly, on HTTP/1.1, HTTP/2 and HTTP/3
-  (the entry on `CompressionMiddleware`, under Added). A text asset over the threshold still leaves compressed, without
-  a `Content-Length`. You need not raise `with_stream_threshold()` for it.
-
 - **`StaticFilesMiddleware` streams a body over `StaticFilesOptions::stream_threshold` on HTTP/1.1: a download holds
   the stream's high watermark and two 64 KiB pieces, not the file, so N concurrent downloads no longer cost N copies of
   it (Huly QB-101).** `with_stream_threshold()` sets the threshold, 1 MiB by default: `0` streams every body,
