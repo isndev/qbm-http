@@ -1685,7 +1685,7 @@ private:
      */
     [[nodiscard]] qb::http::request_limits
     request_limits_in_force() const noexcept {
-        if constexpr (requires(Owner const &owner) { owner.http3_request_limits(); }) {
+        if constexpr (requires { _owner.http3_request_limits(); }) { // asked as it is called: the hook need not be const
             if (_role == role::server)
                 return _owner.http3_request_limits().normalized();
         }

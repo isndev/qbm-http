@@ -2196,6 +2196,44 @@ TEST(Http3ConnectionDirect, AnOwnersBodyLimitCountsWhicheverHookTellsIt) {
     }
 }
 
+/**
+ * @test An owner whose hook is not const is held to its limits
+ * @brief Huly QB-1437: the hook was looked for on a const owner, not found, and the default limits applied without a word.
+ */
+TEST(Http3ConnectionDirect, AnOwnersLimitsCountWhenItsHookIsNotConst) {
+    struct CountingOwner : ServerOwner {
+        qb::http::request_limits limits;
+        int                      asked = 0;
+
+        [[nodiscard]] qb::http::request_limits const &
+        http3_request_limits() noexcept {
+            ++asked;
+            return limits;
+        }
+    };
+    CountingOwner owner;
+    owner.limits.max_body_size           = 4;
+    owner.limits.max_header_value_length = 12;
+    connection<CountingOwner> server{owner, 1, connection<CountingOwner>::role::server};
+    ASSERT_TRUE(server.bind_local_streams());
+    const auto post = [](std::string const &length, std::string const &value) {
+        return h3_headers_frame(0, {{":method", "POST"},
+                                    {":scheme", "https"},
+                                    {":authority", "example.test"},
+                                    {":path", "/upload"},
+                                    {"content-length", length},
+                                    {"x-v", value}});
+    };
+    ASSERT_TRUE(server.read_stream(0, post("8", "v"), false));
+    EXPECT_TRUE(stopped_without_error(owner, 0)) << "declared past the limit";
+    ASSERT_TRUE(server.read_stream(4, post("4", std::string(13, 'v')), false));
+    EXPECT_TRUE(stopped_without_error(owner, 4)) << "a value past the limit";
+    ASSERT_TRUE(server.read_stream(8, post("4", std::string(12, 'v')), false));
+    ASSERT_TRUE(server.read_stream(8, h3_data_frame("0123"), true));
+    EXPECT_EQ(owner.requests.size(), 1u) << "at the limits: served";
+    EXPECT_GT(owner.asked, 0);
+}
+
 TEST(Http3ConnectionDirect, ServerAnswersFieldsOverTheLimitsWith431) {
     qb::http::request_limits limits;
     limits.max_header_name_length  = 8;
