@@ -49,7 +49,9 @@ check_session_watermark() {
 TEST(ResponseStream, SessionsReturnTheConfiguredWatermarkIncludingZero) {
     qb::io::async::init();
     check_session_watermark<qb::http::DefaultSession, qb::http::Server<qb::http::DefaultSession>>();
+#ifdef QB_HAS_SSL // the HTTP/2 server session runs over TLS
     check_session_watermark<qb::http2::DefaultSession, qb::http2::Server<qb::http2::DefaultSession>>();
+#endif
 #ifdef QBM_HTTP_HAS_HTTP3
     check_session_watermark<qb::http3::DefaultSession, qb::http3::Server<qb::http3::DefaultSession>>();
 #endif

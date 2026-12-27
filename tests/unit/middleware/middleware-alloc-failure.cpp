@@ -221,6 +221,7 @@ ways() {
              use(router, qb::http::csrf_middleware<Session>(std::move(options)));
          },
          [] { return request(method::POST, "/through", {{"Origin", "https://a-page-of-this-program.example.test"}}); }});
+#ifdef QB_HAS_SSL // a token is signed
     all.push_back(
         {"csrf, a token",
          [](Router &router) {
@@ -270,6 +271,7 @@ ways() {
              use(router, qb::http::csrf_middleware<Session>(std::move(options)));
          },
          get});
+#endif
     all.push_back(
         {"error_handling",
          [](Router &router) {
@@ -295,7 +297,9 @@ ways() {
         {"security_headers",
          [](Router &router) {
              auto options = qb::http::SecurityHeadersOptions::secure_defaults();
+#ifdef QB_HAS_SSL // the nonce is the crypto library's
              options.with_csp_nonce();
+#endif
              use(router, qb::http::security_headers_middleware<Session>(options));
          },
          get});
