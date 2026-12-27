@@ -336,6 +336,46 @@ TEST(HttpServerRequestLimits, TheLimitsAreTheServersAndEachBreachIsAnswered) {
     EXPECT_EQ(get(std::move(over)).status(), qb::http::status::REQUEST_HEADER_FIELDS_TOO_LARGE);
 }
 
+namespace make_server_factory_test {
+struct LimitsMadeInTheCallServer;
+struct LimitsMadeInTheCallSession : qb::http::use<LimitsMadeInTheCallSession>::session<LimitsMadeInTheCallServer> {
+    explicit LimitsMadeInTheCallSession(LimitsMadeInTheCallServer &server)
+        : session(server) {}
+};
+/// Hides the `request_limits()` it inherits with one that answers by value.
+struct LimitsMadeInTheCallServer : qb::http::use<LimitsMadeInTheCallServer>::server<LimitsMadeInTheCallSession> {
+    [[nodiscard]] qb::http::request_limits
+    request_limits() const {
+        qb::http::request_limits limits;
+        limits.max_url_length = 64;
+        return limits;
+    }
+};
+} // namespace make_server_factory_test
+
+// A server may make its limits in the call that asks for them: the session handed a reference to them on, to an object that
+// had ended (Huly QB-1437).
+TEST(HttpServerRequestLimits, AServerMayMakeItsLimitsInTheCall) {
+    using Server = make_server_factory_test::LimitsMadeInTheCallServer;
+    qb::io::async::init();
+    qb::http::test::ServerThread<Server> server([] { return std::make_unique<Server>(); },
+                                                [](Server &srv) -> bool {
+                                                    srv.router().get("/limits", [](auto ctx) { ctx->text("ok"); });
+                                                    srv.router().compile();
+                                                    if (srv.transport().listen_v4(0, "127.0.0.1") != 0)
+                                                        return false;
+                                                    srv.start();
+                                                    return true;
+                                                });
+    ASSERT_TRUE(server.ready());
+    const auto origin = "http://localhost:" + std::to_string(server.port());
+    const auto status = [&origin](std::size_t const size) {
+        return qb::http::run_sync(qb::http::GET(qb::http::Request{{target_of(origin, size)}}, 30s)).response.status();
+    };
+    EXPECT_EQ(status(64), qb::http::status::OK);
+    EXPECT_EQ(status(65), qb::http::status::URI_TOO_LONG);
+}
+
 // The default limits are the constants (Huly QB-94): a server that never set its own serves a target and a field
 // value exactly at them, and answers one byte past each -- 414, 431 -- where it closed with no answer until 3.3.
 TEST(HttpServerRequestLimits, TheDefaultLimitsAreAnswered) {

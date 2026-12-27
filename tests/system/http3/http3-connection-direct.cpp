@@ -2151,6 +2151,51 @@ TEST(Http3ConnectionDirect, ARequestKeepsTheLimitsItBeganUnder) {
     EXPECT_TRUE(stopped_without_error(owner, 4));
 }
 
+/**
+ * @test An owner that tells its limits in one of the two forms is held to them
+ * @brief Huly QB-1437: the body limit of `http3_request_limits()` gave way to none where the owner had no
+ *        `max_http3_body_size()`; a client's owner that has that name alone is asked again for each piece of a response.
+ */
+TEST(Http3ConnectionDirect, AnOwnersBodyLimitCountsWhicheverHookTellsIt) {
+    {
+        LimitedServerOwner owner;
+        owner.limits.max_body_size = 4;
+        LimitedServerConnection server{owner, 1, LimitedServerConnection::role::server};
+        ASSERT_TRUE(server.bind_local_streams());
+        const auto post = [](std::vector<std::pair<std::string, std::string>> fields) {
+            fields.insert(fields.begin(), {{":method", "POST"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/upload"}});
+            return h3_headers_frame(0, fields);
+        };
+        ASSERT_TRUE(server.read_stream(0, post({{"content-length", "8"}}), false));
+        EXPECT_TRUE(stopped_without_error(owner, 0)) << "declared past the limit";
+        ASSERT_TRUE(server.read_stream(4, post({}), false));
+        ASSERT_TRUE(server.read_stream(4, h3_data_frame("01234567"), true));
+        EXPECT_TRUE(owner.requests.empty()) << "a body of 8 under a limit of 4";
+        ASSERT_TRUE(server.read_stream(8, post({}), false));
+        ASSERT_TRUE(server.read_stream(8, h3_data_frame("0123"), true));
+        EXPECT_EQ(owner.requests.size(), 1u) << "at the limit: served";
+    }
+    struct OlderClientOwner : ClientOwner {
+        std::uint64_t limit = 8;
+        [[nodiscard]] std::uint64_t
+        max_http3_body_size() const noexcept {
+            return limit;
+        }
+    };
+    for (const bool lowered : {false, true}) {
+        SCOPED_TRACE(lowered);
+        OlderClientOwner             owner;
+        connection<OlderClientOwner> client{owner, 1, connection<OlderClientOwner>::role::client};
+        ASSERT_TRUE(client.bind_local_streams());
+        ASSERT_TRUE(client.submit_request(0, get_to("/")));
+        ASSERT_TRUE(client.read_stream(0, h3_headers_frame(0, {{":status", "200"}}), false));
+        if (lowered)
+            owner.limit = 4;
+        ASSERT_TRUE(client.read_stream(0, h3_data_frame("01234567"), true));
+        EXPECT_EQ(owner.responses.size(), lowered ? 0u : 1u);
+    }
+}
+
 TEST(Http3ConnectionDirect, ServerAnswersFieldsOverTheLimitsWith431) {
     qb::http::request_limits limits;
     limits.max_header_name_length  = 8;

@@ -662,6 +662,7 @@ public:
             Http2ServerStream new_stream(stream_id, _initial_peer_window_size, this->get_initial_window_size_from_settings());
             auto              emp_res = _server_streams.emplace(stream_id, std::move(new_stream));
             stream_ptr                = &emp_res.first->second;
+            stream_ptr->limits        = request_limits_in_force(); // read as the request begins (Huly QB-1437)
             _highest_client_stream_id = _last_client_initiated_stream_id = std::max(_highest_client_stream_id, stream_id);
             request_progress(); // a request's first HEADERS: its header block has the whole timeout from here (Huly QB-1248)
             this->start_reset_window(*stream_ptr, end_stream && end_headers); // the Rapid Reset guard's (Huly QB-1282)
@@ -2460,12 +2461,10 @@ private:
         _current_header_block_fragment.clear(); // Clear for next use
         stream.expecting_continuation = false;
 
-        // The server's request limits (Huly QB-94), read as the request begins and kept for its body and its trailers: a
-        // change applies to the requests that follow (Huly QB-1437). A field name, a field value or a field count over
-        // them is answered 431, a `:path` over its own 414 -- once the block is known well-formed, a malformed one
-        // staying the stream error it is.
-        if (!is_trailers_block)
-            stream.limits = request_limits_in_force();
+        // The server's request limits (Huly QB-94), read at the request's first HEADERS and kept for its whole header block, its
+        // body and its trailers: a change applies to the requests that follow (Huly QB-1437). A field name, a field value or a
+        // field count over them is answered 431, a `:path` over its own 414 -- once the block is known well-formed, a malformed
+        // one staying the stream error it is.
         const qb::http::request_limits &limits             = stream.limits;
         std::size_t                     fields             = 0;
         bool                            fields_over_limits = over_header_list_size;

@@ -4694,6 +4694,26 @@ TEST(HTTP2ServerProtocol, ARequestKeepsTheLimitsItBeganUnder) {
     EXPECT_FALSE(emitted_header_blocks(io.output, 3).empty());
 }
 
+// The request begins at its first HEADERS frame, whatever CONTINUATION ends its header block (Huly QB-1437).
+TEST(HTTP2ServerProtocol, ARequestBeginsAtItsFirstHeadersFrame) {
+    CappedHttp2FakeIO    io;
+    CappedServerProtocol protocol(io);
+    io.limits.max_body_size = 8;
+    do_handshake(protocol, io);
+
+    const auto block = encode_hpack_headers(
+        {{":method", "POST"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/upload"}, {"content-length", "8"}});
+    const auto half = block.begin() + static_cast<std::ptrdiff_t>(block.size() / 2);
+    push_frame(io, FrameType::HEADERS, 0, 1, {block.begin(), half});
+    drive(protocol, io);
+    io.limits.max_body_size = 4;
+    push_frame(io, FrameType::CONTINUATION, qb::protocol::http2::FLAG_END_HEADERS, 1, {half, block.end()});
+    push_frame(io, FrameType::DATA, qb::protocol::http2::FLAG_END_STREAM, 1, {'0', '1', '2', '3', '4', '5', '6', '7'});
+    drive(protocol, io);
+    EXPECT_EQ(io.request_count, 1) << "judged under limits set after it began";
+    EXPECT_FALSE(last_rst_stream_error(io.output, 1).has_value());
+}
+
 // The cap is the server's: read live, so the next request is judged under a new value; 0 means none.
 TEST(HTTP2ServerProtocol, TheServerCapIsReadLiveAndZeroMeansNone) {
     CappedHttp2FakeIO    io;

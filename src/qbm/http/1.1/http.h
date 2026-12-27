@@ -786,14 +786,12 @@ public:
      * the setting keeps the defaults, `protocol_limits`' constants. Public because the protocol detects
      * it through a `requires`-expression, which would not see a private member.
      */
-    [[nodiscard]] qb::http::request_limits const &
-    http_request_limits() noexcept {
-        if constexpr (requires(Handler &h) { h.request_limits(); }) {
+    [[nodiscard]] qb::http::request_limits
+    http_request_limits() noexcept { // by value: a server's own may be made by its call (Huly QB-1437)
+        if constexpr (requires(Handler &h) { h.request_limits(); })
             return this->server().request_limits();
-        } else {
-            static constexpr qb::http::request_limits defaults{};
-            return defaults;
-        }
+        else
+            return {};
     }
 
     /**

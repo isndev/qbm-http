@@ -1796,26 +1796,33 @@ private:
         });
     }
 
-    /// The limits of a message that begins: those in force, and the body limit its owner sets, the largest size for none.
+    /// The limits of a message that begins: those in force. A server's owner may set its body limit apart
+    /// (`max_http3_body_size()`), which counts then; one with neither hook sets none, the largest size.
     [[nodiscard]] qb::http::request_limits
     limits_of_a_message_begun() const {
-        auto        limits = request_limits_in_force();
-        std::size_t body   = 0;
-        if constexpr (requires { _owner.max_http3_body_size(); }) // servers, and older transport owners
-            body = _owner.max_http3_body_size();
-        limits.max_body_size = body != 0 ? body : std::numeric_limits<std::size_t>::max();
+        auto limits = request_limits_in_force();
+        if constexpr (requires { _owner.max_http3_body_size(); })
+            limits.max_body_size = or_no_limit(_owner.max_http3_body_size());
+        else if constexpr (!requires { _owner.http3_request_limits(); })
+            limits.max_body_size = or_no_limit(0);
         return limits;
     }
+    [[nodiscard]] static constexpr std::size_t
+    or_no_limit(std::size_t const limit) noexcept {
+        return limit != 0 ? limit : std::numeric_limits<std::size_t>::max();
+    }
 
-    /// The body limit of the message on @p st, the largest size for none: a client's response limit, read now, or the one the
-    /// request began under.
+    /// The body limit of the message on @p st, the largest size for none: a client's response limit, read now under the name
+    /// its owner gives it, or the one the request began under.
     [[nodiscard]] std::size_t
     body_limit(stream_state const &st) const {
-        if constexpr (requires { _owner.max_body_size(); }) {
-            if (_role == role::client) {
-                const std::size_t limit = _owner.max_body_size();
-                return limit != 0 ? limit : std::numeric_limits<std::size_t>::max();
-            }
+        if (_role == role::client) {
+            if constexpr (requires { _owner.max_body_size(); })
+                return or_no_limit(_owner.max_body_size());
+            else if constexpr (requires { _owner.max_http3_body_size(); })
+                return or_no_limit(_owner.max_http3_body_size());
+            else
+                return or_no_limit(0);
         }
         return st.limits.max_body_size;
     }

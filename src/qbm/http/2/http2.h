@@ -752,19 +752,17 @@ public:
     /**
      * @brief Protocol hook: the request limits, the server's `request_limits()` read live (Huly QB-168, QB-94).
      *
-     * Read by both protocols this session can run: HTTP/2 when a request's header block ends, for the whole of that
+     * Read by both protocols this session can run: HTTP/2 at a request's first HEADERS frame, for the whole of that
      * request (Huly QB-1437), the HTTP/1.1 fallback when a request begins. A server without the setting keeps the
      * defaults, `protocol_limits`' constants. Public because the protocols detect it through a
      * `requires`-expression, which would not see a private member.
      */
-    [[nodiscard]] qb::http::request_limits const &
-    http_request_limits() noexcept {
-        if constexpr (requires(Handler &h) { h.request_limits(); }) {
+    [[nodiscard]] qb::http::request_limits
+    http_request_limits() noexcept { // by value: a server's own may be made by its call (Huly QB-1437)
+        if constexpr (requires(Handler &h) { h.request_limits(); })
             return this->server().request_limits();
-        } else {
-            static constexpr qb::http::request_limits defaults{};
-            return defaults;
-        }
+        else
+            return {};
     }
 
     /**
