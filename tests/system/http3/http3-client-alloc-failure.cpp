@@ -42,6 +42,7 @@
 #include <iostream>
 #include <memory>
 #include <new>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <span>
@@ -322,6 +323,8 @@ public:
 /// A server, a client connected to it with a request in flight that no one answers, and the client's backend replaced
 /// while the hook's allocation fails: the end owed. `why` says what was not reached.
 struct Planted {
+    enum class Result { ready, timed_out_before_arming, failed };
+
     qb::http3::Server<>                                           server;
     std::shared_ptr<qb::http::Context<qb::http3::DefaultSession>> held;
     std::uint16_t                                                 port = qb::http::test::ephemeral_udp_port();
@@ -329,7 +332,7 @@ struct Planted {
     std::shared_ptr<ArmedClient>                                  client;
     std::string                                                   why;
 
-    bool
+    Result
     plant(qb::duration const timeout = qb::duration::zero(), std::unique_ptr<qb::io::quic::backend> backend = nullptr) {
         server.router().get("/ok", [](auto ctx) {
             ctx->response().status() = qb::http::status::OK;
@@ -339,7 +342,7 @@ struct Planted {
         server.router().get("/held", [this](auto ctx) { held = std::move(ctx); });
         server.router().compile();
         if (!server.listen(qb::io::uri(origin(port)), qb::http::test::ssl_cert_path(), qb::http::test::ssl_key_path()))
-            return (why = "the server did not listen"), false;
+            return (why = "the server did not listen"), Result::failed;
         client = std::make_shared<ArmedClient>(origin(port));
         client->set_verify_peer(false);
         client->set_auto_reconnect(false);
@@ -348,23 +351,30 @@ struct Planted {
         const auto told = std::make_shared<int>(-1); // shared: a connect() still under way when this gives up is told later
         if (!client->connect([told](bool ok, std::string const &) { *told = ok ? 1 : 0; }) || !pump([&told] { return *told >= 0; })
             || *told != 1)
-            return (why = "the client did not connect"), false;
+            return (why = "the client did not connect"), Result::failed;
         if (!client->push_request(qb::http::Request{qb::io::uri(origin(port) + "/held")},
                                   [this](qb::http::Response response) { in_flight.take(std::move(response)); }))
-            return (why = "the request was refused"), false;
-        if (!pump([&] { return held != nullptr; }))
-            return (why = "the request never reached the server"), false;
+            return (why = "the request was refused"), Result::failed;
+        if (!pump([&] { return held != nullptr || in_flight.count != 0; }))
+            return (why = "the request never reached the server"), Result::failed;
+        if (in_flight.count != 0) {
+            why = "answered before arming the allocation failure: " + in_flight.text();
+            if (in_flight.count == 1 && in_flight.status == 408 && in_flight.failure == qb::http::client_errc::timeout
+                && timeout > qb::duration::zero())
+                return Result::timed_out_before_arming;
+            return Result::failed;
+        }
         if (!fill_the_queue_to_its_block_end())
-            return (why = "no defer() allocated: the queue's blocks cannot be found"), false;
+            return (why = "no defer() allocated: the queue's blocks cannot be found"), Result::failed;
         client->armed = true;
         client->set_backend(backend ? std::move(backend) : qb::io::quic::make_native_backend());
         if (!client->reached)
-            return (why = "the hook made no allocation, or another failed first"), false;
+            return (why = "the hook made no allocation, or another failed first"), Result::failed;
         if (!ClientTestPeer::owes_an_end(*client) || !ClientTestPeer::ending(*client) || client->is_connected())
-            return (why = "the client was not left owing the end"), false;
+            return (why = "the client was not left owing the end"), Result::failed;
         if (in_flight.count != 0)
-            return (why = "told from inside set_backend()"), false;
-        return true;
+            return (why = "told from inside set_backend()"), Result::failed;
+        return Result::ready;
     }
     ~Planted() {
         held.reset();
@@ -513,7 +523,7 @@ protected:
 // `connection_closed` (written), the one pushed `unavailable` (queued behind the end: safe to send again), each once.
 TEST_F(Http3ClientAllocFailure, APushPaysTheOwedEnd) {
     Planted planted;
-    ASSERT_TRUE(planted.plant()) << planted.why;
+    ASSERT_EQ(planted.plant(), Planted::Result::ready) << planted.why;
     Answer pushed;
     ASSERT_TRUE(planted.client->push_request(qb::http::Request{qb::io::uri(http3_client_alloc_failure_test::origin(planted.port) + "/ok")},
                                              [&pushed](qb::http::Response response) { pushed.take(std::move(response)); }));
@@ -532,7 +542,7 @@ TEST_F(Http3ClientAllocFailure, APushPaysTheOwedEnd) {
 // A batch pays it the same way.
 TEST_F(Http3ClientAllocFailure, ABatchPaysTheOwedEnd) {
     Planted planted;
-    ASSERT_TRUE(planted.plant()) << planted.why;
+    ASSERT_EQ(planted.plant(), Planted::Result::ready) << planted.why;
     std::vector<qb::http::Request> members;
     members.emplace_back(qb::io::uri(http3_client_alloc_failure_test::origin(planted.port) + "/ok"));
     members.emplace_back(qb::io::uri(http3_client_alloc_failure_test::origin(planted.port) + "/ok"));
@@ -554,7 +564,7 @@ TEST_F(Http3ClientAllocFailure, ABatchPaysTheOwedEnd) {
 // request in flight fails `connection_closed`, then the held connect dials and is told `true`, and a request is served.
 TEST_F(Http3ClientAllocFailure, AConnectPaysTheOwedEnd) {
     Planted planted;
-    ASSERT_TRUE(planted.plant()) << planted.why;
+    ASSERT_EQ(planted.plant(), Planted::Result::ready) << planted.why;
     int  told = 0;
     bool ok   = false;
     ASSERT_TRUE(planted.client->connect([&](bool up, std::string const &) {
@@ -577,7 +587,7 @@ TEST_F(Http3ClientAllocFailure, AConnectPaysTheOwedEnd) {
 // the end finds that told and runs nothing more: nothing owed, nothing under way.
 TEST_F(Http3ClientAllocFailure, ADisconnectPaysTheOwedEnd) {
     Planted planted;
-    ASSERT_TRUE(planted.plant()) << planted.why;
+    ASSERT_EQ(planted.plant(), Planted::Result::ready) << planted.why;
     planted.client->disconnect();
     EXPECT_FALSE(ClientTestPeer::owes_an_end(*planted.client)) << "disconnect() did not schedule the owed end";
     ASSERT_TRUE(pump([&] { return planted.in_flight.count > 0; })) << planted.in_flight.text();
@@ -590,13 +600,14 @@ TEST_F(Http3ClientAllocFailure, ADisconnectPaysTheOwedEnd) {
 // No call of the program's: the request's timeout pays it -- its timer schedules the end, then fails its request, 408;
 // on the client's turn the end runs with nothing left to tell.
 TEST_F(Http3ClientAllocFailure, ARequestsTimeoutPaysTheOwedEnd) {
-    // The timeout runs from the push: a host that holds the loop for all of it ends the request before the end is owed, and
-    // the case is set up again, with twice the time.
+    // Only a timeout observed before arming the allocation failure gets another attempt.
     std::optional<Planted> attempt;
     for (auto timeout = 1s; timeout <= 8s; timeout *= 2) {
         attempt.emplace();
-        if (attempt->plant(timeout))
+        const auto result = attempt->plant(timeout);
+        if (result == Planted::Result::ready)
             break;
+        ASSERT_EQ(result, Planted::Result::timed_out_before_arming) << attempt->why;
         ASSERT_LT(timeout, 8s) << attempt->why;
     }
     Planted &planted = *attempt;
@@ -604,6 +615,7 @@ TEST_F(Http3ClientAllocFailure, ARequestsTimeoutPaysTheOwedEnd) {
     static_cast<void>(pump([] { return false; }, 100ms));
     std::cout << "[owed end] a request's timeout: in flight " << planted.in_flight.text() << std::endl;
     EXPECT_EQ(planted.in_flight.count, 1);
+    EXPECT_EQ(planted.in_flight.status, 408) << planted.in_flight.text();
     EXPECT_EQ(planted.in_flight.failure, client_errc::timeout) << planted.in_flight.text();
     EXPECT_FALSE(ClientTestPeer::owes_an_end(*planted.client)) << "the timeout did not pay the owed end";
     EXPECT_FALSE(ClientTestPeer::ending(*planted.client)) << "the end never ran";
@@ -617,7 +629,7 @@ TEST_F(Http3ClientAllocFailure, AnEventTheLoopDeliversPaysTheOwedEnd) {
     auto    eventful = std::make_unique<http3_client_alloc_failure_test::Eventful>();
     auto   *raw      = eventful.get();
     raw->armed       = true;
-    ASSERT_TRUE(planted.plant(qb::duration::zero(), std::move(eventful))) << planted.why;
+    ASSERT_EQ(planted.plant(qb::duration::zero(), std::move(eventful)), Planted::Result::ready) << planted.why;
     planted.held->response().status() = qb::http::status::OK; // the server answers: a datagram for the client's socket
     planted.held->complete();
     ASSERT_TRUE(pump([&] { return planted.in_flight.count > 0; }, 3000ms)) << planted.in_flight.text();
@@ -631,7 +643,7 @@ TEST_F(Http3ClientAllocFailure, AnEventTheLoopDeliversPaysTheOwedEnd) {
 // The destruction: the request in flight is told there, once, as every request at a client's destruction.
 TEST_F(Http3ClientAllocFailure, TheDestructionTellsTheRequestInFlight) {
     Planted planted;
-    ASSERT_TRUE(planted.plant()) << planted.why;
+    ASSERT_EQ(planted.plant(), Planted::Result::ready) << planted.why;
     planted.client.reset();
     static_cast<void>(pump([] { return false; }, 50ms));
     std::cout << "[owed end] the destruction: in flight " << planted.in_flight.text() << std::endl;
@@ -723,7 +735,7 @@ TEST_F(Http3ClientAllocFailure, WhatADestructorAsksUnderTheDestructionIsAnswered
 // behind an owed end, and the end stays owed; a third call, memory back, schedules it: run once.
 TEST_F(Http3ClientAllocFailure, ASecondFailureAtAPushAnswersItAtOnceAndAThirdCallEndsOnce) {
     Planted planted;
-    ASSERT_TRUE(planted.plant()) << planted.why;
+    ASSERT_EQ(planted.plant(), Planted::Result::ready) << planted.why;
     Answer                                  refused, third;
     qb::http::Request                       request{qb::io::uri(http3_client_alloc_failure_test::origin(planted.port) + "/ok")};
     std::function<void(qb::http::Response)> callback = [&refused](qb::http::Response response) {
@@ -751,7 +763,7 @@ TEST_F(Http3ClientAllocFailure, ASecondFailureAtAPushAnswersItAtOnceAndAThirdCal
 // it once.
 TEST_F(Http3ClientAllocFailure, ASecondFailureAtABatchAnswersItAtOnceAndAThirdCallEndsOnce) {
     Planted planted;
-    ASSERT_TRUE(planted.plant()) << planted.why;
+    ASSERT_EQ(planted.plant(), Planted::Result::ready) << planted.why;
     std::vector<qb::http::Request> members;
     members.emplace_back(qb::io::uri(http3_client_alloc_failure_test::origin(planted.port) + "/ok"));
     members.emplace_back(qb::io::uri(http3_client_alloc_failure_test::origin(planted.port) + "/ok"));
@@ -783,7 +795,7 @@ TEST_F(Http3ClientAllocFailure, ASecondFailureAtABatchAnswersItAtOnceAndAThirdCa
 // The same at connect(): false, its callback told so once (Huly QB-1284); a third call ends the connection once.
 TEST_F(Http3ClientAllocFailure, ASecondFailureAtAConnectIsFalseAndAThirdCallEndsOnce) {
     Planted planted;
-    ASSERT_TRUE(planted.plant()) << planted.why;
+    ASSERT_EQ(planted.plant(), Planted::Result::ready) << planted.why;
     int told = 0;
     http3_client_alloc_failure_test::arm(1);
     const bool started = planted.client->connect([&told](bool ok, std::string const &) {
