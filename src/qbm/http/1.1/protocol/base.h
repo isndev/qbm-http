@@ -1411,6 +1411,8 @@ public:
             // `error_pos` is an absolute pointer into the same buffer, so it stays correct regardless of where this pass started.
             body_offset   = static_cast<std::size_t>(_http_obj.error_pos - buf);
             header_parsed = 0;
+            if (body_offset > _read_cap) [[unlikely]]
+                return refuse_header_section(); // alone past what the io takes of a message: 431, not an end without an answer (Huly QB-1435)
         }
 
         if constexpr (std::remove_const_t<Trait>::type == HTTP_RESPONSE) {
@@ -1428,8 +1430,16 @@ public:
             _http_obj.resume();
             const auto ret = _http_obj.parse(this->_io.in().begin() + body_offset, this->_io.in().size() - body_offset);
             if (ret == HPE_CB_MESSAGE_COMPLETE) {
-                body_offset = 0;
-                return _http_obj.error_pos - this->_io.in().begin();
+                body_offset     = 0;
+                const auto size = static_cast<std::size_t>(_http_obj.error_pos - this->_io.in().begin());
+                // The body's ceiling has judged the content. The framing loop judges the size it is told, the header section and
+                // the chunks' framing with it when one read brought them all: told whole, it ended without an answer a request
+                // it serves when two reads bring it. The parser holds the message: its last octet stands for it (Huly QB-1435).
+                if (size > _read_cap) [[unlikely]] {
+                    this->_io.in().free_front(size - 1);
+                    return 1;
+                }
+                return size;
             }
             if (ret == HPE_OK) {
                 body_offset = 0;        // llhttp read it all and keeps no pointer into it: the parser holds the body, the fields,
