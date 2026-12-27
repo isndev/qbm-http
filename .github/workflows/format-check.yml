@@ -121,3 +121,14 @@ jobs:
             exit 1
           fi
           echo "all $(grep -c . "${RUNNER_TEMP}/format-scope.txt") files in scope are clang-format-${LLVM_VERSION} clean"
+
+      # qb's own guards of the awaiters, over this module's sources: pure Python, no toolchain. Each root is
+      # NAME:MIN_FILES:MIN_AWAITERS, floors under which a scan that found nothing would pass (Huly QB-1374).
+      - name: Awaiters - every await_suspend says first what its coroutine waits on
+        run: ./.qb-tools/scripts/check-awaiter-tracking.py src:130:2
+
+      - name: Awaiters - no await_suspend that can throw returns void
+        run: ./.qb-tools/scripts/check-awaiter-return.py src:130:2
+
+      - name: Awaiters - every awaiter with a destructor deletes its copy
+        run: ./.qb-tools/scripts/check-awaiter-copy.py src:130:2
