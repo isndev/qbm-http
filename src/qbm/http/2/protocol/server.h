@@ -2014,6 +2014,15 @@ public:
     }
 
 private:
+    /// Whether the io says that the connection is no longer its own (http2_connection_left()); one that says nothing holds it.
+    [[nodiscard]] bool
+    connection_left() noexcept {
+        if constexpr (requires(IO_Handler &io) { io.http2_connection_left(); })
+            return this->get_io_handler().http2_connection_left();
+        else
+            return false;
+    }
+
     uint32_t
     sweep_streams(std::chrono::steady_clock::time_point now, qb::duration max_idle, qb::duration max_incomplete, qb::duration max_unanswered) {
         // A connection that has ended has nothing to reset: no frame leaves it (send_rst_stream()), so a stream past
@@ -2098,11 +2107,14 @@ private:
             _server_streams.erase(stream_id); // idempotent safety net (reclaims if send_rst_stream didn't, e.g. !ok())
             cleaned_count++;
             // The reset's observer cancelled a context: a hook of it may have cleared the io's protocols. This one is
-            // then retired -- alive until its caller's pass ends -- and sends nothing more.
-            if (retired())
+            // then retired -- alive until its caller's pass ends -- and sends nothing more. Or it handed the connection
+            // over: nothing is sent through this io any more (Huly QB-1434).
+            if (retired() || connection_left())
                 break;
         }
         serving.reset();
+        if (connection_left())
+            return cleaned_count;
 
         if (cleaned_count)
             _progress.turns_due = true;

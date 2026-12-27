@@ -1268,9 +1268,7 @@ public:
                 if (it->second)                                                             // session again, and finds its table
                     it->second->cancel(qb::http::detail::cancel_cause::session_extracted);  // empty (Huly QB-1246); one walk
         }
-        // The read pass this handler may run in ends here: the frames the input holds behind the request open no stream, and
-        // are neither served nor refused on a transport that has left (Huly QB-1434).
-        this->pause_reading();
+        http2_handed_over();
     }
 
     /**
@@ -1282,6 +1280,16 @@ public:
     void
     http2_extracted() {
         on(qb::io::async::event::extracted{});
+    }
+
+    /// Server hook (Huly QB-1434): the transport has left. The read pass the extraction may run in ends here: the frames the input
+    /// holds behind the request open no stream, and are neither served nor refused. The server calls it after every extraction: a
+    /// session class may answer `event::extracted` itself.
+    void
+    http2_handed_over() noexcept {
+        if (!_connection_left)
+            _connection_left = qb::http::detail::cancel_cause::session_extracted;
+        this->pause_reading();
     }
 
     /// The connection ended: every stream's producer is told, then every context is cancelled -- the table out of the
@@ -1654,14 +1662,15 @@ public:
         // io_handler runs the session's on(event::extracted) itself when its probe sees it. A session class that
         // declares an on() of its own hides that handler from the probe, public as it is (C++ name hiding ignores
         // access): it is run from here then, before the transport leaves, as the HTTP/1.1 server does (Huly QB-1182).
+        const auto it      = this->sessions().find(ident);
+        const auto session = it != this->sessions().end() ? it->second : nullptr; // its handler cancels contexts whose hooks may change them
         if constexpr (!qb::has_on<Session, qb::io::async::event::extracted>) {
-            const auto it = this->sessions().find(ident);
-            if (it != this->sessions().end() && it->second) {
-                const auto session = it->second; // its handler cancels contexts whose hooks may change the sessions
+            if (session)
                 session->http2_extracted();
-            }
         }
         auto extracted = qb::io::async::io_handler<Derived, Session>::extractSession(ident);
+        if (extracted.second && session)
+            session->http2_handed_over();
         if (_drain.pending() && !a_session_takes_part())
             _drain.report(qb::http::drain_outcome::drained, "HTTP/2");
         return extracted;

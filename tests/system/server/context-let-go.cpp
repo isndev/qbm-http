@@ -461,7 +461,7 @@ protected:
         const auto                                 origin = Protocol::listen(*this->server);
         qb::io::tcp::socket                        raw;
         std::shared_ptr<typename Protocol::Client> client;
-        if constexpr (std::is_same_v<Protocol, Http1>) {
+        if constexpr (std::is_base_of_v<Http1, Protocol>) {
             const std::string both = "GET /over HTTP/1.1\r\nHost: h\r\n\r\n" + second;
             EXPECT_EQ(raw.connect(qb::io::uri(origin)), 0);
             EXPECT_EQ(raw.write(both.data(), both.size()), static_cast<int>(both.size()));
@@ -479,7 +479,10 @@ protected:
             return true; // what failed above is the case's answer
         EXPECT_EQ(this->session->out().size(), this->output_at_handover) << "refused on a session that has no connection left";
         const bool shown = this->session->in().size() != 0;
-        if constexpr (std::is_same_v<Protocol, Http1>) {
+        if constexpr (requires { this->session->told; }) {
+            EXPECT_TRUE(this->session->told) << "the case proves nothing: the module's session heard of the hand-over";
+        }
+        if constexpr (std::is_base_of_v<Http1, Protocol>) {
             if (shown) {
                 EXPECT_EQ(this->session->in().size(), second.size()) << "read on after its connection left";
             }
@@ -501,7 +504,8 @@ protected:
     }
 };
 
-using HandedOverOnOneRead = ::testing::Types<Http1, Http2>; // the fallback serves one exchange a connection
+// The fallback serves one exchange a connection. A session class may answer its hand-over itself (Huly QB-1434).
+using HandedOverOnOneRead = ::testing::Types<Http1, Http2, Http1OwnHandover, Http2OwnHandover>;
 TYPED_TEST_SUITE(HandedOverWithOneBehind, HandedOverOnOneRead, Names);
 
 } // namespace context_let_go_test

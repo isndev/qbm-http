@@ -592,9 +592,7 @@ private:
         clear_queue();
         _ready_response.reset();
         _refusal_status = 0;
-        // Last, for a queue emptied above may resume the reading: the read pass this handler may run in ends here. What the
-        // input holds behind the request is not framed, neither served nor refused on a transport that has left (Huly QB-1434).
-        this->pause_reading();
+        http1_handed_over();
     }
 
     /**
@@ -726,6 +724,18 @@ public:
     void
     http1_extracted() {
         on(qb::io::async::event::extracted{});
+    }
+
+    /**
+     * @brief Server hook (Huly QB-1434): the transport has left. The read pass the extraction may run in ends here: what the
+     *        input holds behind the request is not framed, neither served nor refused. The server calls it after every
+     *        extraction: a session class may answer `event::extracted` itself.
+     */
+    void
+    http1_handed_over() noexcept {
+        if (!_connection_left)
+            _connection_left = qb::http::detail::cancel_cause::session_extracted;
+        this->pause_reading();
     }
 
     /**
@@ -1329,14 +1339,15 @@ public:
         // io_handler runs the session's on(event::extracted) itself when its probe sees it. A session class that
         // declares an on() of its own hides that handler from the probe (C++ name hiding): it is run from here
         // then, before the transport leaves, so every HTTP/1.1 session is extracted the same way (Huly QB-1182).
+        const auto it      = this->sessions().find(ident);
+        const auto session = it != this->sessions().end() ? it->second : nullptr; // its handler may cancel a context whose hooks change them
         if constexpr (!qb::has_on<Session, qb::io::async::event::extracted>) {
-            const auto it = this->sessions().find(ident);
-            if (it != this->sessions().end() && it->second) {
-                const auto session = it->second; // its handler may cancel a context whose hooks change the sessions
+            if (session)
                 session->http1_extracted();
-            }
         }
         auto extracted = qb::io::async::io_handler<Derived, Session>::extractSession(ident);
+        if (extracted.second && session)
+            session->http1_handed_over();
         if (_drain.pending() && !a_session_takes_part())
             _drain.report(qb::http::drain_outcome::drained, "HTTP/1.1");
         return extracted;

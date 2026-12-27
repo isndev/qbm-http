@@ -5548,8 +5548,8 @@ using Raw = qb::http::test::Http2RawClient;
 struct Seen {
     std::atomic<bool>          extracted{false};
     std::atomic<bool>          done{false};
-    std::atomic<std::uint64_t> mark{0};
-    std::atomic<std::uint64_t> later{0};
+    std::atomic<std::uint64_t> left{0};  ///< what the session had been given to write when it was extracted
+    std::atomic<std::uint64_t> later{0}; ///< and once every tick of its sweep would have run
     std::atomic<int>           cancelled{0};
 };
 
@@ -5580,9 +5580,9 @@ public:
             extract_once    = false;
             auto session    = context.session();
             auto transfer   = extractSession(session->id());
+            seen->left      = session->appended_total();
             seen->extracted = transfer.second;
             taken.emplace(std::move(transfer.first));
-            qb::io::async::callback([session, observed = seen] { observed->mark = session->appended_total(); }, std::chrono::milliseconds(100));
             qb::io::async::callback(
                 [session, observed = seen] {
                     observed->later = session->appended_total();
@@ -5637,8 +5637,8 @@ TEST(Http2StreamSweepExtraction, NoTickRunsOnASessionExtractedUnderTheSweep) {
         // The third request was dispatched before the extraction -- its context cancelled with the two others --: it is
         // the stream a later tick would have reset. Sent after, the case would pass whatever the sweep did.
         ASSERT_GE(seen.cancelled.load(), 3) << "the third request came after the extraction: the case proves nothing";
-        EXPECT_EQ(seen.later.load(), seen.mark.load())
-            << "a tick ran on the extracted session and wrote " << (seen.later.load() - seen.mark.load()) << " octets into it";
+        EXPECT_EQ(seen.later.load(), seen.left.load()) << "the sweep that extracted the session, or a tick after it, wrote "
+                                                       << (seen.later.load() - seen.left.load()) << " octets into it";
     });
 }
 

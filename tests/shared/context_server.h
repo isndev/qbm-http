@@ -59,20 +59,23 @@ struct Http1 {
     struct Server : qb::http::use<Server>::server<Session> {};
     using Client = qb::http1::Client;
 
+    template <typename Program>
     static std::string
-    listen(Server &server) {
+    listen(Program &server) {
         const auto origin = "http://127.0.0.1:" + std::to_string(qb::http::test::ephemeral_port());
         EXPECT_TRUE(server.listen(qb::io::uri(origin)));
         server.start();
         return origin;
     }
     /// What a program has to take a context from its session: the transport leaves for another owner.
+    template <typename Program, typename Its>
     static void
-    let_go(Server &server, Session &session, std::uint64_t) {
+    let_go(Program &server, Its &session, std::uint64_t) {
         static_cast<void>(server.extractSession(session.id()));
     }
+    template <typename Program, typename Its>
     static void
-    disconnect(Server &, Session &session) {
+    disconnect(Program &, Its &session) {
         session.disconnect();
     }
 };
@@ -86,21 +89,54 @@ struct Http2 {
     struct Server : qb::http2::use<Server>::server<Session> {};
     using Client = qb::http2::Client;
 
+    template <typename Program>
     static std::string
-    listen(Server &server) {
+    listen(Program &server) {
         const auto origin = "https://127.0.0.1:" + std::to_string(qb::http::test::ephemeral_port());
         EXPECT_TRUE(server.listen(qb::io::uri(origin), qb::http::test::ssl_cert_path(), qb::http::test::ssl_key_path()));
         server.start();
         return origin;
     }
+    template <typename Program, typename Its>
     static void
-    let_go(Server &, Session &session, std::uint64_t const stream) {
+    let_go(Program &, Its &session, std::uint64_t const stream) {
         static_cast<void>(session.reset_stream(static_cast<std::uint32_t>(stream)));
     }
+    template <typename Program, typename Its>
     static void
-    disconnect(Server &, Session &session) {
+    disconnect(Program &, Its &session) {
         session.disconnect();
     }
+};
+
+/// Servers whose session classes answer the hand-over of their connection themselves, in place of the module's sessions.
+struct Http1OwnHandover : Http1 {
+    static constexpr const char *name = "Http1OwnHandover";
+    struct Server;
+    struct Session : qb::http::use<Session>::session<Server> {
+        bool told = false;
+        explicit Session(Server &server)
+            : session(server) {}
+        void
+        on(qb::io::async::event::extracted &&) {
+            told = true;
+        }
+    };
+    struct Server : qb::http::use<Server>::server<Session> {};
+};
+struct Http2OwnHandover : Http2 {
+    static constexpr const char *name = "Http2OwnHandover";
+    struct Server;
+    struct Session : qb::http2::use<Session>::session<Server> {
+        bool told = false;
+        explicit Session(Server &server)
+            : session(server) {}
+        void
+        on(qb::io::async::event::extracted &&) {
+            told = true;
+        }
+    };
+    struct Server : qb::http2::use<Server>::server<Session> {};
 };
 
 /// The HTTP/2 server, met by a client that speaks HTTP/1.1 alone.
@@ -139,10 +175,13 @@ struct Names {
     template <typename Protocol>
     static std::string
     GetName(int) {
-        return std::is_same_v<Protocol, Http1>          ? "Http1"
-               : std::is_same_v<Protocol, Http2>        ? "Http2"
-               : std::is_same_v<Protocol, Http1OnHttp2> ? "Http1OnHttp2"
-                                                        : "Http3";
+        if constexpr (requires { Protocol::name; })
+            return Protocol::name;
+        else
+            return std::is_same_v<Protocol, Http1>          ? "Http1"
+                   : std::is_same_v<Protocol, Http2>        ? "Http2"
+                   : std::is_same_v<Protocol, Http1OnHttp2> ? "Http1OnHttp2"
+                                                            : "Http3";
     }
 };
 #if defined(QB_HAS_QUIC)
