@@ -142,7 +142,8 @@ public:
     /// one, which once its header section is read fails for nothing else but memory. A response there was no memory to keep --
     /// a field, a chunk, the body --: that, the failure `std::errc::not_enough_memory`. qb-io's read cap, with the value the io
     /// has, when the body met it -- a limit of none, or one raised past the cap: a declared length the cap cannot hold behind
-    /// its header section, a chunked body's octets -- or when the connection ended for a full input buffer (`buffer_overflow`,
+    /// its header section, a chunked body's octets --, when the header section alone is past it (Huly QB-1435), or when the connection ended
+    /// for a full input buffer (`buffer_overflow`,
     /// @p event's reason) once the header section was read. A header or a trailer section longer than its field limits allow,
     /// with that bound (Huly QB-1280). A limit of none is never named. Once the header section was read, the error the peer's
     /// end came with, whatever frames the body -- a reset, a TLS failure, the loop's kill, or over TLS the close_notify that
@@ -187,6 +188,8 @@ public:
             return {
                 reason_text("HTTP/1.1 response refused: there is no memory to keep it"), std::make_error_code(std::errc::not_enough_memory)
             };
+        if (this->header_past_cap())
+            return capped();
         if (const auto section = this->_http_obj.section_cut(); section != 0)
             return {
                 reason_text("HTTP/1.1 response ", this->_http_obj.headers_completed() ? "trailer" : "header", " section exceeds the ",

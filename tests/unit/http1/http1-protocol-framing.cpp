@@ -3710,7 +3710,113 @@ struct BoundedServerFakeIO : http1_qb1280_framing_test::CappedServerFakeIO {
         return bound;
     }
 };
+
+/// A client's, its bound far below its read cap.
+struct BoundedClientFakeIO {
+    using base_io_t = BoundedClientFakeIO;
+    qb::allocator::pipe<char> input;
+
+    qb::allocator::pipe<char> &
+    in() noexcept {
+        return input;
+    }
+    [[nodiscard]] std::size_t
+    max_message_size() const noexcept {
+        return 128;
+    }
+    [[nodiscard]] std::size_t
+    max_read_buffer_size() const noexcept {
+        return 64 * 1024;
+    }
+    void
+    on(qb::http::Response &&) {}
+};
 } // namespace http1_qb1380_message_bound_test
+
+/**
+ * @test A header section at the bound on a message, and not ended there, is answered 431
+ * @brief Huly QB-1435: the parser waited for the rest of it. The connection ended without an answer when the rest came, on its
+ *        full input buffer or on the size of the message. One that ends at the bound is served.
+ */
+TEST(Http1ProtocolFraming, AHeaderSectionThatReachesTheBoundOnAMessageUnendedIsRefused) {
+    using http1_qb1380_message_bound_test::BoundedServerFakeIO;
+    const std::string line = "GET / HTTP/1.1\r\nHost: h\r\nx-pad: ";
+    for (const bool buffer : {false, true}) {
+        SCOPED_TRACE(buffer ? "the read buffer's cap" : "the program's bound");
+        for (const std::size_t past : {0u, 1u}) {
+            SCOPED_TRACE(past);
+            BoundedServerFakeIO                             io;
+            qb::protocol::http::server<BoundedServerFakeIO> proto(io);
+            io.bound               = buffer ? 4096 : 1024;
+            io.cap                 = buffer ? 1024 : 2048;
+            const std::string wire = line + std::string(1024 - 4 + past - line.size(), 'a') + "\r\n\r\n";
+            ASSERT_EQ(wire.size(), 1024 + past);
+            feed(io, std::string_view(wire).substr(0, 1023));
+            EXPECT_EQ(step(proto, io), 0u);
+            EXPECT_TRUE(io.refusals.empty()) << "it may end at the bound yet";
+            feed(io, std::string_view(wire).substr(1023, 1));
+            const auto size = step(proto, io);
+            if (past != 0)
+                EXPECT_EQ(io.refusals, std::vector<int>{431}) << "it waits for an octet its io will not take";
+            else
+                EXPECT_EQ(size, 1024u);
+            EXPECT_EQ(io.request_count, past != 0 ? 0 : 1);
+        }
+    }
+}
+
+/**
+ * @test A response's header section past the client's bound on a message fails with that bound
+ * @brief Huly QB-1435: it was told as a trailer section past the limits of its fields, one that was never read.
+ */
+TEST(Http1ProtocolFraming, AResponsesHeaderSectionPastTheBoundOnAMessageFailsNamingIt) {
+    using http1_qb1380_message_bound_test::BoundedClientFakeIO;
+    const std::string head = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nx-pad: " + std::string(150, 'a');
+    for (const bool ended : {true, false}) {
+        SCOPED_TRACE(ended ? "ended" : "not ended");
+        BoundedClientFakeIO                             io;
+        qb::protocol::http::client<BoundedClientFakeIO> proto(io);
+        feed(io, ended ? head + "\r\n\r\n" : head);
+        EXPECT_EQ(proto.getMessageSize(), 0u);
+        EXPECT_FALSE(proto.ok());
+        qb::io::async::event::disconnected event;
+        event.reason   = static_cast<int>(qb::io::async::event::disconnect_reason::protocol_error);
+        const auto why = proto.cut_of(event);
+        EXPECT_EQ(why.failure, qb::http::client_errc::read_cap) << why.text;
+        EXPECT_NE(why.text.find("cap of 128 bytes"), std::string::npos) << why.text;
+    }
+}
+
+/**
+ * @test A bound lowered while a chunked body comes does not judge it by how its reads were cut
+ * @brief Huly QB-1435: the framing loop judges each size it is told by the bound in force. The last read, whole, was told by
+ *        its octets, framing counted: the connection ended without an answer, where two reads of them served the request.
+ */
+TEST(Http1ProtocolFraming, ABoundLoweredUnderAChunkedBodyDoesNotCountItsFraming) {
+    using namespace http1_qb1280_read_cap_test;
+    using http1_qb1380_message_bound_test::BoundedServerFakeIO;
+    const std::string last = "7f\r\n" + std::string(127, 'x') + "\r\n0\r\n\r\n";
+    for (const std::size_t cut : {std::size_t{0}, last.size() - 5}) {
+        SCOPED_TRACE(cut);
+        BoundedServerFakeIO                             io;
+        qb::protocol::http::server<BoundedServerFakeIO> proto(io);
+        io.bound = 2048;
+        feed(io, head);
+        ASSERT_EQ(step(proto, io), 0u);
+        io.bound = 128;
+        if (cut != 0) {
+            feed(io, std::string_view(last).substr(0, cut));
+            ASSERT_EQ(step(proto, io), 0u);
+        }
+        feed(io, std::string_view(last).substr(cut));
+        const auto size = step(proto, io);
+        EXPECT_GT(size, 0u);
+        EXPECT_LE(size, io.bound) << "the framing loop ends the connection on this size";
+        ASSERT_EQ(io.request_count, 1);
+        EXPECT_EQ(io.last_request->body().size(), 127u);
+        EXPECT_EQ(io.in().size(), 0u);
+    }
+}
 
 /**
  * @test A program's bound on a message holds a chunked body as it does a declared one

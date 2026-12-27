@@ -1228,6 +1228,9 @@ class base : public qb::io::async::AProtocol<IO_Handler> {
     /// its framing -- the refused body is not read -- so every byte that follows is dropped until the connection ends.
     bool _refused = false;
 
+    /// That refusal is of a header section past what the io takes of a message (refuse_header_past_cap()).
+    bool _header_past_cap = false;
+
     /// The message failed. A request the parser refuses is answered its refusal_status() -- a limit, its target, Host, its
     /// version, its framing -- and one llhttp refuses as malformed 400 (RFC 9112 §2.2, §3, §6.3; QB-1177, QB-1248): it goes to
     /// the io (`http1_refuse_request`), which answers it and ends the connection. An io that cannot answer closes it.
@@ -1255,6 +1258,12 @@ class base : public qb::io::async::AProtocol<IO_Handler> {
     }
 
 protected:
+    /// Whether the message was refused for a header section past what the io takes of a message: a client's error names that cap.
+    [[nodiscard]] bool
+    header_past_cap() const noexcept {
+        return _header_past_cap;
+    }
+
     /// Refuses the message onMessage() was given, for which there is no memory: its io answers @p status and ends the
     /// connection, as fail_message() has it do -- what follows the message is dropped by the next getMessageSize(), the
     /// message itself by the read loop, which counted its octets already. An io that cannot answer is closed (Huly QB-1284).
@@ -1401,6 +1410,8 @@ public:
             if (ret == HPE_OK) {
                 if (total > bound) [[unlikely]]
                     return refuse_header_section();
+                if (total >= _read_cap) [[unlikely]]
+                    return refuse_header_past_cap(); // it needs an octet more than the io takes of a message
                 // Header block still incomplete — remember how far llhttp has consumed so the next arrival feeds only what is new.
                 header_parsed = total;
                 return 0;
@@ -1412,7 +1423,7 @@ public:
             body_offset   = static_cast<std::size_t>(_http_obj.error_pos - buf);
             header_parsed = 0;
             if (body_offset > _read_cap) [[unlikely]]
-                return refuse_header_section(); // alone past what the io takes of a message: 431, not an end without an answer (Huly QB-1435)
+                return refuse_header_past_cap();
         }
 
         if constexpr (std::remove_const_t<Trait>::type == HTTP_RESPONSE) {
@@ -1435,7 +1446,8 @@ public:
                 // The body's ceiling has judged the content. The framing loop judges the size it is told, the header section and
                 // the chunks' framing with it when one read brought them all: told whole, it ended without an answer a request
                 // it serves when two reads bring it. The parser holds the message: its last octet stands for it (Huly QB-1435).
-                if (size > _read_cap) [[unlikely]] {
+                // The loop's cap is the one in force now, which a program may have lowered since the message began.
+                if (size > std::min(_read_cap, read_cap())) [[unlikely]] {
                     this->_io.in().free_front(size - 1);
                     return 1;
                 }
@@ -1517,6 +1529,7 @@ public:
         header_parsed    = 0;
         _close_delimited = false;
         _refused         = false;
+        _header_past_cap = false;
         _http_obj.reset();
     }
 
@@ -1549,6 +1562,14 @@ private:
     refuse_header_section() noexcept {
         _http_obj.refuse_header_section();
         return fail_message();
+    }
+
+    /// The header section, ended or not, is alone past what the io takes of a message: 431, not an end without an answer. A
+    /// client's error names that cap (cut_by(), Huly QB-1435).
+    std::size_t
+    refuse_header_past_cap() noexcept {
+        _header_past_cap = true;
+        return refuse_header_section();
     }
 
     /// A declared length the io's read cap cannot hold behind its header section -- or one no buffer can, when its cap is none:
