@@ -1860,6 +1860,10 @@ All notable changes to the qbm-http module are documented here. The format is ba
   context cancelled, and the cancellation hooks run. Your session class needs no change; when its own `on()` hides the
   handler, the server calls `http1_extracted()` or `http2_extracted()`.
 
+- **An HTTP/2 request that the same read brought behind one whose handler extracted the session is not routed (Huly
+  QB-1434).** Once `extractSession()` has taken the connection, it is its next owner's: the requests behind are dropped,
+  as on HTTP/1.1. 3.3.0 ran their handlers, on a session that had no connection left.
+
 - **An HTTP/1.1 request ends with its connection, however long the program keeps the session (Huly QB-1402, QB-1432).**
   In 3.3.0 the session kept the request's context as long as itself: `REQUEST_COMPLETE` ran, and the request was freed,
   once the program had let the session go. Both now happen as the connection ends. A request whose own handler ends the
