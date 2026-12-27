@@ -16,8 +16,8 @@
  * Instead:
  *   - @ref ServerThread owns the server, runs its loop on a worker thread, and
  *     signals readiness through a condition variable (NO sleep_for warmup).
- *   - @ref ephemeral_port() binds :0 and reads the kernel-assigned port back, so
- *     concurrent suites never collide.
+ *   - @ref ephemeral_port() gives a free port below those the kernel hands out, so
+ *     concurrent suites do not collide.
  *   - @ref ServerThread::pump_until drives the CALLER's loop until a predicate
  *     holds or a wall budget elapses, and FAILS LOUD (ADD_FAILURE) on timeout —
  *     it never hangs the suite.
@@ -50,6 +50,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -81,107 +82,57 @@ refused_text() {
 }
 
 /**
- * @brief Bind a fresh TCP listener to an ephemeral port and return the port.
+ * @brief A loopback port for a server that binds it later, or for a peer that must stay closed: free as @p binds, a probe
+ *        that binds it and lets it go, has found it.
  *
- * Asks the kernel for an unused port by binding to :0, reads the assigned port back via
- * `local_endpoint().port()`, then closes the probe listener.
+ * **No system hands it out.** A port the kernel gives a `bind(:0)` or a connecting socket comes from its own range: 32768
+ * and up on Linux, 49152 and up on Windows and macOS. The ports here are below, so between the probe and the server's own
+ * bind no socket of another test, of a client or of any program is given it unasked (Huly QB-1412). Asked of the kernel, as
+ * they were, any of them could be: a server's `listen()` then failed, or a connect meant to be refused found someone.
  *
- * **Never returns the same port twice in one process.** The kernel readily re-hands a
- * just-released ephemeral port to the next `bind(:0)`, and several suites call this more than
- * once — `http2-client.cpp` takes one port for its live server and another that must stay
- * CLOSED so a connect is refused. When the two collided, the "dead" port was the live server's
- * and the connect succeeded, failing the test for reasons nothing in it could explain. So each
- * handed-out port is remembered for the life of the process and re-probed past.
+ * **Never the same port twice in one process**, until all of them were used: `http2-client.cpp` takes one for its live
+ * server and another that must stay closed. The first is drawn at random, so that test programs that run side by side
+ * start apart; the next ones follow it. TCP and UDP share the count: a number is good for one of them, and a free TCP port
+ * says nothing of the same number in UDP, which is why each has its probe.
  *
- * @warning A TOCTOU window remains BETWEEN PROCESSES: the probe must close before the caller
- *          binds, so a concurrently running test process can take the port in between. Under
- *          `ctest -j`, that is a real if infrequent flake. Closing it properly means the server
- *          binding `:0` itself and publishing the port it got — there is no way to reserve a port
- *          for a later bind by a different socket. That is a change to every `ServerThread`
- *          configure callback (22 files), deliberately not attempted here; this fixes the
- *          in-process half, which is the deterministic one.
- *
- * @param host IPv4 bind address for the probe (default "127.0.0.1").
- * @return A kernel-assigned ephemeral port number, distinct from every previous return.
- * @throws std::runtime_error if the probe listener cannot bind.
+ * @throws std::runtime_error if no port of the range can be bound.
  */
 inline std::uint16_t
-ephemeral_port(const std::string &host = "127.0.0.1") {
-    // Process-wide, guarded: gtest suites may probe from more than one thread.
-    static std::mutex                 handed_out_mutex;
-    static std::vector<std::uint16_t> handed_out;
-    constexpr int                     kMaxAttempts = 64;
+unassigned_port(bool (*binds)(std::uint16_t port, const std::string &host), const std::string &host) {
+    constexpr std::uint32_t first = 20000, count = 12000;
+    static std::mutex       turn; // gtest suites may probe from more than one thread
+    static std::uint32_t    next = std::random_device{}() % count;
 
-    std::lock_guard<std::mutex> lock(handed_out_mutex);
-    // Probes are kept OPEN across attempts so the kernel cannot hand the same port back on the
-    // next iteration; they are all closed when this vector goes out of scope, after a distinct
-    // port has been chosen.
-    std::vector<qb::io::tcp::listener> rejected;
-
-    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
-        qb::io::tcp::listener probe;
-        if (probe.listen_v4(0, host) != 0) {
-            throw std::runtime_error("ephemeral_port: failed to bind probe listener on " + host + ":0");
-        }
-        const std::uint16_t port = probe.local_endpoint().port();
-        if (port == 0) {
-            throw std::runtime_error("ephemeral_port: kernel returned port 0 after bind");
-        }
-        if (std::find(handed_out.begin(), handed_out.end(), port) != handed_out.end()) {
-            rejected.push_back(std::move(probe)); // hold it so the kernel offers a different one
-            continue;
-        }
-        probe.close();
-        handed_out.push_back(port);
-        return port;
+    std::lock_guard<std::mutex> lock(turn);
+    for (std::uint32_t tried = 0; tried < count; ++tried) {
+        const auto port = static_cast<std::uint16_t>(first + next);
+        next            = (next + 1) % count;
+        if (binds(port, host))
+            return port;
     }
-    throw std::runtime_error("ephemeral_port: could not obtain a port distinct from those already issued");
+    throw std::runtime_error("unassigned_port: no port from 20000 to 31999 can be bound on " + host);
 }
 
-/**
- * @brief Same as @ref ephemeral_port, but probes a **UDP** socket.
- *
- * TCP and UDP port spaces are INDEPENDENT: a free TCP port says nothing about the same number on
- * UDP. The HTTP/3 suites take their port from `ephemeral_port()` — a TCP probe — and then bind it
- * on UDP for QUIC, so the probe validated nothing for them and `server->listen(...)` could fail
- * outright when another process already held that UDP port. That is exactly how it failed:
- * `Http3LoopbackTest` reported `listen(...)` = false under parallel CTest while every standalone
- * run passed.
- *
- * Same in-process no-repeat guarantee as @ref ephemeral_port, and the same residual between-process
- * window documented there.
- *
- * @param host IPv4 bind address for the probe (default "127.0.0.1").
- * @return A kernel-assigned UDP port, distinct from every previous return of this function.
- * @throws std::runtime_error if the probe socket cannot bind.
- */
+/// A TCP port of @p host nothing listens on: @ref unassigned_port.
+inline std::uint16_t
+ephemeral_port(const std::string &host = "127.0.0.1") {
+    return unassigned_port(
+        [](std::uint16_t port, const std::string &at) {
+            qb::io::tcp::listener probe;
+            return probe.listen_v4(port, at) == 0;
+        },
+        host);
+}
+
+/// A UDP port of @p host nothing is bound to, for QUIC: @ref unassigned_port.
 inline std::uint16_t
 ephemeral_udp_port(const std::string &host = "127.0.0.1") {
-    static std::mutex                 handed_out_mutex;
-    static std::vector<std::uint16_t> handed_out;
-    constexpr int                     kMaxAttempts = 64;
-
-    std::lock_guard<std::mutex>      lock(handed_out_mutex);
-    std::vector<qb::io::udp::socket> rejected; // held open so the kernel offers a different port
-
-    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
-        qb::io::udp::socket probe;
-        if (!probe.init(AF_INET) || probe.bind_v4(0, host) != 0) {
-            throw std::runtime_error("ephemeral_udp_port: failed to bind probe socket on " + host + ":0");
-        }
-        const std::uint16_t port = probe.local_endpoint().port();
-        if (port == 0) {
-            throw std::runtime_error("ephemeral_udp_port: kernel returned port 0 after bind");
-        }
-        if (std::find(handed_out.begin(), handed_out.end(), port) != handed_out.end()) {
-            rejected.push_back(std::move(probe));
-            continue;
-        }
-        probe.close();
-        handed_out.push_back(port);
-        return port;
-    }
-    throw std::runtime_error("ephemeral_udp_port: could not obtain a port distinct from those already issued");
+    return unassigned_port(
+        [](std::uint16_t port, const std::string &at) {
+            qb::io::udp::socket probe;
+            return probe.init(AF_INET) && probe.bind_v4(port, at) == 0;
+        },
+        host);
 }
 
 /**

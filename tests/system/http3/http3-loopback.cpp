@@ -123,7 +123,7 @@ public:
  * Erases the ~40-way copy-pasted "init → certs_available? skip → make_server →
  * route → compile → listen → make_client → pump → assert" scaffold. The cert is
  * a HARD prerequisite (SetUp ASSERTs), not a silent skip. Each test gets a
- * fresh ephemeral port via @ref next_port() so parallel CTest never collides.
+ * fresh port via @ref next_port(), so that parallel CTest does not collide.
  */
 class Http3LoopbackTest : public ::testing::Test {
 protected:
@@ -143,14 +143,14 @@ protected:
         return backend;
     }
 
-    /** @brief A fresh kernel-assigned loopback port, probed in the UDP space (QUIC binds UDP). */
+    /** @brief A fresh loopback port, probed in the UDP space (QUIC binds UDP). */
     static std::uint16_t
     next_port() {
         return qb::http::test::ephemeral_udp_port();
     }
 
     /**
-     * @brief A fresh kernel-assigned loopback port, probed in the TCP space.
+     * @brief A fresh loopback port, probed in the TCP space.
      *
      * The dual-stack cases below bind BOTH an HTTP/2 listener (TCP) and an HTTP/3 endpoint
      * (UDP). @ref next_port() probes UDP, which is exactly right for the HTTP/3 half and says
@@ -170,6 +170,14 @@ protected:
     static std::string
     https_origin(std::uint16_t port) {
         return "https://127.0.0.1:" + std::to_string(port);
+    }
+
+    /// Whether @p client is connected, its handshake done here: a request pushed next spends none of its timeout on it.
+    template <typename Client>
+    static bool
+    connected(Client &client) {
+        int told = -1;
+        return client.connect([&told](bool ok, std::string const &) { told = ok ? 1 : 0; }) && pump([&told] { return told >= 0; }) && told == 1;
     }
 
     static std::filesystem::path
@@ -210,10 +218,10 @@ protected:
 // original load-sensitive 30ms deadlines.
 constexpr auto kStallTimeout = 250ms;
 
-// What a request has to reach its server on a host that is slow to run the handshake: the request is pushed under
-// kStallTimeout, then the client's timeout is raised to this until the server holds it. Its timer reads the timeout
-// when it fires, and is armed again for what is left.
-constexpr auto kReachTheServer = 5s;
+// The timeout of a request that must reach its server, and end there by that timeout. A request keeps the one it was pushed
+// under, and it covers the handshake: such a test connects its client first (connected()), and what is left of the way, one
+// exchange over the loopback, has a second (Huly QB-1412).
+constexpr auto kHeldTimeout = 1s;
 
 } // namespace
 
@@ -755,7 +763,8 @@ TEST_F(Http3LoopbackTest, BatchKeepsEmptySuccessWhenAnotherRequestTimesOut) {
     std::vector<qb::http::Response> responses;
     auto                            client = qb::http3::make_client(https_origin(port));
     client->set_verify_peer(false);
-    client->set_request_timeout(kStallTimeout);
+    client->set_request_timeout(kHeldTimeout);
+    ASSERT_TRUE(connected(*client));
 
     std::vector<qb::http::Request> requests;
     requests.emplace_back(qb::io::uri("/empty"));
@@ -765,13 +774,10 @@ TEST_F(Http3LoopbackTest, BatchKeepsEmptySuccessWhenAnotherRequestTimesOut) {
         responses = std::move(res);
         done      = true;
     }));
-    client->set_request_timeout(kReachTheServer);
-    ASSERT_TRUE(pump([&] { return stalled && client->get_active_request_count() == 1; })) << "/empty was not answered, or /stall not held";
-    client->set_request_timeout(kStallTimeout);
-
     pump([&] { return done.load(); });
 
     ASSERT_TRUE(done.load());
+    EXPECT_TRUE(stalled) << "the request that timed out never reached the server";
     ASSERT_EQ(responses.size(), 2u);
     EXPECT_EQ(responses[0].status(), qb::http::status::NO_CONTENT);
     EXPECT_TRUE(responses[0].body().empty());
@@ -1165,7 +1171,8 @@ TEST_F(Http3LoopbackTest, RequestTimeoutIncludesPendingBehindConcurrencyLimit) {
     auto                            client = qb::http3::make_client(https_origin(port));
     client->set_verify_peer(false);
     client->set_max_concurrent_streams(1);
-    client->set_request_timeout(kStallTimeout);
+    client->set_request_timeout(kHeldTimeout);
+    ASSERT_TRUE(connected(*client));
 
     for (int i = 0; i < 2; ++i) {
         ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri("/hold/" + std::to_string(i))}, [&, i](qb::http::Response res) {
@@ -1174,14 +1181,10 @@ TEST_F(Http3LoopbackTest, RequestTimeoutIncludesPendingBehindConcurrencyLimit) {
         }));
     }
 
-    client->set_request_timeout(kReachTheServer);
-    ASSERT_TRUE(pump([&] { return held_contexts.size() == 1; })) << "the server never held the first request";
-    client->set_request_timeout(kStallTimeout);
-
     pump([&] { return done.load() == 2; });
 
     ASSERT_EQ(done.load(), 2);
-    EXPECT_GE(held_contexts.size(), 1u);
+    EXPECT_GE(held_contexts.size(), 1u) << "the server never held the first request";
     EXPECT_LE(held_contexts.size(), 2u);
     EXPECT_EQ(responses[0].status(), qb::http::status::REQUEST_TIMEOUT);
     EXPECT_EQ(responses[1].status(), qb::http::status::REQUEST_TIMEOUT);
@@ -1194,7 +1197,7 @@ TEST_F(Http3LoopbackTest, RequestTimeoutIncludesPendingBehindConcurrencyLimit) {
 
     // Pushed together, the second was given the stream the first one left and timed out in it, at once. One that waits for
     // the whole of its timeout is answered where it waits, the stream it waits for still held.
-    client->set_request_timeout(kReachTheServer);
+    client->set_request_timeout(30s);
     ASSERT_TRUE(client->push_request(qb::http::Request{qb::io::uri("/holds")}, [](qb::http::Response) {}));
     ASSERT_TRUE(pump([&] { return holds == 1; })) << "the server never held the request that keeps the only stream";
     client->set_request_timeout(kStallTimeout);
@@ -5093,18 +5096,21 @@ TEST_F(Http3LoopbackTest, AnAddressRefusedByTlsEndsTheConnectAndTheNextIsNotDial
     server->router().compile();
     ASSERT_TRUE(server->listen(qb::io::uri(https_origin(port)), cert_path(), key_path()));
 
-    int  calls = 0, connected = -1;
-    auto client = qb::http3::make_client(https_origin(port)); // verifies its peer: the test certificate is self-signed
+    int         calls = 0, connected = -1;
+    std::string error;
+    auto        client = qb::http3::make_client(https_origin(port)); // verifies its peer: the test certificate is self-signed
     client->set_connect_timeout(6s);
     const auto before = qb::http3::ClientTestPeer::attempts(*client);
     ASSERT_TRUE(qb::http3::ClientTestPeer::dial(*client, {qb::io::endpoint("127.0.0.1", port), qb::io::endpoint("127.0.0.1", port)},
-                                                [&](bool ok, std::string const &) {
+                                                [&](bool ok, std::string const &message) {
                                                     ++calls;
                                                     connected = ok ? 1 : 0;
+                                                    error     = message;
                                                 }));
     ASSERT_TRUE(pump([&] { return calls != 0; }, 2s)) << "the refusal waited for the address's share";
     EXPECT_EQ(calls, 1);
     EXPECT_EQ(connected, 0);
+    EXPECT_NE(error.find("certificate"), std::string::npos) << "another failure than the certificate's: " << error;
     EXPECT_EQ(qb::http3::ClientTestPeer::attempts(*client) - before, 1u) << "a refusal by TLS was taken for an address that did not answer";
     client->disconnect();
     server->close();

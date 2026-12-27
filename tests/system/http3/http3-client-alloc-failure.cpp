@@ -344,16 +344,15 @@ struct Planted {
         client->set_verify_peer(false);
         client->set_auto_reconnect(false);
         client->set_request_timeout(timeout);
+        // Connected first: a request keeps the timeout it is pushed under, and the handshake would count in it (Huly QB-1412).
+        int told = -1;
+        if (!client->connect([&told](bool ok, std::string const &) { told = ok ? 1 : 0; }) || !pump([&told] { return told >= 0; }) || told != 1)
+            return (why = "the client did not connect"), false;
         if (!client->push_request(qb::http::Request{qb::io::uri(origin(port) + "/held")},
                                   [this](qb::http::Response response) { in_flight.take(std::move(response)); }))
             return (why = "the request was refused"), false;
-        // The request's timer reads the timeout when it fires, and is armed again for what is left: it is raised until the
-        // server holds the request, however long the connection took.
-        if (timeout > qb::duration::zero())
-            client->set_request_timeout(10s);
         if (!pump([&] { return held != nullptr; }))
             return (why = "the request never reached the server"), false;
-        client->set_request_timeout(timeout);
         if (!fill_the_queue_to_its_block_end())
             return (why = "no defer() allocated: the queue's blocks cannot be found"), false;
         client->armed = true;
@@ -591,7 +590,7 @@ TEST_F(Http3ClientAllocFailure, ADisconnectPaysTheOwedEnd) {
 // on the client's turn the end runs with nothing left to tell.
 TEST_F(Http3ClientAllocFailure, ARequestsTimeoutPaysTheOwedEnd) {
     Planted planted;
-    ASSERT_TRUE(planted.plant(500ms)) << planted.why;
+    ASSERT_TRUE(planted.plant(1s)) << planted.why;
     ASSERT_TRUE(pump([&] { return planted.in_flight.count > 0; })) << planted.in_flight.text();
     static_cast<void>(pump([] { return false; }, 100ms));
     std::cout << "[owed end] a request's timeout: in flight " << planted.in_flight.text() << std::endl;
