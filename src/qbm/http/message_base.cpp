@@ -12,6 +12,7 @@
  */
 #include "message_base.h"
 
+#include <algorithm>
 #include <string>
 
 namespace qb::http {
@@ -75,12 +76,15 @@ store_received_trailer(internal::MessageBase &message, std::string_view name, st
 }
 
 std::size_t
-received_trailer_lines(internal::MessageBase const &message, std::string const &name) {
+received_trailer_lines(internal::MessageBase const &message, std::string_view const name, std::vector<std::string> const &lines) {
     if (!message.has_trailers())
         return 0;
     auto const &fields = message.trailers().headers();
-    auto const  lines  = fields.find(name);
-    return lines != fields.cend() ? lines->second.size() : 0;
+    auto const  sent   = fields.find(name);
+    if (sent == fields.cend() || sent->second.size() > lines.size()
+        || !std::equal(sent->second.crbegin(), sent->second.crend(), lines.crbegin()))
+        return 0;
+    return sent->second.size();
 }
 } // namespace detail
 } // namespace qb::http

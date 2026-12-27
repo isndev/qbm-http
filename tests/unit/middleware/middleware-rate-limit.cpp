@@ -473,6 +473,21 @@ TEST(RateLimitClient, ATrailerFieldTellsNoClient) {
     EXPECT_EQ(told({"203.0.113.7"}, {}), "203.0.113.7");
 }
 
+/// @test A line the program wrote over the ones received is the header's, whatever trailer section came with them.
+/// @brief Huly QB-1436: as many lines as the trailer section has were taken off, the program's own with them.
+TEST(RateLimitClient, ALineTheProgramWroteIsNoTrailers) {
+    using namespace rate_limit_client_test;
+    qb::http::Request request;
+    request.add_header("X-Forwarded-For", "203.0.113.7");
+    qb::http::detail::store_received_trailer(request, "x-forwarded-for", "6.6.6.6");
+    const auto count = [&request] {
+        return qb::http::detail::received_trailer_lines(request, "X-Forwarded-For", request.headers().at("X-Forwarded-For"));
+    };
+    EXPECT_EQ(count(), 1u);
+    request.set_header("X-Forwarded-For", "203.0.113.9");
+    EXPECT_EQ(count(), 0u);
+}
+
 /// @test An IPv6 client is the subnet of its address, one carried in IPv6 the IPv4 address it carries.
 TEST(RateLimitClient, AnIpv6ClientIsItsSubnet) {
     using namespace rate_limit_client_test;

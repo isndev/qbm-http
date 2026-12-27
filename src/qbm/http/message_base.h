@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <string_view>
 #include <utility>
+#include <vector>
 #include <qb/io/uri.h>
 #include <qb/utility/branch_hints.h> // QB_NOINLINE, QB_COLD (TrailerSection)
 #include "body.h"
@@ -318,10 +319,11 @@ namespace detail {
  */
 void store_received_trailer(internal::MessageBase &message, std::string_view name, std::string_view value);
 
-/// How many of the lines @p message holds under @p name in its header fields came in its trailer section: the last ones,
-/// store_received_trailer() adds them behind the header section's. For a reader of a field that only the header section may
-/// carry (RFC 9110 section 6.5.1).
-[[nodiscard]] std::size_t received_trailer_lines(internal::MessageBase const &message, std::string const &name);
+/// How many of @p lines, what @p message holds under @p name in its header fields, came in its trailer section: the last
+/// ones, store_received_trailer() adds them behind the header section's. None when they do not end with the trailer's: a
+/// program wrote those lines since. For a reader of a field that only the header section may carry (RFC 9110 section 6.5.1).
+[[nodiscard]] std::size_t received_trailer_lines(internal::MessageBase const &message, std::string_view name,
+                                                 std::vector<std::string> const &lines);
 } // namespace detail
 
 /**

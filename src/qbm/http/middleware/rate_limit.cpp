@@ -131,7 +131,7 @@ RateLimitOptions::forwarded_client(qb::http::Request const &request) const {
     // From the right: the last proxy added the last address. An empty element counts for nothing (RFC 9110 section 5.6.1). The
     // lines of a trailer section stand behind the header section's (store_received_trailer()): no proxy wrote them (Huly QB-1436).
     std::size_t hop  = 0;
-    std::size_t line = lines->second.size() - std::min(lines->second.size(), detail::received_trailer_lines(request, _forwarded_header));
+    std::size_t line = lines->second.size() - detail::received_trailer_lines(request, _forwarded_header, lines->second);
     while (line-- > 0) {
         std::string_view rest{lines->second[line]};
         while (!rest.empty()) {
