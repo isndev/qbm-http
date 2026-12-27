@@ -1162,13 +1162,18 @@ TEST_F(Http3OwnStreams, ARequestPushedFromTheFailureOfAnotherIsOneMoreConnectAnd
     std::size_t                      answered = 0;
     auto                             client   = http3_own_streams_test::client_of(port);
     std::function<void(std::size_t)> push_from;
-    push_from = [&](std::size_t const index) {
-        ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port), [&, index](qb::http::Response response) {
-            outcomes[index].take(std::move(response));
-            ++answered;
-            if (index + 1 < outcomes.size())
-                push_from(index + 1);
-        }));
+    // Drop replies from client teardown before they can call a destroyed push_from.
+    const auto lifetime = std::make_shared<char>();
+    push_from           = [&](std::size_t const index) {
+        ASSERT_TRUE(client->push_request(http3_own_streams_test::get(port),
+                                         [&, index, alive = std::weak_ptr<char>(lifetime)](qb::http::Response response) {
+                                             if (alive.expired())
+                                                 return;
+                                             outcomes[index].take(std::move(response));
+                                             ++answered;
+                                             if (index + 1 < outcomes.size())
+                                                 push_from(index + 1);
+                                         }));
     };
     push_from(0);
     ASSERT_TRUE(pump([&] { return answered == outcomes.size(); }, 8s)) << answered << " answered";
