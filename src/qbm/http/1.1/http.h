@@ -579,6 +579,9 @@ private:
         clear_queue();
         _ready_response.reset();
         _refusal_status = 0;
+        // Last, for a queue emptied above may resume the reading: the read pass this handler may run in ends here. What the
+        // input holds behind the request is not framed, neither served nor refused on a transport that has left (Huly QB-1434).
+        this->pause_reading();
     }
 
     /**

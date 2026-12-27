@@ -1256,6 +1256,9 @@ public:
                 if (it->second)                                                             // session again, and finds its table
                     it->second->cancel(qb::http::detail::cancel_cause::session_extracted);  // empty (Huly QB-1246); one walk
         }
+        // The read pass this handler may run in ends here: the frames the input holds behind the request open no stream, and
+        // are neither served nor refused on a transport that has left (Huly QB-1434).
+        this->pause_reading();
     }
 
     /**

@@ -396,7 +396,8 @@ TEST_F(LostUnderItsHandler, TheRequestIsCancelledAsDisconnected) {
     constexpr std::string_view both = "GET /before HTTP/1.1\r\nHost: h\r\n\r\nGET /over HTTP/1.1\r\nHost: h\r\n\r\n";
     ASSERT_EQ(raw.connect(qb::io::uri(origin)), 0);
     ASSERT_EQ(raw.write(both.data(), both.size()), static_cast<int>(both.size()));
-    ASSERT_TRUE(pump([&before] { return before != nullptr; }));
+    // Both read before the first is answered: the second is routed from its completion, not from a read of its own.
+    ASSERT_TRUE(pump([&before] { return before != nullptr && before->session()->messages_processed() == 2; }));
     before->text("the one before");
     ASSERT_TRUE(pump([this] { return ended != 0; }));
     EXPECT_TRUE(gone) << "the case proves nothing: the connection outlived the handler";
@@ -410,44 +411,66 @@ TEST_F(LostUnderItsHandler, TheRequestIsCancelledAsDisconnected) {
 }
 
 /// Two requests that one read brings, the first of which hands its connection over: the second is in the input the session
-/// has read already.
+/// has read already, and stays there. Nothing says how the system cuts a stream into reads: an attempt whose first read
+/// brought the first request alone shows nothing, and another is made.
 template <typename Protocol>
 class HandedOverWithOneBehind : public HandedOverByItsHandler<Protocol> {
 protected:
     using typename HandedOverByItsHandler<Protocol>::Ctx;
 
-    void
-    run() {
+    /// Whether the second request was behind the first, in one input. `second`: for HTTP/1.1, its octets.
+    bool
+    attempt(std::string const &second) {
         int behind   = 0;
         this->server = std::make_unique<typename Protocol::Server>();
         this->server->router().get("/over", [this](std::shared_ptr<Ctx> ctx) { this->handle(ctx, HandedOverWithOneBehind::then::suppressed); });
-        this->server->router().get("/behind", [&behind](std::shared_ptr<Ctx> ctx) {
+        const auto serve = [&behind](std::shared_ptr<Ctx> ctx) {
             ++behind;
             ctx->text("served");
-        });
+        };
+        this->server->router().get("/behind", serve);
+        this->server->router().post("/behind", serve);
         this->server->router().compile();
         const auto                                 origin = Protocol::listen(*this->server);
         qb::io::tcp::socket                        raw;
         std::shared_ptr<typename Protocol::Client> client;
         if constexpr (std::is_same_v<Protocol, Http1>) {
-            constexpr std::string_view both = "GET /over HTTP/1.1\r\nHost: h\r\n\r\nGET /behind HTTP/1.1\r\nHost: h\r\n\r\n";
-            ASSERT_EQ(raw.connect(qb::io::uri(origin)), 0);
-            ASSERT_EQ(raw.write(both.data(), both.size()), static_cast<int>(both.size()));
+            const std::string both = "GET /over HTTP/1.1\r\nHost: h\r\n\r\n" + second;
+            EXPECT_EQ(raw.connect(qb::io::uri(origin)), 0);
+            EXPECT_EQ(raw.write(both.data(), both.size()), static_cast<int>(both.size()));
         } else { // both wait for the connection, and leave together
             client = std::make_shared<typename Protocol::Client>(origin);
             client->set_verify_peer(false);
             for (const char *path : {"/over", "/behind"})
-                ASSERT_TRUE(client->push_request(qb::http::Request{qb::http::method::GET, qb::io::uri(origin + path)},
+                EXPECT_TRUE(client->push_request(qb::http::Request{qb::http::method::GET, qb::io::uri(origin + path)},
                                                  [](qb::http::Response const &) {}));
         }
-        ASSERT_TRUE(pump([this] { return this->taken.has_value(); }));
+        EXPECT_TRUE(pump([this] { return this->taken.has_value(); }));
         static_cast<void>(pump([] { return false; }, 20ms));
         EXPECT_EQ(behind, 0) << "served for a connection that is its next owner's";
+        if (!this->session || !this->taken)
+            return true; // what failed above is the case's answer
+        EXPECT_EQ(this->session->out().size(), this->output_at_handover) << "refused on a session that has no connection left";
+        const bool shown = this->session->in().size() != 0;
+        if constexpr (std::is_same_v<Protocol, Http1>) {
+            if (shown) {
+                EXPECT_EQ(this->session->in().size(), second.size()) << "read on after its connection left";
+            }
+        }
         this->taken->close();
+        this->taken.reset();
         this->session.reset();
         client.reset();
         this->server.reset();
         static_cast<void>(pump([] { return false; }, 20ms));
+        return shown;
+    }
+    void
+    run(std::string const &second = "GET /behind HTTP/1.1\r\nHost: h\r\n\r\n") {
+        for (int tries = 0; tries < 50; ++tries)
+            if (attempt(second) || this->HasFailure())
+                return;
+        ADD_FAILURE() << "no read brought both requests, or the session read the second one after its connection left";
     }
 };
 
@@ -476,4 +499,10 @@ TYPED_TEST(HandedOverByItsHandler, AStreamBegunAfterwardsDoesNotLeave) {
 // connection, and its answer went nowhere (Huly QB-1434).
 TYPED_TEST(HandedOverWithOneBehind, IsNotServed) {
     this->run();
+}
+
+// Nor to refuse: a 413 is an answer too, and it was written on the session that had no connection left.
+using RefusedBehindOneHandedOver = context_let_go_test::HandedOverWithOneBehind<context_let_go_test::Http1>;
+TEST_F(RefusedBehindOneHandedOver, IsNotRefused) {
+    run("POST /behind HTTP/1.1\r\nHost: h\r\nContent-Length: " + std::to_string(qb::http::protocol_limits::MAX_BODY_SIZE + 1) + "\r\n\r\n");
 }

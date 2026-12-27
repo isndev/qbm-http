@@ -252,7 +252,7 @@ It is set in exactly the places the session knows the response can no longer be 
 | Trigger | What sets it |
 |:---|:---|
 | The connection ends while a request is incomplete, for any reason — the peer, the inactivity timeout, a local `disconnect()`, the deadline of a drain | `session::on(disconnected)`, on HTTP/1.1 as on HTTP/2 and HTTP/3: a live stream is cancelled, and the context with it |
-| The session is handed to another handler — a WebSocket upgrade, an ownership transfer | `session::on(extracted)`, which every `extractSession()` of an HTTP/1.1 or HTTP/2 session runs, stops the session's watcher; the HTTP/1.1 session cancels a live stream and calls `_context->cancel()` unless `suppress_response()` was called, the HTTP/2 session cancels the context of every stream it holds |
+| The session is handed to another handler — a WebSocket upgrade, an ownership transfer | `session::on(extracted)`, which every `extractSession()` of an HTTP/1.1 or HTTP/2 session runs, stops the session's watcher and ends its read under way: a request behind this one in the input is neither served nor refused (Huly QB-1434); the HTTP/1.1 session cancels a live stream and calls `_context->cancel()` unless `suppress_response()` was called, the HTTP/2 session cancels the context of every stream it holds |
 | A streamed response is aborted — `stream->abort()`, a stream dropped before `end()`, a piece past a declared length, an `end()` short of it | `session::stream_abort()`: the context is cancelled, then the connection closed |
 | The head of a streamed response cannot be written | `Context::begin_stream()`: the session closed the connection, the context is cancelled |
 | Your own code | `ctx->cancel()`; under a streamed head, the connection closes too |
