@@ -182,10 +182,11 @@ public:
     bool                              hold_after_stop = false; ///< hold_incoming set as the stop is sent
     std::vector<qb::io::quic::packet> held_incoming;
     int                               sent_while_held = 0; ///< the datagrams this side sent meanwhile
-    /// A client's `connected` -- and what follows it in its batch -- kept until this side has sent a datagram after it:
-    /// its handshake's last flight (the Finished) has left by then, alone, before anything the connection's start writes.
-    bool                                     hold_connected_until_a_send = false;
-    bool                                     holding_from_connected      = false;
+    /// A client's `connected` -- and what follows it in its batch -- kept until this answers: the server has read the
+    /// handshake's last flight (the Finished) by then, before anything the connection's start writes. A datagram sent
+    /// meanwhile does not say so: ngtcp2 sends the acknowledgements alone while its pacer holds the Finished (Huly QB-1358).
+    std::function<bool()>                    hold_connected_until;
+    bool                                     holding_from_connected = false;
     std::vector<qb::io::quic::backend_event> held_from_connected;
     int                                      sent_while_connected_held = 0;
     int                                      connected_released        = 0;
@@ -319,7 +320,7 @@ public:
                 data_and_close_in_the_batch_of_their_start += static_cast<int>(of_it(qb::io::quic::backend_event::kind::stream_data));
             }
         }
-        if (hold_connected_until_a_send && !holding_from_connected) {
+        if (hold_connected_until && !holding_from_connected) {
             const auto at = std::find_if(handed.begin(), handed.end(),
                                          [](auto const &event) { return event.type == qb::io::quic::backend_event::kind::connected; });
             if (at != handed.end()) {
@@ -331,11 +332,11 @@ public:
             for (auto &event : handed)
                 held_from_connected.push_back(std::move(event));
             handed.clear();
-            if (sent_while_connected_held > 0) { // the Finished has left: the start, and what came after it, now
-                handed                      = std::move(held_from_connected);
-                held_from_connected         = {};
-                holding_from_connected      = false;
-                hold_connected_until_a_send = false;
+            if (hold_connected_until()) { // the start, and what came after it, now
+                handed                 = std::move(held_from_connected);
+                held_from_connected    = {};
+                holding_from_connected = false;
+                hold_connected_until   = nullptr;
                 ++connected_released;
             }
         }
@@ -475,6 +476,15 @@ public:
         : Base(server) {}
 };
 using HookCtx = qb::http::Context<HookSession>;
+
+/// Whether the transport told @p server a connection established: it has read the client's Finished, and dropped its
+/// Handshake keys. What the client closes from there is read as the application close it is.
+inline std::function<bool()>
+has_established(HookServer const &server) {
+    return [&server] {
+        return !server.connected_ids.empty();
+    };
+}
 
 /// A server listening on @p port whose transport parameters let each client open @p unidirectional streams.
 inline std::unique_ptr<HookServer>
@@ -961,8 +971,8 @@ protected:
 // named; the request queued at it fails `unavailable` (nothing of it written: safe to send again); the client is not
 // connected and holds no HTTP/3 connection; the server reads the client's close on the wire -- H3_GENERAL_PROTOCOL_ERROR
 // with nothing opened for a credit of 1 or 2, H3_INTERNAL_ERROR for a credit of 0, which establishes nothing (its first
-// open refused, nothing opened). The client's start is told once its handshake's last flight has left in a datagram of
-// its own: the server has its handshake confirmed, and its Handshake keys gone, before the close arrives, which it reads
+// open refused, nothing opened). The client's start is told once the server has read its handshake's last flight:
+// the server has its handshake confirmed, and its Handshake keys gone, before the close arrives, which it reads
 // as the application close it is. A close that rode with that flight was read in its Handshake packet, where RFC 9000
 // section 10.2.3 sends an application close as a transport close, APPLICATION_ERROR (0x0c): measured 1 in 200.
 TEST_F(Http3OwnStreams, AServerThatAllowsFewerThanThreeUnidirectionalStreamsFailsTheConnectAndTheRequestQueuedAtIt) {
@@ -973,10 +983,10 @@ TEST_F(Http3OwnStreams, AServerThatAllowsFewerThanThreeUnidirectionalStreamsFail
         ASSERT_TRUE(server);
         Told    told;    // before the client
         Outcome outcome; //
-        auto    client                       = http3_own_streams_test::client_of(port);
-        auto    counted                      = std::make_unique<http3_own_streams_test::CountedOpens>();
-        auto   *opens                        = counted.get();
-        counted->hold_connected_until_a_send = true;
+        auto    client                = http3_own_streams_test::client_of(port);
+        auto    counted               = std::make_unique<http3_own_streams_test::CountedOpens>();
+        auto   *opens                 = counted.get();
+        counted->hold_connected_until = http3_own_streams_test::has_established(*server);
         client->set_backend(std::move(counted));
         client->set_auto_reconnect(false);
         ASSERT_TRUE(client->connect([&told](bool ok, std::string const &why) {
@@ -1222,11 +1232,11 @@ TEST_F(Http3OwnStreams, AClientWhoseOwnStreamsNghttp3RefusesToBindFailsTheConnec
     ASSERT_TRUE(server);
     Told    told;
     Outcome outcome;
-    auto    client                       = http3_own_streams_test::client_of(port);
-    auto    counted                      = std::make_unique<http3_own_streams_test::CountedOpens>();
-    counted->repeat_the_first            = true;
-    counted->hold_connected_until_a_send = true; // the Finished first: the server reads the application close
-    auto *opens                          = counted.get();
+    auto    client                = http3_own_streams_test::client_of(port);
+    auto    counted               = std::make_unique<http3_own_streams_test::CountedOpens>();
+    counted->repeat_the_first     = true;
+    counted->hold_connected_until = http3_own_streams_test::has_established(*server);
+    auto *opens                   = counted.get();
     client->set_backend(std::move(counted));
     client->set_auto_reconnect(false);
     ASSERT_TRUE(client->connect([&told](bool ok, std::string const &why) {
@@ -1296,8 +1306,8 @@ TEST_F(Http3OwnStreams, AnyOtherFailureOfABindIsThisSidesAndClosedInternalError)
             auto    client  = http3_own_streams_test::client_of(port);
             auto    counted = std::make_unique<http3_own_streams_test::CountedOpens>();
             shaped(*counted);
-            counted->hold_connected_until_a_send = true; // the Finished first: the server reads the application close
-            auto *opens                          = counted.get();
+            counted->hold_connected_until = http3_own_streams_test::has_established(*server);
+            auto *opens                   = counted.get();
             client->set_backend(std::move(counted));
             client->set_auto_reconnect(false);
             ASSERT_TRUE(client->connect([&told](bool ok, std::string const &why) {
