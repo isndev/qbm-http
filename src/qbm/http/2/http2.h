@@ -1288,7 +1288,7 @@ public:
     void
     http2_handed_over() noexcept {
         if (!_connection_left)
-            _connection_left = qb::http::detail::cancel_cause::session_extracted;
+            connection_left(qb::http::detail::cancel_cause::session_extracted);
         this->pause_reading();
     }
 
