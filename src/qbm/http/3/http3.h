@@ -176,7 +176,7 @@ public:
 
 private:
     Handler                     *_server = nullptr;
-    std::weak_ptr<void>          _server_life; ///< expired once the server is gone: a session its program keeps outlives it (Huly QB-1433)
+    std::shared_ptr<bool const>  _server_life; ///< false once the server is gone: a session its program keeps outlives it (Huly QB-1433)
     std::uint64_t                _connection_id  = 0;
     std::uint64_t                _stream_id      = 0;
     qb::http::Method             _request_method = qb::http::Method::UNINITIALIZED;
@@ -230,11 +230,18 @@ private:
         }
     };
 
+    /// Whether the server is gone, and with it everything `_server` names: it told its end to the sessions it still held
+    /// (server_ended()); one that left it, or that it never held, reads it here (Huly QB-1433).
+    [[nodiscard]] bool
+    server_gone() const noexcept {
+        return !_server || !*_server_life;
+    }
+
     /// The client's address; none for a session bound to no connection, whose id 0 would name another's, nor once the server
-    /// is gone: the server tells its end to the sessions it still holds, and one left it with its stream (Huly QB-1433).
+    /// is gone.
     [[nodiscard]] std::optional<qb::io::endpoint>
     peer_endpoint() const noexcept {
-        if (!_server || _connection_id == 0 || _server_life.expired())
+        if (server_gone() || _connection_id == 0)
             return std::nullopt;
         return static_cast<qb::io::async::quic::endpoint const *>(_server)->peer_endpoint(_connection_id);
     }
@@ -393,7 +400,7 @@ private:
     template <typename Cancel>
     void
     end_context(qb::http::detail::cancel_cause const cause, Cancel const &cancel) noexcept {
-        if (!_response_sent && _server->answer_left(_connection_id, _stream_id))
+        if (!_response_sent && !server_gone() && _server->answer_left(_connection_id, _stream_id))
             mark_response_sent();
         if (_response_sent)
             return; // a context still here is its sender's to complete (finish_streamed_response_sent(), attach_context())
@@ -510,7 +517,7 @@ public:
      */
     auto &
     operator<<(qb::http::Response &response) {
-        if (!_server || _stream_closed || _server_life.expired()) [[unlikely]]
+        if (_stream_closed || server_gone()) [[unlikely]]
             return _out; // its stream has closed, or its server is gone and the connection with it: nothing to write on
         response.stream_id = _stream_id;
         _work_done         = true; // a buffered response handed: work done (premature_cancellation(), Huly QB-1288)
@@ -551,7 +558,7 @@ public:
     /// was not cancelled as it is routed.
     [[nodiscard]] bool
     stream_can_answer(ContextType &ctx) const noexcept {
-        if (_response_sent || _stream_live || _stream_gone || _cancelled_while_routed)
+        if (_response_sent || _stream_live || _stream_gone || _cancelled_while_routed || server_gone())
             return false;
         if (_context)
             return _context.get() == &ctx;
@@ -795,8 +802,8 @@ private:
     // after_dispatch_events DEFERS the reap while this is >0; dispatch(stream_data) reaps once
     // the outermost read unwinds.
     int _read_depth = 0;
-    /// The server's life, watched by its sessions (life()).
-    std::shared_ptr<void> _life = std::make_shared<char>();
+    /// Whether this server lives, read by its sessions (life()).
+    std::shared_ptr<bool> _life = std::make_shared<bool>(true);
     /// What listen() started the endpoint with (http3_transport_settings()).
     std::optional<qb::io::quic::settings> _listen_settings;
     /// Asks the transport again for what it refused a connection (settle_refusals()): made with a generation's first
@@ -1482,15 +1489,15 @@ protected:
 public:
     server() = default;
     ~server() {
-        _life.reset(); // first: a session its program keeps past its stream reads nothing of the server from here
+        *_life = false; // first: a session its program keeps past its stream reads nothing of the server from here
         for (auto const &[connection_id, sessions] : _sessions)
             for (auto const &[stream_id, session] : sessions)
                 session->server_ended();
     }
 
-    /// Session hook: expired once this server is destroyed. A session leaves the server's table with its stream, and its
-    /// program may keep it longer than the server (Huly QB-1433).
-    [[nodiscard]] std::weak_ptr<void>
+    /// Session hook: true while this server lives, false from its destruction on, whoever holds it. A session leaves the
+    /// server's table with its stream, and its program may keep it longer than the server (Huly QB-1433).
+    [[nodiscard]] std::shared_ptr<bool const>
     life() const noexcept {
         return _life;
     }

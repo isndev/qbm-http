@@ -6613,6 +6613,27 @@ TEST_F(Http3LoopbackTest, ASessionKeptPastItsServerTellsNoAddress) {
     client->disconnect();
 }
 
+/**
+ * @test A session no server's table held reads nothing of the server once it is gone, whoever still holds its sign of life
+ * @brief Huly QB-1433: made with the public constructor, it is told nothing of the server's end. Its cancellation looked its
+ *        stream up in the connections of the server that was gone, and a program that held the sign kept it saying "alive".
+ */
+TEST_F(Http3LoopbackTest, ASessionMadeByHandReadsNothingOfItsServerOnceItIsGone) {
+    auto       server = qb::http3::make_server();
+    const auto sign   = server->life();
+    const auto kept   = std::make_shared<qb::http3::DefaultSession>(*server);
+    kept->bind_http3_stream(1, 0);
+    ASSERT_TRUE(*sign);
+    server.reset();
+    EXPECT_FALSE(*sign);
+    EXPECT_EQ(kept->ip(), "");
+    EXPECT_EQ(kept->port(), 0);
+    kept->cancel_context("its program's");
+    qb::http::Response late;
+    *kept << late;
+    EXPECT_EQ(kept->out().size(), 0u);
+}
+
 #ifdef QB_HAS_COMPRESSION
 // A streamed static body the client accepts a coding for is coded on the fly on HTTP/3 too (Huly QB-1208): the head
 // says `Content-Encoding: gzip` and declares no length (FIN ends the body), and the bytes inflate to the file.
