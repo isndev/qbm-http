@@ -532,6 +532,27 @@ TEST(Http3OutputBounds, StreamsWhosePeerTakesNothingStarveNoOther) {
     }
 }
 
+// One answer larger than all QUIC may hold, its peer acknowledging nothing: over the share every stream always has, it
+// takes half of what the streams have in common and leaves the other half. The next one takes half of that.
+TEST(Http3OutputBounds, AStreamLeavesFreeAsMuchOfTheCommonPartAsItTakes) {
+    constexpr std::uint64_t bytes = 1024 * 1024, streams = 16;
+    constexpr std::uint64_t part = bytes / 4 * 3, share = part / 4 / streams, common = part - part / 4;
+    Pair                    pair{bounds(4096, bytes, streams)};
+    std::uint64_t           free = common;
+    for (const std::uint64_t id : {0u, 4u, 8u}) {
+        SCOPED_TRACE(id);
+        pair.ask(id);
+        ASSERT_TRUE(pair.server->submit_response(id, answer(pattern(4 * 1024 * 1024))));
+        std::uint64_t held = 0;
+        for (auto const &chunk : pair.server_side.streams.at(id).held)
+            held += chunk.size;
+        free /= 2;
+        EXPECT_LE(held, share + free) << "the stream took more than it left";
+        EXPECT_GT(held, share + free - 16 * 1024) << "the case proves nothing: the stream was held back by something else";
+    }
+    pair.expect_within();
+}
+
 // A small answer is one send, its head, body, trailers and end together: each send takes one of the chunks QUIC may hold,
 // and a packet of its own.
 TEST(Http3OutputBounds, ASmallAnswerLeavesInOneSend) {
