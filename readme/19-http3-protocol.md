@@ -178,7 +178,7 @@ The server reads every request under its limits (`set_request_limits`, Huly QB-9
 `push_request` connects lazily on the first request, multiplexes over the live QUIC connection thereafter, and invokes the callback on the I/O thread when the response (or an error response) is ready.
 
 The QUIC `max_streams_bidi` setting limits client-initiated streams open at once, not the total requests one connection can serve. For a request stream delivered through ngtcp2's `stream_open` callback, qb's native backend returns one bidirectional slot on close; ngtcp2 renews implicitly opened streams itself. In the loopback test, 130 sequential requests complete on one connection under the default 100-stream quota. A request past the server's credit (`endpoint::bidirectional_streams_left()`) waits in the client's queue -- its request timeout answers it 408 `timeout`, "while pending", the pending-work cap counts it, a GOAWAY or a close fails it 503 `unavailable` -- and is sent when qb-io tells the credit raised (`event::stream_limit_raised`: the initial credit after `connected`, then each MAX_STREAMS). A QUIC backend that does not tell its credit (`local_streams_left()` with no value) gates nothing: the open is tried. An open the transport still refuses fails that request alone, 503 `unavailable`, "HTTP/3 request stream not opened" and the transport's reason -- nothing of it was written --; the connection goes on and `push_request()` does not throw.
-<!-- src: qb/src/qb/io/quic.cpp:1696,2422-2449; qbm/http/tests/system/http3/http3-loopback.cpp:1439-1501 -->
+<!-- src: qb/src/qb/io/quic.cpp:1709,2439-2466; qbm/http/tests/system/http3/http3-loopback.cpp:1439-1501 -->
 
 ```cpp
 // src: qbm/http/tests/system/http3/http3-loopback.cpp:237-248 (adapted)
@@ -355,7 +355,7 @@ The connection's output pump, `drain()`, is one call of the QUIC endpoint that o
 <!-- src: qbm/http/src/qbm/http/3/protocol/connection.h:3178-3208 (drain, one call), :740-759 (the owner's call scope); qbm/http/src/qbm/http/3/client.cpp:2032-2036 (a refused reset, asked again) -->
 
 If starting the QUIC connection fails, the connect timer expires, or the peer closes the connection, the client closes the old transport before reporting the failure. Old requests are retired before connection callbacks run, so work those callbacks queue belongs to a new attempt. On retry, qb-io refreshes the endpoint's internally owned native backend, binds its existing I/O watcher to the new UDP socket and starts it again.
-<!-- src: qbm/http/src/qbm/http/3/client.cpp:514-590,1728-1769,1892-1912,2162-2210; qb/src/qb/io/async/quic/endpoint.h:1963-1983,2195-2267 -->
+<!-- src: qbm/http/src/qbm/http/3/client.cpp:514-590,1728-1769,1892-1912,2162-2210; qb/src/qb/io/async/quic/endpoint.h:1965-1985,2197-2268 -->
 
 If you disconnect while a connection attempt is still pending, that attempt's connection callbacks receive one failure. Its timeout is tied to the attempt it was armed for; if you connect again with a longer timeout, the cancelled attempt's timer does not end the new handshake.
 <!-- src: qbm/http/src/qbm/http/3/client.cpp:514-560,703-897,1672-1749,1892-1912; qbm/http/tests/system/http3/http3-loopback.cpp:5161-5199 -->
