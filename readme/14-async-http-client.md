@@ -63,8 +63,8 @@ Every connect and request timeout in the client surface is a `qb::duration`. The
 ```cpp
 using namespace std::chrono_literals;
 
-co_await qb::http::GET(std::move(req), 5s);   // 5-second socket timeout
-co_await qb::http::GET(std::move(req));        // qb::duration::zero() -> no timeout
+auto first = co_await qb::http::GET(qb::http::Request{{"https://example.com/a"}}, 5s);
+auto second = co_await qb::http::GET(qb::http::Request{{"https://example.com/b"}});  // no timeout
 ```
 
 On all three persistent clients, `set_request_timeout()` affects only requests accepted after the call. Each request keeps its limit from its push through the final response, including time spent queued, connecting or retrying. Zero or less gives that request no limit. This applies to every batch member. A coroutine pushes when you first await it. Creating the awaiter starts no timer.
@@ -131,7 +131,7 @@ The HTTP/1.1 one-shot and persistent clients fill in these standard headers for 
 
 - **Host** — set automatically from `request.uri()` by `qb::http::origin::authority`, the authority every protocol writes: an IPv6 literal between brackets without its zone identifier, the scheme's default port omitted (`http:80`, `https:443`; Huly QB-1064).
 - **User-Agent** — defaults to `qb::http::default_user_agent` (`qb/<framework version>`, derived at compile time) if you do not set one.
-- **Accept-Encoding** — populated with supported codecs when compression is compiled in (`QB_HAS_COMPRESSION`); these HTTP/1.1 clients decompress `Content-Encoding` responses transparently.
+- **Accept-Encoding** — the one-shot verbs overwrite this header with `accept_encoding()`. `http1::Client` keeps a value you supply. With `QB_HAS_COMPRESSION`, these HTTP/1.1 clients decompress `Content-Encoding` responses transparently.
 - **Content-Length** — computed from the body for requests that carry one.
 <!-- src: qbm/http/src/qbm/http/1.1/http.h:1587-1593,1697-1709; qbm/http/src/qbm/http/1.1/client.cpp:177-208,566-595; qbm/http/src/qbm/http/headers.cpp:321-326 -->
 
@@ -143,14 +143,20 @@ For an HTTP/1.1 one-shot or persistent client built with `QB_HAS_COMPRESSION`, a
 
 ## One-shot callback client (HTTP/1.1)
 
+The short overloads check TLS truncation. For an explicit `tls_truncation` policy, pass both the timeout and `verify_peer` first.
+
 The callback form is the native non-blocking API. You provide a callable taking `qb::http::async::Reply&&`. Network responses and failures invoke it on the I/O thread; a locally rejected scheme or missing SSL capability invokes it on the calling thread before the helper returns. The request owns the callable until it has been called: a temporary is moved in, one given by name is copied, and `std::ref(callable)` shares yours, to be kept alive until it has been called. A name whose copy may not be the same callable does not compile, and the message says what to write. `std::move(callable)` or `std::ref(callable)` for a type that does not copy, a `std::function`, a `mutable` lambda with a capture or an object whose call operator is not const; `std::ref(callable)` for a polymorphic class that is not `final`, a CRTP base or a class that shares itself.
 
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:1687-1710,1800-1818,1868-1873 -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:1687-1710,1800-1818,1868-1873,1988 -->
 ```cpp
 template <typename _Func>
 std::enable_if_t<std::is_invocable_v<_Func, async::Reply&&>, void>
 GET(Request request, _Func&& func,
     qb::duration timeout = qb::duration::zero(), bool verify_peer = true);
+template <typename _Func>
+std::enable_if_t<std::is_invocable_v<_Func, async::Reply&&>, void>
+GET(Request request, _Func&& func, qb::duration timeout, bool verify_peer,
+    tls_truncation truncation);
 // Same shape for POST, PUT, DEL, HEAD, OPTIONS, PATCH, and the generic REQUEST.
 ```
 
@@ -190,12 +196,14 @@ For `REQUEST`, set `request.method()` yourself; the verb-named functions set it 
 
 Every verb is also overloaded to return an awaiter. These overloads are thin wrappers over the callback API — they allocate no extra thread or event loop, they only bridge the callback into `co_await`. Overload resolution distinguishes them by arity: the 3-argument form (`request, func, timeout`) is callback-style; the 2-argument form (`request, timeout`) is coroutine-style.
 
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:2085-2090 -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:2085-2090,2146 -->
 ```cpp
 namespace qb::http {
     [[nodiscard]] async::awaiter<async::Reply>
     GET(Request request, qb::duration timeout = qb::duration::zero(),
         bool verify_peer = true);
+    [[nodiscard]] async::awaiter<async::Reply>
+    GET(Request request, qb::duration timeout, bool verify_peer, tls_truncation truncation);
     // Same shape for REQUEST, POST, PUT, DEL, HEAD, OPTIONS, PATCH.
 }
 ```
@@ -243,7 +251,7 @@ int main() {
 
 To skip TLS verification for a self-signed endpoint, pass the third argument:
 
-<!-- src: qbm/http/src/qbm/http/1.1/http.h:2085-2090 -->
+<!-- src: qbm/http/src/qbm/http/1.1/http.h:2085-2090,2146 -->
 ```cpp
 auto reply = qb::http::run_sync(
     qb::http::GET(std::move(req), qb::duration::zero(), /*verify_peer=*/false));
@@ -347,7 +355,7 @@ When you make many requests to the *same origin*, the one-shot helpers reconnect
 
 The client must be owned by a `std::shared_ptr` — use `qb::http1::make_client`. Late transport completions cannot access a destroyed client. A client destroyed directly from its own callback is undefined behaviour, as in 3.3.0: let the callback own the last reference, or call `disconnect()` and destroy the client once the callback has returned. A Debug build of the module stops there and says so (Huly QB-1363). Destruction and an explicit `disconnect()` both report a pending connect's cancelled attempt to its observers, once: each hears `false`. A client with no shared owner cannot connect: its `connect()` returns `false`, and its callback hears `false`, once, inside the call.
 
-<!-- src: qbm/http/src/qbm/http/1.1/client.h:126-219,304-305 -->
+<!-- src: qbm/http/src/qbm/http/1.1/client.h:126-219,253,271,276,302-308,344,401,414,420,553,560 -->
 ```cpp
 namespace qb::http1 {
     std::shared_ptr<Client> make_client(std::string const& base_uri);
@@ -373,7 +381,12 @@ namespace qb::http1 {
         void set_connect_timeout(qb::duration value) noexcept;  // default 30s
         void set_request_timeout(qb::duration value) noexcept;  // default 60s
         void set_auto_reconnect(bool value) noexcept;           // default true
-        void set_max_pending_requests(std::size_t value) noexcept;
+        void set_max_pending_requests(std::size_t value) noexcept; // default 1024
+        void set_ignore_tls_truncation(bool value) noexcept;       // default false
+        [[nodiscard]] bool is_connected() const noexcept;
+        [[nodiscard]] bool is_connecting() const noexcept;
+        [[nodiscard]] std::tuple<std::uint64_t, std::uint64_t, std::uint64_t> get_stats() const noexcept;
+        [[nodiscard]] std::size_t get_active_request_count() const noexcept;
         void set_verify_peer(bool value) noexcept;              // default true
         void set_max_body_size(std::size_t value) noexcept;     // default 100 MiB; 0 = none
         [[nodiscard]] std::size_t max_body_size() const noexcept;
@@ -403,9 +416,9 @@ Notes specific to the persistent HTTP/1.1 client:
 
 - **Same-origin only.** A request whose absolute URI origin differs from the base URI is rejected with a `400` response. Relative request URIs are rewritten against the base origin.
 - **Lazy connect.** You can `push_request` before `connect` completes; requests queue and flush once the connection is up.
-- **Connection reuse.** Two sequential requests share one connection — `get_stats()` and a server-side connection counter both confirm a single TCP connection per origin.
+- **Connection reuse.** A server-side connection counter shows whether two requests share a connection. `get_stats()` counts total, successful and failed requests.
 - **TLS.** `https://` base URIs require `QB_HAS_SSL`.
-- **A response delimited by the connection close** (no `Content-Length`, no `Transfer-Encoding`) completes at the peer's clean end of the connection alone -- an EOF with no error, and over TLS after the server's `close_notify`; a reset, the event loop's kill of the connection or a TLS close without `close_notify` fails the request with `502`, its body naming what cut it (Huly QB-1284). Such a response never keeps its connection. `set_ignore_tls_truncation(true)` gives up the truncation check alone, for a server that ends such a response without `close_notify` (off by default; a reset or an error still fails it), and a request a connection error ends with no cut to name fails `Connection lost: ` and the error's message. Each such response carries its `Response::failure`, as the one-shot verbs' do. A request queued behind the active one was never written: with automatic reconnection (the default) it does not fail at all -- the next connection serves it --, and without it (`set_auto_reconnect(false)`) it fails `503` with `client_errc::unavailable` whatever ended the connection before it, its text naming that end; the connection's error is the active request's failure alone. <!-- src: qbm/http/src/qbm/http/1.1/client.cpp:225-246 -->
+- **A response delimited by the connection close** (no `Content-Length`, no `Transfer-Encoding`) completes at the peer's clean end of the connection alone -- an EOF with no error, and over TLS after the server's `close_notify`; a reset, the event loop's kill of the connection or a TLS close without `close_notify` fails the request with `502`, its body naming what cut it (Huly QB-1284). Such a response never keeps its connection. `set_ignore_tls_truncation(true)` gives up the truncation check alone, for a server that ends such a response without `close_notify` (off by default; a reset or an error still fails it), and a request a connection error ends with no cut to name fails `Connection lost: ` and the error's message. Each such response carries its `Response::failure`, as the one-shot verbs' do. A request queued behind the active one was never written: with automatic reconnection (the default), it waits for the next connection. If that attempt fails, the request gets `503`. Its own deadline can expire first (`408`). With `set_auto_reconnect(false)`, a queued request gets `503` and `client_errc::unavailable` when the connection ends. <!-- src: qbm/http/src/qbm/http/1.1/client.cpp:225-246,1336,1373-1379 -->
 
 ### Reentry from a response or failure callback
 
@@ -428,7 +441,7 @@ notification or a reference to the retired stream.
 
 Like every persistent client, it is non-copyable, non-movable, and must be owned by a `shared_ptr` via `qb::http2::make_client`.
 
-<!-- src: qbm/http/src/qbm/http/2/client.h:109-113,497-676,726-751,1030 -->
+<!-- src: qbm/http/src/qbm/http/2/client.h:109-113,497-676,726-751,1025,1032 -->
 ```cpp
 namespace qb::http2 {
     struct ConnectResult {
@@ -534,6 +547,8 @@ namespace qb::http3 {
             push_requests(std::vector<qb::http::Request> requests);
 
         void set_max_concurrent_streams(std::size_t value) noexcept;  // default 100
+        void set_max_pending_requests(std::size_t value) noexcept;    // default 10000
+        void set_auto_reconnect(bool value) noexcept;                 // default true
         void set_max_body_size(std::size_t value) noexcept;           // default 64 MiB
         [[nodiscard]] std::size_t max_body_size() const noexcept;
         [[nodiscard]] std::size_t max_http3_body_size() const noexcept;
@@ -549,7 +564,7 @@ namespace qb::http3 {
 
 The callback form, run-to-completion driven by the event loop:
 
-<!-- src: qbm/http/tests/system/http3/http3-loopback.cpp:220-241 -->
+<!-- src: qbm/http/tests/system/http3/http3-loopback.cpp:239-248 -->
 ```cpp
 #ifdef QBM_HTTP_HAS_HTTP3
 auto client = qb::http3::make_client("https://127.0.0.1:31943");
@@ -566,7 +581,7 @@ client->disconnect();
 
 And the coroutine form with lazy connect:
 
-<!-- src: qbm/http/tests/system/http3/http3-loopback.cpp:329-340 -->
+<!-- src: qbm/http/tests/system/http3/http3-loopback.cpp:1272-1275 -->
 ```cpp
 auto client = qb::http3::make_client("https://127.0.0.1:31992");
 client->set_verify_peer(false);  // self-signed local endpoint; default is true

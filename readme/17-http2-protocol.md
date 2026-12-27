@@ -189,7 +189,7 @@ public:
 };
 ```
 
-`qb::http2::use<Derived>` exposes three CRTP aliases — `session<ServerHandler>`, `io_handler<SessionType>`, and `server<SessionType>` — and `make_server<MySession>()` constructs the matching server. The `DefaultSession` / `Server<>` pair used by `make_server()` is exactly this template instantiated for you.
+Construct `MyServer` directly for this example. `MySession` takes `MyServer&`. The factory `make_server<S>()` returns a `std::unique_ptr<qb::http2::Server<S>>`, so its session must accept `qb::http2::Server<S>&`. The default `make_server()` pairs `DefaultSession` with `Server<>`.
 <!-- src: qbm/http/src/qbm/http/2/http2.h:1739-1749,1763-1766,1795-1804,1834-1838 -->
 
 ### Sending responses and resetting streams
@@ -197,15 +197,16 @@ public:
 Inside a handler you set the response and call `ctx->complete()` as usual; the session writes it on the request's stream. To abort a single stream — for example to enforce an application policy — call `reset_stream` on the session, which sends `RST_STREAM` with the error code you choose:
 
 ```cpp
-// src: qbm/http/tests/system/http2/http2-client.cpp:257-265 (reset pattern)
+// src: qbm/http/src/qbm/http/2/http2.h:606-624,1164-1173 (reset and cancellation)
 router().get("/api/cancel", [](auto ctx) {
     auto session = ctx->session();
     if (session) {
-        session->reset_stream(
+        (void) session->reset_stream(
             static_cast<uint32_t>(ctx->request().stream_id),
             qb::protocol::http2::ErrorCode::CANCEL,
             "application requested cancellation");
     }
+    ctx->cancel();  // End the request even if the session is gone or the reset fails.
 });
 ```
 
@@ -273,7 +274,7 @@ The persistent client is `qb::http2::Client`, created through `qb::http2::make_c
 ### Callback API
 
 ```cpp
-// src: qbm/http/tests/system/http2/http2-client.cpp:428-437, 546-561 (client pattern)
+// src: qbm/http/tests/system/http2/http2-client.cpp:431-437,546-561 (client pattern)
 #include <qbm/http/http.h>
 #include <qb/io/async.h>
 

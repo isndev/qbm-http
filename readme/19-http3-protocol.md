@@ -77,7 +77,7 @@ add_subdirectory(qb)                                 # the framework
 qb_load_modules("${CMAKE_CURRENT_SOURCE_DIR}/qbm")   # discovers qbm/http
 
 add_executable(app main.cpp)
-target_link_libraries(app PRIVATE qbm::http)         # PUBLIC deps: qb::core, qb::io, vendored llhttp
+target_link_libraries(app PRIVATE qbm::http)         # PUBLIC deps: qb::core, qb::io; llhttp is inside it
 ```
 
 Because module dependencies link `PUBLIC`, the `QB_HAS_SSL=1` / `QB_HAS_QUIC=1` defines and the `QBM_HTTP_HAS_HTTP3=1` define reach your target — that is what makes the `#ifdef` gates in `<qbm/http/http.h>` resolve correctly in your own sources.
@@ -126,7 +126,7 @@ server->router().get("/ping", [](auto ctx) {
 server->router().compile();
 
 // QUIC listener: scheme is https, transport is UDP/QUIC, ALPN is fixed to {"h3"}.
-server->listen(qb::io::uri("https://0.0.0.0:4433"), "cert.pem", "key.pem");
+if (!server->listen(qb::io::uri("https://0.0.0.0:4433"), "cert.pem", "key.pem")) return;
 #endif
 ```
 
@@ -191,7 +191,7 @@ client->push_request(std::move(request), [](qb::http::Response res) {
 });
 ```
 
-`push_request(request, callback)` returns `false` when the callback is null, and when the pending-request cap refuses the request — its callback has then already received the `503`, as with the HTTP/1.1 and HTTP/2 clients. Every other error is delivered *through* the callback, and `push_request` returns `true` as a synthesized `Response`: a missing host or wrong scheme yields `400`, an exceeded pending-request cap yields `503`, and connection-establishment / transport failures also yield `503 Service Unavailable` (`handle_connection_failure` → `fail_all_requests` synthesize `SERVICE_UNAVAILABLE` for every outstanding request).
+`push_request(request, callback)` returns `false` for a null callback. At the pending limit it returns `false` and delivers a `503` to the callback. The client resolves relative paths against its base URI. If the result lacks a host, uses the wrong scheme or names a different origin, the callback gets `400` and the call returns `true`. Connection failures also reach the callback as a `503`. Check the response even when the call returns `true`.
 
 ### Coroutine request
 
@@ -266,6 +266,7 @@ All setters are `noexcept` and take effect on subsequent connects/requests:
 | `set_connect_timeout(qb::duration)` | 30 s | Future connects only. Zero or less means no connect deadline: QUIC's handshake timeout is then the one bound. |
 | `set_request_timeout(qb::duration)` | 60 s | Future requests only. Zero or less means no request deadline. |
 | `set_auto_reconnect(bool)` | `true` | |
+| `set_max_pending_requests(std::size_t)` | `10000` | queued + active; past it `503` and `false` |
 
 Each request keeps its timeout from its push through the response, including time waiting for stream credit, a
 connection or a retry. This applies to each member of a batch. A coroutine pushes at the first await. Changing
@@ -310,16 +311,16 @@ server->router().get("/shared", [](auto ctx) {
 server->router().compile();   // compiles BOTH routers
 
 // listen() takes two distinct URIs — TCP/TLS first, then UDP/QUIC — plus one cert/key pair.
-server->listen(qb::io::uri("https://0.0.0.0:443"),   // TCP/TLS: HTTP/2 (with HTTP/1.1 fallback)
+if (!server->listen(qb::io::uri("https://0.0.0.0:443"),   // TCP/TLS: HTTP/2 (with HTTP/1.1 fallback)
                qb::io::uri("https://0.0.0.0:443"),   // UDP/QUIC: HTTP/3
-               "cert.pem", "key.pem");
+               "cert.pem", "key.pem")) return;
 ```
 
 The facade exposes the same `get/post/put/del/patch/options/head/add_route` verbs as a normal router, but it is *not* a full `Router`: it forwards each registration to both underlying routers and offers `compile()`. Reach the real per-protocol routers and servers through `http2_server()` and `http3_server()` for protocol-specific tuning.
 
 Important behaviors to design around:
 
-- `listen()` `start()`s the **HTTP/2** server internally but does **not** start the HTTP/3 server — the QUIC endpoint is driven by the surrounding qb-io event loop. `listen()` returns `true` only when both listeners bind, and it is **all-or-nothing**: if one stack binds but the other fails (for example TCP comes up but the QUIC UDP port is taken), it rolls back the side that came up and returns `false` — you never end up with one stack silently listening while `listen()` reports failure.
+- `listen()` starts both listeners. No separate `start()` call is needed. It returns `true` if both binds succeed. If either fails, it closes any listener that started and returns `false`.
 - The two sides close independently: `close_http2()`, `close_http3()`, or `close()` (both). Closing one transport does not imply the other.
 
 ## Lifecycle and graceful shutdown
