@@ -178,6 +178,36 @@ TEST(Pattern, PlacesAndLookAheads) {
     });
 }
 
+// A set that an unbounded repeat holds alone waits where it is for the next octet; what follows the repeat is entered at
+// each place all the same, and may take the octets the set takes.
+TEST(Pattern, ASetRepeatedAloneAndWhatFollowsIt) {
+    expect({
+        {"a*a", "aaa", yes, yes},
+        {"a*a", "", no, no},
+        {"a*ab", "aab", yes, yes},
+        {"a*ab", "aaba", no, yes},
+        {"a+?a", "a", no, no},
+        {"a+?a", "aa", yes, yes},
+        {"[ab]*b[ab]*", "aaba", yes, yes},
+        {"[ab]*b[ab]*", "aaaa", no, no},
+        {"[a-z]{2,}", "a", no, no},
+        {"[a-z]{2,}", "ab", yes, yes},
+        {".*\\.example\\.com", "a.b.example.com", yes, yes},
+        {".*\\.example\\.com", "a.example.org", no, no},
+        {"x[a-z]*y", "xax xbby", no, yes}, // a way starts at each place
+        {"x[a-z]*y", "xa1y", no, no},
+        {"([a-z])+1", "abc1", yes, yes}, // a group that holds the set alone
+        {"(?:[ab]+c)*", "abcbc", yes, yes},
+        {"(?:[ab]+c)*", "abcb", no, yes},
+        {"(?=[a-z]*1)[a-z0-9]+", "abc1", yes, yes}, // a look-ahead is read from the text's end
+        {"(?=[a-z]*1)[a-z0-9]+", "ab-1", no, yes},
+        {"(?![a-z]*1)[a-z0-9]+", "abc1x", no, yes},
+        {"[a-z]+", std::string(longest, 'a'), yes, yes},
+        {"[a-z]+", std::string(longest - 1, 'a') + "A", no, yes},
+        {"[a-z]+$", std::string(longest - 1, 'a') + "A", no, no},
+    });
+}
+
 TEST(Pattern, BackReferences) {
     expect({
         {"(a|b)\\1", "aa", yes, yes},

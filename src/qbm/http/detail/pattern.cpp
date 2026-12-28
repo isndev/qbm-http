@@ -425,12 +425,15 @@ private:
 // The states a match goes through
 // ---------------------------------------------------------------------------------------------------------------------
 
-enum class op : std::uint8_t { set, split, begin, end, edge, not_edge, ahead, not_ahead, accept, keep, forget, moved, again };
+enum class op : std::uint8_t { set, run, split, begin, end, edge, not_edge, ahead, not_ahead, accept, keep, forget, moved, again };
 
+/// A `run` is a set that an unbounded repeat holds alone (`[a-z]+`, `.*`): an octet it takes leaves it waiting for the next
+/// one, and `next` is where the repeat goes on, not the split the repeat comes back to. Written where every way advances
+/// at once, never for a back-reference.
 struct state {
     op    is   = op::accept;
     index next = 0;
-    index arg  = 0; ///< set: its index; split: the other way; ahead: its table or its first state; the last four: a slot or a group
+    index arg  = 0; ///< set, run: its index; split: the other way; ahead: its table or its first state; the last four: a slot or a group
     index to   = 0; ///< forget: past the last group; moved: where a loop goes on once a turn took nothing
 };
 
@@ -562,8 +565,11 @@ private:
                 index const slot = _out.slots++;
                 body             = write_turn(part, add(op::moved, loop, slot, next), back);
                 body             = add(op::keep, body, slot);
-            } else
+            } else {
                 body = write(part, loop, back);
+                if (state &alone = _out.states[body]; alone.is == op::set && alone.next == loop)
+                    alone = {op::run, next, alone.arg};
+            }
             _out.states[loop].next = n.greedy ? body : next;
             _out.states[loop].arg  = n.greedy ? next : body;
             at                     = loop;
@@ -634,16 +640,13 @@ holds(op const is, std::string_view const text, std::size_t const at) noexcept {
 class walk {
     pattern::program const  &_program;
     std::string_view const   _text;
-    index                    _within[4 * inline_states]; ///< the memory of a pattern of `inline_states` at most
+    index                    _within[3 * inline_states]; ///< the memory of a pattern of `inline_states` at most
     std::unique_ptr<index[]> _more;
-    index                   *_seen;    ///< the round a state was last entered in
-    index                   *_now;     ///< the states that wait for the octet at hand
-    index                   *_then;    ///< those that wait for the next one
-    index                   *_pending; ///< the states still to enter, each at most once a round
-    std::size_t              _waiting  = 0;
-    index                    _round    = 0;
-    bool                     _accepted = false;
-    std::vector<char>        _ahead; ///< for each look-ahead, its answer at each place of the text
+    index                   *_seen;      ///< the round a state was last entered in
+    index                   *_waiting;   ///< the states that wait for the octet at hand
+    index                   *_pending;   ///< the states to enter: a split's other way, what follows an octet taken
+    index                    _round = 0; ///< the last round of the last reading
+    std::vector<char>        _ahead;     ///< for each look-ahead, its answer at each place of the text
 
 public:
     walk(pattern::program const &program, std::string_view const text)
@@ -652,13 +655,12 @@ public:
         std::size_t const states = program.states.size();
         index            *memory = _within;
         if (states > inline_states) {
-            _more  = std::make_unique_for_overwrite<index[]>(4 * states);
+            _more  = std::make_unique_for_overwrite<index[]>(3 * states);
             memory = _more.get();
         }
         _seen    = memory;
-        _now     = memory + states;
-        _then    = memory + 2 * states;
-        _pending = memory + 3 * states;
+        _waiting = memory + states;
+        _pending = memory + 2 * states;
         std::fill_n(_seen, states, 0);
         if (!program.aheads.empty()) {
             _ahead.resize(program.aheads.size() * (text.size() + 1));
@@ -669,91 +671,98 @@ public:
 
     [[nodiscard]] bool
     run(bool const whole) {
-        bool const anywhere = !whole && !_program.anchored;
-        begin_round();
-        enter(_program.start, 0);
-        for (std::size_t at = 0;; ++at) {
-            if (_accepted && (!whole || at == _text.size()))
-                return true;
-            if (at == _text.size() || (_waiting == 0 && !anywhere))
-                return false;
-            take(static_cast<unsigned char>(_text[at]), at + 1);
-            if (anywhere)
-                enter(_program.start, at + 1);
-        }
+        std::size_t const size = _text.size();
+        return read<false>(_program.start, !whole && !_program.anchored,
+                           [whole, size](std::size_t const at, bool const accepted) noexcept { return accepted && (!whole || at == size); });
     }
 
 private:
-    void
-    begin_round() noexcept {
-        ++_round;
-        _waiting  = 0;
-        _accepted = false;
-    }
-
-    /// The octet at hand is @p c, and the ways that take it are at @p at.
-    void
-    take(unsigned char const c, std::size_t const at) noexcept {
-        std::size_t const waiting = _waiting;
-        std::swap(_now, _then);
-        begin_round();
-        for (std::size_t i = 0; i < waiting; ++i) {
-            state const &s = _program.states[_then[i]];
-            if (_program.sets[s.arg].has(c))
-                enter(s.next, at);
-        }
-    }
-
-    /// Goes from the state @p first to those that wait for an octet.
-    void
-    enter(index const first, std::size_t const at) noexcept {
-        std::size_t pending = 0;
-        auto const  reach   = [&](index const s) noexcept {
-            if (_seen[s] != _round) {
-                _seen[s]            = _round;
-                _pending[pending++] = s;
-            }
-        };
-        reach(first);
-        while (pending > 0) {
-            index const  i = _pending[--pending];
-            state const &s = _program.states[i];
-            switch (s.is) {
-                case op::set:
-                    _now[_waiting++] = i;
-                    break;
-                case op::accept:
-                    _accepted = true;
-                    break;
-                case op::split:
-                    reach(s.arg);
-                    reach(s.next);
-                    break;
-                case op::ahead:
-                case op::not_ahead:
-                    if ((_ahead[s.arg * (_text.size() + 1) + at] != 0) == (s.is == op::ahead))
-                        reach(s.next);
-                    break;
-                default:
-                    if (holds(s.is, _text, at))
-                        reach(s.next);
-            }
-        }
-    }
-
     /// Whether what the look-ahead @p i asks for starts at a place, for every place: its reversed states read the text from
     /// its end, a new way started at each place.
     void
     look_ahead(std::size_t const i) noexcept {
         char *const answers = _ahead.data() + i * (_text.size() + 1);
-        begin_round();
-        for (std::size_t at = _text.size();; --at) {
-            enter(_program.aheads[i], at);
-            answers[at] = _accepted;
-            if (at == 0)
-                return;
-            take(static_cast<unsigned char>(_text[at - 1]), at - 1);
+        static_cast<void>(read<true>(_program.aheads[i], true, [answers](std::size_t const at, bool const accepted) noexcept {
+            answers[at] = accepted;
+            return false;
+        }));
+    }
+
+    /**
+     * @brief Reads the text one octet after the other, from its end when @p Back, every way from the state @p first at once.
+     *
+     * @param everywhere A way starts at each place, not at the first alone.
+     * @param found Told, at each place, whether a way ends there; it stops the reading by answering true.
+     * @return What @p found answered last: false when the text, or every way, came to its end.
+     *
+     * A round is one place of the text. The whole reading is this one loop, with what it reads and writes at each octet in
+     * locals: a compiler that does not tell the types apart (cl) takes a store through `seen` or `waiting` for one to any
+     * member, and reads the members again after it. A way is followed from state to state, and the other way of a split
+     * alone goes through `pending`; a `run` that took an octet waits again where it is.
+     */
+    template <bool Back, typename Found>
+    [[nodiscard]] bool
+    read(index const first, bool const everywhere, Found const found) noexcept {
+        state const *const  states  = _program.states.data();
+        octets const *const sets    = _program.sets.data();
+        std::size_t const   size    = _text.size();
+        std::size_t const   last    = Back ? 0 : size;
+        index *const        seen    = _seen;
+        index *const        waiting = _waiting;
+        index *const        pending = _pending;
+        index               round   = _round + 1;
+        std::size_t         wait    = 0; // the states in `waiting`: each at most once
+        std::size_t         left    = 0; // the states in `pending`: at most one for each state that takes an octet or splits
+        bool                stopped = false;
+        pending[left++]             = first;
+        for (std::size_t at = size - last;; Back ? --at : ++at) {
+            // The ways into this place, each followed as far as it goes without an octet.
+            bool accepted = false;
+            while (left > 0) {
+                index i = pending[--left];
+                while (seen[i] != round) {
+                    seen[i]        = round;
+                    state const &s = states[i];
+                    if (s.is == op::set || s.is == op::run) {
+                        waiting[wait++] = i;
+                        break;
+                    }
+                    if (s.is == op::accept) {
+                        accepted = true;
+                        break;
+                    }
+                    if (s.is == op::split)
+                        pending[left++] = s.arg;
+                    else if (s.is == op::ahead || s.is == op::not_ahead) {
+                        if ((_ahead[s.arg * (size + 1) + at] != 0) != (s.is == op::ahead))
+                            break;
+                    } else if (!holds(s.is, _text, at))
+                        break;
+                    i = s.next;
+                }
+            }
+            stopped = found(at, accepted);
+            if (stopped || at == last || (wait == 0 && !everywhere))
+                break;
+            // The ways that wait are shown the octet at hand: those it takes go on at the next place, in the next round.
+            unsigned char const c = static_cast<unsigned char>(_text[Back ? at - 1 : at]);
+            ++round;
+            for (std::size_t shown = 0, end = std::exchange(wait, 0); shown < end; ++shown) {
+                index const  i = waiting[shown];
+                state const &s = states[i];
+                if (!sets[s.arg].has(c))
+                    continue;
+                if (s.is == op::run) { // it waits again: no state of the new round is entered yet, and it waited once
+                    seen[i]         = round;
+                    waiting[wait++] = i;
+                }
+                pending[left++] = s.next;
+            }
+            if (everywhere)
+                pending[left++] = first;
         }
+        _round = round;
+        return stopped;
     }
 };
 
