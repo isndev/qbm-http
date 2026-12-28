@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <string>
@@ -418,6 +419,31 @@ is_valid_frame_opcode(unsigned char frame_opcode) noexcept {
 [[nodiscard]] inline bool
 is_valid_received_close_code(std::uint16_t code) noexcept {
     return ::qb::http::ws::is_sendable_close_code(code);
+}
+
+/**
+ * @brief The payload of a masked frame, unmasked (RFC 6455 section 5.3): `size` octets of `from` written to `to`, each
+ *        combined with the octet of `mask` at its place modulo 4.
+ *
+ * Eight octets at a time, the mask in a local. Octet by octet against the pipes and the protocol's members, each octet
+ * read the mask and the frame's length from memory again -- a store through a `char *` may be one to anything -- and a
+ * frame of 4 KiB took a quarter more or less time with the address the linker gave that loop (Huly QB-1454). `size` is
+ * a `std::size_t`: a 32-bit index would wrap before the end of a frame of 4 GiB.
+ */
+inline void
+unmask(char *to, const char *from, const unsigned char *mask, std::size_t size) noexcept {
+    std::uint64_t wide;
+    std::memcpy(&wide, mask, 4);
+    std::memcpy(reinterpret_cast<unsigned char *>(&wide) + 4, mask, 4);
+    std::size_t i = 0;
+    for (; size - i >= 8; i += 8) {
+        std::uint64_t chunk;
+        std::memcpy(&chunk, from + i, 8);
+        chunk ^= wide;
+        std::memcpy(to + i, &chunk, 8);
+    }
+    for (; i < size; ++i)
+        to[i] = static_cast<char>(static_cast<unsigned char>(from[i]) ^ mask[i & 3]);
 }
 
 /**
@@ -819,12 +845,7 @@ public:
                 auto mask              = reinterpret_cast<const unsigned char *>(buffer.cbegin() + _parsed);
                 auto begin_buffer_data = buffer.begin() + _parsed + 4;
                 auto begin_data        = current_frame_message._data.allocate_back(_expected_size);
-                // std::size_t counter: `_expected_size` is 64-bit, so a 32-bit `unsigned`
-                // index would wrap before reaching it for a frame ≥ 4 GiB and loop forever
-                // (only reachable if an app raises max_payload_size past 4 GiB, but the
-                // narrowing is wrong regardless).
-                for (std::size_t i = 0; i < _expected_size; ++i)
-                    begin_data[i] = begin_buffer_data[i] ^ mask[i % 4];
+                unmask(begin_data, begin_buffer_data, mask, _expected_size);
             } else if (_expected_size) { // an empty frame on a null pipe: memcpy(nullptr, src, 0) is undefined (QB-1247)
                 std::memcpy(current_frame_message._data.allocate_back(_expected_size), buffer.begin() + _parsed, _expected_size);
             }

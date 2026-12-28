@@ -474,6 +474,12 @@ All notable changes to the qbm-http module are documented here. The format is ba
   such a frame, or after a client's Ping, Pong or Close handler moved `event.ws._data` out, an empty Ping, Pong or
   Close carries a null `event.data` with its size of 0. Copy it by its size.
 
+- **The WebSocket frame decoder unmasks a payload eight octets at a time (Huly QB-1454).** There is nothing to write
+  in a program. With cl 19.51 a masked text frame of 4 KiB is decoded in 40 % less time than in 3.3.0, one of 64 KiB in
+  a third less; g++ 14 and clang 19 execute 95 % fewer instructions to unmask 4 KiB, and 6 to 18 more for a payload
+  under 8 octets. Octet by octet, a frame of 4 KiB took a quarter more time where the linker had put the loop across
+  two lines of 64 octets, as it had in this release before the change. `BM_WS_DecodeMaskedText` times it.
+
 - **The HTTP/2 server moves a regular field's NAME into the request beside its value (Huly QB-1216).** There is nothing
   to write in a program. The server used to copy each regular field's name into the request, and now moves it. A
   browser's request makes three allocations fewer, for its names past 15 octets.

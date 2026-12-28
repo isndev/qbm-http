@@ -315,6 +315,33 @@ TEST(WsFrameAllocation, TheReusedFrameBufferCarriesNothingFromOneFrameToTheNext)
     EXPECT_TRUE(protocol.ok());
 }
 
+// A masked payload is unmasked eight octets at a time and its last ones one by one: at every length from none to 40
+// octets, and around the lengths written in 16 and in 64 bits, each octet comes back as it was sent. The octets differ
+// from one place to the next and the mask's four differ, so a mask applied one place off shows (Huly QB-1454).
+TEST(WsFrameAllocation, AMaskedPayloadOfEveryLengthIsDecodedAsItWasSent) {
+    using namespace ws_frame_allocation_test;
+    ServerIO       io;
+    ServerProtocol protocol(io, upgrade_request());
+    ASSERT_TRUE(protocol.ok());
+    io.keep = true;
+    std::vector<std::size_t> lengths;
+    for (std::size_t n = 0; n <= 40; ++n)
+        lengths.push_back(n);
+    for (const std::size_t n : {125u, 126u, 127u, 1021u, 4096u, 4099u, 65535u, 65536u, 65543u})
+        lengths.push_back(n);
+    std::size_t expected = 0;
+    for (const std::size_t n : lengths) {
+        SCOPED_TRACE(n);
+        std::string payload(n, '\0');
+        for (std::size_t i = 0; i < n; ++i)
+            payload[i] = static_cast<char>((i * 7u + n) & 0xFFu);
+        feed(protocol, io, masked_frame(0x2u, payload));
+        ASSERT_TRUE(protocol.ok());
+        ASSERT_EQ(io.messages, ++expected);
+        EXPECT_EQ(io.last, payload);
+    }
+}
+
 // The kept buffer is bounded: a frame that grew it past 64 KiB frees it at its end, so a connection does not hold a
 // second copy of its largest message between frames -- the next frame allocates once, the one after nothing. A frame
 // within 64 KiB keeps it.
