@@ -399,7 +399,7 @@ TEST(WsFramingEdge, UnmaskedClientFrameIsRejected) {
 }
 
 // NEW: a Close frame carrying an out-of-range status code must be rejected
-// with 1002 (ws/ws.h:528 "Invalid close status code").
+// with 1002 (ws/ws.h:554 "Invalid close status code").
 TEST(WsFramingEdge, OutOfRangeCloseCodeIsRejected) {
     EphemeralWsServer<EchoServer> server;
 
@@ -426,7 +426,7 @@ TEST(WsFramingEdge, OutOfRangeCloseCodeIsRejected) {
 }
 
 // A Close frame whose payload is exactly ONE byte is malformed: a close code is
-// two bytes, so a lone byte can never be a valid status (ws/ws.h:520-522 → 1002).
+// two bytes, so a lone byte can never be a valid status (ws/ws.h:546-548 → 1002).
 TEST(WsFramingEdge, OneByteCloseFramePayloadIsRejected) {
     EphemeralWsServer<EchoServer> server;
     // Close (0x88) with a single payload byte.
@@ -434,7 +434,7 @@ TEST(WsFramingEdge, OneByteCloseFramePayloadIsRejected) {
 }
 
 // A Close frame with a VALID status code but a reason that is not valid UTF-8
-// must be failed with 1007 DataNotConsistent (ws/ws.h:531-533). This is distinct from
+// must be failed with 1007 DataNotConsistent (ws/ws.h:557-559). This is distinct from
 // the out-of-range-code path (1002) already covered above.
 TEST(WsFramingEdge, CloseFrameWithInvalidUtf8ReasonIsRejectedWith1007) {
     EphemeralWsServer<EchoServer> server;
@@ -451,7 +451,7 @@ TEST(WsFramingEdge, CloseFrameWithInvalidUtf8ReasonIsRejectedWith1007) {
 
 // A control (Ping) frame announcing a length indicator of 126 exceeds the 125
 // byte control-frame payload cap and is rejected from the indicator alone
-// (ws/ws.h:741-747 → 1002): 126 is read as a length value > 125 before the ext16 path
+// (ws/ws.h:767-773 → 1002): 126 is read as a length value > 125 before the ext16 path
 // is taken. make_client_frame only emits the 7-bit form, so build it by hand.
 TEST(WsFramingEdge, ControlFrameAnnouncingOversizeLengthIsRejected) {
     EphemeralWsServer<EchoServer> server;
@@ -662,7 +662,7 @@ TEST(WsFramingEdge, ValidMultiByteUtf8TextIsAcceptedAndEchoed) {
 }
 
 // A multi-byte code point split ACROSS a fragment boundary must reassemble and
-// validate as one scalar (ws/ws.h:621-622 final-fragment UTF-8 check on the joined
+// validate as one scalar (ws/ws.h:647-648 final-fragment UTF-8 check on the joined
 // buffer). The euro sign (E2 82 AC) is split 1+2 between two frames.
 TEST(WsFramingEdge, MultiByteUtf8SplitAcrossFragmentsReassemblesAndValidates) {
     EphemeralWsServer<EchoServer> server;
