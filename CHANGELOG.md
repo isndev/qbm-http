@@ -480,6 +480,15 @@ All notable changes to the qbm-http module are documented here. The format is ba
   under 8 octets. Octet by octet, a frame of 4 KiB took a quarter more time where the linker had put the loop across
   two lines of 64 octets, as it had in this release before the change. `BM_WS_DecodeMaskedText` times it.
 
+- **A validation pattern and a CORS origin pattern are read in less time than in 3.3.0 (Huly QB-1454).** There is
+  nothing to write in a program: the answers are those of the entry on patterns, below. The module's own matching, new
+  in this release, took a quarter more time than the `std::regex` of 3.3.0 on a value of 2 KiB under `^[a-z]+$` with
+  cl 19.51. It reads a value in one loop now, and a set that a repeat holds alone (`[a-z]+`, `.*`) waits where it
+  stands: the same value takes 36 % less time than in 3.3.0, a CORS origin pattern 28 % less. g++ 14 executes 15 to
+  45 % fewer instructions than before on the patterns measured, clang 19 21 to 40 % fewer; a pattern with a
+  back-reference is read as before. `BM_Validation_AnchoredPattern`, `BM_Validation_PatternRuleFullMatch` and
+  `BM_Cors_MatchRegex` time it.
+
 - **The HTTP/2 server moves a regular field's NAME into the request beside its value (Huly QB-1216).** There is nothing
   to write in a program. The server used to copy each regular field's name into the request, and now moves it. A
   browser's request makes three allocations fewer, for its names past 15 octets.
