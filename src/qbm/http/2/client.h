@@ -631,7 +631,7 @@ public:
      * @param timeout Connect timeout (a `qb::duration`)
      */
     void
-    set_connect_timeout(qb::duration timeout) {
+    set_connect_timeout(qb::duration timeout) noexcept {
         _connect_timeout = timeout;
     }
 

@@ -14,6 +14,16 @@
 using namespace std::chrono_literals;
 
 namespace client_deadlines_test {
+template <class Client>
+constexpr bool setters_are_nothrow = noexcept(std::declval<Client &>().set_connect_timeout(qb::duration{}))
+                                     && noexcept(std::declval<Client &>().set_request_timeout(qb::duration{}));
+
+static_assert(setters_are_nothrow<qb::http1::Client>);
+static_assert(setters_are_nothrow<qb::http2::Client>);
+#if defined(QBM_HTTP_HAS_HTTP3)
+static_assert(setters_are_nothrow<qb::http3::Client>);
+#endif
+
 // Drive the real timer while the connection stays pending. The other cases
 // advance the recorded pushes to exercise specific orders without waiting.
 template <class Client>

@@ -41,6 +41,7 @@
 
 #include <benchmark/benchmark.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -167,9 +168,8 @@ BM_Hpack_EncodeResponse(benchmark::State &state) {
     state.SetBytesProcessed(state.iterations() * static_cast<std::int64_t>(bytes_per_iter));
 }
 
-// Warm encoder reused across iterations: after the first pass the request
-// headers are resident in the dynamic table, so subsequent encodes collapse
-// to indexed bytes — the long-lived-connection steady state.
+// The warm request mixes two static hits (:method and :scheme), six dynamic hits and two
+// literals. The custom :path and :authority values never enter the dynamic table.
 void
 BM_Hpack_EncodeRequestWarmDynamicTable(benchmark::State &state) {
     const auto headers = request_header_list();
@@ -180,6 +180,16 @@ BM_Hpack_EncodeRequestWarmDynamicTable(benchmark::State &state) {
         state.SkipWithError("warm-up encode failed");
         return;
     }
+
+    const auto before = encoder.get_stats();
+    warm.clear();
+    if (!encoder.encode(headers, warm) || headers.size() != 10 || encoder.get_dynamic_table_entry_count() != 6
+        || encoder.get_stats().static_table_hits - before.static_table_hits != 2
+        || encoder.get_stats().dynamic_table_hits - before.dynamic_table_hits != 6) {
+        state.SkipWithError("expected two static hits, six dynamic hits and two literals");
+        return;
+    }
+    state.SetLabel("2 static, 6 dynamic, 2 literal");
 
     std::size_t bytes_per_iter = 0;
     for (auto _ : state) {
@@ -298,27 +308,43 @@ BM_Hpack_DecodeResponseC5(benchmark::State &state) {
 // decode of the resulting block on a fresh decoder each iteration.
 void
 BM_Hpack_DecodeEncodedRequest(benchmark::State &state) {
+    const auto           headers = request_header_list();
     std::vector<uint8_t> block;
     {
         Encoder encoder;
-        if (!encoder.encode(request_header_list(), block) || block.empty()) {
+        if (!encoder.encode(headers, block) || block.empty()) {
             state.SkipWithError("setup encode failed");
             return;
         }
     }
-    const std::size_t header_count = request_header_list().size();
+    {
+        Decoder                  decoder;
+        std::vector<HeaderField> out;
+        bool                     incomplete = false;
+        const auto               same_field = [](const HeaderField &a, const HeaderField &b) {
+            return a.name == b.name && a.value == b.value;
+        };
+        if (!decoder.decode(block, out, incomplete) || incomplete
+            || !std::equal(headers.begin(), headers.end(), out.begin(), out.end(), same_field)) {
+            state.SkipWithError("decoded request differs from the encoded fields");
+            return;
+        }
+    }
 
     for (auto _ : state) {
         Decoder                  decoder;
         std::vector<HeaderField> out;
         bool                     incomplete = false;
         bool                     ok         = decoder.decode(block, out, incomplete);
-        benchmark::DoNotOptimize(ok);
+        if (!ok || incomplete) {
+            state.SkipWithError("request decode failed or incomplete");
+            return;
+        }
         benchmark::DoNotOptimize(out.data());
         benchmark::ClobberMemory();
     }
 
-    state.SetItemsProcessed(state.iterations() * static_cast<std::int64_t>(header_count));
+    state.SetItemsProcessed(state.iterations() * static_cast<std::int64_t>(headers.size()));
     state.SetBytesProcessed(state.iterations() * static_cast<std::int64_t>(block.size()));
 }
 

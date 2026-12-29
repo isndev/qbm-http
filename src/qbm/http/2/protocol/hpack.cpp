@@ -173,7 +173,6 @@ Decoder::decode_string_literal(const uint8_t *&current_pos, const uint8_t *end_p
     }
 
     current_pos += length;
-    stats.bytes_decoded += length;
     return {std::move(value_str), static_cast<int>(length)};
 }
 
@@ -431,14 +430,12 @@ Encoder::encode_string_literal(std::vector<uint8_t> &buffer, std::string_view st
             encode_integer(buffer, prefix_byte_for_length, 7, huffman_encoded_str_bytes.size());
             buffer.insert(buffer.end(), huffman_encoded_str_bytes.begin(), huffman_encoded_str_bytes.end());
             _stats.huffman_encoded_strings++;
-            _stats.bytes_encoded += huffman_encoded_str_bytes.size();
             return;
         }
         // Fallback to non-Huffman
     }
     encode_integer(buffer, 0x00, 7, str.length());
     buffer.insert(buffer.end(), str.begin(), str.end());
-    _stats.bytes_encoded += str.length();
 }
 
 void

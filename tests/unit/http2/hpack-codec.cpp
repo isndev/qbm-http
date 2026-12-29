@@ -732,6 +732,35 @@ TEST(HPACK_Decoder, GetStatsAccessorIsLive) {
 // Round-trip Tests (Encode then Decode)
 // ====================================================================
 
+TEST(HPACK_RoundTrip, StatsCountEachBlockOnce) {
+    for (const HeaderField &field :
+         {HeaderField{":method", "GET"}, HeaderField{"x", "y"}, HeaderField{"x-label", "this is a very long text"}}) {
+        SCOPED_TRACE(field.name);
+        Encoder              encoder;
+        Decoder              decoder;
+        std::vector<uint8_t> bytes{0xaa};
+        for (int pass = 0; pass < 2; ++pass) {
+            const auto sent     = encoder.get_stats();
+            const auto received = decoder.get_stats();
+            const auto start    = bytes.size();
+            ASSERT_TRUE(encoder.encode({field}, bytes));
+            const std::vector<uint8_t> block(bytes.begin() + start, bytes.end());
+            const auto                 decoded = decode_ok(decoder, block);
+            ASSERT_EQ(decoded.size(), 1u);
+            EXPECT_EQ(decoded.front().name, field.name);
+            EXPECT_EQ(decoded.front().value, field.value);
+            EXPECT_EQ(encoder.get_stats().bytes_encoded - sent.bytes_encoded, block.size());
+            EXPECT_EQ(decoder.get_stats().bytes_decoded - received.bytes_decoded, block.size());
+            const auto strings = encoder.get_stats().huffman_encoded_strings - sent.huffman_encoded_strings;
+            EXPECT_EQ(strings, decoder.get_stats().huffman_decoded_strings - received.huffman_decoded_strings);
+            EXPECT_EQ(strings > 0, pass == 0 && field.name == "x-label");
+            if (pass == 1) {
+                EXPECT_EQ(block.size(), 1u);
+            }
+        }
+    }
+}
+
 TEST(HPACK_RoundTrip, BasicRoundTrip) {
     Encoder encoder;
     Decoder decoder;

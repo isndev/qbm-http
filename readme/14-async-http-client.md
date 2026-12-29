@@ -464,7 +464,7 @@ namespace qb::http2 {
         [[nodiscard]] qb::http::async::awaiter<std::vector<qb::http::Response>>
             push_requests(std::vector<qb::http::Request> requests);
 
-        void set_connect_timeout(qb::duration timeout);        // default 30s
+        void set_connect_timeout(qb::duration timeout) noexcept; // default 30s
         void set_request_timeout(qb::duration value) noexcept; // default 60s
         void set_max_concurrent_streams(size_t max_streams);   // default 100
         void set_auto_reconnect(bool enable);                  // default true
