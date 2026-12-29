@@ -87,7 +87,7 @@ struct ResetBy : Protocol {
     };
 };
 
-#if defined(QB_HAS_QUIC)
+#if defined(QBM_HTTP_HAS_HTTP3)
 /// An HTTP/3 server whose own handling of what QUIC tells of a peer's end is refused its allocations: the event was told.
 struct TellsItsEnds : Http3 {
     struct Server;
@@ -276,7 +276,7 @@ TYPED_TEST(CancelAllocFailureAtTheEnd, OfItsConnection) {
     });
 }
 
-#if defined(QB_HAS_QUIC)
+#if defined(QBM_HTTP_HAS_HTTP3)
 // The same of an HTTP/3 connection, and of a request the client gives up: STOP_SENDING and a reset. 3.3.0 allocated nothing
 // at the second.
 using CancelAllocFailureHttp3 = CancelAllocFailure<TellsItsEnds>;
