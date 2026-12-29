@@ -48,6 +48,7 @@
 #include <qb/io/crypto.h>
 
 #include <qbm/http/2/protocol/hpack.h>
+#include <qbm/http/headers.h>
 #include <qbm/http/2/protocol/hpack_huffman.h>
 
 using namespace qb::protocol::hpack;
@@ -1451,4 +1452,41 @@ TEST(HPACK_DecoderError, WithoutIndexingNewNameValueTruncatedIsIncomplete) {
     bool                       incomplete = false;
     EXPECT_FALSE(decoder.decode(block, out, incomplete));
     EXPECT_TRUE(incomplete);
+}
+
+// Both conversions once gave an empty container whatever they were given (Huly QB-1470).
+TEST(HPACK_Conversion, EveryValueOfAMessageIsAFieldAndComesBack) {
+    qb::http::Headers headers;
+    headers.add_header("Content-Type", "text/plain");
+    headers.add_header("Set-Cookie", "a=1");
+    headers.add_header("Set-Cookie", "b=2");
+
+    auto fields = qb::protocol::hpack::conversion::from_qb_headers(headers);
+    ASSERT_EQ(fields.size(), 3u);
+    std::vector<std::string> cookies;
+    for (const HeaderField &field : fields) {
+        EXPECT_FALSE(field.sensitive);
+        if (field.name == "set-cookie") {
+            cookies.push_back(field.value);
+        } else {
+            EXPECT_EQ(field.name, "content-type");
+            EXPECT_EQ(field.value, "text/plain");
+        }
+    }
+    EXPECT_EQ(cookies, (std::vector<std::string>{"a=1", "b=2"}));
+
+    // Through the codec and back, with the pseudo-header a response starts with.
+    fields.insert(fields.begin(), HeaderField{":status", "200"});
+    std::vector<uint8_t> block;
+    Encoder              encoder;
+    ASSERT_TRUE(encoder.encode(fields, block));
+    Decoder                  decoder;
+    std::vector<HeaderField> decoded;
+    bool                     incomplete = false;
+    ASSERT_TRUE(decoder.decode(block, decoded, incomplete));
+    const auto back = qb::protocol::hpack::conversion::to_qb_headers<qb::http::Headers>(decoded);
+    EXPECT_EQ(back.headers().size(), 2u); // `:status` is no header of the message
+    EXPECT_EQ(back.header("content-type"), "text/plain");
+    EXPECT_EQ(back.header("Set-Cookie", 0), "a=1");
+    EXPECT_EQ(back.header("Set-Cookie", 1), "b=2");
 }

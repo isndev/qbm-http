@@ -948,25 +948,43 @@ public:
 // The former abstract interfaces and `create()` factories have
 // been removed. Consumers now own `Decoder` / `Encoder` by value.
 
-// Utility functions for converting between HeaderField and qb::http::Headers
+// Conversions between header fields and the headers of a message (qb::http::Headers)
 namespace conversion {
-// Convert from qb::http::Headers to std::vector<HeaderField>
+/**
+ * @brief The header fields of a message's headers, ready for `Encoder::encode()` (Huly QB-1470)
+ * @param qb_headers The headers: one field for each value, the values of a name in their order
+ * @return The fields, their names in lowercase as HTTP/2 and HTTP/3 send them; none is marked `sensitive`
+ */
 template <typename HeadersType>
 std::vector<HeaderField>
-from_qb_headers(const HeadersType & /*qb_headers*/) {
+from_qb_headers(const HeadersType &qb_headers) {
     std::vector<HeaderField> fields;
-    // This would need to be implemented based on the actual qb::http::Headers interface
-    // For now, this is a placeholder
+    for (const auto &[name, values] : qb_headers.headers()) {
+        std::string lowercase{name};
+        for (char &c : lowercase) {
+            if (c >= 'A' && c <= 'Z')
+                c = static_cast<char>(c - 'A' + 'a');
+        }
+        for (const auto &value : values)
+            fields.emplace_back(lowercase, value);
+    }
     return fields;
 }
 
-// Convert from std::vector<HeaderField> to qb::http::Headers
+/**
+ * @brief The headers of a message from its decoded fields (Huly QB-1470)
+ * @param fields The fields, as `Decoder::decode()` gives them
+ * @return Each field as one value of its name, in their order. A pseudo-header (`:status`, `:path`) is no header of
+ *         the message: it is left out, and is the caller's to read from `fields`
+ */
 template <typename HeadersType>
 HeadersType
-to_qb_headers(const std::vector<HeaderField> & /*fields*/) {
+to_qb_headers(const std::vector<HeaderField> &fields) {
     HeadersType headers;
-    // This would need to be implemented based on the actual qb::http::Headers interface
-    // For now, this is a placeholder
+    for (const HeaderField &field : fields) {
+        if (!field.name.empty() && field.name.front() != ':')
+            headers.add_header(field.name, field.value);
+    }
     return headers;
 }
 } // namespace conversion
