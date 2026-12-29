@@ -23,10 +23,10 @@
 # -------------
 # This module cannot be configured on its own, and its CMakeLists.txt says so with a
 # FATAL_ERROR rather than dying on whichever qb_* command it reaches first: it calls
-# qb_status_message() / qb_register_module() / qb_add_test(), which live in
-# qb/cmake/qbFunctions.cmake and are DEVELOPMENT-TIME helpers an installed qb does not
-# ship (lib/cmake/qb/ carries only qbConfig, qbConfigVersion, qbTargets and the Find
-# modules). Pointing CMAKE_PREFIX_PATH at an installed qb therefore does not help.
+# qb_status_message() from qb/cmake/qbConfig.cmake and the registration helpers
+# qb_register_module() and qb_register_module_test() from qb/cmake/qbFunctions.cmake.
+# The installed package omits these source helpers, so CMAKE_PREFIX_PATH alone
+# cannot supply them.
 #
 # What the module does need is a root that add_subdirectory()es a qb SOURCE tree first
 # and the module second -- which is exactly what the qb-dev superproject root does.
@@ -34,21 +34,21 @@
 # takes the two trees as cache variables instead of assuming a fixed layout.
 #
 # HOW TO USE IT -- the same thing .github/workflows/tests.yml runs, from the module root
-#     git clone --depth 1 -b develop https://github.com/isndev/qb ../qb
+#     git clone --depth 1 -b main https://github.com/isndev/qb ../qb
 #     cmake -S .github/ci/superbuild -B ../build -G Ninja \
 #           -DCMAKE_BUILD_TYPE=Release \
 #           -DQBM_CI_QB_DIR="$PWD/../qb" \
 #           -DQBM_CI_MODULE_DIR="$PWD"
-#     ctest --test-dir ../build -N -L 'module:qbm-<mod>'    # what to build
-#     cmake --build ../build --parallel --target <those names>
+#     ctest --test-dir ../build -N -L 'module:qbm-<mod>'    # list the module tests
+#     cmake --build ../build --parallel
 #     ctest --test-dir ../build -L 'module:qbm-<mod>'
 #
-# NAME the targets rather than running a plain `cmake --build`: QB_BUILD_TESTS reaches qb too,
-# so an unqualified build also compiles qb's own ~174 test binaries, which this root does not
-# run. Each ctest entry IS its target name, with one exception in the tree -- a module may
-# register a hand-written add_test() that re-runs a binary another entry builds (qbm-http has
-# exactly one, under QBM_HTTP_RUN_HUGE_BODY), and feeding that name to ninja fails. The
-# workflow intersects the two lists rather than trusting either.
+# Replace <mod> with the module name. For branch work, use the matching qb branch.
+# A full build also compiles qb's tests. To build just the module tests, follow
+# the workflow in .github/workflows/tests.yml. It intersects the registered test
+# names with the actual build targets. Some tests run an existing binary under
+# different conditions. Others run a build or inspect symbols. Passing every
+# registered name directly to the build can therefore fail with an unknown target.
 #
 # It is BYTE-IDENTICAL in qbm-http, qbm-pgsql and qbm-redis -- nothing in it names a
 # module -- so it is reviewed once, and qb-dev's dev/agent/verify.sh asserts the three
@@ -122,7 +122,7 @@ foreach(_qbm_ci_cmd IN ITEMS qb_status_message qb_register_module qb_register_mo
     if(NOT COMMAND ${_qbm_ci_cmd})
         message(FATAL_ERROR
             "the qb checkout at ${QBM_CI_QB_DIR} defines no ${_qbm_ci_cmd}(). This root "
-            "add_subdirectory()s a qb SOURCE tree precisely to get qb/cmake/qbFunctions.cmake; "
+            "add_subdirectory()s a qb SOURCE tree for its build helpers; "
             "an installed qb, or a qb too old to carry that helper, cannot be used here.")
     endif()
 endforeach()

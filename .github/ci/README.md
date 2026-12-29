@@ -15,10 +15,10 @@ symptom names the cause instead of reading like a missing `include()`.
 
 ## Why an installed qb does not fix it
 
-`CMakeLists.txt` and `tests/CMakeLists.txt` call `qb_status_message()`, `qb_register_module()` and
-`qb_register_module_test()`. Those live in **`qb/cmake/qbFunctions.cmake`** and are *development-time*
-helpers: an installed qb ships `lib/cmake/qb/{qbConfig,qbConfigVersion,qbTargets}.cmake` plus the
-`Find*.cmake` modules, and none of the `qb_*` commands. So
+The build calls `qb_status_message()` from `qb/cmake/qbConfig.cmake` and
+`qb_register_module()` and `qb_register_module_test()` from `qb/cmake/qbFunctions.cmake`.
+The installed package supplies targets for consumers and omits these build helpers.
+This standalone invocation therefore fails.
 
 ```console
 $ cmake -S . -B build -DCMAKE_PREFIX_PATH=/opt/qb   # does NOT help
@@ -42,30 +42,30 @@ in `qbm-http`, `qbm-pgsql` and `qbm-redis` (nothing in it names a module). `qb-d
 ### Reproduce the CI lane locally
 
 ```sh
-git clone --depth 1 -b develop https://github.com/isndev/qb ../qb
+git clone --depth 1 -b main https://github.com/isndev/qb ../qb
 
 cmake -S .github/ci/superbuild -B ../build-qbm-http -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
       -DQBM_CI_QB_DIR="$PWD/../qb" \
       -DQBM_CI_MODULE_DIR="$PWD"
 
-# build this module's test binaries only (qb's own ~174 are qb's CI's business)
+# List the module tests. Some share a binary or check the build itself.
 ctest --test-dir ../build-qbm-http -N -L module:qbm-http
 
-cmake --build ../build-qbm-http --parallel --target <the targets that listing named>
+cmake --build ../build-qbm-http --parallel
 ctest --test-dir ../build-qbm-http -L module:qbm-http
 ```
 
-Use the **branch of the same name**: qb, the three qbm modules and the superproject all carry
-`main` and `develop` and move together. Since 2026-08-11 the two point at the same commit in every
-repo — `main` was fast-forwarded to `develop` for the 3.0.0 release — so the branch of the same name
-resolves to the same tree either way until they diverge again after the tag. `.github/workflows/tests.yml`
-resolves that automatically and proves the ref exists before checking it out.
+`main` is the last release, in qb as here. To build a tag, use qb's tag of the same name; for
+a branch, replace `main` with the name of the branch under test. For a change targeting
+`develop`, use qb's `develop` branch as well. The two branches can differ between releases.
+`.github/workflows/tests.yml` checks that the requested ref exists before checkout,
+and uses the development branch for its scheduled runs.
 
-Every ctest entry is also a build target here **except one** —
-`qbm-http-test-unit-http1-serialize-limits-huge-body` is a hand-written `add_test()` that re-runs an
-existing binary under `QBM_HTTP_RUN_HUGE_BODY=1`. The workflow intersects the ctest names with the
-real target list for that reason; feeding the names straight to `ninja` fails on that one entry.
+CI builds only targets that actually exist. The calls in `tests/CMakeLists.txt` register
+`http1-serialize-limits-huge-body` and `http2-client-parts` to rerun existing binaries.
+The `llhttp-symbols` check inspects the archive. Passing the full list of test names as
+build targets fails on these entries.
 
 ### Reproduce the HTTP/3 row
 
@@ -109,8 +109,8 @@ work together?"* — a qb-side change lands with no push here, so nothing in thi
 it. The superproject's `qbm-tests.yml` remains the only lane that sees qb and all three modules at
 once, and the only one that runs them against a live PostgreSQL **and** Redis in the same job.
 
-`ctest` counts `Skipped` as passed and still prints `100% tests passed`, so a green here is only
-worth something because the workflow asserts, separately: a registration floor taken before the build
+A `100% tests passed` summary can include skipped tests. The workflow therefore checks
+a registration floor before the build
 (with the `http3` tests tied all-or-none to the capability the configure step reported, since
 `ubuntu-24.04` has no ngtcp2 OpenSSL crypto helper, and required on the row that takes one from vcpkg), a non-zero
 translation-unit count, an executable on disk for every registered test, an **executed** floor, and

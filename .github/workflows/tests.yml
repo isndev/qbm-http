@@ -12,18 +12,18 @@
 # WHY IT NEEDS A CHECKOUT OF isndev/qb
 # ------------------------------------
 # This module cannot be configured on its own, and says so with a FATAL_ERROR at the top of
-# CMakeLists.txt: it calls qb_status_message() / qb_register_module() / qb_add_test(), which
-# are development-time helpers in qb/cmake/qbFunctions.cmake that an INSTALLED qb does not
-# ship. CMAKE_PREFIX_PATH pointed at an installed qb does not help. What works -- verified,
-# not assumed -- is a minimal root that add_subdirectory()es a qb SOURCE tree first and this
+# CMakeLists.txt. The build needs qb_status_message() from qb/cmake/qbConfig.cmake
+# and qb_register_module() and qb_register_module_test() from qb/cmake/qbFunctions.cmake.
+# An installed qb omits these helpers. The public driver uses a minimal root that
+# adds the qb source tree first and this
 # module second. That root is committed here at .github/ci/superbuild/CMakeLists.txt, is
 # byte-identical in the three qbm repositories, and is documented in .github/ci/README.md.
 #
 # WHICH qb
 # --------
-# The branch of the same name: qb, the three modules and the superproject all carry `main`
-# (released) and `develop` (next version) and move together, so a PR against develop is
-# tested against qb's develop. The ref is resolved and then PROVEN to exist on the remote --
+# The release branch is `main`. Development targets `develop`. For pull requests
+# the workflow selects the qb branch matching the target branch of the change.
+# It checks that the requested ref exists on the remote because
 # a silent fallback to some other branch would test the wrong pairing and still report green.
 #
 # WHAT THIS LANE DOES NOT COVER
@@ -35,8 +35,8 @@
 #
 # ANTI-VACUITY
 # ------------
-# ctest counts `Skipped` as passed and still prints `100% tests passed`, and 24 of these
-# tests are `REQUIRES live` (they bind a loopback port). So this lane asserts, separately:
+# CTest can report 100% passed despite skipped tests. Many tests use live
+# loopback ports. To make sure they ran, the workflow checks
 # a registration floor before the build, a non-zero translation-unit count, an executable on
 # disk for every registered test, an EXECUTED floor, and skipped == 0 (but one entry, held by
 # name both ways, on the HTTP/3 row). Same discipline as the superproject's qbm-tests.yml, from
@@ -336,11 +336,11 @@ jobs:
           echo "QBM_HTTP3_TESTS=${http3}" >> "${GITHUB_ENV}"
           exit "${fail}"
 
-      # Build this module's test binaries only -- not qb's own ~174, which this lane does not
+      # Build this module's test binaries only -- not qb's own tests, which this lane does not
       # run and which qb's own CI already builds.
       #
       # A ctest name is a target name for every qb_register_module_test() entry, but NOT for
-      # every ctest entry: tests/CMakeLists.txt also registers one hand-written add_test() that
+      # every ctest entry: tests/CMakeLists.txt also registers a hand-written add_test() that
       # re-runs an EXISTING binary under QBM_HTTP_RUN_HUGE_BODY=1. Feeding the names straight to
       # ninja therefore dies on `unknown target
       # qbm-http-test-unit-http1-serialize-limits-huge-body`. So the names are INTERSECTED with
@@ -371,7 +371,7 @@ jobs:
           # `-k 0` (ninja keep-going) is diagnostic, not lenient: ninja still exits non-zero on
           # any failure and `set -o pipefail` still fails the step. It buys the FULL list of
           # broken targets from one runner iteration instead of the first one only -- this lane
-          # compiles ~105 binaries with -Werror (QB_TESTS_WERROR defaults to QB_CI, so every
+          # compiles the module tests with -Werror (QB_TESTS_WERROR defaults to QB_CI, so every
           # runner is strict and a contributor's local build is not).
           cmake --build build --parallel "${JOBS:-$(nproc)}" \
                 --target "${targets[@]}" -- -k 0 2>&1 | tee "${RUNNER_TEMP}/build.log"

@@ -9,10 +9,10 @@
  * debug noise was stripped. `WhiteSpaceHandling` is now pinned to the
  * parser's concrete (reject) behavior instead of asserting only no-throw.
  *
- * NOTE (cross-module): `qb::io::uri` is a qb-io type, not qbm-http. This file
- * is parked here for now; the spec flags it for eventual relocation to the
- * qb-io test tree (§6 note in _spec-qbm-http.md). It is therefore included via
- * the absolute <qb/io/uri.h> header, NOT a module-relative "../" include.
+ * The URI parser belongs to qb-io. These cases exercise that dependency
+ * from the HTTP module's test suite through its public header,
+ * <qb/io/uri.h>. A module-relative include would tie this test to
+ * a particular checkout layout.
  *
  * qb - C++ Actor Framework
  * Copyright (c) 2011-2026 qb - isndev (cpp.actor)

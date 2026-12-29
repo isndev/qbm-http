@@ -18,11 +18,11 @@ qb_load_modules("${CMAKE_CURRENT_SOURCE_DIR}/qbm")
 target_link_libraries(your_target PRIVATE qbm::http)
 ```
 
-To build and run the module's own test suite, configure the framework with tests enabled and build from the
-repository root:
+From this repository's root, use the [test build](.github/ci/README.md) with a matching qb source
+checkout at `../qb`. The driver enables tests for both projects.
 
 ```bash
-cmake -DCMAKE_BUILD_TYPE=Release -DQB_BUILD_TESTS=ON -B build
+cmake -S .github/ci/superbuild -B build -DCMAKE_BUILD_TYPE=Release -DQBM_CI_QB_DIR="$PWD/../qb" -DQBM_CI_MODULE_DIR="$PWD"
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure -R qbm-http
 ```

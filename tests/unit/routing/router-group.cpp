@@ -889,12 +889,12 @@ TEST_F(RouterRouteGroupTest, CustomRouteInGroupWithGroupMiddleware) {
 
     // Add using shared_ptr instance
     api_group->get("/custom1", std::make_shared<TestCustomRoute>("custom_route_hdlr1"));
-    // Add using templated version (if RouteGroup supports it like Router, otherwise adapt)
-    // For now, assuming RouteGroup has similar templated add_custom_route or get<CustomType>
-    // Let's use the add_custom_route from RouteGroup for clarity, if available, or the get(path, shared_ptr)
-    // Re-checking route_group.h, it has `get(std::string path, std::shared_ptr<ICustomRoute<Session>> custom_route)`
-    // and `add_custom_route<CustomRouteType>(...)` and `get<CustomRouteType>(...)`.
-    // Let's use the specific templated `get` for variety if it implies construction.
+    // The second registration supplies the route type and constructor argument.
+    // The group constructs TestCustomRoute for /custom2.
+    //
+    // Both routes inherit the group middleware. Check their responses separately
+    // so a route that accidentally invokes the other handler fails the test.
+
     api_group->template get<TestCustomRoute>("/custom2", "custom_route_hdlr2_constructed");
 
     _router.compile();

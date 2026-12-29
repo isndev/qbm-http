@@ -69,7 +69,7 @@ qhttp_test(unit http1-serialize-limits unit/http1/http1-serialize-limits.cpp EXT
 # non-vacuous. Without them an env var that failed to propagate, or a `--gtest_filter` that matched
 # nothing, would exit 0 and read as coverage — which is exactly how this path came to have none.
 if (TARGET qbm-http-test-unit-http1-serialize-limits)
-    # WORKING_DIRECTORY, like every qb_add_test() entry: this is the one test in the tree that runs
+    # WORKING_DIRECTORY, like every qb_add_test() entry: this test runs
     # a test executable from a hand-written add_test(), and the omission was invisible until a Windows
     # multi-config build, where it hung in the DLL loader for its full 300 s TIMEOUT while its
     # 350 siblings ran. Kept even though the deployer now puts the DLLs beside the executable --
