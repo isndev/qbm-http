@@ -4,11 +4,10 @@
  * SPDX-License-Identifier: MIT
  * Copyright Fedor Indutny, 2018.
  *
- * Vendored from llhttp (https://github.com/nodejs/llhttp) at upstream commit 8371b40
- * (2024-08-27, between the 9.2.1 and 9.3.0 releases: its version macros still say 9.2.1),
- * regenerated with the `http_` symbol prefix so it cannot collide with — or be substituted
- * by — a system llhttp. Besides that prefix it carries a few local changes, each listed in
- * qbm-http's THIRD-PARTY-NOTICES (section 1) with the procedure that regenerates it.
+ * Vendored from llhttp (https://github.com/nodejs/llhttp), release 9.5.0 (2026-12-03, commit ef74aca),
+ * with the `http_` symbol prefix so it cannot collide with — or be substituted by — a system llhttp.
+ * Written by not-qb/llhttp/vendor.py: change that script, not this file. qbm-http's THIRD-PARTY-NOTICES
+ * (section 1) lists what differs from upstream.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the
@@ -29,6 +28,7 @@
  * OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
  * USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
+
 
 #ifndef INCLUDE_http_H_
 #define INCLUDE_http_H_
@@ -52,8 +52,8 @@
  * program's side.
  */
 #define http_VERSION_MAJOR 9
-#define http_VERSION_MINOR 2
-#define http_VERSION_PATCH 1
+#define http_VERSION_MINOR 5
+#define http_VERSION_PATCH 0
 
 #ifndef INCLUDE_http_ITSELF_H_
 #define INCLUDE_http_ITSELF_H_
@@ -107,10 +107,8 @@ enum http_errno {
   HPE_OK = 0,
   HPE_INTERNAL = 1,
   HPE_STRICT = 2,
-  HPE_CR_EXPECTED = 25,
   HPE_LF_EXPECTED = 3,
   HPE_UNEXPECTED_CONTENT_LENGTH = 4,
-  HPE_UNEXPECTED_SPACE = 30,
   HPE_CLOSED_CONNECTION = 5,
   HPE_INVALID_METHOD = 6,
   HPE_INVALID_URL = 7,
@@ -131,16 +129,18 @@ enum http_errno {
   HPE_PAUSED_UPGRADE = 22,
   HPE_PAUSED_H2_UPGRADE = 23,
   HPE_USER = 24,
+  HPE_CR_EXPECTED = 25,
   HPE_CB_URL_COMPLETE = 26,
   HPE_CB_STATUS_COMPLETE = 27,
-  HPE_CB_METHOD_COMPLETE = 32,
-  HPE_CB_VERSION_COMPLETE = 33,
   HPE_CB_HEADER_FIELD_COMPLETE = 28,
   HPE_CB_HEADER_VALUE_COMPLETE = 29,
+  HPE_UNEXPECTED_SPACE = 30,
+  HPE_CB_RESET = 31,
+  HPE_CB_METHOD_COMPLETE = 32,
+  HPE_CB_VERSION_COMPLETE = 33,
   HPE_CB_CHUNK_EXTENSION_NAME_COMPLETE = 34,
   HPE_CB_CHUNK_EXTENSION_VALUE_COMPLETE = 35,
-  HPE_CB_RESET = 31,
-  HPE_CB_PROTOCOL_COMPLETE = 38
+  HPE_CB_PROTOCOL_COMPLETE = 38,
 };
 typedef enum http_errno http_errno_t;
 
@@ -153,7 +153,7 @@ enum http_flags {
   F_CONTENT_LENGTH = 0x20,
   F_SKIPBODY = 0x40,
   F_TRAILING = 0x80,
-  F_TRANSFER_ENCODING = 0x200
+  F_TRANSFER_ENCODING = 0x200,
 };
 typedef enum http_flags http_flags_t;
 
@@ -167,21 +167,22 @@ enum http_lenient_flags {
   LENIENT_OPTIONAL_LF_AFTER_CR = 0x40,
   LENIENT_OPTIONAL_CRLF_AFTER_CHUNK = 0x80,
   LENIENT_OPTIONAL_CR_BEFORE_LF = 0x100,
-  LENIENT_SPACES_AFTER_CHUNK_SIZE = 0x200
+  LENIENT_SPACES_AFTER_CHUNK_SIZE = 0x200,
+  LENIENT_HEADER_VALUE_RELAXED = 0x400,
 };
 typedef enum http_lenient_flags http_lenient_flags_t;
 
 enum http_type {
   HTTP_BOTH = 0,
   HTTP_REQUEST = 1,
-  HTTP_RESPONSE = 2
+  HTTP_RESPONSE = 2,
 };
 typedef enum http_type http_type_t;
 
 enum http_finish {
   HTTP_FINISH_SAFE = 0,
   HTTP_FINISH_SAFE_WITH_CB = 1,
-  HTTP_FINISH_UNSAFE = 2
+  HTTP_FINISH_UNSAFE = 2,
 };
 typedef enum http_finish http_finish_t;
 
@@ -233,7 +234,7 @@ enum http_method {
   HTTP_REDIRECT = 43,
   HTTP_RECORD = 44,
   HTTP_FLUSH = 45,
-  HTTP_QUERY = 46
+  HTTP_QUERY = 46,
 };
 typedef enum http_method http_method_t;
 
@@ -329,6 +330,7 @@ enum http_status {
   HTTP_STATUS_CONNECTION_TIMEOUT = 522,
   HTTP_STATUS_ORIGIN_IS_UNREACHABLE = 523,
   HTTP_STATUS_TIMEOUT_OCCURED = 524,
+  HTTP_STATUS_TIMEOUT_OCCURRED = 524,
   HTTP_STATUS_SSL_HANDSHAKE_FAILED = 525,
   HTTP_STATUS_INVALID_SSL_CERTIFICATE = 526,
   HTTP_STATUS_RAILGUN_ERROR = 527,
@@ -336,7 +338,7 @@ enum http_status {
   HTTP_STATUS_SITE_IS_FROZEN = 530,
   HTTP_STATUS_IDENTITY_PROVIDER_AUTHENTICATION_ERROR = 561,
   HTTP_STATUS_NETWORK_READ_TIMEOUT = 598,
-  HTTP_STATUS_NETWORK_CONNECT_TIMEOUT = 599
+  HTTP_STATUS_NETWORK_CONNECT_TIMEOUT = 599,
 };
 typedef enum http_status http_status_t;
 
@@ -344,10 +346,8 @@ typedef enum http_status http_status_t;
   XX(0, OK, OK) \
   XX(1, INTERNAL, INTERNAL) \
   XX(2, STRICT, STRICT) \
-  XX(25, CR_EXPECTED, CR_EXPECTED) \
   XX(3, LF_EXPECTED, LF_EXPECTED) \
   XX(4, UNEXPECTED_CONTENT_LENGTH, UNEXPECTED_CONTENT_LENGTH) \
-  XX(30, UNEXPECTED_SPACE, UNEXPECTED_SPACE) \
   XX(5, CLOSED_CONNECTION, CLOSED_CONNECTION) \
   XX(6, INVALID_METHOD, INVALID_METHOD) \
   XX(7, INVALID_URL, INVALID_URL) \
@@ -368,15 +368,17 @@ typedef enum http_status http_status_t;
   XX(22, PAUSED_UPGRADE, PAUSED_UPGRADE) \
   XX(23, PAUSED_H2_UPGRADE, PAUSED_H2_UPGRADE) \
   XX(24, USER, USER) \
+  XX(25, CR_EXPECTED, CR_EXPECTED) \
   XX(26, CB_URL_COMPLETE, CB_URL_COMPLETE) \
   XX(27, CB_STATUS_COMPLETE, CB_STATUS_COMPLETE) \
-  XX(32, CB_METHOD_COMPLETE, CB_METHOD_COMPLETE) \
-  XX(33, CB_VERSION_COMPLETE, CB_VERSION_COMPLETE) \
   XX(28, CB_HEADER_FIELD_COMPLETE, CB_HEADER_FIELD_COMPLETE) \
   XX(29, CB_HEADER_VALUE_COMPLETE, CB_HEADER_VALUE_COMPLETE) \
+  XX(30, UNEXPECTED_SPACE, UNEXPECTED_SPACE) \
+  XX(31, CB_RESET, CB_RESET) \
+  XX(32, CB_METHOD_COMPLETE, CB_METHOD_COMPLETE) \
+  XX(33, CB_VERSION_COMPLETE, CB_VERSION_COMPLETE) \
   XX(34, CB_CHUNK_EXTENSION_NAME_COMPLETE, CB_CHUNK_EXTENSION_NAME_COMPLETE) \
   XX(35, CB_CHUNK_EXTENSION_VALUE_COMPLETE, CB_CHUNK_EXTENSION_VALUE_COMPLETE) \
-  XX(31, CB_RESET, CB_RESET) \
   XX(38, CB_PROTOCOL_COMPLETE, CB_PROTOCOL_COMPLETE) \
 
 
@@ -484,6 +486,7 @@ typedef enum http_status http_status_t;
   XX(45, FLUSH, FLUSH) \
   XX(46, QUERY, QUERY) \
 
+#define HTTP_ALL_METHOD_COUNT 47
 
 #define HTTP_STATUS_MAP(XX) \
   XX(100, CONTINUE, CONTINUE) \
@@ -807,7 +810,9 @@ const char* qb_llhttp_get_error_pos(const http_t* parser);
 http_EXPORT
 const char* qb_llhttp_errno_name(http_errno_t err);
 
-/* Returns textual name of HTTP method */
+/* Returns textual name of HTTP method, or NULL if `method` is unknown.
+ * Method ids run from 0 up to HTTP_ALL_METHOD_COUNT-1.
+ */
 http_EXPORT
 const char* qb_llhttp_method_name(http_method_t method);
 
@@ -817,7 +822,7 @@ const char* qb_llhttp_status_name(http_status_t status);
 
 /* Enables/disables lenient header value parsing (disabled by default).
  *
- * Lenient parsing disables header value token checks, extending http's
+ * Lenient parsing disables header value token checks, extending llhttp's
  * protocol support to highly non-compliant clients/server. No
  * `HPE_INVALID_HEADER_TOKEN` will be raised for incorrect header values when
  * lenient parsing is "on".
@@ -832,7 +837,7 @@ void qb_llhttp_set_lenient_headers(http_t* parser, int enabled);
 /* Enables/disables lenient handling of conflicting `Transfer-Encoding` and
  * `Content-Length` headers (disabled by default).
  *
- * Normally `http` would error when `Transfer-Encoding` is present in
+ * Normally `llhttp` would error when `Transfer-Encoding` is present in
  * conjunction with `Content-Length`. This error is important to prevent HTTP
  * request smuggling, but may be less desirable for small number of cases
  * involving legacy servers.
@@ -847,7 +852,7 @@ void qb_llhttp_set_lenient_chunked_length(http_t* parser, int enabled);
 /* Enables/disables lenient handling of `Connection: close` and HTTP/1.0
  * requests responses.
  *
- * Normally `http` would error on (in strict mode) or discard (in loose mode)
+ * Normally `llhttp` would error on (in strict mode) or discard (in loose mode)
  * the HTTP request/response after the request/response with `Connection: close`
  * and `Content-Length`. This is important to prevent cache poisoning attacks,
  * but might interact badly with outdated and insecure clients. With this flag
@@ -861,9 +866,9 @@ void qb_llhttp_set_lenient_keep_alive(http_t* parser, int enabled);
 
 /* Enables/disables lenient handling of `Transfer-Encoding` header.
  *
- * Normally `http` would error when a `Transfer-Encoding` has `chunked` value
+ * Normally `llhttp` would error when a `Transfer-Encoding` has `chunked` value
  * and another value after it (either in a single header or in multiple
- * headers whose value are internally joined using `, `).
+ * headers whose values are internally joined using `, `).
  * This is mandated by the spec to reliably determine request body size and thus
  * avoid request smuggling.
  * With this flag the extra value will be parsed normally.
@@ -876,7 +881,7 @@ void qb_llhttp_set_lenient_transfer_encoding(http_t* parser, int enabled);
 
 /* Enables/disables lenient handling of HTTP version.
  *
- * Normally `http` would error when the HTTP version in the request or status line
+ * Normally `llhttp` would error when the HTTP version in the request or status line
  * is not `0.9`, `1.0`, `1.1` or `2.0`.
  * With this flag the invalid value will be parsed normally.
  *
@@ -889,7 +894,7 @@ void qb_llhttp_set_lenient_version(http_t* parser, int enabled);
 /* Enables/disables lenient handling of additional data received after a message ends
  * and keep-alive is disabled.
  *
- * Normally `http` would error when additional unexpected data is received if the message
+ * Normally `llhttp` would error when additional unexpected data is received if the message
  * contains the `Connection` header with `close` value.
  * With this flag the extra data will discarded without throwing an error.
  *
@@ -901,7 +906,7 @@ void qb_llhttp_set_lenient_data_after_close(http_t* parser, int enabled);
 
 /* Enables/disables lenient handling of incomplete CRLF sequences.
  *
- * Normally `http` would error when a CR is not followed by LF when terminating the
+ * Normally `llhttp` would error when a CR is not followed by LF when terminating the
  * request line, the status line, the headers or a chunk header.
  * With this flag only a CR is required to terminate such sections.
  *
@@ -914,7 +919,7 @@ void qb_llhttp_set_lenient_optional_lf_after_cr(http_t* parser, int enabled);
 /*
  * Enables/disables lenient handling of line separators.
  *
- * Normally `http` would error when a LF is not preceded by CR when terminating the
+ * Normally `llhttp` would error when a LF is not preceded by CR when terminating the
  * request line, the status line, the headers, a chunk header or a chunk data.
  * With this flag only a LF is required to terminate such sections.
  *
@@ -926,7 +931,7 @@ void qb_llhttp_set_lenient_optional_cr_before_lf(http_t* parser, int enabled);
 
 /* Enables/disables lenient handling of chunks not separated via CRLF.
  *
- * Normally `http` would error when after a chunk data a CRLF is missing before
+ * Normally `llhttp` would error when after a chunk data a CRLF is missing before
  * starting a new chunk.
  * With this flag the new chunk can start immediately after the previous one.
  *
@@ -938,7 +943,7 @@ void qb_llhttp_set_lenient_optional_crlf_after_chunk(http_t* parser, int enabled
 
 /* Enables/disables lenient handling of spaces after chunk size.
  *
- * Normally `http` would error when after a chunk size is followed by one or more
+ * Normally `llhttp` would error when after a chunk size is followed by one or more
  * spaces are present instead of a CRLF or `;`.
  * With this flag this check is disabled.
  *
@@ -948,10 +953,28 @@ void qb_llhttp_set_lenient_optional_crlf_after_chunk(http_t* parser, int enabled
 http_EXPORT
 void qb_llhttp_set_lenient_spaces_after_chunk_size(http_t* parser, int enabled);
 
+/* Enables/disables relaxed handling of unusual characters in header values.
+ *
+ * RFC 9110 describes NULL, CR and LF as 'dangerous' and says they MUST be
+ * rejected, while other control characters are merely 'invalid' and discouraged,
+ * and are explicitly allowed by other standards (e.g. WHATWG Fetch) and
+ * in surprisingly common use on the web.
+ *
+ * This flag enables these 'invalid but common' characters, aiming to
+ * maximize compatibility without enabling any potentially dangerous scenarios.
+ *
+ * Unlike `http_set_lenient_headers()`, this does NOT enable any other
+ * potentially unsafe behaviors (like accepting whitespace before colons
+ * or after the start line).
+ */
+http_EXPORT
+void qb_llhttp_set_lenient_header_value_relaxed(http_t* parser, int enabled);
+
 #ifdef __cplusplus
 }  /* extern "C" */
 #endif
 #endif  /* INCLUDE_http_API_H_ */
+
 
 /*
  * The `http_` spelling of the functions above (qbm-http local change, Huly QB-1284): what a program writes, as it
@@ -999,6 +1022,7 @@ QB_LLHTTP_SPELLING void http_set_lenient_optional_lf_after_cr(http_t* parser, in
 QB_LLHTTP_SPELLING void http_set_lenient_optional_cr_before_lf(http_t* parser, int enabled) { qb_llhttp_set_lenient_optional_cr_before_lf(parser, enabled); }
 QB_LLHTTP_SPELLING void http_set_lenient_optional_crlf_after_chunk(http_t* parser, int enabled) { qb_llhttp_set_lenient_optional_crlf_after_chunk(parser, enabled); }
 QB_LLHTTP_SPELLING void http_set_lenient_spaces_after_chunk_size(http_t* parser, int enabled) { qb_llhttp_set_lenient_spaces_after_chunk_size(parser, enabled); }
+QB_LLHTTP_SPELLING void http_set_lenient_header_value_relaxed(http_t* parser, int enabled) { qb_llhttp_set_lenient_header_value_relaxed(parser, enabled); }
 #if defined(__wasm__)
 QB_LLHTTP_SPELLING http_t* http_alloc(http_type_t type) { return qb_llhttp_alloc(type); }
 QB_LLHTTP_SPELLING void http_free(http_t* parser) { qb_llhttp_free(parser); }

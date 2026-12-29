@@ -2241,6 +2241,14 @@ TEST(Http1ProtocolFraming, CloseHasPrecedenceAndAnOptionEndsAtTheWhitespaceAfter
              {"1.1", "Connection: te\t,\tclose\t\r\n", false},
              {"1.0", "Connection: keep-alive\t\r\n", true},
              {"1.0", "Connection: keep-alive\t, te\r\n", true},
+             // `close` ends at that whitespace whatever follows it, another word included (Huly QB-1463): not a list, and
+             // closing is what loses nothing. `keep-alive` is not read out of such a word pair.
+             {"1.1", "Connection: close x\r\n", false},
+             {"1.1", "Connection: close\tx\r\n", false},
+             {"1.1", "Connection: te, close x, y\r\n", false},
+             {"1.0", "Connection: keep-alive, close x\r\n", false},
+             {"1.0", "Connection: keep-alive x\r\n", false},
+             {"1.0", "Connection: keep-alive\tx\r\n", false},
              // The controls, as they were.
              {"1.0", "Connection: keep-alive\r\n", true},
              {"1.0", "Connection: keep-alive , te\r\n", true},
@@ -2250,9 +2258,8 @@ TEST(Http1ProtocolFraming, CloseHasPrecedenceAndAnOptionEndsAtTheWhitespaceAfter
              {"1.1", "Connection: keep-alive\r\n", true},
              {"1.1", "Connection: close\r\n", false},
              {"1.1", "Connection: close , te\r\n", false},
-             {"1.1", "Connection: closed\t\r\n", true},      // no option of that name
-             {"1.1", "Connection: close\tx\r\n", true},      // one option, `close<HTAB>x`, as `close x` is: not `close`
-             {"1.0", "Connection: keep-alive\tx\r\n", false} // nor is this one `keep-alive`
+             {"1.1", "Connection: closed\t\r\n", true}, // no option of that name
+             {"1.1", "Connection: x close\r\n", true}   // nor one that begins with it
          }) {
         EXPECT_EQ(request_keeps(row.version, row.fields), row.kept) << "request HTTP/" << row.version << " " << row.fields;
         EXPECT_EQ(response_keeps(row.version, row.fields), row.kept) << "response HTTP/" << row.version << " " << row.fields;

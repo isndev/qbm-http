@@ -171,7 +171,7 @@ raw_query_is_valid(std::string_view query) noexcept {
 }
 
 /// The request-line token of @p m, from llhttp's method map; nullptr for a value the map does not
-/// hold (llhttp's own http_method_name() abort()s on one).
+/// hold, as llhttp's own http_method_name() returns for one.
 [[nodiscard]] const char *
 method_token(const ::http_method m) noexcept {
 #define QB_HTTP_METHOD_TOKEN(NUM, NAME, STRING) \
@@ -262,7 +262,7 @@ transfer_encoding(Message const &msg) {
 void
 serialize_request(pipe<char> &out, const qb::http::Request &r, const bool head_only) {
     // The method token, from llhttp's method map; a value it does not name -- a default-constructed
-    // Request's Method::UNINITIALIZED -- is refused here: http_method_name() would abort() (Huly QB-1066).
+    // Request's Method::UNINITIALIZED -- is refused here, before a byte is written (Huly QB-1066).
     const char *const method = method_token(r.method());
     if (method == nullptr) {
         refuse("qb::http::Request serialization: the request has no method llhttp can name.");

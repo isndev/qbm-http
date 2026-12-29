@@ -4,11 +4,10 @@
  * SPDX-License-Identifier: MIT
  * Copyright Fedor Indutny, 2018.
  *
- * Vendored from llhttp (https://github.com/nodejs/llhttp) at upstream commit 8371b40
- * (2024-08-27, between the 9.2.1 and 9.3.0 releases: its version macros still say 9.2.1),
- * regenerated with the `http_` symbol prefix so it cannot collide with — or be substituted
- * by — a system llhttp. Besides that prefix it carries a few local changes, each listed in
- * qbm-http's THIRD-PARTY-NOTICES (section 1) with the procedure that regenerates it.
+ * Vendored from llhttp (https://github.com/nodejs/llhttp), release 9.5.0 (2026-12-03, commit ef74aca),
+ * with the `http_` symbol prefix so it cannot collide with — or be substituted by — a system llhttp.
+ * Written by not-qb/llhttp/vendor.py: change that script, not this file. qbm-http's THIRD-PARTY-NOTICES
+ * (section 1) lists what differs from upstream.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the
@@ -29,6 +28,7 @@
  * OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
  * USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
+
 #include "link_names.h"
 #include <stdlib.h>
 #include <stdio.h>
@@ -154,9 +154,40 @@ void http_reset(http_t* parser) {
 }
 
 
+/* Opt-in runtime SSE4.2 dispatch. The build system defines
+ * http_SSE42_DISPATCH only when it also compiles the second parser
+ * instantiation (llhttp_sse42.c, built with -msse4.2); see the Makefile,
+ * CMakeLists.txt and src/llhttp.gyp. A consumer that compiles llhttp.c, api.c
+ * and http.c directly with its own build system (aiohttp, distro packagers,
+ * other bindings) does not define it and keeps the baseline path, so it needs
+ * no second object and does not get an unresolved
+ * http__internal_execute_sse42. _MSC_VER is excluded because MSVC/clang-cl
+ * lack __builtin_cpu_supports and those builds skip the second object anyway. */
+#if defined(http_SSE42_DISPATCH) && \
+    (defined(__x86_64__) || defined(_M_X64)) && !defined(__SSE4_2__) && \
+    !defined(_MSC_VER) && (defined(__GNUC__) || defined(__clang__))
+/* The second instantiation turns on the SSE4.2 span scanners that the
+ * generated code guards with `#ifdef __SSE4_2__`; the default x86-64 build (no
+ * -march) never contains them. Both instantiations come from the same
+ * generated source, so the parser state layout is identical and a parser may
+ * be driven by either. */
+http_errno_t http__internal_execute_sse42(http_t* state, const char* p,
+                                              const char* endp);
+
+http_errno_t http_execute(http_t* parser, const char* data, size_t len) {
+  /* __builtin_cpu_supports only loads and tests __cpu_model, which libgcc /
+   * compiler-rt initialize in a constructor, so there is no benefit to caching
+   * the result and no data race from doing without the cache. */
+  if (__builtin_cpu_supports("sse4.2")) {
+    return http__internal_execute_sse42(parser, data, data + len);
+  }
+  return http__internal_execute(parser, data, data + len);
+}
+#else
 http_errno_t http_execute(http_t* parser, const char* data, size_t len) {
   return http__internal_execute(parser, data, data + len);
 }
+#endif
 
 
 void http_settings_init(http_settings_t* settings) {
@@ -251,7 +282,7 @@ const char* http_method_name(http_method_t method) {
 #define HTTP_METHOD_GEN(NUM, NAME, STRING) case HTTP_##NAME: return #STRING;
   switch (method) {
     HTTP_ALL_METHOD_MAP(HTTP_METHOD_GEN)
-    default: abort();
+    default: return NULL;
   }
 #undef HTTP_METHOD_GEN
 }
@@ -345,6 +376,14 @@ void http_set_lenient_spaces_after_chunk_size(http_t* parser, int enabled) {
     parser->lenient_flags |= LENIENT_SPACES_AFTER_CHUNK_SIZE;
   } else {
     parser->lenient_flags &= ~LENIENT_SPACES_AFTER_CHUNK_SIZE;
+  }
+}
+
+void http_set_lenient_header_value_relaxed(http_t* parser, int enabled) {
+  if (enabled) {
+    parser->lenient_flags |= LENIENT_HEADER_VALUE_RELAXED;
+  } else {
+    parser->lenient_flags &= ~LENIENT_HEADER_VALUE_RELAXED;
   }
 }
 

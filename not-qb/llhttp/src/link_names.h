@@ -4,11 +4,10 @@
  * SPDX-License-Identifier: MIT
  * Copyright Fedor Indutny, 2018.
  *
- * Vendored from llhttp (https://github.com/nodejs/llhttp) at upstream commit 8371b40
- * (2024-08-27, between the 9.2.1 and 9.3.0 releases: its version macros still say 9.2.1),
- * regenerated with the `http_` symbol prefix so it cannot collide with — or be substituted
- * by — a system llhttp. Besides that prefix it carries a few local changes, each listed in
- * qbm-http's THIRD-PARTY-NOTICES (section 1) with the procedure that regenerates it.
+ * Vendored from llhttp (https://github.com/nodejs/llhttp), release 9.5.0 (2026-12-03, commit ef74aca),
+ * with the `http_` symbol prefix so it cannot collide with — or be substituted by — a system llhttp.
+ * Written by not-qb/llhttp/vendor.py: change that script, not this file. qbm-http's THIRD-PARTY-NOTICES
+ * (section 1) lists what differs from upstream.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the
@@ -61,9 +60,9 @@
 #define http__internal__c_mul_add_status_code qb_llhttp__internal__c_mul_add_status_code
 #define http__internal__c_or_flags qb_llhttp__internal__c_or_flags
 #define http__internal__c_or_flags_1 qb_llhttp__internal__c_or_flags_1
-#define http__internal__c_or_flags_17 qb_llhttp__internal__c_or_flags_17
-#define http__internal__c_or_flags_18 qb_llhttp__internal__c_or_flags_18
-#define http__internal__c_or_flags_20 qb_llhttp__internal__c_or_flags_20
+#define http__internal__c_or_flags_29 qb_llhttp__internal__c_or_flags_29
+#define http__internal__c_or_flags_30 qb_llhttp__internal__c_or_flags_30
+#define http__internal__c_or_flags_32 qb_llhttp__internal__c_or_flags_32
 #define http__internal__c_or_flags_5 qb_llhttp__internal__c_or_flags_5
 #define http__internal__c_or_flags_6 qb_llhttp__internal__c_or_flags_6
 #define http__internal__c_or_flags_7 qb_llhttp__internal__c_or_flags_7
@@ -78,23 +77,24 @@
 #define http__internal__c_test_flags_4 qb_llhttp__internal__c_test_flags_4
 #define http__internal__c_test_lenient_flags qb_llhttp__internal__c_test_lenient_flags
 #define http__internal__c_test_lenient_flags_1 qb_llhttp__internal__c_test_lenient_flags_1
-#define http__internal__c_test_lenient_flags_2 qb_llhttp__internal__c_test_lenient_flags_2
-#define http__internal__c_test_lenient_flags_20 qb_llhttp__internal__c_test_lenient_flags_20
+#define http__internal__c_test_lenient_flags_21 qb_llhttp__internal__c_test_lenient_flags_21
 #define http__internal__c_test_lenient_flags_22 qb_llhttp__internal__c_test_lenient_flags_22
 #define http__internal__c_test_lenient_flags_24 qb_llhttp__internal__c_test_lenient_flags_24
+#define http__internal__c_test_lenient_flags_26 qb_llhttp__internal__c_test_lenient_flags_26
 #define http__internal__c_test_lenient_flags_3 qb_llhttp__internal__c_test_lenient_flags_3
 #define http__internal__c_test_lenient_flags_4 qb_llhttp__internal__c_test_lenient_flags_4
-#define http__internal__c_test_lenient_flags_7 qb_llhttp__internal__c_test_lenient_flags_7
+#define http__internal__c_test_lenient_flags_5 qb_llhttp__internal__c_test_lenient_flags_5
 #define http__internal__c_test_lenient_flags_8 qb_llhttp__internal__c_test_lenient_flags_8
+#define http__internal__c_test_lenient_flags_9 qb_llhttp__internal__c_test_lenient_flags_9
 #define http__internal__c_update_content_length qb_llhttp__internal__c_update_content_length
 #define http__internal__c_update_finish qb_llhttp__internal__c_update_finish
 #define http__internal__c_update_finish_1 qb_llhttp__internal__c_update_finish_1
 #define http__internal__c_update_finish_3 qb_llhttp__internal__c_update_finish_3
 #define http__internal__c_update_header_state qb_llhttp__internal__c_update_header_state
 #define http__internal__c_update_header_state_1 qb_llhttp__internal__c_update_header_state_1
+#define http__internal__c_update_header_state_11 qb_llhttp__internal__c_update_header_state_11
+#define http__internal__c_update_header_state_12 qb_llhttp__internal__c_update_header_state_12
 #define http__internal__c_update_header_state_3 qb_llhttp__internal__c_update_header_state_3
-#define http__internal__c_update_header_state_6 qb_llhttp__internal__c_update_header_state_6
-#define http__internal__c_update_header_state_7 qb_llhttp__internal__c_update_header_state_7
 #define http__internal__c_update_header_state_8 qb_llhttp__internal__c_update_header_state_8
 #define http__internal__c_update_http_major qb_llhttp__internal__c_update_http_major
 #define http__internal__c_update_http_minor qb_llhttp__internal__c_update_http_minor
@@ -104,6 +104,7 @@
 #define http__internal__c_update_type_1 qb_llhttp__internal__c_update_type_1
 #define http__internal__c_update_upgrade qb_llhttp__internal__c_update_upgrade
 #define http__internal_execute qb_llhttp__internal_execute
+#define http__internal_execute_sse42 qb_llhttp__internal_execute_sse42
 #define http__internal_init qb_llhttp__internal_init
 #define http__on_body qb_llhttp__on_body
 #define http__on_chunk_complete qb_llhttp__on_chunk_complete
@@ -154,6 +155,7 @@
 #define http_set_error_reason qb_llhttp_set_error_reason
 #define http_set_lenient_chunked_length qb_llhttp_set_lenient_chunked_length
 #define http_set_lenient_data_after_close qb_llhttp_set_lenient_data_after_close
+#define http_set_lenient_header_value_relaxed qb_llhttp_set_lenient_header_value_relaxed
 #define http_set_lenient_headers qb_llhttp_set_lenient_headers
 #define http_set_lenient_keep_alive qb_llhttp_set_lenient_keep_alive
 #define http_set_lenient_optional_cr_before_lf qb_llhttp_set_lenient_optional_cr_before_lf

@@ -679,7 +679,7 @@ TEST(Http1Serialization, AnEmptyPathIsSentAsSlash) {
 }
 
 // A default-constructed Request has no method (Method::UNINITIALIZED), and the serializer named the
-// method through llhttp's http_method_name(), whose switch ends in `default: abort()`: serializing
+// method through llhttp's http_method_name(), whose switch ended in `default: abort()`: serializing
 // `qb::http::Request{}` -- or any method value llhttp does not map -- killed the process instead of
 // refusing the message like every other request it cannot write (Huly QB-1066). Run in a child, so
 // the old abort is a failed expectation rather than a dead test binary.

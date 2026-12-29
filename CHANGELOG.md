@@ -549,6 +549,15 @@ All notable changes to the qbm-http module are documented here. The format is ba
   does to the connection is unchanged. So are the destructor's own close, which answers inside itself, and a close the
   loop completes, whose answers are given directly when nothing is owed.
 
+- **The HTTP/1.1 parser is llhttp 9.5.0 (Huly QB-1463).** 3.3.0 carried llhttp of August 2024. Three forms are now
+  refused: a `Transfer-Encoding` field with no value, even beside one that says `chunked`; a DEL octet in a quoted chunk
+  extension; a status line that ends in CR CR. The server answers `400` and closes; the client's request fails.
+  `Connection: close x`, a `close` followed by whitespace and anything else, now closes the connection. If a program of
+  yours sends an empty `Transfer-Encoding`, remove the field. For a program that calls the parser itself:
+  `http_method_name()` returns `nullptr` for a value that names no method, where it aborted;
+  `http_set_lenient_header_value_relaxed()` is new.
+  With GCC and Clang on x86-64 the parser uses SSE4.2 on a processor that has it, whatever the build targets.
+
 - **qbm-http and Node's http_parser linked in one program each run their own parser, and no `llhttp` archive is
   installed any more (Huly QB-1139).** Each function of the llhttp copy now links as `qb_` and its upstream name
   (`http_execute` is `qb_llhttp_execute`), so `http_should_keep_alive` and `http_errno_name` no longer clash with
@@ -1448,10 +1457,10 @@ All notable changes to the qbm-http module are documented here. The format is ba
 - **`close` has precedence over `keep-alive` on every version, and a HTAB after a `Connection` option ends it as a SP
   does (Huly QB-1248).** An HTTP/1.0 message whose `Connection` field names both options was kept: `close` now wins,
   for a request and for a response (RFC 9112 §9.3). An option followed by a HTAB was not recognised: `Connection:
-  close<HTAB>` kept an HTTP/1.1 connection, and `keep-alive<HTAB>` closed an HTTP/1.0 one. Both are now read, by a
-  local patch of the vendored llhttp (`THIRD-PARTY-NOTICES`). So is `Upgrade<HTAB>`: with `Upgrade: websocket` it makes
-  the request an upgrade, which the server's WebSocket handshake and the client's check of a `101` now accept.
-  `Proxy-Connection` follows both rules. An option followed by anything else (`close x`) is still no `close`.
+  close<HTAB>` kept an HTTP/1.1 connection, and `keep-alive<HTAB>` closed an HTTP/1.0 one. Both are now read,
+  and so is `Upgrade<HTAB>`: with `Upgrade: websocket` it makes the request an upgrade, which the server's WebSocket
+  handshake and the client's check of a `101` now accept.
+  `Proxy-Connection` follows both rules.
 
 - **A `CONNECT` request that declares content is answered `400` (Huly QB-1248).** A `CONNECT` has no content (RFC 9110
   §9.3.6). 3.3.0 routed one that named `chunked` and read what followed as the next request, and read a
@@ -1699,7 +1708,7 @@ All notable changes to the qbm-http module are documented here. The format is ba
   `GET /admin` without a version (HTTP/0.9) and `GET / HTTP/2.0` to their routes. The session now answers them `505`
   with `Connection: close` once the header section has ended, before any body byte is read. An HTTP/0.9 client that
   sends the request line alone gets nothing until it ends a header section or the server's timeout closes the
-  connection. qbm-http speaks HTTP/2 over TLS with ALPN only: the cleartext preface `PRI * HTTP/2.0` is answered `400`,
+  connection; a line without a version that ends in LF alone is answered `400`. qbm-http speaks HTTP/2 over TLS with ALPN only: the cleartext preface `PRI * HTTP/2.0` is answered `400`,
   and an `Upgrade: h2c` request is served as HTTP/1.1. A forwarded request goes out as `HTTP/1.1` (entry above).
 
 - **A request's URI is the target the client sent: an HTTP/1.1 `//host/path` is a path, a target that is none of the

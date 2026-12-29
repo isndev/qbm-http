@@ -10,8 +10,8 @@
  * file pins the observable contracts directly:
  *
  *   - Method: case-insensitive name → value, the "M-SEARCH"/"DELETE" aliases, the
- *     UNINITIALIZED placeholder (the guarded path that would otherwise abort in
- *     vendored llhttp), and the conversion / comparison operators.
+ *     UNINITIALIZED placeholder (for the values vendored llhttp has no name
+ *     for), and the conversion / comparison operators.
  *   - Status: default 200, int/enum construction, code()/str()/string conversion,
  *     std::to_string, and comparisons.
  *   - Request/Response: default state, the fluent `with_*` chain, header set/get
@@ -55,10 +55,20 @@ namespace {
 TEST(MethodTest, DefaultIsUninitialized) {
     Method m;
     EXPECT_EQ(m, Method::UNINITIALIZED);
-    // The guarded name lookup returns a readable placeholder rather than aborting
-    // (vendored llhttp's http_method_name() would abort() on this value).
+    // The guarded name lookup returns a readable placeholder: vendored llhttp's
+    // http_method_name() has no name for this value and returns nullptr.
     EXPECT_EQ(std::string_view(m), "UNINITIALIZED");
     EXPECT_EQ(std::string(m), "UNINITIALIZED");
+}
+
+// A program may hold a value the parser's map does not name: a number read elsewhere, cast. The name of any such
+// value is the placeholder, never a view of a null pointer (Huly QB-1463).
+TEST(MethodTest, AValueTheParserDoesNotNameReadsAsThePlaceholder) {
+    ASSERT_EQ(http_method_name(static_cast<http_method_t>(HTTP_ALL_METHOD_COUNT)), nullptr) << "the premise";
+    const Method m(static_cast<Method::Value>(HTTP_ALL_METHOD_COUNT));
+    EXPECT_EQ(std::string_view(m), "UNINITIALIZED");
+    EXPECT_EQ(std::string(m), "UNINITIALIZED");
+    EXPECT_EQ(std::string_view(Method(static_cast<Method::Value>(HTTP_ALL_METHOD_COUNT - 1))), "QUERY") << "the last one it names";
 }
 
 TEST(MethodTest, ParseFromStringCaseInsensitive) {

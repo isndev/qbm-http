@@ -1,0 +1,163 @@
+/*
+ * llhttp — HTTP request/response parser.
+ *
+ * SPDX-License-Identifier: MIT
+ * Copyright Fedor Indutny, 2018.
+ *
+ * Vendored from llhttp (https://github.com/nodejs/llhttp), release 9.5.0 (2026-12-03, commit ef74aca),
+ * with the `http_` symbol prefix so it cannot collide with — or be substituted by — a system llhttp.
+ * Written by not-qb/llhttp/vendor.py: change that script, not this file. qbm-http's THIRD-PARTY-NOTICES
+ * (section 1) lists what differs from upstream.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a
+ * copy of this software and associated documentation files (the
+ * "Software"), to deal in the Software without restriction, including
+ * without limitation the rights to use, copy, modify, merge, publish,
+ * distribute, sublicense, and/or sell copies of the Software, and to permit
+ * persons to whom the Software is furnished to do so, subject to the
+ * following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included
+ * in all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+ * OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+ * NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+ * DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+ * OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+ * USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
+
+#ifndef QB_LLHTTP_SSE42_RENAME
+#define QB_LLHTTP_SSE42_RENAME
+
+/*
+ * The functions of llhttp.c a second time, for llhttp_sse42.c: that unit compiles the same source with SSE4.2 on, so each
+ * function it defines has a link name of its own beside the first one's (qbm-http, Huly QB-1463). Upstream's file of this
+ * name renames for the same purpose; this one starts from link_names.h.
+ */
+#include "link_names.h"
+
+#undef http__internal__c_and_flags
+#define http__internal__c_and_flags qb_llhttp__internal__c_and_flags_sse42
+#undef http__internal__c_is_equal_content_length
+#define http__internal__c_is_equal_content_length qb_llhttp__internal__c_is_equal_content_length_sse42
+#undef http__internal__c_is_equal_method
+#define http__internal__c_is_equal_method qb_llhttp__internal__c_is_equal_method_sse42
+#undef http__internal__c_is_equal_upgrade
+#define http__internal__c_is_equal_upgrade qb_llhttp__internal__c_is_equal_upgrade_sse42
+#undef http__internal__c_load_header_state
+#define http__internal__c_load_header_state qb_llhttp__internal__c_load_header_state_sse42
+#undef http__internal__c_load_http_major
+#define http__internal__c_load_http_major qb_llhttp__internal__c_load_http_major_sse42
+#undef http__internal__c_load_http_minor
+#define http__internal__c_load_http_minor qb_llhttp__internal__c_load_http_minor_sse42
+#undef http__internal__c_load_initial_message_completed
+#define http__internal__c_load_initial_message_completed qb_llhttp__internal__c_load_initial_message_completed_sse42
+#undef http__internal__c_load_method
+#define http__internal__c_load_method qb_llhttp__internal__c_load_method_sse42
+#undef http__internal__c_load_type
+#define http__internal__c_load_type qb_llhttp__internal__c_load_type_sse42
+#undef http__internal__c_mul_add_content_length
+#define http__internal__c_mul_add_content_length qb_llhttp__internal__c_mul_add_content_length_sse42
+#undef http__internal__c_mul_add_content_length_1
+#define http__internal__c_mul_add_content_length_1 qb_llhttp__internal__c_mul_add_content_length_1_sse42
+#undef http__internal__c_mul_add_status_code
+#define http__internal__c_mul_add_status_code qb_llhttp__internal__c_mul_add_status_code_sse42
+#undef http__internal__c_or_flags
+#define http__internal__c_or_flags qb_llhttp__internal__c_or_flags_sse42
+#undef http__internal__c_or_flags_1
+#define http__internal__c_or_flags_1 qb_llhttp__internal__c_or_flags_1_sse42
+#undef http__internal__c_or_flags_29
+#define http__internal__c_or_flags_29 qb_llhttp__internal__c_or_flags_29_sse42
+#undef http__internal__c_or_flags_30
+#define http__internal__c_or_flags_30 qb_llhttp__internal__c_or_flags_30_sse42
+#undef http__internal__c_or_flags_32
+#define http__internal__c_or_flags_32 qb_llhttp__internal__c_or_flags_32_sse42
+#undef http__internal__c_or_flags_5
+#define http__internal__c_or_flags_5 qb_llhttp__internal__c_or_flags_5_sse42
+#undef http__internal__c_or_flags_6
+#define http__internal__c_or_flags_6 qb_llhttp__internal__c_or_flags_6_sse42
+#undef http__internal__c_or_flags_7
+#define http__internal__c_or_flags_7 qb_llhttp__internal__c_or_flags_7_sse42
+#undef http__internal__c_or_flags_8
+#define http__internal__c_or_flags_8 qb_llhttp__internal__c_or_flags_8_sse42
+#undef http__internal__c_store_header_state
+#define http__internal__c_store_header_state qb_llhttp__internal__c_store_header_state_sse42
+#undef http__internal__c_store_http_major
+#define http__internal__c_store_http_major qb_llhttp__internal__c_store_http_major_sse42
+#undef http__internal__c_store_http_minor
+#define http__internal__c_store_http_minor qb_llhttp__internal__c_store_http_minor_sse42
+#undef http__internal__c_store_method
+#define http__internal__c_store_method qb_llhttp__internal__c_store_method_sse42
+#undef http__internal__c_test_flags
+#define http__internal__c_test_flags qb_llhttp__internal__c_test_flags_sse42
+#undef http__internal__c_test_flags_2
+#define http__internal__c_test_flags_2 qb_llhttp__internal__c_test_flags_2_sse42
+#undef http__internal__c_test_flags_3
+#define http__internal__c_test_flags_3 qb_llhttp__internal__c_test_flags_3_sse42
+#undef http__internal__c_test_flags_4
+#define http__internal__c_test_flags_4 qb_llhttp__internal__c_test_flags_4_sse42
+#undef http__internal__c_test_lenient_flags
+#define http__internal__c_test_lenient_flags qb_llhttp__internal__c_test_lenient_flags_sse42
+#undef http__internal__c_test_lenient_flags_1
+#define http__internal__c_test_lenient_flags_1 qb_llhttp__internal__c_test_lenient_flags_1_sse42
+#undef http__internal__c_test_lenient_flags_21
+#define http__internal__c_test_lenient_flags_21 qb_llhttp__internal__c_test_lenient_flags_21_sse42
+#undef http__internal__c_test_lenient_flags_22
+#define http__internal__c_test_lenient_flags_22 qb_llhttp__internal__c_test_lenient_flags_22_sse42
+#undef http__internal__c_test_lenient_flags_24
+#define http__internal__c_test_lenient_flags_24 qb_llhttp__internal__c_test_lenient_flags_24_sse42
+#undef http__internal__c_test_lenient_flags_26
+#define http__internal__c_test_lenient_flags_26 qb_llhttp__internal__c_test_lenient_flags_26_sse42
+#undef http__internal__c_test_lenient_flags_3
+#define http__internal__c_test_lenient_flags_3 qb_llhttp__internal__c_test_lenient_flags_3_sse42
+#undef http__internal__c_test_lenient_flags_4
+#define http__internal__c_test_lenient_flags_4 qb_llhttp__internal__c_test_lenient_flags_4_sse42
+#undef http__internal__c_test_lenient_flags_5
+#define http__internal__c_test_lenient_flags_5 qb_llhttp__internal__c_test_lenient_flags_5_sse42
+#undef http__internal__c_test_lenient_flags_8
+#define http__internal__c_test_lenient_flags_8 qb_llhttp__internal__c_test_lenient_flags_8_sse42
+#undef http__internal__c_test_lenient_flags_9
+#define http__internal__c_test_lenient_flags_9 qb_llhttp__internal__c_test_lenient_flags_9_sse42
+#undef http__internal__c_update_content_length
+#define http__internal__c_update_content_length qb_llhttp__internal__c_update_content_length_sse42
+#undef http__internal__c_update_finish
+#define http__internal__c_update_finish qb_llhttp__internal__c_update_finish_sse42
+#undef http__internal__c_update_finish_1
+#define http__internal__c_update_finish_1 qb_llhttp__internal__c_update_finish_1_sse42
+#undef http__internal__c_update_finish_3
+#define http__internal__c_update_finish_3 qb_llhttp__internal__c_update_finish_3_sse42
+#undef http__internal__c_update_header_state
+#define http__internal__c_update_header_state qb_llhttp__internal__c_update_header_state_sse42
+#undef http__internal__c_update_header_state_1
+#define http__internal__c_update_header_state_1 qb_llhttp__internal__c_update_header_state_1_sse42
+#undef http__internal__c_update_header_state_11
+#define http__internal__c_update_header_state_11 qb_llhttp__internal__c_update_header_state_11_sse42
+#undef http__internal__c_update_header_state_12
+#define http__internal__c_update_header_state_12 qb_llhttp__internal__c_update_header_state_12_sse42
+#undef http__internal__c_update_header_state_3
+#define http__internal__c_update_header_state_3 qb_llhttp__internal__c_update_header_state_3_sse42
+#undef http__internal__c_update_header_state_8
+#define http__internal__c_update_header_state_8 qb_llhttp__internal__c_update_header_state_8_sse42
+#undef http__internal__c_update_http_major
+#define http__internal__c_update_http_major qb_llhttp__internal__c_update_http_major_sse42
+#undef http__internal__c_update_http_minor
+#define http__internal__c_update_http_minor qb_llhttp__internal__c_update_http_minor_sse42
+#undef http__internal__c_update_initial_message_completed
+#define http__internal__c_update_initial_message_completed qb_llhttp__internal__c_update_initial_message_completed_sse42
+#undef http__internal__c_update_status_code
+#define http__internal__c_update_status_code qb_llhttp__internal__c_update_status_code_sse42
+#undef http__internal__c_update_type
+#define http__internal__c_update_type qb_llhttp__internal__c_update_type_sse42
+#undef http__internal__c_update_type_1
+#define http__internal__c_update_type_1 qb_llhttp__internal__c_update_type_1_sse42
+#undef http__internal__c_update_upgrade
+#define http__internal__c_update_upgrade qb_llhttp__internal__c_update_upgrade_sse42
+#undef http__internal_execute
+#define http__internal_execute qb_llhttp__internal_execute_sse42
+#undef http__internal_init
+#define http__internal_init qb_llhttp__internal_init_sse42
+
+#endif  /* QB_LLHTTP_SSE42_RENAME */
