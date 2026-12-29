@@ -26,7 +26,7 @@
 
 #include <array> // For static table
 #include <cstdint>
-#include <memory> // No pointer factory. Callers hold the encoder and decoder by value.
+#include <memory>
 #include <optional>
 #include <stdexcept> // std::invalid_argument for a rejected header list
 #include <string>

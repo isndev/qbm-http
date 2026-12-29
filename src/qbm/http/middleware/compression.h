@@ -17,7 +17,7 @@
 
 #include <algorithm> // std::max for the output window
 #include <charconv>  // std::from_chars: a declared Content-Length against min_size_to_compress (Huly QB-1208)
-#include <chrono>    // No duration types are used here.
+#include <chrono>
 #include <cstdint>   // std::uint8_t: the coder's bytes (Huly QB-1208)
 #include <memory>    // For std::shared_ptr
 #include <stdexcept> // For std::runtime_error (used by Body compression)

@@ -33,8 +33,8 @@
 #include <cstdint>  // For uintN_t types
 #include <cstring>  // For memcpy
 #include <limits>
-#include <memory> // No direct shared pointer use in the frame layer.
-#include <new>    // std::bad_alloc: end_for_exception() (Huly QB-1284)
+#include <memory>
+#include <new> // std::bad_alloc: end_for_exception() (Huly QB-1284)
 #include <optional>
 #include <string>
 #include <string_view>
