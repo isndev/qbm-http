@@ -4,11 +4,10 @@
  * SPDX-License-Identifier: MIT
  * Copyright Fedor Indutny, 2018.
  *
- * Vendored from llhttp (https://github.com/nodejs/llhttp) at upstream commit 8371b40
- * (2024-08-27, between the 9.2.1 and 9.3.0 releases: its version macros still say 9.2.1),
- * regenerated with the `http_` symbol prefix so it cannot collide with — or be substituted
- * by — a system llhttp. Besides that prefix it carries a few local changes, each listed in
- * qbm-http's THIRD-PARTY-NOTICES (section 1) with the procedure that regenerates it.
+ * Vendored from llhttp (https://github.com/nodejs/llhttp), release 9.5.0 (2026-12-03, commit ef74aca),
+ * with the `http_` symbol prefix so it cannot collide with — or be substituted by — a system llhttp.
+ * Written by not-qb/llhttp/vendor.py: change that script, not this file. qbm-http's THIRD-PARTY-NOTICES
+ * (section 1) lists what differs from upstream.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the
@@ -29,6 +28,7 @@
  * OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
  * USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
+
 #include "link_names.h"
 #include <stdio.h>
 #ifndef http__TEST

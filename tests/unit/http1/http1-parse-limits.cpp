@@ -575,7 +575,8 @@ TEST_F(ParserCopyMoveTest, ACopyTakenMidBodyFinishesTheBodyItself) {
 // The Transfer-Encoding check scans the field in place (Huly QB-1248): its verdict is the one of the split into a
 // vector of strings it replaced, for every shape -- exactly one non-empty token across the field lines, `chunked` in
 // any case, HTTP whitespace trimmed. The split is kept here as the oracle; a 200 carries the field, so no exemption of
-// a bodyless response applies. A field line of whitespace alone reaches the check as an empty value: no token.
+// a bodyless response applies. A field line with no value, whitespace alone included, is refused before the check,
+// whatever the others hold (Huly QB-1463); an empty element beside a comma is let go.
 // ====================================================================
 
 namespace http1_transfer_coding_scan_test {
@@ -583,6 +584,8 @@ namespace http1_transfer_coding_scan_test {
 split_verdict(std::vector<std::string> const &lines) {
     std::vector<std::string> tokens;
     for (auto const &value : lines) {
+        if (qb::http::utility::trim_http_whitespace(value).empty())
+            return false;
         for (auto token : qb::http::utility::split_string<std::string>(value, ",")) {
             token = std::string(qb::http::utility::trim_http_whitespace(token));
             if (!token.empty())
@@ -620,7 +623,10 @@ TEST(TransferCodingScan, EveryShapeGetsTheVerdictOfTheSplit) {
         {{"chunked", "chunked"}, false},
         {{"gzip", "chunked"}, false},
         {{",", "chunked"}, true},
-        {{"chunked", ""}, true},
+        {{"chunked", ""}, false},
+        {{"chunked", " "}, false},
+        {{"chunked", "\t"}, false},
+        {{"", "chunked"}, false},
         {{"chunked", " , "}, true},
         {{"\tchunked\t"}, true},
         {{"chunked\t,\t"}, true},
@@ -659,6 +665,12 @@ TEST(TransferCodingScan, EveryShapeGetsTheVerdictOfTheSplit) {
     for (auto const &line : lines) {
         EXPECT_EQ(parser_accepts({line}), split_verdict({line})) << "[" << line << "]";
         ++checked;
+    }
+    for (auto const &a : pieces) {
+        for (auto const &b : pieces) {
+            EXPECT_EQ(parser_accepts({a, b}), split_verdict({a, b})) << "[" << a << "][" << b << "]";
+            ++checked;
+        }
     }
     for (std::size_t a = 0; a < lines.size(); a += 7) {
         for (std::size_t b = 0; b < lines.size(); b += 11) {

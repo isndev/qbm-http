@@ -487,10 +487,10 @@ public:
 private:
     Value _value;
 
-    /// Safe method-name lookup. Vendored llhttp's `http_method_name()` runs a switch
-    /// with `default: abort()`, so any value not in its map — including the
-    /// default-constructed `UNINITIALIZED` (-1) — would terminate the process. Guard
-    /// the unmapped state here and return a readable placeholder instead.
+    /// Safe method-name lookup. Vendored llhttp's `http_method_name()` returns nullptr
+    /// for a value its map does not hold — the default-constructed `UNINITIALIZED` (-1)
+    /// among them — and no `std::string_view` can be made of one. Any such value is named
+    /// by a readable placeholder instead, "UNINITIALIZED".
     [[nodiscard]] std::string_view name_view() const;
 
     /// Process-wide, lazily-initialized case-insensitive map from canonical HTTP

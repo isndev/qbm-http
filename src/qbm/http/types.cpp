@@ -29,9 +29,9 @@ Method::Method(std::string_view sv)
 
 std::string_view
 Method::name_view() const {
-    if (_value == Value::UNINITIALIZED)
-        return "UNINITIALIZED";
-    return ::http_method_name(static_cast<::http_method>(_value));
+    const char *const name = ::http_method_name(static_cast<::http_method>(_value));
+    // nullptr: a value the parser has no name for, UNINITIALIZED among them
+    return name != nullptr ? name : "UNINITIALIZED";
 }
 
 const qb::icase_unordered_map<Method::Value> &

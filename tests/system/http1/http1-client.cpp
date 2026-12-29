@@ -5328,6 +5328,7 @@ TEST(Http1ClientTest, ARequestThatSaysCloseEndsItsConnectionWhateverElseItsConne
           std::string("GET /now HTTP/1.0\r\nHost: a\r\nProxy-Connection: keep-alive, close\r\n\r\n"),
           std::string("GET /now HTTP/1.1\r\nHost: a\r\nConnection: close\t\r\n\r\n"),
           std::string("GET /now HTTP/1.1\r\nHost: a\r\nConnection: close \t \r\n\r\n"),
+          std::string("GET /now HTTP/1.1\r\nHost: a\r\nConnection: close\tx\r\n\r\n"), // whatever follows the whitespace (Huly QB-1463)
           std::string("GET /now HTTP/1.1\r\nHost: a\r\nConnection: te\t,\tclose\t\r\n\r\n")}) {
         const int  before = server->served.load();
         raw_socket peer(thread.port());
@@ -5344,7 +5345,7 @@ TEST(Http1ClientTest, ARequestThatSaysCloseEndsItsConnectionWhateverElseItsConne
          {std::string("GET /now HTTP/1.0\r\nHost: a\r\nConnection: keep-alive\r\n\r\n"),
           std::string("GET /now HTTP/1.0\r\nHost: a\r\nConnection: keep-alive\t\r\n\r\n"),
           std::string("GET /now HTTP/1.1\r\nHost: a\r\nConnection: closed\t\r\n\r\n"),
-          std::string("GET /now HTTP/1.1\r\nHost: a\r\nConnection: close\tx\r\n\r\n")}) { // one option, `close<HTAB>x`: not `close`
+          std::string("GET /now HTTP/1.1\r\nHost: a\r\nConnection: closed x\r\n\r\n")}) {
         raw_socket peer(thread.port());
         peer.send_all(kept + "GET /now HTTP/1.1\r\nHost: a\r\n\r\n");
         std::string all;

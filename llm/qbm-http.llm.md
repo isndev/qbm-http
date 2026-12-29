@@ -638,7 +638,7 @@ A client kept in static storage is destroyed at process exit AFTER its thread's 
   h1 closed with no answer, h2 had no field limits and h3 reset the stream). _(1.1/http.h:1096-1098; 2/http2.h:1457-1459;
   3/http3.h:1540-1542)_
 - An h1 request whose framing is refused is answered `400`, then closed (RFC 9112 §6.3; QB-1248): a `Content-Length`
-  llhttp refuses (past 2^64-1, not a number, twice, beside `Transfer-Encoding`), `chunked` named twice or not last, a
+  llhttp refuses (past 2^64-1, not a number, twice, beside `Transfer-Encoding`), a `Transfer-Encoding` with no value, `chunked` named twice or not last, a
   chunk size llhttp refuses (not hexadecimal, past 2^64-1), a framing field in the trailer section; `501` for a coding before a final `chunked`
   (§6.1); any other request llhttp refuses as malformed, `400` too (§2.2). Until 3.4 the connection closed with no answer.
   `chunked` named twice is `400`, never that `501`. A `CONNECT` that declares content -- a coding, or a `Content-Length`
@@ -648,7 +648,7 @@ A client kept in static storage is destroyed at process exit AFTER its thread's 
   retires the connection after the final one). The session's `keep_alive(true)` fills a silence only: it keeps no
   request that carries a `Connection` or a `Proxy-Connection` field (llhttp reads both), so never one that says `close`
   (§9.6; QB-1248). `close` has precedence over `keep-alive` on every version (§9.3), and a HTAB after a `Connection`
-  option ends it as a SP does (QB-1248). The answer the connection closes after names `close` in its `Connection` field,
+  option ends it as a SP does (QB-1248); `close x` is `close` (QB-1463). The answer the connection closes after names `close` in its `Connection` field,
   beside the options a handler wrote there (§9.6; QB-1280).
   A `Content-Length` given twice is refused even when the values agree (deliberate: llhttp, Node.js and nginx do).
 - To stop an HTTP/1.1 server, `drain(deadline, on_drained)`: the listener closes, idle sessions close, busy ones answer
