@@ -484,10 +484,8 @@ All notable changes to the qbm-http module are documented here. The format is ba
   nothing to write in a program. The entry on patterns below describes the matching rules. The matcher reads
   a value in one loop and keeps a repeated character set (`[a-z]+`, `.*`) in place. With cl 19.51, matching
   a 2 KiB value against `^[a-z]+$` takes 36 % less time than with `std::regex` in 3.3.0. Matching the measured
-  CORS origin pattern takes 28 % less time. g++ 14 executes 15 to
-  45 % fewer instructions than before on the patterns measured, clang 19 21 to 40 % fewer; a pattern with a
-  back-reference is read as before. `BM_Validation_AnchoredPattern`, `BM_Validation_PatternRuleFullMatch` and
-  `BM_Cors_MatchRegex` time it.
+  CORS origin pattern takes 28 % less time. `BM_Validation_AnchoredPattern`, `BM_Validation_PatternRuleFullMatch`
+  and `BM_Cors_MatchRegex` time it.
 
 - **The HTTP/2 server moves a regular field's NAME into the request beside its value (Huly QB-1216).** There is nothing
   to write in a program. The server used to copy each regular field's name into the request, and now moves it. A
@@ -585,6 +583,10 @@ All notable changes to the qbm-http module are documented here. The format is ba
   3.3.0 took the frame for acknowledged and closed: the client could not tell which of its requests had not been
   processed. The frame is now owed until QUIC has it, asked again on the server's next turns, and the connection closes
   once it is acknowledged.
+
+- **`hpack::conversion::from_qb_headers()` and `to_qb_headers()` convert (Huly QB-1470).** They ignored what they were
+  given and returned an empty container. The first now gives one field for each value, its name in lowercase; the second
+  gives the headers without the pseudo-headers (`:status`, `:path`), which stay in the fields.
 
 - **An HTTP/3 request that was cancelled sends nothing more, its reset refused or not (Huly QB-1315).** The callback of
   a request the client cancelled had its `499`, or the `408` of its timeout. When the reset of its stream was then
