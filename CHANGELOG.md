@@ -477,14 +477,14 @@ All notable changes to the qbm-http module are documented here. The format is ba
 - **The WebSocket frame decoder unmasks a payload eight octets at a time (Huly QB-1454).** There is nothing to write
   in a program. With cl 19.51 a masked text frame of 4 KiB is decoded in 40 % less time than in 3.3.0, one of 64 KiB in
   a third less; g++ 14 and clang 19 execute 95 % fewer instructions to unmask 4 KiB, and 6 to 18 more for a payload
-  under 8 octets. Octet by octet, a frame of 4 KiB took a quarter more time where the linker had put the loop across
-  two lines of 64 octets, as it had in this release before the change. `BM_WS_DecodeMaskedText` times it.
+  under 8 octets. The decoder handles the final partial group one octet at a time.
+  `BM_WS_DecodeMaskedText` measures masked text frames.
 
 - **A validation pattern and a CORS origin pattern are read in less time than in 3.3.0 (Huly QB-1454).** There is
-  nothing to write in a program: the answers are those of the entry on patterns, below. The module's own matching, new
-  in this release, took a quarter more time than the `std::regex` of 3.3.0 on a value of 2 KiB under `^[a-z]+$` with
-  cl 19.51. It reads a value in one loop now, and a set that a repeat holds alone (`[a-z]+`, `.*`) waits where it
-  stands: the same value takes 36 % less time than in 3.3.0, a CORS origin pattern 28 % less. g++ 14 executes 15 to
+  nothing to write in a program. The entry on patterns below describes the matching rules. The matcher reads
+  a value in one loop and keeps a repeated character set (`[a-z]+`, `.*`) in place. With cl 19.51, matching
+  a 2 KiB value against `^[a-z]+$` takes 36 % less time than with `std::regex` in 3.3.0. Matching the measured
+  CORS origin pattern takes 28 % less time. g++ 14 executes 15 to
   45 % fewer instructions than before on the patterns measured, clang 19 21 to 40 % fewer; a pattern with a
   back-reference is read as before. `BM_Validation_AnchoredPattern`, `BM_Validation_PatternRuleFullMatch` and
   `BM_Cors_MatchRegex` time it.
