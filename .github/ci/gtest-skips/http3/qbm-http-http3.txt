@@ -1,0 +1,9 @@
+# qbm-http-http3: the cases this row skips, measured from a run (each reason: the run's [skip] lines)
+Http3InteropTest.ConfiguredH3SpecCanProbeQbHttp3Server
+Http3InteropTest.ConfiguredNghttp3ClientCanCallQbHttp3Server
+Http3InteropTest.HomebrewCurlCanCallQbHttp3ServerWhenAvailable
+Http3InteropTest.QbHttp3ClientCanCallConfiguredExternalServer
+RequestSerializeLimitsTest.BodyExceedingLimitIsRejected
+ResponseSerializeLimitsTest.BodyExceedingLimitIsRejected
+StaticFilesMiddlewareTest.AFileWhoseTimeNoDateHoldsIsServedWithoutOne
+ctest:qbm-http-test-system-http3-interop

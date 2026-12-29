@@ -115,4 +115,5 @@ a registration floor before the build
 `ubuntu-24.04` has no ngtcp2 OpenSSL crypto helper, and required on the row that takes one from vcpkg), a non-zero
 translation-unit count, an executable on disk for every registered test, an **executed** floor, and
 `skipped == 0`. One entry is held by its name instead, where HTTP/3 is built: `http3-interop` talks to other HTTP/3
-programs, this lane has none, and it has to skip. A floor may only ever go **up**.
+programs, this lane has none, and it has to skip. A case skipped inside a program that passes is held against the
+row's list, in `.github/ci/gtest-skips/`. A floor may only ever go **up**.
