@@ -287,7 +287,7 @@ client->set_verify_peer(false);                       // self-signed internal en
 client->set_connect_timeout(std::chrono::seconds(10));
 client->connect([client](bool ok, const std::string &err) {
     if (!ok) { /* err */ return; }
-    // ... push_request over the established TLS connection ...
+    // ... client->push_request(req, [client](auto res) { ... }): the callback holds the client until its answer ...
 });
 ```
 
@@ -303,7 +303,7 @@ auto client = qb::http2::make_client("https://h2.example.com");
 client->set_verify_peer(true);                        // default; verify the chain
 client->connect([client](bool connected, const std::string &/*err*/) {
     if (!connected) return;
-    // ... client->push_request(...) over HTTP/2 ...
+    // ... client->push_request(req, [client](auto res) { ... }): the callback holds the client until its answer ...
 });
 ```
 

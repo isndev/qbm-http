@@ -16,15 +16,15 @@
  * ## Usage:
  * @code
  * // Server example
- * using MySession = qb::http2::use<MySession>::session<MyServer>;
- * using MyServer = qb::http2::use<MyServer>::server<MySession>;
- *
- * MyServer server;
- * server.router().GET("/hello", [](auto ctx) {
+ * auto server = qb::http2::make_server();
+ * server->router().get("/hello", [](auto ctx) {
  *     ctx->response().body() = "Hello, HTTP/2!";
- *     ctx->send();
+ *     ctx->complete();
  * });
- * server.listen(443);
+ * // Loads the certificate, binds and starts accepting; false when one of them fails
+ * if (!server->listen(qb::io::uri("https://0.0.0.0:443"), "cert.pem", "key.pem"))
+ *     QB_LOG_CRIT("the HTTP/2 server is not listening");
+ * qb::io::async::run();
  * @endcode
  *
  * @author qb - C++ Actor Framework

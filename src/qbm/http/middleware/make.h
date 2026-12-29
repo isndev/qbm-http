@@ -10,8 +10,8 @@
  * This header consolidates every factory under a single generic entry point:
  *
  * @code
- *   using qb::http::middleware::tags;
- *   auto cors = qb::http::middleware::make<tags::cors_secure, MySession>();
+ *   namespace tags = qb::http::middleware::tags;
+ *   auto cors = qb::http::middleware::make<tags::cors_secure, MySession>(std::vector<std::string>{"https://app.example.com"});
  *   auto auth = qb::http::middleware::make<tags::jwt_auth, MySession>(
  *                   secret, "HS256", "MyAuth");
  * @endcode

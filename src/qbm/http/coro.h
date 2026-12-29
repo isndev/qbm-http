@@ -46,7 +46,7 @@
  * }
  *
  * // Blocking entry point (tests, main):
- * auto reply = qb::http::run_sync(get_async(qb::http::Request{"http://api/x"}));
+ * auto reply = qb::http::run_sync(get_async(qb::http::Request{qb::io::uri{"http://api/x"}}));
  * @endcode
  *
  * @author qb - C++ Actor Framework
@@ -286,7 +286,7 @@ namespace qb::http {
  * // Typical test / main usage (the *only* supported way to block on
  * // an HTTP call &mdash; there is no `qb::http::GET(req) -> Response`
  * // anymore):
- * auto reply    = qb::http::run_sync(qb::http::GET(Request{"http://api/x"}));
+ * auto reply    = qb::http::run_sync(qb::http::GET(qb::http::Request{qb::io::uri{"http://api/x"}}));
  * auto& resp    = reply.response;
  * @endcode
  */

@@ -18,10 +18,10 @@
  * // Example HTTP/1.1 server usage:
  * auto server = qb::http::make_server();
  * server->router().get("/api/data", [](auto ctx) {
- *     ctx->response().json({"message": "Hello HTTP/1.1!"});
- *     ctx->complete();
+ *     ctx->json(qb::json{{"message", "Hello HTTP/1.1!"}}); // sets the body and its type, and completes the request
  * });
- * server->listen(qb::io::uri("http://localhost:8080"));
+ * if (server->listen(qb::io::uri("http://0.0.0.0:8080"))) // a numeric address: binds, and starts accepting
+ *     qb::io::async::run();
  * @endcode
  * @author qb - C++ Actor Framework
  * @copyright Copyright (c) 2011-2026 qb - isndev (cpp.actor)

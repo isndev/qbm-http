@@ -24,17 +24,17 @@
  * inline constexpr qb::http::Slot<AuthenticatedUser> kAuthUser{"auth.user"};
  *
  * // Middleware (producer)
- * void auth_middleware(auto ctx) {
+ * void auth_middleware(auto ctx, auto next) {
  *     AuthenticatedUser u = verify_token(ctx->request());
  *     ctx->set(kAuthUser, std::move(u));       // type-checked
- *     ctx->complete(AsyncTaskResult::CONTINUE);
+ *     next();
  * }
  *
  * // Handler (consumer)
  * void profile_handler(auto ctx) {
- *     if (const auto* user = ctx->get_if(kAuthUser)) {
+ *     if (const auto* user = ctx->get_if(kAuthUser))
  *         ctx->response().body() = user->email;   // no any_cast
- *     }
+ *     ctx->complete();
  * }
  * @endcode
  *
