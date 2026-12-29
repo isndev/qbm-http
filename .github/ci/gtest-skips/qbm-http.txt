@@ -1,0 +1,4 @@
+# qbm-http: the cases this row skips, measured from a run (each reason: the run's [skip] lines)
+RequestSerializeLimitsTest.BodyExceedingLimitIsRejected
+ResponseSerializeLimitsTest.BodyExceedingLimitIsRejected
+StaticFilesMiddlewareTest.AFileWhoseTimeNoDateHoldsIsServedWithoutOne
