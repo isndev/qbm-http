@@ -55,7 +55,7 @@ jobs:
       SCOPE_FLOOR: "220"
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # github.base_ref for a PR, github.ref_name otherwise -- never github.head_ref, which a fork
       # controls. Proven to exist rather than discovered at checkout time.
@@ -74,7 +74,7 @@ jobs:
           echo "QB_REF=${ref}" >> "${GITHUB_ENV}"
 
       - name: Check out the installer of isndev/qb
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: isndev/qb
           ref: ${{ env.QB_REF }}

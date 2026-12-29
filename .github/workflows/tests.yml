@@ -133,7 +133,7 @@ jobs:
 
     steps:
       - name: Check out this module
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: module
           ref: ${{ github.event_name == 'schedule' && 'develop' || github.ref }}
@@ -167,7 +167,7 @@ jobs:
           echo "QB_REF=${ref}" >> "${GITHUB_ENV}"
 
       - name: Check out isndev/qb
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: isndev/qb
           ref: ${{ env.QB_REF }}
@@ -192,15 +192,15 @@ jobs:
 
       - name: Check out vcpkg at that baseline
         if: matrix.http3 == 'ON'
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: microsoft/vcpkg
-          ref: ${{ steps.baseline.outputs.sha }}
+          ref: a900048467b8199f82c31411e0f1597c267fdada # the builtin-baseline read above; compared below
           path: _vcpkg
 
       - name: Restore vcpkg binary archives
         if: matrix.http3 == 'ON'
-        uses: actions/cache@a7833574556fa59680c1b7cb190c1735db73ebf0 # v5.0.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/vcpkg/archives
           key: http3-vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('module/.github/ci/http3/vcpkg.json') }}
