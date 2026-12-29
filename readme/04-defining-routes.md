@@ -60,6 +60,7 @@ The fastest way to define a route is a lambda. It conforms to `RouteHandlerFn` a
 
 <!-- src: qbm/http/src/qbm/http/routing/router.h:131-144; qbm/http/src/qbm/http/1.1/http.h:1382-1386 -->
 ```cpp
+#include <qb/actor.h>
 #include <qbm/http/http.h>  // Router, Context, status, method, Server
 
 class ApiServer : public qb::Actor, public qb::http::Server<> {

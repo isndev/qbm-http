@@ -56,7 +56,7 @@ int main() {
     engine.addActor<HelloWorldServer>(0);         // pin to core 0
     engine.start();                               // async by default: returns immediately
     engine.join();                                // blocks until every actor terminates
-    return 0;
+    return engine.hasError() ? 1 : 0;
 }
 ```
 

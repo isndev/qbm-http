@@ -47,7 +47,7 @@ int main() {
     engine.addActor<ApiServer>(0);
     engine.start();   // one worker thread per used core, then returns
     engine.join();    // blocks until every actor terminates
-    return 0;
+    return engine.hasError() ? 1 : 0;
 }
 ```
 
