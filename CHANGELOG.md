@@ -144,6 +144,9 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Changed
 
+- **Both timeout setters of `qb::http2::Client` are `noexcept` (Huly QB-1473).** `set_connect_timeout()` and
+  `set_request_timeout()` were not, where those of the HTTP/1.1 and HTTP/3 clients are.
+
 - **The request contexts of the three clients have more members (Huly QB-1284).** `RequestContext` of `qb::http1`,
   `qb::http2` and `qb::http3`, and `BatchRequestContext` of the last two, hold what the deadline of a request, its place
   in a batch and the queue of the requests that wait need. A program that reads their members by name compiles as
@@ -569,6 +572,18 @@ All notable changes to the qbm-http module are documented here. The format is ba
   called it no longer compiles. The names of a message's headers map are lowercase already.
 
 ### Fixed
+
+- **An HTTP/2 response body of 4 GiB or more is sent to its end (Huly QB-1477).** The server counted what was left of
+  the body in 32 bits. When exactly 4 GiB were left, or a multiple of it, it read that as nothing to send and the
+  response stopped there. The frame's size is now taken from the whole count.
+
+- **The HPACK byte counters count each block once (Huly QB-1473).** `bytes_encoded` and `bytes_decoded`, in the
+  `get_stats()` of the encoder and of the decoder, added the strings of a block, then the block that holds them. They
+  are now the bytes of the blocks.
+
+- **The two starter programs end with 1 when the engine fails (Huly QB-1475).** `README.md` and
+  `readme/00-http-in-an-actor.md` returned 0 whatever happened: a server whose port was taken ended as a success.
+  Correct a program copied from them: `return engine.hasError() ? 1 : 0;` after `engine.join()`.
 
 - **The persistent HTTP/1.1 client takes no response that came before its request for the answer (Huly QB-1471).** A
   server may write octets behind a complete response, or on an idle connection: a second response, a body where the
