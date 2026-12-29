@@ -11994,7 +11994,8 @@ TEST(HTTP2ServerProtocol, AStreamAloneIsServedEverythingItsWindowsAllow) {
 
 template <typename IO>
 struct qb::protocol::http2::ProtocolTestPeer<qb::protocol::http2::ServerHttp2Protocol<IO>> {
-    using ServerProtocol = qb::protocol::http2::ServerHttp2Protocol<IO>;
+    using ServerProtocol                      = qb::protocol::http2::ServerHttp2Protocol<IO>;
+    static constexpr auto response_chunk_size = ServerProtocol::response_chunk_size;
     /// The entries of the connection's streams: what a walk of them -- a client's HEADERS, a promise, a SETTINGS
     /// entry, a sweep -- reads.
     [[nodiscard]] static std::size_t
@@ -12010,6 +12011,17 @@ struct qb::protocol::http2::ProtocolTestPeer<qb::protocol::http2::ServerHttp2Pro
         return held;
     }
 };
+
+TEST(HTTP2ServerProtocol, ResponseChunkIsLimitedBeforeNarrowing) {
+    using Peer = qb::protocol::http2::ProtocolTestPeer<ServerProtocol>;
+    EXPECT_EQ(Peer::response_chunk_size(7, 16384), 7u);
+    EXPECT_EQ(Peer::response_chunk_size(16384, 0), 0u);
+#if SIZE_MAX > UINT32_MAX
+    constexpr std::size_t four_gib = std::size_t{1} << 32;
+    EXPECT_EQ(Peer::response_chunk_size(four_gib, 16384), 16384u);
+    EXPECT_EQ(Peer::response_chunk_size(four_gib + 1, 1000), 1000u);
+#endif
+}
 
 namespace qb1288_push_bound_test {
 

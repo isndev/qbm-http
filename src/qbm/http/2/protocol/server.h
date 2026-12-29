@@ -2713,6 +2713,12 @@ private:
         return true;
     }
 
+    /// Only the DATA frame is bounded by the send windows and frame limit. The body can exceed 4 GiB.
+    [[nodiscard]] static constexpr uint32_t
+    response_chunk_size(std::size_t remaining, uint32_t limit) noexcept {
+        return static_cast<uint32_t>(std::min<std::size_t>(remaining, limit));
+    }
+
     /**
      * @brief Send response body data
      *
@@ -2754,13 +2760,10 @@ private:
                 return true; // Successfully buffered/marked pending, not a protocol error
             }
 
-            uint32_t max_can_send_on_stream =
-                static_cast<uint32_t>(std::min(this->FramerBase::get_peer_max_frame_size(), static_cast<uint32_t>(stream.peer_window_size)));
-            uint32_t max_can_send_on_conn =
-                static_cast<uint32_t>(std::min(this->FramerBase::get_peer_max_frame_size(), static_cast<uint32_t>(_connection_send_window)));
-            uint32_t chunk_size = std::min(
-                {static_cast<uint32_t>(body_size - stream.send_buffer_offset), max_can_send_on_stream, max_can_send_on_conn,
+            const auto max_chunk_size = std::min(
+                {static_cast<uint32_t>(stream.peer_window_size), static_cast<uint32_t>(_connection_send_window),
                  this->FramerBase::get_peer_max_frame_size()});
+            const auto chunk_size = response_chunk_size(body_size - stream.send_buffer_offset, max_chunk_size);
 
             if (chunk_size == 0 && (body_size - stream.send_buffer_offset) > 0) {
                 stream.has_pending_data_to_send = true;
@@ -3255,8 +3258,8 @@ private:
                     return;
                 }
 
-                uint32_t remaining_body_to_send = static_cast<uint32_t>(total_body_size - stream.send_buffer_offset);
-                uint32_t current_chunk_size     = std::min(remaining_body_to_send, max_chunk_size);
+                const auto remaining_body_to_send = total_body_size - stream.send_buffer_offset;
+                const auto current_chunk_size     = response_chunk_size(remaining_body_to_send, max_chunk_size);
 
                 if (current_chunk_size == 0 && remaining_body_to_send > 0) { // Should not happen if max_chunk_size > 0
                     stream.has_pending_data_to_send = true;
