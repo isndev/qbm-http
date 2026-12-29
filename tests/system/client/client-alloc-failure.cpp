@@ -33,6 +33,7 @@
 #include <memory>
 #include <new>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -42,6 +43,12 @@
 
 #include <qbm/http/http.h>
 
+#if QB_HAS_SSL
+#include <openssl/ssl.h>
+#include <qb/io/tcp/ssl/listener.h>
+
+#include "../../shared/tls_identity.h"
+#endif
 #include "../../shared/closure_end.h"
 #include "qb_test_global_allocation.h" // qb's tests/shared: the twenty global allocation forms, replaced
 
@@ -474,6 +481,64 @@ TYPED_TEST(ClientAllocFailure, AQueuedRequestThatEndsUnheardMayCloseItsClient) {
 }
 
 #if QB_HAS_SSL
+// A request that waits until what came behind an answer is read goes on the client's turn (Huly QB-1471). Refused the memory to
+// ask for that turn, it goes at once: behind a TLS session ticket, which ends nothing, no other event would send it.
+TEST(ClientAllocFailureHttp1, ARequestNoTurnCanBeAskedForGoesAtOnce) {
+    QBM_CLIENT_ALLOC_SKIP_IN_MSVC_DEBUG();
+    using namespace std::chrono_literals;
+    qb::io::async::init();
+    const qb::http::test::tls_identity identity("127.0.0.1");
+    for (std::size_t nth = 1;; ++nth) {
+        qb::io::tcp::ssl::listener listener;
+        listener.init(identity.context());
+        ASSERT_EQ(listener.listen_v4(0, "127.0.0.1"), 0);
+        ASSERT_EQ(listener.set_nonblocking(true), 0);
+        const auto origin = "https://127.0.0.1:" + std::to_string(listener.local_endpoint().port());
+        auto       client = qb::http1::make_client(origin);
+        client->set_verify_peer(false);
+        client->set_request_timeout(qb::duration::zero());
+        bool       armed = false, fired = false, ticket = false;
+        int        heard = 0;
+        const auto get   = [&origin](char const *path) {
+            return qb::http::Request{qb::io::uri{origin + path}};
+        };
+        ASSERT_TRUE(client->push_request(get("/a"), [&](qb::http::Response) {
+            armed = fill_the_loops_queue();
+            arm(nth);
+        }));
+        ASSERT_TRUE(client->push_request(get("/b"), [&heard](qb::http::Response) { ++heard; }));
+        qb::io::tcp::ssl::socket server;
+        for (const auto end = std::chrono::steady_clock::now() + 10s; heard == 0 && std::chrono::steady_clock::now() < end;) {
+            qb::io::async::run(EVRUN_NOWAIT);
+            if (std::exchange(armed, false))
+                fired = disarm();
+            if (!server.is_open()) {
+                server = listener.accept();
+                if (server.is_open())
+                    server.set_nonblocking(true);
+                continue;
+            }
+            char octets[4096];
+            if (server.read(octets, sizeof(octets)) <= 0)
+                continue;
+            constexpr std::string_view ok = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+            ASSERT_EQ(server.write(ok.data(), ok.size()), static_cast<int>(ok.size()));
+            if (!std::exchange(ticket, true)) {
+                auto *const ssl = server.ssl_handle();
+                ASSERT_TRUE(SSL_new_session_ticket(ssl) == 1 && SSL_do_handshake(ssl) == 1);
+            }
+        }
+        ASSERT_EQ(heard, 1) << "allocation " << nth << ": the second request waits for ever";
+        client->disconnect();
+        turns(4);
+        if (!fired) {
+            EXPECT_GT(nth, 1u) << "no allocation was refused";
+            break;
+        }
+        ASSERT_LT(nth, 4000u) << "the armed part never ends";
+    }
+}
+
 // Arming the reconnection cannot fail: with no memory left, the policy asked for is the one the client follows.
 TEST(ClientAllocFailureHttp2, AReconnectionPolicyIsArmedWithNoMemoryLeft) {
     QBM_CLIENT_ALLOC_SKIP_IN_MSVC_DEBUG();
