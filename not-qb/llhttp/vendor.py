@@ -5,10 +5,10 @@
 
 The directory holds the release as upstream publishes it: the archive of the tag release/v<version>,
 whose src/ and include/ are generated already. The script writes src/llhttp.c, src/api.c, src/http.c,
-src/llhttp_sse42.c, src/llhttp_sse42_rename.h, src/link_names.h and LICENSE-MIT here, and the public
-header src/qbm/http/vendor/llhttp.h. It makes every change this copy has against upstream, and
-THIRD-PARTY-NOTICES says why each is made. Run on the release a copy came from, it writes the same bytes
-again. Each edit must land exactly once: an upstream that moved under one stops the script.
+src/link_names.h and LICENSE-MIT here, and the public header src/qbm/http/vendor/llhttp.h. It makes every
+change this copy has against upstream, and THIRD-PARTY-NOTICES says why each is made. Run on the release a
+copy came from, it writes the same bytes again. Each edit must land exactly once: an upstream that moved
+under one stops the script.
 """
 
 import pathlib
@@ -80,27 +80,15 @@ NAMES_NOTE = """#ifndef QB_LLHTTP_LINK_NAMES
  */
 """
 
-SSE42_NOTE = """#ifndef QB_LLHTTP_SSE42_RENAME
-#define QB_LLHTTP_SSE42_RENAME
-
-/*
- * The functions of llhttp.c a second time, for llhttp_sse42.c: that unit compiles the same source with SSE4.2 on, so each
- * function it defines has a link name of its own beside the first one's (qbm-http, Huly QB-1463). Upstream's file of this
- * name renames for the same purpose; this one starts from link_names.h.
- */
-#include "link_names.h"
-
-"""
-
 WASM_ONLY = ("http_alloc", "http_free")
 DEFINITION = re.compile(r"^(?!static\b|typedef\b|return\b|else\b)[A-Za-z_][\w ]*[\w*][ *]+(http_\w+)\s*\([^;{]*\)\s*\{", re.M)
 DECLARATION = re.compile(r"^((?:const )?\w+\*?) (http_\w+)\(([^;]*)\);", re.M)
 
 
 def prefixed(text):
-    """Upstream's text with the fork's prefix: llhttp_, llhttp__ and LLHTTP_ become http_, http__ and http_. Two file names
-    keep theirs."""
-    return re.sub(r"llhttp_(?!sse42(?:\.c|_rename\.h))|LLHTTP_", "http_", text)
+    """Upstream's text with the fork's prefix: llhttp_, llhttp__ and LLHTTP_ become http_, http__ and http_. A file name
+    that a comment gives keeps its own."""
+    return re.sub(r"llhttp_(?!sse42\.c)|LLHTTP_", "http_", text)
 
 
 def once(text, old, new):
@@ -131,7 +119,7 @@ def main():
 
     sources = {name: prefixed(read(f"src/{name}")) for name in ("llhttp.c", "api.c", "http.c")}
     defined = {name: set(DEFINITION.findall(text)) for name, text in sources.items()}
-    names = sorted(set().union(*defined.values()) | {"http__internal_execute_sse42"})
+    names = sorted(set().union(*defined.values()))
     for name in WASM_ONLY + ("http_execute", "http_should_keep_alive", "http__internal_execute", "http__on_body"):
         if name not in names:
             sys.exit(f"vendor.py: {name} was not read among the functions the release defines")
@@ -140,10 +128,6 @@ def main():
         write(HERE / "src" / name, notice + '#include "link_names.h"\n' + text)
     write(HERE / "src" / "link_names.h",
           notice + NAMES_NOTE + "".join(f"#define {n} qb_ll{n}\n" for n in names) + "\n#endif  /* QB_LLHTTP_LINK_NAMES */\n")
-    write(HERE / "src" / "llhttp_sse42_rename.h",
-          notice + SSE42_NOTE + "".join(f"#undef {n}\n#define {n} qb_ll{n}_sse42\n" for n in sorted(defined["llhttp.c"]))
-          + "\n#endif  /* QB_LLHTTP_SSE42_RENAME */\n")
-    write(HERE / "src" / "llhttp_sse42.c", notice + prefixed(read("src/llhttp_sse42.c")))
     write(HERE / "LICENSE-MIT", licence_file)
 
     header = prefixed(read("include/llhttp.h"))

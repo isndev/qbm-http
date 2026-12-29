@@ -104,7 +104,6 @@
 #define http__internal__c_update_type_1 qb_llhttp__internal__c_update_type_1
 #define http__internal__c_update_upgrade qb_llhttp__internal__c_update_upgrade
 #define http__internal_execute qb_llhttp__internal_execute
-#define http__internal_execute_sse42 qb_llhttp__internal_execute_sse42
 #define http__internal_init qb_llhttp__internal_init
 #define http__on_body qb_llhttp__on_body
 #define http__on_chunk_complete qb_llhttp__on_chunk_complete

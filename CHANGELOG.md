@@ -554,7 +554,6 @@ All notable changes to the qbm-http module are documented here. The format is ba
   yours sends an empty `Transfer-Encoding`, remove the field. For a program that calls the parser itself:
   `http_method_name()` returns `nullptr` for a value that names no method, where it aborted;
   `http_set_lenient_header_value_relaxed()` is new.
-  With GCC and Clang on x86-64 the parser uses SSE4.2 on a processor that has it, whatever the build targets.
 
 - **qbm-http and Node's http_parser linked in one program each run their own parser, and no `llhttp` archive is
   installed any more (Huly QB-1139).** Each function of the llhttp copy now links as `qb_` and its upstream name

@@ -55,8 +55,8 @@ installed tree alone, without going back to the source repository.
        gives each its http_ spelling as an inline function at its end; the sources
        include not-qb/llhttp/src/link_names.h first, one `#define` per function they
        define, a file of qbm-http's own that is installed nowhere;
-     - not-qb/llhttp/src/llhttp_sse42_rename.h: the names of the second parser, the one
-       compiled with SSE4.2, start from link_names.h.
+     - upstream's optional second parser, src/llhttp_sse42.c with src/llhttp_sse42_rename.h,
+       is not carried: src/api.c takes it under http_SSE42_DISPATCH alone, never defined here.
 
    No line of the parser itself is changed. The two that were, for a horizontal tab
    after a framing value (RFC 9110 §5.6.3, Huly QB-555 and QB-1248), are upstream's own
