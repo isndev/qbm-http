@@ -48,6 +48,7 @@
 #include <qb/io/system/sys__socket.h>
 #include <qb/io/tcp/listener.h>
 #include <qb/io/tcp/socket.h>
+#include <qb/io/udp/socket.h>
 #include <qbm/http/http.h>
 #ifdef QB_HAS_SSL
 #include <openssl/ssl.h>
@@ -78,6 +79,28 @@ chunked(std::string const &body) {
 
 /// The response no request asked for.
 const std::string k_unasked = response("unasked");
+
+/// Waits until what was written on the loopback has arrived: octets, the end of a stream, a connection to accept. A case says
+/// what is on a socket as its loop turns, and macOS returns from a write before the other end can read it: it hands over what
+/// the loopback carries later, in order. A datagram sent to oneself comes behind all of it. Four in a row: what an arrival has
+/// sent in its turn, an acknowledgement and the octets that waited for it, comes too.
+void
+all_arrives() {
+#ifdef __APPLE__
+    static const auto mirror = [] {
+        qb::io::udp::socket socket;
+        if (!socket.init() || socket.bind_v4(0, "127.0.0.1") != 0)
+            throw std::runtime_error("no datagram socket on the loopback");
+        return socket;
+    }();
+    const auto itself = mirror.local_endpoint();
+    for (int hop = 0; hop < 4; ++hop) {
+        char octet = 0;
+        if (mirror.write(&octet, 1, itself) == 1 && qb::io::socket::handle_read_ready(mirror.native_handle(), k_budget) > 0)
+            static_cast<void>(qb::io::socket::recv(mirror.native_handle(), &octet, 1, 0));
+    }
+#endif
+}
 
 /// A server that writes what the case says, turned by the case, over the connections @p Listener accepts.
 template <typename Listener>
@@ -220,23 +243,28 @@ public:
     void
     write(std::string const &wire) {
         put(_connections.back(), wire);
+        all_arrives();
     }
     /// Ends the last connection's stream, now.
     void
     close() {
         end_stream(_connections.back());
+        all_arrives();
     }
 #ifdef QB_HAS_SSL
     /// Sends a TLS 1.3 session ticket on the last connection, now. @return whether it left.
     bool
     ticket() {
-        auto *const ssl = _connections.back().socket.ssl_handle();
-        return SSL_version(ssl) == TLS1_3_VERSION && SSL_new_session_ticket(ssl) == 1 && SSL_do_handshake(ssl) == 1;
+        auto *const ssl  = _connections.back().socket.ssl_handle();
+        const bool  left = SSL_version(ssl) == TLS1_3_VERSION && SSL_new_session_ticket(ssl) == 1 && SSL_do_handshake(ssl) == 1;
+        all_arrives();
+        return left;
     }
 #endif
 
     void
     turn() {
+        all_arrives(); // the client's
         if (auto socket = _listener.accept(); socket.is_open()) {
             static_cast<void>(socket.set_nonblocking(true));
             _connections.push_back(Connection{std::move(socket), {}});
@@ -245,6 +273,7 @@ public:
         }
         for (std::size_t i = 0; i < _connections.size(); ++i)
             read(i);
+        all_arrives(); // its own
     }
 
     /// Whether the client closed the last connection.
