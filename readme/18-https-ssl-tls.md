@@ -272,13 +272,13 @@ On all three persistent clients, a request that waits for the TLS handshake spen
 Each request keeps the limit in force at its push, including each member of a batch. For coroutines the push
 occurs at the first await. A later `set_request_timeout()` affects only future requests. Zero or less gives
 them no request limit. The connect timeout still applies.
-<!-- src: qbm/http/src/qbm/http/1.1/client.h:340-346; qbm/http/src/qbm/http/2/client.h:652-658; qbm/http/src/qbm/http/3/client.h:607-613 -->
+<!-- src: qbm/http/src/qbm/http/1.1/client.h:349-355; qbm/http/src/qbm/http/2/client.h:652-658; qbm/http/src/qbm/http/3/client.h:607-613 -->
 
 ### Persistent HTTP/1.1 client
 
 `qb::http1::Client` reuses one connection across requests. It defaults `verify_peer` to `true`; toggle it with `set_verify_peer(bool)` **before** connecting, since it is applied when the secure connection opens. The connect timeout is a `qb::duration` (default 30 seconds).
 
-<!-- src: qbm/http/src/qbm/http/1.1/client.h:193, 197, 337, 364 -->
+<!-- src: qbm/http/src/qbm/http/1.1/client.h:202, 197, 337, 364 -->
 ```cpp
 #include <qbm/http/http.h>
 

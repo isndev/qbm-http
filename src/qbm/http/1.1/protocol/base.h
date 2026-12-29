@@ -1285,6 +1285,14 @@ protected:
         }
     }
 
+    /// Whether the input holds an octet that ends no line, from its octet @p from on. Ends of line between two messages say
+    /// nothing, and leave where the one before them ended in no doubt (RFC 9112 §2.2, §9.2).
+    [[nodiscard]] bool
+    holds_more_than_line_ends(std::size_t const from) const noexcept {
+        auto const &in = this->_io.in();
+        return std::string_view(in.begin() + from, in.size() - from).find_first_not_of("\r\n") != std::string_view::npos;
+    }
+
     /// The parser: its declared-body reserve off (this protocol copies a declared body from its input buffer), its HEAD flag exposed (QB-1248).
     struct parser_type : qb::http::Parser<std::remove_const_t<Trait>> {
         using qb::http::Parser<std::remove_const_t<Trait>>::_body_forbidden; // set as each response begins (QB-1248)
@@ -1404,6 +1412,14 @@ public:
             // Nothing new since the last call: the buffer may move between calls, but each unread byte keeps its place from begin().
             if (total <= header_parsed) {
                 return 0;
+            }
+            // A client no request of which waits for a response is sent none: what comes is no response, and its connection is not
+            // kept for the next one (RFC 9112 §9.2; Huly QB-1471). Its io says when it is one all the same.
+            if constexpr (requires(IO_Handler &io) { io.http1_unasked_octets(); }) {
+                if (!this->_io.http1_response_awaited() && holds_more_than_line_ends(header_parsed)) [[unlikely]] {
+                    if (!this->_io.http1_unasked_octets())
+                        return 0;
+                }
             }
             if (header_parsed == 0) { // a message begins
                 // A server reads its limits now, from their current value: a change applies to the next request, never to one

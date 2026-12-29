@@ -570,6 +570,16 @@ All notable changes to the qbm-http module are documented here. The format is ba
 
 ### Fixed
 
+- **The persistent HTTP/1.1 client takes no response that came before its request for the answer (Huly QB-1471).** A
+  server may write octets behind a complete response, or on an idle connection: a second response, a body where the
+  message has none, more than its `Content-Length`. 3.3.0 gave them to the next request, over HTTP and HTTPS. The
+  connection now ends there. The next request was not written: it goes over a new one, whatever its method, with its
+  callback, deadline and place in the queue; with `set_auto_reconnect(false)` it fails, 503,
+  `client_errc::unavailable`. With such a server a program sees one more connection, and `response.keep_alive` false
+  when the octets were read with a response; with any other, nothing changes. What a server writes as it accepts a
+  connection still answers the first request there. A response that arrives after the next request has begun to leave
+  cannot be told from its answer.
+
 - **An answer made for an HTTP/3 request whose stream has closed keeps nothing (Huly QB-1305).** A program may answer
   after its client cancelled: through the session it kept, or with the server's `send_response()`. 3.3.0 kept the
   response and its body until the connection ended. The answer is dropped now: `*session << response` sends nothing, and

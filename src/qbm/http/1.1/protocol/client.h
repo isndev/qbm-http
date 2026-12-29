@@ -81,8 +81,15 @@ public:
      * Other exceptions from cookie parsing are logged and suppressed.
      */
     void
-    onMessage(std::size_t) noexcept final {
+    onMessage([[maybe_unused]] std::size_t size) noexcept final {
         auto &response_obj = this->_http_obj.get_parsed_message();
+        // Octets are behind the response, and no request that could have asked for them was written: its connection is not
+        // kept (RFC 9112 §6.3, §9.2; Huly QB-1471). An interim response has the final one behind it, and its io reads no
+        // `keep_alive` of it, nor of a 101, which ends HTTP/1.1 there.
+        if constexpr (requires(IO_Handler &io) { io.http1_unasked_octets(); }) {
+            if (this->_io.in().size() > size && this->holds_more_than_line_ends(size)) [[unlikely]]
+                response_obj.keep_alive = false;
+        }
         // Parse cookies from the Set-Cookie headers
         // SECURITY: Wrap in try/catch - parse_set_cookie_headers() can throw
         try {

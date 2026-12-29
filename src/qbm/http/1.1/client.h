@@ -137,6 +137,11 @@ class Client : public std::enable_shared_from_this<Client> {
         virtual void               disconnect()                                                            = 0;
         virtual void               send(qb::http::Request request, qb::duration timeout)                   = 0;
         [[nodiscard]] virtual bool is_open() const noexcept                                                = 0;
+        /// Whether octets wait on the socket to be read. One system call.
+        [[nodiscard]] virtual bool
+        octets_wait() const noexcept {
+            return false;
+        }
     };
 
     template <typename Transport>
@@ -163,6 +168,10 @@ class Client : public std::enable_shared_from_this<Client> {
     std::deque<std::function<void()>> _owed;
     std::uint64_t                     _owed_heard = 0;     ///< How many of them were heard: a turn hears those owed as it starts
     bool                              _turn_asked = false; ///< The client's turn is in the loop's queue
+    /// When the next request is written (Huly QB-1471). `goes`: at once. `looks`: an answer is in delivery, octets may wait on the
+    /// socket behind it, and a look decides. `waits`: it found some, and nothing is written before the delivery ends. `asked`: it
+    /// ended, and the client's turn, asked for there, writes it.
+    enum class next_request : char { goes, looks, waits, asked } _next = next_request::goes;
     /// Pushes the destructor's callbacks made, being answered inside themselves, and the callbacks refused meanwhile.
     qb::http::detail::destruction_answers _destroy_answers;
     // While true, _connection still owns the retired dispatch. connect() may
@@ -491,7 +500,12 @@ private:
                                std::error_code const &pending_failure) noexcept;
     /// Sends the first request that waits, or connects for it. Throws when there is no memory to connect: under a push, its
     /// outcome.
-    void process_pending_requests();
+    void               process_pending_requests();
+    [[nodiscard]] bool next_waits() noexcept;       ///< Whether the next request waits for its turn, looking when it has to
+    void               write_what_waits() noexcept; ///< The request that waited is written; from here one goes at once
+    /// The active request, of which nothing was written, at the head of the queue again, its deadline kept: it goes over the next
+    /// connection (Huly QB-1471).
+    void put_back_unsent() noexcept;
     /// The same under the loop, where no call of the program is there to throw to: with no memory to connect, what waits
     /// fails (not_connected()).
     void serve_queue() noexcept;

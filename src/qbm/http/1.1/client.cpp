@@ -14,6 +14,7 @@
 #include "./client.h"
 
 #include <chrono>
+#include <cstddef>
 #include <stdexcept>
 #include <utility>
 
@@ -71,6 +72,7 @@ class Client::connection final
     using base_t = qb::io::async::tcp::client<connection<Transport>, Transport>;
     Client               &_owner;
     qb::http::method      _active_method = qb::http::method::GET;
+    std::size_t           _ahead         = 0; ///< bytes_written() once all queued ahead of the active request has left: past it, its own octets
     std::shared_ptr<bool> _alive         = std::make_shared<bool>(true);
 
 public:
@@ -94,6 +96,38 @@ public:
     [[nodiscard]] bool
     http1_response_body_forbidden() const noexcept {
         return _active_method == qb::http::Method::HEAD;
+    }
+    /// Protocol hook: whether a request waits for a response: an octet of it has left (Huly QB-1471). A 32-bit count wraps.
+    [[nodiscard]] bool
+    http1_response_awaited() const noexcept {
+        return _owner._active_request != nullptr && static_cast<std::ptrdiff_t>(this->bytes_written() - _ahead) > 0;
+    }
+    /// Protocol hook: octets came while none does. The connection is retired; what waits by then goes over another.
+    /// @return Whether they answer the first request of the connection all the same: no response is before them, and what the
+    ///         server says as it accepts one (a 503) it would say to the next, without end. Each connection answers one at least.
+    [[nodiscard]] bool
+    http1_unasked_octets() noexcept {
+        if (_owner._active_request && _ahead == 0) {
+            _retired_after = true;
+            return true;
+        }
+        this->out().reset(); // the pass that reads them writes what is queued, retired or not: a request put back leaves once
+        _owner.put_back_unsent();
+        _owner.retire_connection();
+        if (!_owner._intentional_disconnect) {
+            _owner.serve_queue();
+        }
+        return false;
+    }
+    [[nodiscard]] bool
+    octets_wait() const noexcept override {
+#ifdef _WIN32
+        constexpr int look = MSG_PEEK; // Winsock has no flag for a read that does not wait: a socket of the loop never does
+#else
+        constexpr int look = MSG_PEEK | MSG_DONTWAIT;
+#endif
+        char octet;
+        return qb::io::socket::recv(this->transport().native_handle(), &octet, 1, look) > 0; // the end of the stream is no octet
     }
     /// Protocol hook: the limits of the next response -- the defaults, the body's this client's (defined below; Huly QB-1248).
     [[nodiscard]] qb::http::request_limits http_request_limits() const noexcept;
@@ -150,6 +184,7 @@ public:
         request.remove_header("Content-Encoding");
 #endif
         const std::size_t queued = this->out().size();
+        _ahead                   = this->bytes_written() + queued;
         try {
             *this << request;
             if (timeout > qb::duration::zero()) {
@@ -180,14 +215,19 @@ public:
         if (status >= 100 && status < 200 && status != 101) [[unlikely]] {
             // RFC 9110 section 15.2: the active request, its deadline and queue await the final response. An interim response of a
             // version other than 1.1 that names a Transfer-Encoding has faulty framing (RFC 9112 §6.1): remembered for the final one.
-            _faulty_interim =
-                _faulty_interim || (response.has_header("Transfer-Encoding") && !(response.major_version > 0 && response.minor_version > 0));
+            _retired_after =
+                _retired_after || (response.has_header("Transfer-Encoding") && !(response.major_version > 0 && response.minor_version > 0));
             return;
         }
         if (status == 101) [[unlikely]]
             return _owner.handle_switched_protocols(std::move(response)); // HTTP/1.1 ends at a 101 on its connection (QB-1248)
-        response.keep_alive = response.keep_alive && !std::exchange(_faulty_interim, false); // such a connection is retired after it
-        auto owner_guard    = _owner.weak_from_this().lock();
+        if (std::exchange(_retired_after, false)) [[unlikely]] {          // such a connection is retired after it
+            response.keep_alive = false;
+            if (!http1_response_awaited()) {
+                this->out().reset(); // answered before it left: it is not written
+            }
+        }
+        auto owner_guard = _owner.weak_from_this().lock();
         this->setTimeout(qb::duration::zero());
 #ifdef QB_HAS_COMPRESSION
         try {
@@ -205,7 +245,18 @@ public:
             }
         }
 #endif
+        // Octets may be left behind the response: over TLS in the next record, over TCP where a read takes no more at once.
+        _owner._next =
+            this->transport().is_secure() || this->in().size() >= QB_DEFAULT_READ_BUFFER_SIZE ? next_request::looks : next_request::goes;
         _owner.handle_response(std::move(response));
+        if (_owner._next == next_request::looks) {
+            _owner._next = next_request::goes; // no request was there to write
+        } else if (_owner._next == next_request::waits) {
+            _owner._next = next_request::asked; // here, not as it began to wait: whoever runs that turn, this delivery is over
+            if (!_owner.ask_turn()) {
+                _owner.write_what_waits(); // no memory to ask it: it goes now, rather than never
+            }
+        }
     }
 
     void
@@ -248,7 +299,8 @@ public:
     void
     on(qb::io::async::event::dispose const &) {}
 
-    bool _faulty_interim = false; ///< An interim response had faulty framing: the final response's connection is not kept (QB-1248)
+    /// The final response's connection is not kept: an interim one had faulty framing (QB-1248), or it came before its request left (QB-1471).
+    bool _retired_after = false;
 };
 
 class Client::callback_scope {
@@ -939,6 +991,9 @@ Client::process_pending_requests() {
         if (_active_request || _pending_requests.empty() || !can_send())
             return;
     }
+    if (next_waits()) {
+        return;
+    }
     _active_request = _pending_requests.take_first();
     _active_request->timer.reset();
     try {
@@ -948,6 +1003,36 @@ Client::process_pending_requests() {
     }
     if (!_active_request) {
         process_pending_requests();
+    }
+}
+
+// A request written inside the delivery of an answer leaves in the pass that read it, before the loop reads again: a response the
+// server had sent behind that answer was then read as the request's own (Huly QB-1471). With octets waiting on the socket it is
+// written at the tail of the turn: the pass that follows reads them first. A TLS session ticket ends nothing: it leaves there.
+bool
+Client::next_waits() noexcept {
+    if (_next == next_request::looks) {
+        _next = _connection->octets_wait() ? next_request::waits : next_request::goes;
+    }
+    return _next != next_request::goes;
+}
+
+void
+Client::write_what_waits() noexcept {
+    _next = next_request::goes;
+    serve_queue();
+}
+
+void
+Client::put_back_unsent() noexcept {
+    if (!_active_request) {
+        return;
+    }
+    _pending_requests.push_front(std::move(_active_request));
+    try {
+        time_waiting(*_pending_requests.first());
+    } catch (...) {
+        // No memory for its timer: its deadline is read again as it is sent.
     }
 }
 
@@ -1111,6 +1196,9 @@ Client::run_turn() noexcept {
         call_now([&] { call_and_end(answer); }); // ended inside the call, where what its closure's end pushes is kept
     }
     // What was kept meanwhile has asked its own turn: nothing stays owed that no turn was asked for (owe()).
+    if (_next == next_request::asked) {
+        write_what_waits();
+    }
 }
 
 void
@@ -1217,6 +1305,7 @@ Client::retire_connection(bool defer_cleanup) noexcept {
     _retirement_timer.reset();
     _is_connected  = false;
     _is_connecting = false;
+    _next          = next_request::goes; // what waited to be read ends with its connection
     if (_deferred_connection_reset) {
         return;
     }
