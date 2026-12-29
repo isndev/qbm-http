@@ -42,7 +42,7 @@
     X(http__internal__c_update_header_state_8) X(http__internal__c_update_http_major) X(http__internal__c_update_http_minor)    \
     X(http__internal__c_update_initial_message_completed) X(http__internal__c_update_status_code)                               \
     X(http__internal__c_update_type) X(http__internal__c_update_type_1) X(http__internal__c_update_upgrade)                     \
-    X(http__internal_execute) X(http__internal_execute_sse42) X(http__internal_init) X(http__on_body)                           \
+    X(http__internal_execute) X(http__internal_init) X(http__on_body)                                                           \
     X(http__on_chunk_complete) X(http__on_chunk_extension_name) X(http__on_chunk_extension_name_complete)                       \
     X(http__on_chunk_extension_value) X(http__on_chunk_extension_value_complete) X(http__on_chunk_header)                       \
     X(http__on_header_field) X(http__on_header_field_complete) X(http__on_header_value) X(http__on_header_value_complete)       \
@@ -95,7 +95,7 @@ TEST(LlhttpIdentifiers, AProgramsOwnWordsAreLeftAsItWritesThem) {
     }
     QBM_HTTP_TEST_PARSER_NAMES(QBM_HTTP_TEST_USE)
 #undef QBM_HTTP_TEST_USE
-    EXPECT_EQ(count, 126);
+    EXPECT_EQ(count, 125);
 }
 
 // What a 3.3.0 program could do with the header qbm-http includes: drive the parser itself, by its `http_` names.

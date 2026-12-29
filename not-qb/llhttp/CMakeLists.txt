@@ -14,26 +14,8 @@ add_library(llhttp OBJECT
 # whatever the parent project's CMAKE_POSITION_INDEPENDENT_CODE says.
 set_target_properties(llhttp PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-# On x86-64 the parser is compiled twice, as upstream's own build does (Huly QB-1463): src/llhttp_sse42.c is
-# src/llhttp.c again with SSE4.2 on, and http_execute() takes it on a processor that has it. The library still
-# runs on any x86-64: only that object holds the newer instructions. MSVC and clang-cl keep the one parser, for
-# api.c chooses with __builtin_cpu_supports(). Both sources guard on the architecture themselves, so a universal
-# macOS build, which compiles every source for each slice, needs the option on its x86_64 slice alone.
-if(APPLE)
-    set(_llhttp_archs "${CMAKE_OSX_ARCHITECTURES}")
-    if(NOT _llhttp_archs)
-        set(_llhttp_archs "${CMAKE_SYSTEM_PROCESSOR}")
-    endif()
-    set(_llhttp_sse42_options -Xarch_x86_64 -msse4.2)
-else()
-    set(_llhttp_archs "${CMAKE_SYSTEM_PROCESSOR}")
-    set(_llhttp_sse42_options -msse4.2)
-endif()
-if(NOT MSVC AND _llhttp_archs MATCHES "(^|;)(x86_64|amd64|AMD64)(;|$)")
-    target_sources(llhttp PRIVATE src/llhttp_sse42.c)
-    set_source_files_properties(src/llhttp_sse42.c PROPERTIES COMPILE_OPTIONS "${_llhttp_sse42_options}")
-    target_compile_definitions(llhttp PRIVATE http_SSE42_DISPATCH)
-endif()
+# One parser. Upstream's build can compile src/llhttp.c a second time with SSE4.2 and choose as the program runs
+# (http_SSE42_DISPATCH in api.c): on this module's parser benches it gained nothing, so it is not taken (Huly QB-1463).
 
 # No PUBLIC include directory, on purpose.
 #
