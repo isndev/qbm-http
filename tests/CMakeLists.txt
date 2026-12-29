@@ -273,6 +273,8 @@ qhttp_test(system http1-unclean-end system/http1/http1-unclean-end.cpp REQUIRES 
 qhttp_test(system http1-client-failure system/http1/http1-client-failure.cpp REQUIRES live EXTRA_LABELS http1) # Huly QB-1284: the failure each client-made response carries
 # Where a message ends, form by form, as the server and the client read it on a connection (Huly QB-1463).
 qhttp_test(system http1-message-delimiting system/http1/http1-message-delimiting.cpp REQUIRES live EXTRA_LABELS http1)
+# The octets a server sends when no request waits for a response, as the persistent client reads them (Huly QB-1471).
+qhttp_test(system http1-client-unasked-octets system/http1/http1-client-unasked-octets.cpp REQUIRES live EXTRA_LABELS http1)
 qhttp_test(system named-completion system/http1/named-completion.cpp REQUIRES live EXTRA_LABELS http1) # Huly QB-1284: which call operator a one-shot verb calls
 qhttp_test(system router-e2e-advanced  system/routing/router-e2e-advanced.cpp REQUIRES live EXTRA_LABELS http1 routing)
 qhttp_test(system response-stream      system/routing/response-stream.cpp      REQUIRES live EXTRA_LABELS http1 routing) # Huly QB-86
