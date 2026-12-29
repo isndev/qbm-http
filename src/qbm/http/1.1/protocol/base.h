@@ -1414,11 +1414,17 @@ public:
                 return 0;
             }
             // A client no request of which waits for a response is sent none: what comes is no response, and its connection is not
-            // kept for the next one (RFC 9112 §9.2; Huly QB-1471). Its io says when it is one all the same.
+            // kept for the next one (RFC 9112 §9.2; Huly QB-1471). Its io says when it is one all the same. Ends of line begin none
+            // either, and are dropped: what the next response may be is asked below at an octet of its own (Huly QB-1481).
             if constexpr (requires(IO_Handler &io) { io.http1_unasked_octets(); }) {
-                if (!this->_io.http1_response_awaited() && holds_more_than_line_ends(header_parsed)) [[unlikely]] {
-                    if (!this->_io.http1_unasked_octets())
+                if (!this->_io.http1_response_awaited()) [[unlikely]] {
+                    if (holds_more_than_line_ends(header_parsed)) {
+                        if (!this->_io.http1_unasked_octets())
+                            return 0;
+                    } else if (header_parsed == 0) {
+                        this->_io.in().reset();
                         return 0;
+                    }
                 }
             }
             if (header_parsed == 0) { // a message begins

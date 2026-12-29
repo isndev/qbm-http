@@ -1162,6 +1162,46 @@ TYPED_TEST(Http1ClientUnaskedOctetsOver, EndsOfLineBehindAResponseKeepTheConnect
     }
 }
 
+// They begin no response either: whether the next one may have a body -- a HEAD's has none -- and how long that body may be are
+// this request's to say, not those of the one answered before them (Huly QB-1481).
+TYPED_TEST(Http1ClientUnaskedOctetsOver, EndsOfLineBehindAResponseSayNothingOfTheNextOne) {
+    using Peer                 = TypeParam;
+    constexpr auto    get      = qb::http::method::GET;
+    constexpr auto    head     = qb::http::method::HEAD;
+    const std::string bodiless = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"; // what a HEAD is answered
+    for (std::string const lines : {"\r\n", "\n", "\r\n\r\n"}) {
+        for (bool const later : {false, true}) {
+            SCOPED_TRACE(std::to_string(lines.size()) + (later ? " octets, by themselves" : " octets, with the response"));
+            const auto pair = [&](qb::http::method const first, qb::http::method const second) {
+                Peer peer;
+                peer.answers("/a", (first == head ? bodiless : response("/a")) + (later ? "" : lines));
+                peer.answers("/b", second == head ? bodiless : response("/b"));
+                Exchange exchange(peer);
+                exchange.client().set_request_timeout(1s); // a body that never comes ends the wait there
+                exchange.push("/a", first);
+                if (later) {
+                    if (const auto told = exchange.all(); peer.accepted() == 0)
+                        return told;
+                    peer.write(lines);
+                    exchange.settle();
+                }
+                return exchange.push("/b", second).all();
+            };
+            EXPECT_EQ(pair(get, head), "200[/a] 200[] | 1:/a 1:/b");
+            EXPECT_EQ(pair(head, get), "200[] 200[/b] | 1:/a 1:/b");
+            EXPECT_EQ(pair(head, head), "200[] 200[] | 1:/a 1:/b");
+        }
+        Peer peer;
+        peer.answers("/a", response("/a") + lines).answers("/b", response("a longer body"));
+        Exchange exchange(peer);
+        exchange.client().set_max_body_size(2);
+        ASSERT_EQ(exchange.push("/a").all(), "200[/a] | 1:/a");
+        exchange.settle();
+        exchange.client().set_max_body_size(64);
+        EXPECT_EQ(exchange.push("/b").all(), "200[/a] 200[a longer body] | 1:/a 1:/b") << lines.size() << " octets, then a larger limit";
+    }
+}
+
 // ---- octets that are someone's -------------------------------------------------------------------------------------------
 
 // With neither a length nor a coding the body runs to the end of the connection (RFC 9112 §6.3, item 8): what is behind the
