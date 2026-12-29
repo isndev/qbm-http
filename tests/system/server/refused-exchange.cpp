@@ -36,7 +36,7 @@
 #include <gtest/gtest.h>
 
 #include "../../shared/context_server.h"
-#if defined(QB_HAS_QUIC)
+#if defined(QBM_HTTP_HAS_HTTP3)
 #include <qbm/http/3/dual_stack.h>
 #endif
 #include "qb_test_global_allocation.h" // qb's tests/shared: the twenty global allocation forms, replaced

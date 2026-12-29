@@ -31,7 +31,7 @@
 #include <qbm/http/detail/drain.h>
 #include <qbm/http/http.h>
 #include <qbm/http/ws/ws.h>
-#if defined(QB_HAS_QUIC)
+#if defined(QBM_HTTP_HAS_HTTP3)
 #include <qbm/http/3/client.h>
 #endif
 
@@ -144,7 +144,7 @@ struct Http2 {
     using Client                        = qb::http2::Client;
     static constexpr char const *origin = "https://127.0.0.1:9";
 };
-#if defined(QB_HAS_QUIC)
+#if defined(QBM_HTTP_HAS_HTTP3)
 struct Http3 {
     using Client                        = qb::http3::Client;
     static constexpr char const *origin = "https://127.0.0.1:9";

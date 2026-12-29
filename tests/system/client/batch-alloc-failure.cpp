@@ -205,7 +205,7 @@ protected:
             [&] { return heard.empty(); });
     }
 };
-#if defined(QB_HAS_QUIC)
+#if defined(QBM_HTTP_HAS_HTTP3)
 using Protocols = ::testing::Types<Http1, Http2, Http3>;
 using Connected = ::testing::Types<Http1, Http3>;
 #else

@@ -142,7 +142,7 @@ protected:
         return asked.empty() ? 0 : asked.front();
     }
 };
-#if defined(QB_HAS_QUIC)
+#if defined(QBM_HTTP_HAS_HTTP3)
 using Servers = ::testing::Types<Http1, Http1OnHttp2, Http2, Http3>;
 #else
 using Servers = ::testing::Types<Http1, Http1OnHttp2, Http2>;

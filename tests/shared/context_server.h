@@ -30,7 +30,7 @@
 #include <qbm/http/2/client.h>
 #include <qbm/http/2/http2.h>
 #include <qbm/http/http.h>
-#if defined(QB_HAS_QUIC)
+#if defined(QBM_HTTP_HAS_HTTP3)
 #include <qbm/http/3/client.h>
 #include <qbm/http/3/http3.h>
 #endif
@@ -144,7 +144,7 @@ struct Http1OnHttp2 : Http2 {
     using Client = qb::http1::Client;
 };
 
-#if defined(QB_HAS_QUIC)
+#if defined(QBM_HTTP_HAS_HTTP3)
 struct Http3 {
     struct Server;
     struct Session : qb::http3::use<Session>::session<Server> {
@@ -184,7 +184,7 @@ struct Names {
                                                             : "Http3";
     }
 };
-#if defined(QB_HAS_QUIC)
+#if defined(QBM_HTTP_HAS_HTTP3)
 using Protocols = ::testing::Types<Http1, Http2, Http3>;
 #else
 using Protocols = ::testing::Types<Http1, Http2>;
