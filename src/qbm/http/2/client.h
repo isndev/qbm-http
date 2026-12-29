@@ -17,11 +17,11 @@
  * @code
  * // Example HTTP/2 client usage:
  * auto client = qb::http2::make_client("https://api.example.com");
- * client->connect([](bool success) {
- *     if (success) {
- *         qb::http::Request req("https://api.example.com/data");
- *         client->push_request(std::move(req), [](qb::http::Response res) {
- *             // Handle response
+ * client->connect([client](bool connected, const std::string &error_message) {
+ *     if (connected) {
+ *         qb::http::Request req(qb::io::uri("https://api.example.com/data"));
+ *         client->push_request(std::move(req), [client](qb::http::Response res) {
+ *             // Handle response: a client that nothing holds any more fails its requests, so this callback holds it too
  *         });
  *     }
  * });
@@ -102,7 +102,7 @@ using RetryPolicy = qb::http::RetryPolicy;
  *
  * Boolean-convertible so that call sites read naturally:
  * @code
- * if (!co_await client->connect()) co_return;   // ok on failure
+ * if (!co_await client->connect()) co_return;   // false on failure
  * @endcode
  */
 struct ConnectResult {
@@ -505,7 +505,7 @@ public:
      *
      * @code
      * if (!co_await client->connect()) {
-     *     LOG_ERROR("HTTP/2 connect failed");
+     *     QB_LOG_WARN("HTTP/2 connect failed");
      *     co_return;
      * }
      * @endcode
