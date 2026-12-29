@@ -110,6 +110,8 @@ qhttp_test(unit http1-parse-limits     unit/http1/http1-parse-limits.cpp     EXT
 qhttp_test(unit http1-request-smuggling unit/http1/http1-request-smuggling.cpp EXTRA_LABELS http1)
 qhttp_test(unit http1-serialization unit/http1/http1-serialization.cpp EXTRA_LABELS http1)
 qhttp_test(unit http1-protocol-framing unit/http1/http1-protocol-framing.cpp EXTRA_LABELS http1)
+# The octets that delimit an HTTP/1.1 message, tried one by one on the parser (Huly QB-1463).
+qhttp_test(unit http1-message-delimiting unit/http1/http1-message-delimiting.cpp EXTRA_LABELS http1)
 # What ends a close-delimited response cleanly, judged from the disconnection event alone (Huly QB-1284).
 qhttp_test(unit http1-clean-end unit/http1/http1-clean-end.cpp EXTRA_LABELS http1)
 # debug-macro (Huly QB-1284): the module's public headers and its LOG_HTTP_* macros compile in a unit that defines DEBUG,
@@ -269,6 +271,8 @@ qhttp_test(system http1-tls-cut-response system/http1/http1-tls-cut-response.cpp
 # cut, a last response the reset cut is not transmitted (Huly QB-1284). TLS cases where SSL builds; kill cases Release, POSIX.
 qhttp_test(system http1-unclean-end system/http1/http1-unclean-end.cpp REQUIRES live EXTRA_LABELS http1)
 qhttp_test(system http1-client-failure system/http1/http1-client-failure.cpp REQUIRES live EXTRA_LABELS http1) # Huly QB-1284: the failure each client-made response carries
+# Where a message ends, form by form, as the server and the client read it on a connection (Huly QB-1463).
+qhttp_test(system http1-message-delimiting system/http1/http1-message-delimiting.cpp REQUIRES live EXTRA_LABELS http1)
 qhttp_test(system named-completion system/http1/named-completion.cpp REQUIRES live EXTRA_LABELS http1) # Huly QB-1284: which call operator a one-shot verb calls
 qhttp_test(system router-e2e-advanced  system/routing/router-e2e-advanced.cpp REQUIRES live EXTRA_LABELS http1 routing)
 qhttp_test(system response-stream      system/routing/response-stream.cpp      REQUIRES live EXTRA_LABELS http1 routing) # Huly QB-86
