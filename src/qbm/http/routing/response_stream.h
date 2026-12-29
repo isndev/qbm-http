@@ -352,7 +352,7 @@ public:
 
     /**
      * @brief Append a piece of the body.
-     * @return `taken`, `wait`, `too_large` or `closed`: see the class contract. An empty piece is always taken.
+     * @return `taken`, `wait`, `too_large` or `closed`. An open stream accepts an empty piece.
      */
     [[nodiscard]] write_result
     write(std::string_view bytes) {
@@ -398,7 +398,7 @@ public:
             if (_filter) {
                 if (!coded([&] { return _filter->code(bytes, _coded); }))
                     return write_result::closed; // the coder failed: the message cannot be completed
-                if (_coded.empty()) {            // the coder holds it for now: nothing leaves, the piece is taken
+                if (_coded.empty()) {            // The coder buffered this piece. Count it once.
                     _written += bytes.size();
                     return write_result::taken;
                 }

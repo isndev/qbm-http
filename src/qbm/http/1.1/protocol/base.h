@@ -320,12 +320,12 @@ private:
     /**
      * @brief Default callback for HTTP data
      *
-     * This is a placeholder callback that does nothing with the data.
-     * It's used as a default for callbacks that aren't explicitly implemented.
+     * The parser calls this for data that the message does not store.
+     * Examples include the protocol and chunk extension names.
      *
-     * @param parser Parser instance
-     * @param at Pointer to data
-     * @param length Length of data
+     * The parser pointer, data pointer and byte count are unused.
+     * The callback leaves the message unchanged.
+     * Parsing continues with the next event.
      * @return Always returns 0 (success)
      */
     static int
@@ -336,10 +336,10 @@ private:
     /**
      * @brief Default callback for HTTP events
      *
-     * This is a placeholder callback for HTTP events that don't need
-     * special handling in this implementation.
+     * Use this callback when an event needs no processing.
+     * It leaves the message unchanged and lets parsing continue.
      *
-     * @param parser Parser instance
+     * The parser pointer is unused.
      * @return Always returns 0 (success)
      */
     static int
@@ -504,23 +504,23 @@ private:
     }
 
     /**
-     * @brief Status message parsing callback
-     * @param parser Parser instance
-     * @param at Pointer to status message data
-     * @param length Length of status message data
-     * @return Result code (0 for success)
+     * @brief Record the numeric status of a response.
+     * @param parser Parser holding the status code.
+     * The remaining arguments describe the reason phrase.
+     * The callback ignores those bytes.
+     * @return Zero to continue parsing.
      *
-     * Called when the status message portion of a response is parsed.
-     * Extracts and stores the status message for the response.
-     * This is only used for response messages; for request
-     * messages, this callback does nothing.
+     * The parser supplies the code separately from the phrase.
+     * A response stores that code in its status field.
+     * For a request the callback leaves the message unchanged.
+     * Both parser configurations use the same callback.
      */
     static int
     on_status(http_t *parser, const char *, size_t) noexcept {
         if constexpr (MessageType::type == HTTP_RESPONSE) {
             auto &msg    = self_of(parser)->msg;
             msg.status() = static_cast<http_status>(parser->status_code);
-            // msg.status      = String(at, length);
+            // The reason phrase does not affect the status code.
         }
         return 0;
     }

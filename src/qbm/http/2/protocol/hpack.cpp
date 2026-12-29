@@ -495,10 +495,10 @@ Encoder::encode(const std::vector<HeaderField> &headers_to_encode, std::vector<u
             continue;
         }
 
-        // PERFORMANCE FIX: Combined search for exact match and name match in single pass
-        // Previously: Two separate O(N) loops (2N comparisons worst case)
-        // Now: Single O(N) loop with early exit on exact match (N comparisons)
-        // For dynamic tables with 64 entries and 100 headers: saves ~6,400 comparisons
+        // Scan the dynamic table once. Keep the index of a matching name
+        // for a literal field. An exact match can use the indexed form
+        // unless the caller marked this field as sensitive.
+        // Static matches handled above skip the scan entirely.
         auto                       static_name_idx = static_table::find_name_match(name);
         std::optional<std::size_t> dynamic_name_idx;
         bool                       found_in_dynamic_full = false;

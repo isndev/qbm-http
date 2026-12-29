@@ -71,14 +71,14 @@ public:
 
     /**
      * @brief Process an incoming HTTP response
-     * @param size Size of the incoming message
+     * The framer supplies a byte count that this handler ignores.
      *
-     * This method is called when a complete HTTP response is received from a server.
-     * It parses the response data using the HTTP parser, then passes the
-     * response to the client's callback handler.
+     * The parser has already assembled the response. This handler
+     * reads its Set-Cookie fields and hands the response to the client.
+     * The parser resets after delivery.
      *
-     * @security CRITICAL FIX: All cookie parsing exceptions are caught to prevent
-     * std::terminate() in noexcept context. Malformed cookies are logged and ignored.
+     * An allocation failure during cookie parsing fails the request.
+     * Other exceptions from cookie parsing are logged and suppressed.
      */
     void
     onMessage(std::size_t) noexcept final {

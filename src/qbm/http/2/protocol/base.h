@@ -33,12 +33,12 @@
 #include <cstdint>  // For uintN_t types
 #include <cstring>  // For memcpy
 #include <limits>
-#include <memory> // For std::shared_ptr
+#include <memory> // No direct shared pointer use in the frame layer.
 #include <new>    // std::bad_alloc: end_for_exception() (Huly QB-1284)
 #include <optional>
 #include <string>
 #include <string_view>
-#include <variant> // Keep for ParsedHttp2Frame, though it's less central now
+#include <variant> // The frame handlers take typed payloads directly.
 #include <vector>  // For std::vector
 
 #include <qb/io/async/protocol.h>              // For qb::io::async::AProtocol
@@ -807,31 +807,31 @@ private:
     static std::string_view get_frame_type_name(FrameType frame_type);
 };
 
-// --- HTTP/2 Frame Types ---
-// enum class FrameType : uint8_t { ... };
+// Frame layout and payloads live in frames.h.
+// FrameType selects the handler for a received frame.
 
-// --- HTTP/2 Frame Flags ---
-// constexpr uint8_t FLAG_END_STREAM  = 0x1;
-// ... other flags ...
+// Flags depend on the frame type.
+// DATA and HEADERS use the low bit for END_STREAM.
+// SETTINGS and PING use the same bit for ACK.
 
-// --- HTTP/2 Frame Header Structure ---
-// #pragma pack(push, 1)
-// struct FrameHeader { ... };
-// #pragma pack(pop)
-// constexpr std::size_t FRAME_HEADER_SIZE = sizeof(FrameHeader);
+// The parser reads FRAME_HEADER_SIZE bytes before the payload.
+// FrameHeader stores the payload length, type, flags and stream ID.
+// The length excludes the header itself.
+// A zero length still requires dispatch by frame type.
+// Some frame types require payload bytes even on stream zero.
 
-// --- Concrete Frame Structures (Payloads) ---
-// struct DataFrame { ... };
-// struct HeadersFrame { ... };
-// struct PriorityFrame { ... }; // Note: Http2PriorityData is now in http2_frames.h
-// struct RstStreamFrame { ... };
-// struct SettingsFrameEntry { ... }; // Note: Http2SettingIdentifier is in http2_frames.h
-// struct SettingsFrame { ... };
-// struct PushPromiseFrame { ... };
-// struct PingFrame { ... };
-// struct GoAwayFrame { ... };
-// struct WindowUpdateFrame { ... };
-// struct ContinuationFrame { ... };
+// Http2FrameData pairs the header with a typed payload.
+// DataFrame separates application bytes from the padding count.
+// HeadersFrame holds a fragment and optional priority information.
+// PriorityFrame carries Http2PriorityData.
+// RstStreamFrame carries the stream error.
+// SettingsFrameEntry pairs a setting identifier with a value.
+// SettingsFrame holds the entries for one frame.
+// PushPromiseFrame names the promised stream and starts its header block.
+// PingFrame carries the opaque bytes echoed by the peer.
+// GoAwayFrame identifies the last stream and carries an error code.
+// WindowUpdateFrame supplies the window increment.
+// ContinuationFrame holds the next fragment of a header block.
 
 // --- HTTP/2 Protocol parser and framer base class
 template <typename IO_Handler, typename SideProtocol>
@@ -1809,13 +1809,13 @@ private:
             case FrameType::RST_STREAM:    // Payload: 4 octets
             case FrameType::GOAWAY:        // Payload: Min 8 octets
             case FrameType::WINDOW_UPDATE: // Payload: 4 octets
-                // PUSH_PROMISE and CONTINUATION typically have payloads, but zero could be valid if padded length equals total length,
-                // however, their structure implies at least some data (e.g. promised stream ID for PP).
-                // For CONTINUATION, zero payload is fine if it's just END_HEADERS.
-                // For PUSH_PROMISE, it must contain at least Promised Stream ID (4 octets).
-                // Let specific handlers decide, but if header says 0 and they expect more, it's an issue.
-                // This function is called *when header.payload_length is 0*.
-                // So for these, it is a FRAME_SIZE_ERROR.
+                // The payload is empty here. None of these frame types can
+                // omit its required fields. Report the size error before
+                // dispatching a payload to the client or server.
+                //
+                // PUSH_PROMISE has a separate size check below.
+                // An empty CONTINUATION can end a block. Without END_HEADERS
+                // it counts against the limit on frames that make no progress.
                 this->not_ok(ErrorCode::FRAME_SIZE_ERROR);
                 static_cast<SideProtocol *>(this)->handle_framer_detected_error(
                     ErrorCode::FRAME_SIZE_ERROR,
@@ -1841,12 +1841,12 @@ private:
             } break;
 
             default:
-                // Unknown frame types are ignored as per RFC 9113, Section 4.1.
-                // "Implementations MUST ignore and discard frames of unknown types."
-                // No error needs to be signaled here for truly unknown frame types.
-                // QB_LOG_TRACE_PA(this->getName(), "Ignored unknown frame type " << static_cast<int>(_current_frame_header.get_type()) << "
-                // with zero payload.");
-                // Each takes a token of the bucket of the frames that make no progress, as in nghttp2 (Huly QB-1270).
+                // An unknown type alone is no error. Ignore this empty frame
+                // without calling a handler for a known frame type.
+                // It still counts against the limit on frames that make
+                // no progress. The limit applies across frame types and
+                // can end the connection even when each frame is legal.
+                // The return value is unused because dispatch ends here.
                 (void) refuse_no_progress_frame();
                 break;
         }

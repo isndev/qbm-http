@@ -46,8 +46,8 @@ class RouterCore;
  * Derived classes must implement the `initialize_routes()` pure virtual method to define
  * their routes using the provided fluent API (e.g., `get()`, `post()`, `use()`).
  *
- * @tparam SessionType The session type used by the `Context` and `IAsyncTask` system,
- *                     propagated throughout the routing system.
+ * @tparam Session Session type shared by the request context
+ *                 and the tasks in the routing tree.
  */
 template <typename Session>
 class Controller : public IHandlerNode<Session> {
@@ -407,8 +407,8 @@ private:
         for (std::size_t at = 0; at < _controller_routes.size(); ++at) {
             const auto route_node = _controller_routes[at]; // by its place, and held, as a group does
             if (route_node) {
-                // Ensure route_node is not null
-                // route_node is a Route<SessionType> (or potentially another IHandlerNode if future allows)
+                // Pass the combined tasks to each registered handler node.
+                // The node is held across registration, which can run user code.
                 // Its path segment is relative to this controller.
                 // It will use controller_base_path when it builds its own full path.
                 route_node->compile_tasks_and_register(router_core, controller_base_path, tasks_for_controller_routes);

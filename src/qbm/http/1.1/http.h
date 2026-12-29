@@ -424,7 +424,7 @@ private:
 
     /**
      * @brief Handle incoming HTTP request
-     * @param msg HTTP request message
+     * @param request Incoming request to start or queue.
      *
      * Routes the incoming HTTP request to the appropriate handler.
      * If the request is not routed, the session is disconnected.
@@ -456,7 +456,7 @@ private:
 
     /**
      * @brief Handle session timeout
-     * @param _ Timeout event information
+     * The event carries no data used by this handler.
      *
      * Called when the session timer expires without activity. This method
      * either:
@@ -512,7 +512,7 @@ private:
 
     /**
      * @brief Handle pending write operation
-     * @param _ Pending write event information
+     * @param pending Write event with the number of bytes still queued.
      *
      * Called when data is being written to the client socket. This
      * method updates the session timeout timer to prevent disconnection
@@ -530,10 +530,10 @@ private:
 
     /**
      * @brief Handle end-of-stream event
-     * @param _ End-of-stream event
+     * The event marks an empty output buffer.
      *
-     * Called when all pending data has been written to the socket.
-     * By default, disconnects the session with ResponseTransmitted reason.
+     * A live stream can write more. After the response ends, a keep-alive
+     * session can start the next request. Other sessions close.
      */
     void
     on([[maybe_unused]] qb::io::async::event::eos &&) {
@@ -547,9 +547,9 @@ private:
         LOG_HTTP_DEBUG_PA(this->id(), "End of stream (eos) event - response fully transmitted.");
 
         // Reached from the noexcept eos event. The POST_RESPONSE_SEND
-        // hooks run user code; contain a throw. start_next_request_if_-
-        // possible() routes the next pipelined request and is already
-        // protected inside start_request().
+        // hooks can throw. The catch blocks below handle that case.
+        // start_next_request_if_possible() routes the next queued request.
+        // start_request() handles exceptions from routing.
         try {
             if (const auto context = _context) { // held across its hooks: one may extract the session (Huly QB-1246)
                 context->execute_hook(HookPoint::POST_RESPONSE_SEND);
@@ -1745,7 +1745,7 @@ public:
 
     /**
      * @brief Handle response event
-     * @param event Response event
+     * @param response Response received from the server.
      */
     void
     on(typename http_protocol::response response) {
@@ -2111,14 +2111,14 @@ PATCH(Request request, _Func &&func, qb::duration timeout, bool verify_peer, tls
 //   - From a test/main:  `auto reply = qb::http::run_sync(qb::http::GET(request));`
 //
 // Overload resolution is unambiguous with the callback-based async API:
-//     qb::http::GET(Request, _Func, double)    // 3-arg, callback-style
-//     qb::http::GET(Request, double)           // 2-arg, coroutine-style
+//     qb::http::GET(request, callback, timeout)  // callback with a qb::duration timeout
+//     qb::http::GET(request, timeout)            // awaitable with the same timeout type
 // --------------------------------------------------------------------------
 
 namespace detail {
-/// Bridge a callback-async `qb::http::async::*`-style function into an
-/// `async::awaiter<async::Reply>`. Each of the eight overloads below
-/// simply forwards to the appropriate method.
+/// Adapt a callback operation in qb::http to async::awaiter<async::Reply>.
+/// The request helpers below use the same bridge with or without
+/// an explicit TLS truncation policy.
 template <typename AsyncOp>
 [[nodiscard]] inline async::awaiter<async::Reply>
 _co_invoke(AsyncOp op, Request request, qb::duration timeout) {
@@ -2264,12 +2264,12 @@ PATCH(Request request, qb::duration timeout, bool verify_peer, tls_truncation tr
 
 namespace qb::http {
 /**
- * @brief HTTP server/client session utility namespace
+ * @brief HTTP session and I/O handler aliases.
  *
- * This namespace provides template utilities for creating HTTP server and client
- * sessions with different transport options.
+ * The nested aliases select a session or handler for the specified
+ * transport and server.
  *
- * @tparam T The type implementing the session
+ * @tparam Derived Class implementing the session.
  */
 template <typename Derived>
 struct use {

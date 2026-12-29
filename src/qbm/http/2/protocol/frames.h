@@ -54,8 +54,8 @@ enum class FrameType : uint8_t {
  */
 constexpr uint8_t FLAG_END_STREAM  = 0x1;  ///< END_STREAM flag (DATA, HEADERS)
 constexpr uint8_t FLAG_ACK         = 0x1;  ///< ACK flag (SETTINGS, PING)
-constexpr uint8_t FLAG_END_HEADERS = 0x4;  ///< END_HEADERS flag (HEADERS, CONTINUATION)
-constexpr uint8_t FLAG_PADDED      = 0x8;  ///< PADDED flag (DATA, HEADERS)
+constexpr uint8_t FLAG_END_HEADERS = 0x4;  ///< END_HEADERS flag (HEADERS, PUSH_PROMISE, CONTINUATION)
+constexpr uint8_t FLAG_PADDED      = 0x8;  ///< PADDED flag (DATA, HEADERS, PUSH_PROMISE)
 constexpr uint8_t FLAG_PRIORITY    = 0x20; ///< PRIORITY flag (HEADERS)
 /** @} */
 
@@ -192,7 +192,7 @@ constexpr std::size_t FRAME_HEADER_SIZE = sizeof(FrameHeader); ///< Frame header
  */
 struct Http2PriorityData {
     uint32_t stream_dependency{};    ///< Stream dependency ID
-    uint8_t  weight{};               ///< Priority weight (1-256)
+    uint8_t  weight{};               ///< Encoded weight from 0 to 255. Add one for the priority weight.
     bool     exclusive_dependency{}; ///< Exclusive flag for dependency
 };
 
@@ -315,7 +315,7 @@ struct Http2FrameData {
 };
 
 /**
- * @brief Event dispatched when the HTTP/2 connection preface is successfully received
+ * @brief The server received the preface or the client sent it.
  */
 struct PrefaceCompleteEvent {};
 
@@ -323,16 +323,16 @@ struct PrefaceCompleteEvent {};
  * @brief Reasons why a PUSH_PROMISE might not be sent by the server.
  */
 enum class PushPromiseFailureReason {
-    NONE,                           ///< Placeholder, should not be returned if actually failed. Success indicated differently.
+    NONE,                           ///< Unused. A successful push returns std::nullopt.
     PEER_PUSH_DISABLED,             ///< Client has SETTINGS_ENABLE_PUSH set to 0.
-    PEER_CONCURRENCY_LIMIT_REACHED, ///< Sending would exceed client's MAX_CONCURRENT_STREAMS.
+    PEER_CONCURRENCY_LIMIT_REACHED, ///< The peer limit or the local cap on held pushes was reached.
     INVALID_ASSOCIATED_STREAM,      ///< The client-initiated stream for association is invalid or in wrong state.
     INVALID_PROMISED_STREAM,        ///< The promised stream id is invalid for server push.
     INVALID_PROMISED_REQUEST,       ///< No valid pseudo-headers, a method other than GET or HEAD, content or a trailer section.
     INTERNAL_HPACK_ERROR,           ///< HPACK encoding failed for push promise headers.
     CONNECTION_INACTIVE,            ///< Connection is not active, protocol is not ok, or a GOAWAY was sent or received.
     INTERNAL_ERROR,                 ///< An internal server error prevented sending the push promise.
-    PEER_HEADER_LIST_SIZE_EXCEEDED  ///< The promised request's field section exceeds the client's SETTINGS_MAX_HEADER_LIST_SIZE.
+    PEER_HEADER_LIST_SIZE_EXCEEDED  ///< The promised headers exceed the peer's header list limit.
 };
 
 // --- Frame Size Constants ---

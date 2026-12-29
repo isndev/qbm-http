@@ -24,7 +24,7 @@
 #include <functional>
 #include <memory>
 #include <string>
-#include <type_traits> // For std::enable_if_t, std::is_base_of_v
+#include <type_traits> // std::remove_cvref_t and std::is_member_function_pointer_v
 #include <vector>
 
 namespace qb::http {
@@ -43,8 +43,8 @@ class Controller;
  * routes, child groups, and controllers mounted under it. The path prefix of a group
  * is prepended to the path segments of all its children.
  *
- * @tparam SessionType The session type used by the `Context` and `IAsyncTask` system,
- *                     propagated to all child nodes.
+ * @tparam Session Session type shared by the request context
+ *                 and the tasks in the routing tree.
  */
 template <typename Session>
 class RouteGroup : public IHandlerNode<Session> {

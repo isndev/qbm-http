@@ -4,12 +4,12 @@
  *
  * The previously hosted synchronous client helpers
  * (`qb::http::GET/POST/PUT/...` returning `Response`) have been removed.
- * They are replaced by coroutine-returning overloads declared inline in
- * `qbm/http/1.1/http.h`, which consume the callback-based
- * `qb::http::async::*` API and yield `qb::http::async::Reply`.
+ * The inline overloads in `qbm/http/1.1/http.h` wrap the callback
+ * functions in `qb::http`. Awaiting a request gives the caller
+ * a `qb::http::async::Reply`.
  *
- * See `qbm/http/coro.h` and `qbm/http/readme/14b-coroutine-api.md` for the
- * full contract and migration guide.
+ * See `qbm/http/coro.h` for the awaiter and
+ * the module guide `readme/14-async-http-client.md` for examples.
  *
  * @author qb - C++ Actor Framework
  * @copyright Copyright (c) 2011-2026 qb - isndev (cpp.actor)

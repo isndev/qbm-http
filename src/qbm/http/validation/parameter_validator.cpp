@@ -182,9 +182,9 @@ ParameterValidator::validate_single(const std::string &param_name, const std::op
                 all_rules_passed = false;
                 if (result.errors().size() == errors_before)
                     result.add_error(field_path, rule->rule_name(), "Parameter failed validation rule.", parsed_value);
-                // Unlike schema keywords, for parameters, we typically stop at the first rule failure for a single parameter.
-                // However, the current loop continues, which might be desired if multiple errors for one param are needed.
-                // For now, let it collect all. If first-fail is desired, add 'break;' here.
+                // Continue with the remaining rules for this parameter.
+                // A rule can report its own errors. Add a generic one only
+                // if the rule failed without adding an error.
             }
         } catch (std::bad_alloc const &) {
             throw; // as above
@@ -210,7 +210,7 @@ ParameterValidator::validate(const qb::icase_unordered_map<std::string> &params,
         std::optional<std::string> value_opt;
         if (it != params.end()) {
             value_opt = it->second;
-            // Assuming single string value for simplicity here. Multi-value handled by RequestValidator.
+            // This map holds a single string for each parameter name.
         }
 
         // Inherit parent policy (ErrorValuePolicy / preview budget) for each child result.

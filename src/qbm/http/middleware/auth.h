@@ -357,7 +357,7 @@ private:
                 }
             }
         }
-        // Metadata parsing could be added here if expected in jwt_payload
+        // The user now has the roles found in the payload.
         return user;
     }
 
@@ -388,12 +388,12 @@ auth_middleware(const auth::Options &options = auth::Options(), const std::strin
  * @brief Creates an `AuthMiddleware` instance configured for JWT processing.
  * @tparam SessionType The session type.
  * @param secret The secret key (for HMAC) or public key (for asymmetric) for JWT verification.
- * @param algorithm The expected JWT algorithm string (e.g., "HS256"). This is used to set up
- *                  the `auth::Options` which in turn configures the internal `auth::Manager`.
+ * @param algorithm_str Algorithm name for token verification.
+ *                      The lookup ignores case.
  * @param name Optional name for the middleware instance.
  * @return `std::shared_ptr<AuthMiddleware<SessionType>>`.
- * @note The `algorithm` string should map to one of `auth::Options::Algorithm` values.
- *       The underlying `auth::Manager` and `qb::jwt` library handle the specifics.
+ * @throws std::invalid_argument if the algorithm name is unknown.
+ * @see auth::Options::algorithm_from_string
  */
 template <typename SessionType>
 [[nodiscard]] std::shared_ptr<AuthMiddleware<SessionType>>

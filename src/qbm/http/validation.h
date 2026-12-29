@@ -22,12 +22,12 @@
 #include "./validation/error.h"               // For Error and Result structures.
 #include "./validation/parameter_validator.h" // For ParameterValidator.
 #include "./validation/request_validator.h"   // For RequestValidator.
-#include "./validation/rule.h"                // For Rule class and predefined rules.
+#include "./validation/rule.h"                // IRule and the predefined rules
 #include "./validation/sanitizer.h"           // For Sanitizer class and sanitization functions.
 #include "./validation/schema_validator.h"    // For SchemaValidator.
 
-// Note: The actual validation middleware (e.g., middleware/validation.h)
-// would typically use these components to perform validation as part of the request lifecycle.
+// ValidationMiddleware in middleware/validation.h uses a RequestValidator.
+// Include that header separately to install the middleware on a route.
 
 /**
  * @namespace qb::http

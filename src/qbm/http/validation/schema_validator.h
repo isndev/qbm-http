@@ -43,10 +43,10 @@ public:
      * caller trade debug detail for memory:
      *   - `Full`    &mdash; capture the offending subtree verbatim (legacy
      *                  behaviour, kept as default for back-compat).
-     *   - `Preview` &mdash; store a serialised preview truncated to
-     *                  `max_offending_value_bytes`. Useful in production
-     *                  where error logs are forwarded to external systems
-     *                  with strict payload budgets.
+     *   - `Preview` &mdash; keep a serialized preview. The `preview_bytes`
+     *                  argument of `set_error_value_policy()` selects the
+     *                  limit. The setter clamps it to the range from 16
+     *                  to 65536 bytes.
      *   - `None`    &mdash; omit the value entirely; the error still
      *                  carries `field_path` (JSON-pointer-ish) that the
      *                  caller can use to resolve the value lazily from the

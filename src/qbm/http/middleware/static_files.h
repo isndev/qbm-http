@@ -37,7 +37,7 @@
 #include "../response.h"
 #include "../routing/middleware.h"
 #include "../types.h"   // For qb::http::status
-#include "../utility.h" // For string utilities if needed
+#include "../utility.h" // Path decoding
 
 namespace qb::http {
 /**
@@ -1169,10 +1169,10 @@ private:
     send_error_response(ContextPtr ctx, qb::http::status status, const std::string &message) {
         ctx->response().status() = status;
         ctx->response().set_header("Content-Type", "text/plain; charset=utf-8");
-        // For HEAD requests with errors, body should still be set for consistency,
-        // but it won't be sent by the underlying transport.
-        // Or, one might choose to clear it if is_head_request.
-        // The current qb::http::Server logic likely handles not sending body for HEAD.
+        // Build the error body for HEAD too. The session applies
+        // the request method when it prepares the wire response.
+        // This lets it compute the same headers as for GET
+        // while omitting the body bytes.
         ctx->response().body() = message;
         ctx->complete(AsyncTaskResult::COMPLETE);
     }
@@ -1180,20 +1180,20 @@ private:
     void
     send_not_modified_response(ContextPtr ctx) {
         ctx->response().status() = qb::http::status::NOT_MODIFIED;
-        // Key headers for 304: Date, ETag (if used), Cache-Control, Expires, Vary.
-        // Content-* headers should be omitted.
-        // The ETag and Last-Modified headers would have already been set by the calling logic.
-        // Cache-Control would also have been set if applicable.
-        // Ensure Content-Type, Content-Length, etc. are cleared or not sent for 304.
-        // The qb::http::Response class or server layer should handle this distinction.
-        // For safety, we can clear them here from the perspective of the middleware's responsibility.
-        // remove_header, not a raw erase: the typed content_type() a previous read cached follows the
-        // raw map only through the typed mutators (Huly QB-1068).
+        // Keep the validators and cache policy already set for this file.
+        // A 304 carries no body. Remove the type and length that would
+        // describe the file contents before finishing the response.
+        //
+        // Use the typed mutator for Content-Type. A previous read may
+        // have cached the parsed type. Erasing only the raw field would
+        // leave that cached value visible to later hooks.
+        // Content-Length can be erased directly from the header map.
+        // The body is cleared below.
         ctx->response().remove_header("Content-Type");
         ctx->response().headers().erase("Content-Length");
-        // Add other headers that should be removed for 304?
-        // Transfer-Encoding, Content-Encoding?
-        // For now, these two are the most critical.
+        // This path leaves any other fields in place.
+        // It completes the response here, before any file
+        // contents are sent.
         ctx->response().body().clear();
         ctx->complete(AsyncTaskResult::COMPLETE);
     }

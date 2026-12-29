@@ -4,7 +4,7 @@
  *
  * This file contains the `RadixTree` class template, a specialized tree data structure
  * optimized for storing and matching URL paths. It supports static segments,
- * parameterized segments (e.g., `/users/:id`), and wildcard segments (e.g., `/files/ *filepath`).
+ * parameterized segments such as `/users/:id`, and final wildcards such as `*filepath`.
  * Routes are associated with specific HTTP methods and compiled chains of tasks (middleware and handlers).
  *
  * @author qb - C++ Actor Framework
@@ -14,28 +14,28 @@
  */
 #pragma once
 
-#include <algorithm>                           // For std::find_if, std::copy, std::back_inserter
+#include <algorithm>                           // std::sort and std::unique
 #include <array>                               // For std::array (method-indexed handler slots)
 #include <cassert>                             // For assert (debug mode checks)
 #include <memory>                              // For std::shared_ptr, std::make_shared, std::unique_ptr (used by Node)
 #include <optional>                            // For std::optional (match result)
-#include <stdexcept>                           // For std::runtime_error, std::invalid_argument
+#include <stdexcept>                           // std::invalid_argument for invalid patterns
 #include <string>                              // For std::string
 #include <string_view>                         // For std::string_view
 #include <unordered_set>                       // For duplicate capture name validation
 #include <utility>                             // For std::move
 #include <vector>                              // For std::vector
-#include <qb/system/container/unordered_map.h> // For qb::unordered_map (ska::flat_hash_map, cache-friendly O(1) lookup for static_children)
+#include <qb/system/container/unordered_map.h> // The map of static children
 #include <qb/utility/branch_hints.h>           // For QB_NOINLINE (match_decoded, Huly QB-1187)
 
 #include "../types.h"          // For qb::http::method enum
 #include "../utility.h"        // For utility::decode_raw_path_octets (Huly QB-1187)
 #include "./async_task.h"      // For IAsyncTask
 #include "./path_parameters.h" // For PathParameters
-// #include <iostream> // Removed: For debug prints
+// MatchedRouteInfo below pairs the captured parameters with a task list.
 
-// Forward declarations to avoid circular dependencies if RouteGroup is used in Node (not currently the case)
-// template <typename SessionType> class RouteGroup;
+// RouterCore builds the tree. Forward declaration here keeps
+// radix_tree.h independent of the router_core.h definition.
 
 namespace qb::http {
 template <typename SessionType>
@@ -117,7 +117,7 @@ struct PathAllowedMethodsInfo {
  * - Static path segments (e.g., `/users`, `/products`).
  * - Parameterized path segments, denoted by a colon prefix (e.g., `/:id`, `/:category`).
  *   The value captured for the parameter is made available to handlers.
- * - Wildcard path segments, denoted by an asterisk prefix (e.g., `/ *filepath`).
+ * - Wildcard segments beginning with an asterisk, such as `*filepath`.
  *   These match any remaining part of the path and must be the last segment in a route pattern.
  *
  * Each node in the tree can store handlers for different HTTP methods, where a handler
@@ -191,21 +191,21 @@ private:
          * The slot at index `method_slot(method)` contains the compiled chain
          * (middleware + final handler) registered for that method, or a null
          * pointer if no route is registered. Selected over `std::map` for
-         * constant-time dispatch and cache-friendly layout; at fewer than 64
-         * method slots per node, the extra 8*64 = 512 B per node is negligible
-         * compared to the `std::map` node overhead that was previously paid
-         * per registered method.
+         * constant-time dispatch. Each node reserves METHOD_SLOT_COUNT
+         * slots, including the empty ones. Each slot holds a shared pointer
+         * to a task list. The array size therefore depends on the size of
+         * that pointer on the target platform.
          */
         std::array<std::shared_ptr<const TaskList>, METHOD_SLOT_COUNT> handlers{};
 
         /** @brief Children nodes representing static path segments. Keyed by the segment string.
          *
-         *  Backed by `qb::unordered_map` (an open-addressed `ska::flat_hash_map`) so
-         *  both the buckets and the `string_view` keys live in a single contiguous
-         *  buffer. This gives us O(1) average lookup with one cache line touch for
-         *  small fanouts, which is the dominant case in real HTTP routers (a handful
-         *  of children per node). Iteration order does not matter: we only perform
-         *  `find()`, never range-scan, during matching.
+         * The map uses qb::unordered_map with chained buckets.
+         * Each key is a view of the static segment name.
+         * A lookup compares the current path segment to those keys.
+         * Matching follows the child found by find() and does not
+         * depend on iteration order. The node owns each child through
+         * the unique pointer stored in the map.
          *
          *  Ownership is exclusive: routes are immutable after `compile()`, so a
          *  `std::unique_ptr` is sufficient and avoids the atomic refcount traffic a
@@ -351,9 +351,9 @@ public:
 
             // Path like "/" is represented by an empty segments vector. Handler is attached to _root.
             if (segment_sv.empty()) {
-                // This should only happen if path_pattern_str was something like "//" or "/foo//bar",
-                // which split_path_to_segments should ideally prevent by not creating empty segments for valid paths.
-                // If path_pattern_str is "/", segments is empty, loop doesn't run. Correct.
+                // The splitter already skips consecutive slashes. It returns no
+                // segments for the root and never appends an empty segment.
+                // This guard cannot fire for the segments it returns.
                 throw std::invalid_argument("Empty segment encountered in path pattern: " + path_pattern_str);
             }
 
@@ -693,7 +693,7 @@ private:
                 }
             }
         }
-        // The wildcard takes what is left of the path, which is nothing for `/files` under `/files/ *path`.
+        // A final `*path` after `/files/` captures an empty suffix when the request path is `/files`.
         if (node.wildcard_child && has_any_handler(*node.wildcard_child)) {
             const Node &wildcard = *node.wildcard_child;
             if (found) {

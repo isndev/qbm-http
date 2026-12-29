@@ -11,8 +11,8 @@
  * class-based controllers for route organization, and sophisticated request lifecycle
  * management via the `Context` object.
  *
- * Internal components like `RadixTree` or `RouterCore` are typically not included
- * directly through this header as they are not part of the primary public API for defining routes.
+ * The router includes its matching and dispatch code transitively.
+ * Applications can define routes through Router and RouteGroup.
  *
  * @author qb - C++ Actor Framework
  * @copyright Copyright (c) 2011-2026 qb - isndev (cpp.actor)
@@ -44,24 +44,24 @@
 // Main router class
 #include "./routing/router.h" // The main Router class for defining the routing tree.
 
-// Note: Internal implementation details such as RadixTree.h (the routing tree algorithm)
-// and RouterCore.h (the router's internal logic engine) are not exposed through this
-// main include file as they are not typically interacted with directly by users.
+// routing/router.h includes routing/router_core.h for dispatch.
+// The core includes routing/radix_tree.h for path matching.
+// Use Router to register routes and start a request.
 
 /**
  * @namespace qb::http
  * @brief Main namespace for QB HTTP functionalities.
- * The routing system components are typically defined within `qb::http` or the
- * nested `qb::http::routing` namespace (though specific types might be directly in `qb::http`).
+ * The routing classes share this namespace with Request and Response.
+ * Use qb::http::Router and qb::http::Context to name them.
  */
 namespace qb::http {
 // This convenience header primarily includes other headers.
 // No specific declarations or definitions are typically placed directly in routing.h itself.
 
 /**
- * @namespace qb::http::routing
- * @brief Contains core components and types specific to the HTTP routing system.
- * This namespace is not explicitly opened here but is documented as many included
- * files will declare types within it.
+ * @see Router for route registration and dispatch.
+ * @see RouteGroup for routes under a common prefix.
+ * @see Context for the request, response and task chain.
+ * @see IMiddleware for middleware shared by several routes.
  */
 } // namespace qb::http

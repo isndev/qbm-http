@@ -5,9 +5,9 @@
  * Middleware is a mechanism for processing HTTP requests and responses. It is used to add
  * functionality to the request/response lifecycle without modifying the core routing logic.
  *
- * Middleware is implemented as a chain of tasks, each of which is responsible for processing
- * a part of the request/response lifecycle. The chain is executed in order, and the output
- * of each task is passed as input to the next task.
+ * The router runs a chain of tasks that share one request context.
+ * Each middleware can continue the chain or finish the request.
+ * A later task sees changes made to the context by earlier tasks.
  *
  * @author qb - C++ Actor Framework
  * @copyright Copyright (c) 2011-2026 qb - isndev (cpp.actor)
@@ -95,17 +95,17 @@ public:
     /**
      * @brief Executes the wrapped middleware against the given context.
      *
-     * Delegates to the middleware's `process()`. Any exception thrown is caught
-     * and logged; if the context is neither completed nor cancelled, the response
-     * status is set to `INTERNAL_SERVER_ERROR` and the context is completed with
-     * @ref AsyncTaskResult::ERROR.
+     * Call process() and log any exception it throws. Send a 500 response
+     * and complete with AsyncTaskResult::ERROR only if the context is still
+     * pending and no stream owns the response. An open stream keeps control
+     * of the response.
      * @param ctx The shared context for the request.
      */
     void
     execute(std::shared_ptr<Context<SessionType>> ctx) override {
         try {
             _middleware->process(ctx);
-            // The middleware's handle method is responsible for calling ctx->complete()
+            // The middleware can signal completion now or later.
         } catch (const std::exception &e) {
             // Log the exception with request context if available
             if (ctx) {
@@ -116,7 +116,7 @@ public:
             } else {
                 LOG_HTTP_ERROR("MiddlewareTask [" << name() << "]: Exception during process() - " << e.what());
             }
-            // If middleware throws, it means it didn't call complete. We should signal error.
+            // The middleware may already have completed the context before throwing.
             if (ctx && !ctx->is_completed() && !ctx->is_cancelled() && !ctx->stream()) { // an open stream owns the answer (QB-86)
                 qb::http::detail::answer_afresh(ctx->response(), qb::http::status::INTERNAL_SERVER_ERROR);
                 ctx->complete(qb::http::AsyncTaskResult::ERROR);
@@ -203,9 +203,9 @@ public:
      *
      * The `next` callback, when called the first time, completes the context with
      * @ref AsyncTaskResult::CONTINUE (unless already completed/cancelled); further
-     * calls are ignored with a warning. Exceptions escaping the handler are caught
-     * and logged; if the context is still pending, the response is set to
-     * `INTERNAL_SERVER_ERROR` and completed with @ref AsyncTaskResult::ERROR.
+     * calls are ignored with a warning. A thrown exception is logged.
+     * It triggers a 500 response and AsyncTaskResult::ERROR only for a
+     * pending context without an open stream.
      * @param ctx The shared context for the request.
      */
     void

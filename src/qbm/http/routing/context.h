@@ -24,7 +24,7 @@
 #include <limits>       // For the lifecycle hook dispatch nesting limit
 #include <memory>       // For std::shared_ptr, std::weak_ptr, std::enable_shared_from_this
 #include <optional>     // For std::optional
-#include <stdexcept>    // For std::bad_any_cast, std::runtime_error (potentially from user code)
+#include <stdexcept>    // std::overflow_error
 #include <string>       // For std::string
 #include <system_error> // For std::errc (begin_stream reads a declared Content-Length, Huly QB-86)
 #include <type_traits>  // For std::is_arithmetic_v, std::is_same_v (typed accessors)
@@ -41,7 +41,7 @@
 #include "./async_task.h"                      // For IAsyncTask
 #include "./path_parameters.h"                 // For qb::http::PathParameters
 #include "./slot.h"                            // For qb::http::Slot<T> &mdash; typed compile-time keys
-#include "./types.h"                           // For HookPoint, AsyncTaskResult, http_method_to_string, HTTP_STATUS_*
+#include "./types.h"                           // HookPoint and AsyncTaskResult
 #include "./middleware.h"                      // For the selected child's cancellation interface
 #include "./observer.h"                        // For IRequestObserver, RequestEnd, RequestOutcome
 #include "./response_stream.h"                 // For ResponseStream, stream_framing, streaming_session (Huly QB-86)
@@ -77,8 +77,8 @@ namespace qb::http {
  * handling task results, managing error states, and ensuring proper finalization.
  *
  * @tparam SessionType The type of the session object associated with this request (e.g., a server connection class).
- *                     This session type must provide a `send_response(Response&&)` method if the default
- *                     `_on_finalized_callback` (which sends the response) is used by `RouterCore`.
+ *                     The default router calls send_response(context) if available.
+ *                     Otherwise it writes the response with the session output operator.
  */
 template <typename SessionType>
 class Context : public std::enable_shared_from_this<Context<SessionType>> {
@@ -291,7 +291,7 @@ private:
                 try {
                     hook(*this, point);
                 } catch (...) {
-                    // Log: Context::execute_hook_internal: Exception in lifecycle hook for point [point].
+                    // A failing hook leaves the remaining hooks eligible to run.
                 }
             }
         };
@@ -868,7 +868,7 @@ public:
      * @brief Manually executes all registered lifecycle hooks for a given `HookPoint`.
      * This is generally called internally by the `Context` or `RouterCore` at appropriate times.
      * Exceptions thrown by hook functions are caught and suppressed to prevent them from disrupting
-     * the main processing flow. Consider logging such exceptions if a logging mechanism is available.
+     * the main processing flow. The remaining hooks still run.
      * @param point The `HookPoint` for which to execute hooks.
      */
     void
@@ -912,7 +912,7 @@ public:
             try {
                 return std::any_cast<T>(it->second);
             } catch (const std::bad_any_cast & /*e*/) {
-                // Log: Context::get: Bad any_cast for key 'key'.
+                // A type mismatch has the same result as a missing key.
             }
         }
         return std::nullopt;
@@ -1318,8 +1318,8 @@ public:
      *   tells a stream still open, as `cancel()` does: a streamed head on the wire closes the connection (Huly QB-101).
      * - `AsyncTaskResult::ERROR`: Attempts to switch to a configured error handling chain. If no error chain is set, or if
      *   the context is already in an error chain, it sets a 500 Internal Server Error and finalizes.
-     * - `AsyncTaskResult::FATAL_SPECIAL_HANDLER_ERROR`: Indicates a critical error in a special handler (like 404 or error chain).
-     *   Sets a 500 error and finalizes immediately, bypassing further error chain logic.
+     * - `AsyncTaskResult::FATAL_SPECIAL_HANDLER_ERROR` signals a special handler failure.
+     *   Set the status to 500 and finalize without entering another error chain.
      *
      * If the context is already finalized (`_lc.state == State::Finalised`) or cancelled (`_lc.is_cancelled` is true),
      * most calls to `complete()` (except with `AsyncTaskResult::CANCELLED`) will be ignored to prevent conflicts.
@@ -1327,16 +1327,16 @@ public:
      * `end()`, its `abort()` or its destruction (Huly QB-86). The method also clears the in-flight flag of the
      * current task.
      *
-     * ### Caller contract: exactly one terminal `complete()` per task invocation
+     * ### Caller contract for one task invocation
      *
-     * A task body (middleware / handler / error-chain task) MUST signal its outcome with exactly one
-     * terminal `complete()` — `COMPLETE`, `ERROR`, `CANCELLED`, or `FATAL_SPECIAL_HANDLER_ERROR` — per
-     * invocation (any number of `CONTINUE`-then-terminal is one logical outcome). The framework's own
-     * adapters honor this and are the pattern to copy when writing raw tasks:
+     * Signal one outcome per invocation. CONTINUE advances the chain and ends the
+     * current task. Do not follow it with another completion from the same task.
+     * The next task can already be running when the call returns.
+     * The adapters use these checks to avoid duplicate completions.
      *   - Coroutine routes (@ref coro_task.h) snapshot `completion_count()` and only auto-complete when
      *     the user did not already signal an outcome.
-     *   - `IMiddleware` / `RouteHandler` adapters guard their fallback completion with
-     *     `!is_completed() && !is_cancelled()`.
+     *   - MiddlewareTask and RouteLambdaTask handle exceptions with a fallback response only
+     *     when the context is still pending and no stream owns the response.
      *   - `FunctionalMiddleware`'s `next` is a one-shot: the SECOND call is ignored. The guard lives in the
      *     per-invocation closure (`next_called`), which is what carries "this invocation already completed"
      *     across an async deferral.
@@ -1569,7 +1569,7 @@ private:
                     try {
                         task->cancel();
                     } catch (...) {
-                        // Log: Context::cancel: Exception during task's cancel() method.
+                        // Finish cancellation even if the task throws.
                     }
                 }
             }

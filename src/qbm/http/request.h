@@ -67,8 +67,8 @@ public:
      * @brief Constructs an HTTP request with specified method and URI, and headers and a body when they are given.
      * @param m The HTTP method for the request.
      * @param u The URI for the request (moved).
-     * @param h A map of headers for the request (moved); none in the two-argument form.
-     * @param b The body content for the request (moved); none in the forms without it.
+     * @note The next overload also takes a header map.
+     *       The overload after that takes both headers and a body.
      * @details Three forms, not one with two defaulted arguments: a request with no body is built without one, where
      *          an empty `Body` was made for the call and moved in (`internal::MessageBase`'s headers-only constructor
      *          says what that cost; Huly QB-1270).
@@ -91,8 +91,8 @@ public:
     /**
      * @brief Constructs an HTTP GET request with specified URI, and headers and a body when they are given.
      * @param u The URI for the request (moved).
-     * @param h A map of headers for the request (moved); none in the one-argument form.
-     * @param b The body content for the request (moved); none in the forms without it.
+     * @note The next overload also takes a header map.
+     *       The overload after that takes both headers and a body.
      */
     explicit Request(qb::io::uri u)
         : internal::MessageBase()

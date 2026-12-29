@@ -18,36 +18,36 @@
 #include <qb/io/crypto_jwt.h> // For qb::jwt::create, qb::jwt::verify, and related options/structs
 #include <qb/json.h>          // For qb::json manipulation
 
-#include <algorithm> // For std::transform, std::find_if_not
+#include <algorithm> // No direct use. The scheme comparison uses utility::iequals.
 #include <charconv>
-#include <chrono>  // For std::chrono::system_clock, std::time (used via current_timestamp)
-#include <ctime>   // For std::time_t, std::time, std::gmtime (if timestamp_to_iso8601 were used)
-#include <iomanip> // For std::put_time, std::get_time (if ISO8601 helpers were used)
+#include <chrono>  // std::chrono::system_clock and seconds
+#include <ctime>   // No calendar conversion is needed for epoch seconds.
+#include <iomanip> // No date formatting is needed for numeric claims.
 #include <limits>
 #include <new>
-#include <sstream> // For std::ostringstream, std::istringstream (if ISO8601 helpers were used)
+#include <sstream> // No stream conversion. Time parsing uses std::from_chars.
 
 namespace qb {
 namespace http {
 namespace auth {
 using json = qb::json;
 
-// Convert epoch timestamp to ISO8601
-// static std::string timestamp_to_iso8601(uint64_t timestamp) {
-//     std::time_t time = static_cast<std::time_t>(timestamp);
-//     std::tm tm = *std::gmtime(&time);
-//     std::ostringstream oss;
-//     oss << std::put_time(&tm, "%Y-%m-%dT%H:%M:%SZ");
-//     return oss.str();
-// }
+// Time claims use whole seconds since the Unix epoch.
+// The payload builder writes the issue time in iat.
+// If expiration checks are enabled, it also sets exp
+// by adding the configured lifetime to the current time.
+//
+// Both values come from the system clock. They represent
+// points in time that other machines can compare without
+// knowing the local time zone.
 
-// Convert ISO8601 to epoch timestamp
-// static uint64_t iso8601_to_timestamp(const std::string &iso8601) {
-//     std::tm tm = {};
-//     std::istringstream iss(iso8601);
-//     iss >> std::get_time(&tm, "%Y-%m-%dT%H:%M:%SZ");
-//     return static_cast<uint64_t>(std::mktime(&tm));
-// }
+// The numeric claim reader below accepts a JSON integer
+// or a string containing a decimal integer. The number
+// must fit in a signed 64-bit value. For a string, the
+// parser must consume the entire input.
+//
+// This path does not interpret calendar dates or use
+// the local time zone.
 
 // Get current timestamp
 static uint64_t

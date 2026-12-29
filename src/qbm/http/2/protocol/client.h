@@ -8,7 +8,7 @@
  * - Complete HTTP/2 client protocol implementation
  * - HPACK header compression and decompression
  * - Stream multiplexing and flow control management
- * - Server push support and handling
+ * - Rejection of server push when the client advertises SETTINGS_ENABLE_PUSH as zero
  * - Request/response lifecycle management
  * - Connection and stream error handling
  * - Settings negotiation and window updates
@@ -161,7 +161,7 @@ constexpr std::string_view TE_HEADER_NAME_SV   = "TE";
  * This class implements the HTTP/2 client-side protocol handling according to RFC 9113.
  * It manages:
  * - Client-initiated streams (odd numbered)
- * - Server push streams (even numbered)
+ * - Checks on the even stream IDs reserved for server push
  * - HPACK compression/decompression
  * - Flow control (connection and stream level)
  * - Settings negotiation
@@ -171,9 +171,9 @@ constexpr std::string_view TE_HEADER_NAME_SV   = "TE";
  * - Multiple concurrent streams
  * - Request body streaming with flow control
  * - Trailer headers
- * - Server push (PUSH_PROMISE)
+ * - Disabling server push through SETTINGS_ENABLE_PUSH
  * - Graceful shutdown via GOAWAY
- * - Priority hints (deprecated but supported)
+ * - Recording priority hints for streams already in the map
  */
 template <typename IO_Handler>
 class ClientHttp2Protocol : public qb::protocol::http2::Http2Protocol<IO_Handler, ClientHttp2Protocol<IO_Handler>> {
@@ -383,16 +383,16 @@ private:
     uint64_t _peer_max_header_list_size   = DEFAULT_SETTINGS_MAX_HEADER_LIST_SIZE;
     bool     _peer_allows_push            = true;
 
-    // Our settings
-    // Our Settings
+    // Settings advertised by this client.
+    // The flag below records whether the initial frame has been sent.
     qb::unordered_map<Http2SettingIdentifier, uint32_t> _our_settings;
     bool                                                _initial_settings_sent = false;
     uint32_t                                            _our_max_frame_size; // Set from _our_settings in constructor
 
-    bool _connection_active           = true;  // Removed std::atomic
-    bool _graceful_shutdown_initiated = false; // Removed std::atomic // True if we sent or received GOAWAY(NO_ERROR)
+    bool _connection_active           = true;  // The connection can still process frames.
+    bool _graceful_shutdown_initiated = false; // Shutdown has started.
 
-    // HPACK (owned by value; no vtable, no heap allocation).
+    // The client owns both HPACK objects. Their dynamic tables can allocate storage.
     hpack::Decoder _hpack_decoder;
     hpack::Encoder _hpack_encoder;
 
@@ -432,7 +432,7 @@ private:
     /// power of two of this count (log_headers_on_closed_stream(); Huly QB-1270).
     std::uint64_t _headers_on_closed_streams = 0;
 
-    bool _initial_settings_ack_received_placeholder = false; // Placeholder for actual ACK tracking.
+    bool _initial_settings_ack_received_placeholder = false; // The frame layer counts outstanding SETTINGS.
 
     /// What ends a request that announces trailer fields it does not set: true (the protocol's
     /// contract) keeps the stream open, after the body, for send_request_trailers(); false ends
@@ -441,9 +441,9 @@ private:
 
     std::optional<OpaqueDataArray> _outstanding_ping_data;
 
-    // Add as a private member to ClientHttp2Protocol class
-    // private:
-    //    bool _debug_send_padded_data = false; // Set to true to test sending padded DATA frames
+    // The request writer sends unpadded DATA frames.
+    // It limits each chunk by the frame size and both send windows.
+    // Only the last chunk can carry END_STREAM.
 
 public:
     /**
@@ -538,7 +538,7 @@ public:
         }
     }
 
-    // Called by FramerBase (Http2Protocol)
+    // The client signals completion when it writes its own preface.
     void
     on(qb::protocol::http2::PrefaceCompleteEvent /*event*/) {
         LOG_HTTP_INFO_PA(0, "Client: HTTP/2 preface complete event received");
@@ -561,7 +561,7 @@ public:
                 settings_frame_data.payload.entries.push_back({setting_pair.first, setting_pair.second});
                 LOG_HTTP_TRACE_PA(0, "Client: Setting " << static_cast<uint16_t>(setting_pair.first) << " = " << setting_pair.second);
             }
-            // No need to call calculate_length, it's implicit in Http2FrameData serialization
+            // The SETTINGS writer derives the payload length from the serialized entries.
 
             (void) this->write_frame(settings_frame_data); // Send SETTINGS frame with our settings
             this->settings_sent();                         // its ACK is the one the server owes (Huly QB-1270)
@@ -575,29 +575,29 @@ public:
         // If initial settings were just sent (or already sent) and we are in single request mode
         if (_initial_settings_sent && _single_request_mode && _original_single_request) {
             LOG_HTTP_DEBUG_PA(0, "Client: Preface complete, sending single request automatically");
-            // Attempt to send the request. The send_request method handles stream creation, etc.
-            // The app_request_id from the async::session is not directly available here.
-            // If it were needed, the async::session would have to pass it to the protocol,
-            // perhaps via a dedicated method or during construction if a single request ID is known then.
-            // For now, using default app_request_id = 0.
+            // The constructor supplies one request for this connection.
+            // Send it with application ID zero. The protocol chooses a
+            // separate stream ID when it opens the request.
+            // The application ID correlates replies for callers that
+            // submit multiple requests through send_request().
             if (!this->send_request(*_original_single_request, 0 /* app_request_id */)) {
                 LOG_HTTP_ERROR_PA(0, "Client: Failed to send single request automatically");
-                // send_request logs its own errors and calls not_ok or GOAWAY on failure.
-                // If it was a recoverable issue like flow control, it would return true
-                // and set has_pending_data_to_send on the stream.
-                // If it returns false, it's generally a more severe issue like HPACK encoding failure
-                // or peer limit exceeded before anything could be sent.
-                // The connection might be already marked not_ok by send_request.
+                // A refusal can leave the connection usable. For example,
+                // the peer may already have its full number of streams.
+                // A blocked body is different. The stream stays open and
+                // the protocol keeps the unsent bytes for a window update.
+                // The send succeeds in that case, even if the body has
+                // yet to leave the client.
             } else {
                 LOG_HTTP_DEBUG_PA(0, "Client: Single request sent successfully");
             }
-            // It's important that this request is only sent once through this mechanism.
-            // Subsequent calls to send_request should come from the IO_Handler explicitly if it's a multi-request client.
-            // For a true single-shot client, the session might close after this one request/response cycle.
-            // We don't clear _single_request_mode or _original_single_request here,
-            // as the protocol might be reused if the IO_Handler has such logic,
-            // but this automatic send on preface complete should only happen once.
-            // The send_request method itself is designed to be callable multiple times for different requests.
+            // This automatic send belongs to preface completion.
+            // The initial SETTINGS flag guards the settings frame only.
+            // The request pointer and mode still have their original
+            // values when this handler returns. Calling this handler
+            // again with both set would attempt the request again.
+            // A client managing several requests calls send_request()
+            // for each request it wants to open.
         } else {
             LOG_HTTP_DEBUG_PA(0, "Client: Not in single request mode or no request to send. Single mode: "
                                      << _single_request_mode << ", Has request: " << (_original_single_request != nullptr));
@@ -609,7 +609,7 @@ public:
     on(Http2FrameData<DataFrame> data_event) {
         if (!this->FramerBase::ok())
             return;
-        const auto stream_id = data_event.header.get_stream_id(); // Corrected
+        const auto stream_id = data_event.header.get_stream_id(); // Look up the stream by its frame header ID.
 
         auto *stream_ptr = get_stream_by_id(stream_id);
 
@@ -623,7 +623,7 @@ public:
         Http2ClientStream &stream = *stream_ptr;
 
         if (stream.state == Http2StreamConcreteState::CLOSED || stream.rst_stream_sent || stream.rst_stream_received) {
-            handle_data_for_closed_stream(stream, data_event.header.get_payload_length()); // Corrected
+            handle_data_for_closed_stream(stream, data_event.header.get_payload_length()); // Count padding too.
             return;
         }
 
@@ -738,8 +738,8 @@ public:
         conditionally_send_connection_window_update(); // Check for connection-level WINDOW_UPDATE
 
         if (stream.state == Http2StreamConcreteState::CLOSED) {
-            // LOG_DEBUG_PA("ClientHttp2Protocol\\", \\"[HTTP/2 Client] Stream \\" << stream_id << \\" closed after DATA with END_STREAM and no
-            // trailers expected (or already half-closed local).\\");
+            // The DATA handler has finished with the stream.
+            // Release its entry if the stream is still closed.
             try_close_stream_context_by_id(stream.id, ErrorCode::NO_ERROR);
         }
     }
@@ -863,28 +863,28 @@ public:
             clear_header_assembly_state();
             return;
         }
-        // LOG_DEBUG_PA("ClientHttp2Protocol", "[HTTP/2 Client] CONTINUATION for stream " << stream.id << " added "
-        //           << continuation_event.payload.header_block_fragment.size() << " bytes to assembly buffer. END_HEADERS: "
-        //           << ((continuation_event.header.flags & FLAG_END_HEADERS) ? "yes" : "no"));
+        // The fragment fits the assembly limit.
+        // Keep the accumulated bytes across frames until END_HEADERS.
+        // Only then can the decoder process the block as a whole.
 
         if (continuation_event.header.flags & FLAG_END_HEADERS) {
-            // LOG_DEBUG_PA("ClientHttp2Protocol", "[HTTP/2 Client] END_HEADERS received in CONTINUATION frame for stream " << stream.id << ".
-            // Decoding...");
+            // The last fragment is in the buffer.
+            // Clear the continuation flag before decoding.
             stream.expecting_continuation = false; // No more CONTINUATIONs for this block
             std::vector<hpack::HeaderField> decoded_fields;
             bool                            hpack_incomplete      = false;
             bool                            over_header_list_size = false; // the response is discarded below
 
             if (!_hpack_decoder.decode(_current_header_block_fragment, decoded_fields, hpack_incomplete, over_header_list_size)) {
-                // LOG_ERROR_PA("ClientHttp2Protocol", "[HTTP/2 Client] HPACK decoding failed for CONTINUATION on stream " << stream.id);
+                // A decoding failure affects the connection as well as this stream.
                 send_rst_stream(stream.id, ErrorCode::COMPRESSION_ERROR, "HPACK decoding failed (CONTINUATION)");
                 this->send_goaway_and_close(ErrorCode::COMPRESSION_ERROR, "HPACK decoding error.");
                 clear_header_assembly_state();
                 return;
             }
             if (hpack_incomplete) {
-                // LOG_WARN_PA("ClientHttp2Protocol", "[HTTP/2 Client] HPACK decoding possibly incomplete for stream " << stream.id << "
-                // (CONTINUATION)");
+                // END_HEADERS rules out another fragment.
+                // An incomplete block here is a compression error.
                 send_rst_stream(stream.id, ErrorCode::COMPRESSION_ERROR, "HPACK incomplete decoding (CONTINUATION)");
                 this->send_goaway_and_close(ErrorCode::COMPRESSION_ERROR, "HPACK incomplete decoding.");
                 clear_header_assembly_state();
@@ -946,7 +946,7 @@ public:
                 send_goaway_and_close(ErrorCode::FRAME_SIZE_ERROR, "SETTINGS ACK frame with payload");
                 return; // Return after sending GOAWAY
             }
-            // ACK received. Can apply any local setting changes that were pending ACK if any.
+            // The frame layer has already checked the outstanding SETTINGS count.
             LOG_HTTP_DEBUG_PA(0, "Client: Received SETTINGS ACK from server");
             _initial_settings_ack_received_placeholder = true; // Mark that we got an ACK
             return;
@@ -1032,7 +1032,7 @@ public:
         ack_frame.header.type  = static_cast<uint8_t>(FrameType::SETTINGS);
         ack_frame.header.flags = FLAG_ACK;
         ack_frame.header.set_stream_id(0);
-        // ack_frame.header.set_payload_length(0); // Payload is empty, length is 0 (implicit in struct)
+        // The SETTINGS writer computes a zero payload length for this empty ACK.
         if (!this->queue_control_reply(ack_frame)) [[unlikely]] {
             this->send_goaway_and_close(ErrorCode::ENHANCE_YOUR_CALM, "Excessive SETTINGS control frames (server flood)");
             return;
@@ -1084,14 +1084,14 @@ public:
                 stream_error_event.response_begun = stream.response_begun; // REFUSED_STREAM after a head: no claim (QB-1284)
                 this->_io.on(stream_error_event);
             }
-            // Use the local `stream_id`, NOT `stream.id`: the user error handler above can
-            // synchronously send_request() → _client_streams.emplace(), relocating the flat
-            // (ska) map in release builds and dangling `stream` (UAF, ASan-invisible).
+            // Use the saved ID after the callback. The handler may have closed
+            // this stream and erased its entry. Rehashing the chained map keeps
+            // references to surviving entries valid.
             try_close_stream_context_by_id(stream_id, ErrorCode::STREAM_CLOSED, "RST_STREAM received from peer");
         } else if (is_idle_stream(stream_id)) { // either parity (RFC 9113 §6.4)
             send_goaway_and_close(ErrorCode::PROTOCOL_ERROR, "RST_STREAM frame received on idle stream");
         }
-        // If stream not found, RST is for an unknown/already closed stream. Can be ignored.
+        // A missing stream already closed can receive a late reset. An idle ID is rejected above.
     }
 
     // Called by FramerBase (Http2Protocol)
@@ -1128,9 +1128,9 @@ public:
             return;
         }
 
-        // Server also has a SETTINGS_ENABLE_PUSH. While _peer_allows_push stores what server advertised,
-        // for receiving a PUSH_PROMISE, our setting is primary for refusal.
-        // If server sends PUSH_PROMISE when _peer_allows_push was false from server's SETTINGS, that's an issue with server.
+        // The local setting controls receipt of promises. A server setting
+        // of zero can be recorded, but a value of one from a server fails
+        // settings validation before it can reach the client settings map.
 
         auto assoc_it = _client_streams.find(associated_stream_id);
         if (assoc_it == _client_streams.end()
@@ -1224,7 +1224,7 @@ public:
                                                                                      DEFAULT_SETTINGS_INITIAL_WINDOW_SIZE),
                                                   _initial_peer_window_size));
         if (!emplaced) {
-            // Should not happen if count check above was correct, but as a safeguard.
+            // A duplicate key prevents insertion even when there is room under the stream limit.
             send_goaway_and_close(ErrorCode::INTERNAL_ERROR, "Failed to emplace new pushed stream context");
             return;
         }
@@ -1279,12 +1279,12 @@ public:
                 // send_rst_stream retires this node before notifying the application.
                 send_rst_stream(promised_stream_id, ErrorCode::REFUSED_STREAM, "Push rejected by application");
             } else {
-                // QB_LOG_WARN_PA(this->getName(), "Application tried to reject push for stream " << promised_stream_id
-                //              << " but it was not in RESERVED_REMOTE state. Current state: " << static_cast<int>(it->second.state));
+                // The stream is no longer reserved.
+                // This rejection path cannot reset it.
             }
         } else {
-            // QB_LOG_WARN_PA(this->getName(), "Application tried to reject push for unknown/already cleaned stream ID: " <<
-            // promised_stream_id);
+            // There is no stream entry for this ID.
+            // No reset is sent.
         }
     }
 
@@ -1340,7 +1340,7 @@ public:
         }
         for (auto it = _pending_pushed_streams.begin(); it != _pending_pushed_streams.end();) {
             if (it->first > goaway_event.payload.last_stream_id) {
-                // LOG_WARN_PA("ClientHttp2Protocol", "[HTTP/2 Client] Pending PUSH stream " << it->first << " cancelled by GOAWAY.");
+                // Drop entries beyond the last stream ID in GOAWAY.
                 // These streams were never fully "opened" to the app, so just remove.
                 // No response to dispatch.
                 it = _pending_pushed_streams.erase(it);
@@ -1359,16 +1359,16 @@ public:
         // An error GOAWAY ended the connection above (FramerBase::not_ok(), which has the qb-io transport close). A NO_ERROR
         // one is a graceful shutdown.
         if (goaway_event.payload.error_code == ErrorCode::NO_ERROR) {
-            // For graceful shutdown, we might wait for active streams to complete or set a timer.
-            // For now, if graceful, just mark that we received it. The IO layer might have its own logic.
-            // If no streams are active that are <= last_stream_id, we can close.
+            // The GOAWAY already prevents new requests. Check whether
+            // any client stream covered by the peer is still open.
+            // The result selects immediate closure or a drain.
             if (are_all_relevant_streams_closed(goaway_event.payload.last_stream_id)) {
-                // LOG_INFO_PA("ClientHttp2Protocol", "[HTTP/2 Client] Graceful GOAWAY received and all relevant streams are closed. Signaling
-                // connection closure.");
+                // No covered request remains.
+                // Ask the transport to close cleanly.
                 this->FramerBase::not_ok(ErrorCode::NO_ERROR); // Signal a clean shutdown to the transport
             } else {
-                // LOG_INFO_PA("ClientHttp2Protocol", "[HTTP/2 Client] Graceful GOAWAY received, but some streams <= last_stream_id are still
-                // active. Waiting for them to complete.");
+                // At least one request can still finish.
+                // Leave the connection open for its response.
                 _graceful_shutdown_initiated = true; // Protocol will check this later
             }
         }
@@ -1379,8 +1379,8 @@ public:
     on(Http2FrameData<WindowUpdateFrame> wu_event) {
         LOG_HTTP_TRACE_PA(wu_event.header.get_stream_id(),
                           "Client: Received WINDOW_UPDATE frame with increment " << wu_event.payload.window_size_increment);
-        // LOG_DEBUG_PA("ClientHttp2Protocol", "[HTTP/2 Client] Received WINDOW_UPDATE frame on stream " << wu_event.header.get_stream_id()
-        //           << " with increment " << wu_event.payload.window_size_increment);
+        // Stream zero updates the connection window.
+        // A nonzero stream ID selects a single request.
 
         if (wu_event.payload.window_size_increment == 0) { // a guard: the frame layer refuses it first (on_stream_frame_error)
             LOG_HTTP_ERROR_PA(wu_event.header.get_stream_id(), "Client: WINDOW_UPDATE with 0 increment");
@@ -1400,7 +1400,7 @@ public:
                 return;
             }
             _connection_send_window += wu_event.payload.window_size_increment;
-            // LOG_DEBUG_PA("ClientHttp2Protocol", "[HTTP/2 Client] Connection send window updated to " << _connection_send_window);
+            // The new credit is available to every waiting stream.
 
             // The streams that hold request data they could not send are asked to send it in the order each began to
             // hold it -- first to wait, first served --, read from the stream map's list of them: as many streams as hold
@@ -1435,16 +1435,16 @@ public:
                 if (is_idle_stream(wu_event.header.get_stream_id())) { // either parity (RFC 9113 §5.1)
                     this->send_goaway_and_close(ErrorCode::PROTOCOL_ERROR, "WINDOW_UPDATE frame received on idle stream");
                 }
-                // LOG_WARN_PA("ClientHttp2Protocol", "[HTTP/2 Client] WINDOW_UPDATE for unknown or closed stream " <<
-                // wu_event.header.get_stream_id()); As per RFC 9113, Section 6.9: WINDOW_UPDATE can be received for a stream in the "closed"
-                // state, as frames might cross paths. It SHOULD NOT be considered an error. For "half-closed (remote)" or "closed" state, it's
-                // fine. If truly unknown (never existed or hard-closed long ago), it might be an issue, but spec says be tolerant.
+                // The stream map also omits closed streams. A window update
+                // can cross a close on the wire. Ignore that late update.
+                // The idle case above is different. The connection ends
+                // because that stream has never opened.
                 return;
             }
             Http2ClientStream &stream = *stream_ptr;
 
             if (stream.state == Http2StreamConcreteState::IDLE) {
-                // LOG_ERROR_PA("ClientHttp2Protocol", "[HTTP/2 Client] WINDOW_UPDATE for stream " << stream.id << " in IDLE state.");
+                // An entry in the map can also be idle.
                 // This is a connection error according to RFC 9113 Sec 6.9
                 this->send_goaway_and_close(ErrorCode::PROTOCOL_ERROR, "WINDOW_UPDATE for idle stream");
                 return;
@@ -1458,8 +1458,8 @@ public:
                 return;
             }
             stream.peer_window_size += wu_event.payload.window_size_increment;
-            // LOG_DEBUG_PA("ClientHttp2Protocol", "[HTTP/2 Client] Stream " << stream.id << " peer window updated to " <<
-            // stream.peer_window_size);
+            // Only this stream gained credit.
+            // Retry its pending data without walking the other streams.
 
             if (stream.has_pending_data_to_send) {
                 try_send_pending_data_for_stream(stream.id, stream);
@@ -2059,7 +2059,7 @@ private:
     /**
      * @brief Check if all relevant streams are closed
      * @param last_peer_stream_id Last peer stream ID
-     * @return true if all streams are closed
+     * @return True when no open, unreset client stream remains at or below the given ID.
      */
     [[nodiscard]] bool
     are_all_relevant_streams_closed(uint32_t last_peer_stream_id) const noexcept {
@@ -2081,7 +2081,7 @@ private:
      */
     void
     try_close_stream_context(Http2ClientStream &stream_ref, ErrorCode reason = ErrorCode::NO_ERROR, const std::string &message = "") {
-        // FIX: Use reason and message for logging (previously unused TODO)
+        // Log a close reason only when an error has a message.
         if (reason != ErrorCode::NO_ERROR && !message.empty()) {
             LOG_HTTP_DEBUG_PA(stream_ref.id, "Closing stream with reason: " << static_cast<int>(reason) << " (" << message << ")");
         }
@@ -2633,7 +2633,7 @@ private:
      *        without a GOAWAY (Huly QB-1270); the checks on a frame's header alone did not come here at all.
      * @param reason Error code
      * @param message Error message
-     * @param stream_id_context The frame's stream, 0 for stream 0
+     * The frame layer also passes a stream ID. This handler reports a connection error.
      */
     void
     handle_framer_detected_error(ErrorCode reason, const std::string &message, uint32_t /*stream_id_context*/) {
@@ -3241,20 +3241,20 @@ private:
                 }
             }
         }
-        // Also consider _pending_pushed_streams if they count towards a limit before full activation
-        // For client checking MAX_CONCURRENT_STREAMS from server (for pushes), active + pending reserved pushes matter.
+        // The count comes from the stream map alone.
+        // The parity test selects pushes or client requests.
         if (server_initiated_check) {
-            // The _pending_pushed_streams are already accounted for when they are moved to _client_streams in RESERVED_REMOTE state.
-            // So, iterating _client_streams with state != IDLE/CLOSED is sufficient.
+            // A reserved remote stream in this map already passed the state test.
+            // Counting it again would inflate the result.
         }
         return count;
     }
 
     /**
-     * @brief Try to close stream context by stream ID
-     * @param stream_id_param Stream ID
-     * @param reason Error code
-     * @param message Optional error message
+     * @details PING belongs to the connection. The handler echoes
+     * the eight opaque bytes of a request in an acknowledgement.
+     * The reply shares its queue limit with other control frames.
+     * An acknowledgement ends the exchange.
      */
 
     /**
@@ -3279,8 +3279,8 @@ private:
                 this->send_goaway_and_close(ErrorCode::ENHANCE_YOUR_CALM, "Excessive PING control frames (server flood)");
             }
         }
-        // If this is a PING response (ACK flag set), we can ignore it or handle it
-        // For now, we just ignore PING responses
+        // An ACK is already a reply. Sending another would start
+        // an endless exchange of acknowledgements.
     }
 
     /**

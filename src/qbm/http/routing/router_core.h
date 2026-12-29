@@ -15,10 +15,10 @@
  */
 #pragma once
 
-#include <algorithm>  // For std::copy, std::reverse (though reverse not used here currently)
-#include <functional> // For std::function (used for _on_request_finalized_callback)
-#include <memory>     // For std::shared_ptr, std::weak_ptr, std::enable_shared_from_this, std::make_shared
-#include <optional>   // For std::optional (used in MatchedRouteInfo)
+#include <algorithm>  // Standard algorithms
+#include <functional> // std::function for the response callback
+#include <memory>     // std::shared_ptr, std::make_shared and std::enable_shared_from_this
+#include <optional>   // RadixTree::match returns an optional match.
 #include <string>     // For std::string
 #include <tuple>      // For std::make_tuple (take_contents)
 #include <utility>    // For std::move
@@ -28,12 +28,12 @@
 #include "../logger.h"          // For LOG_HTTP_DEBUG, LOG_HTTP_ERROR, LOG_HTTP_TRACE
 #include "../request.h"         // For qb::http::Request
 #include "../response.h"        // For qb::http::Response
-#include "../types.h"           // For qb::http::method, http_status constants, HookPoint
+#include "../types.h"           // qb::http::method and qb::http::status
 #include "../utility.h"         // For qb::http::utility::decode_path_component
 #include "./async_task.h"       // For IAsyncTask
 #include "./context.h"          // For Context
 #include "./handler_node.h"     // For IHandlerNode
-#include "./middleware.h"       // For MiddlewareTask (potentially if global middleware were adapted differently)
+#include "./middleware.h"       // Middleware interfaces
 #include "./observer.h"         // For IRequestObserver (Router::add_observer)
 #include "./radix_tree.h"       // For RadixTree
 #include "./route.h"            // For RouteLambdaTask (used in default 404 handler)
@@ -186,9 +186,9 @@ private:
 public:
     /**
      * @brief Constructs the `RouterCore`.
-     * @param on_request_finalized_cb A callback function that the `Context` will invoke when its processing
-     *                                is fully finalized (e.g., after the response is sent or it's cancelled).
-     *                                This is typically used by the server to manage session lifecycle or send data.
+     * @param on_request_finalized_cb Callback for a completed response.
+     *                                Router supplies the function that hands the response
+     *                                to the session when the context is finalized.
      */
     explicit RouterCore(std::function<void(Context<SessionType> &)> on_request_finalized_cb)
         : _on_request_finalized_callback(std::move(on_request_finalized_cb)) {
@@ -507,7 +507,7 @@ public:
         if (!tasks_to_execute || tasks_to_execute->empty()) {
             ctx->adopt_task_chain_for_hooks(std::move(tasks_to_execute));
             // This is a critical state: no tasks for a matched route or even for 404.
-            // Should ideally not happen if compile_default_not_found_handler ensures a task.
+            // The compiled 404 chain includes a handler even when no middleware was supplied.
             LOG_HTTP_ERROR("Router critical error: No task chain available for " << std::to_string(request_method) << " " << request_path_sv);
             ctx->response().status() = qb::http::status::INTERNAL_SERVER_ERROR;
             ctx->response().body()   = "Router critical error: No task chain available.";
@@ -517,7 +517,7 @@ public:
             return ctx;
         }
 
-        // Context<SessionType>::log_task_chain_snapshot(*tasks_to_execute, "Initial routing decision", 0); // Removed debug log
+        // A pre-handler hook can complete the context before its first task runs.
 
         if (!ctx->_lc.has_hooks) {
             ctx->set_task_chain_and_start(std::move(tasks_to_execute));
@@ -555,7 +555,7 @@ private:
                                     std::exchange(_global_prefix_tasks_for_special_handlers, {}), std::exchange(_user_defined_error_chain, {}),
                                     std::exchange(_router_lifecycle_hooks, {}), std::exchange(_observers, {}));
         _user_error_chain_explicitly_set = false;
-        compile_default_not_found_handler({}); // Re-compile 404 with no global tasks for now.
+        compile_default_not_found_handler({}); // Restore the default 404 chain without global middleware.
         compile_default_method_not_allowed_handler({});
         return held;
     }

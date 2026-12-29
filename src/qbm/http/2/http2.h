@@ -1118,7 +1118,7 @@ private:
 public:
     /**
      * @brief Handle HTTP/1.1 request
-     * @param msg HTTP/1.1 request message
+     * @param request Incoming HTTP/1.1 request.
      */
     void
     on(qb::http::Request &&request) {
@@ -1151,7 +1151,7 @@ private:
         auto context = router().route(this->shared_from_this(), std::move(request));
         if (!context) {
             LOG_HTTP_WARN_PA(this->id(), "HTTP/1.1 request not routed, disconnecting.");
-            end_session(qb::http::DisconnectedReason::Undefined); // Consider a more specific reason like NoRouteFound
+            end_session(qb::http::DisconnectedReason::Undefined); // No context was returned.
         } else if (_connection_left) {
             context->cancel(*_connection_left); // under the handler, as a stream's below (Huly QB-1402)
         } else {
@@ -1162,7 +1162,7 @@ private:
 public:
     /**
      * @brief Handle HTTP/2 request
-     * @param req HTTP request
+     * @param request Incoming HTTP/2 request.
      * @param stream_id HTTP/2 stream identifier
      */
     void

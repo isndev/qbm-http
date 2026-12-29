@@ -12,10 +12,10 @@
  * Each qb listener / VirtualCore is strictly mono-thread; HTTP sessions
  * registered on a given listener are never accessed concurrently. The
  * `RateLimitMiddleware` therefore stores its client map without any
- * locking.  If the same middleware instance is shared across multiple
- * listeners (e.g. a multi-core server), each listener must own its own
- * instance &mdash; use the `make_rate_limit_middleware` factory per
- * `io_handler` rather than as a static singleton.
+ * locking. Each listener in a multi-core server needs its own instance.
+ * Use the `rate_limit_middleware` factory to create one per `io_handler`.
+ * Keep that instance on its listener so that all requests on the
+ * listener share the same counters.
  *
  * @author qb - C++ Actor Framework
  * @copyright Copyright (c) 2011-2026 qb - isndev (cpp.actor)
@@ -98,8 +98,8 @@ public:
 
     /**
      * @brief Sets the duration of the time window for rate limiting.
-     * @tparam DurationRep The representation type of the duration (e.g., `long long`).
-     * @tparam DurationPeriod The period of the duration (e.g., `std::milli`, `std::ratio<1>`).
+     * The setter accepts a qb::duration. A compatible chrono duration
+     * converts to that type at the call site.
      * @param window_val The duration of the time window (e.g., `std::chrono::seconds(60)`).
      * @return Reference to this `RateLimitOptions` instance for chaining.
      */

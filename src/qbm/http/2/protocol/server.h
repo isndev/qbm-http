@@ -219,7 +219,7 @@ private:
 
     // Peer (Client) Settings
     uint32_t _initial_peer_window_size    = DEFAULT_SETTINGS_INITIAL_WINDOW_SIZE;    ///< Client's initial window size
-    uint32_t _peer_max_concurrent_streams = DEFAULT_SETTINGS_MAX_CONCURRENT_STREAMS; ///< Max concurrent streams from client
+    uint32_t _peer_max_concurrent_streams = DEFAULT_SETTINGS_MAX_CONCURRENT_STREAMS; ///< Client limit on active server pushes.
     uint64_t _peer_max_header_list_size   = DEFAULT_SETTINGS_MAX_HEADER_LIST_SIZE;   ///< Max header list size client accepts
     bool     _peer_allows_push            = true;                                    ///< Whether client allows server push
     /// The largest stream the server has reserved with a PUSH_PROMISE: a promised stream exceeds it (RFC 9113 §5.1.1).
@@ -259,9 +259,9 @@ private:
 
     int64_t _connection_bytes_consumed_since_last_window_update = 0; ///< Bytes consumed for window update
 
-    // Add as a private member to ServerHttp2Protocol class
-    // private:
-    //    bool _debug_send_padded_data = false; // Set to true to test sending padded DATA frames
+    // Response DATA uses the body bytes directly.
+    // The sender splits them at the frame and window limits.
+    // It sets END_STREAM on the last piece unless trailers follow.
 
 public:
     /**
@@ -282,12 +282,12 @@ public:
      * @param value Header field value
      * @return true if valid, false if contains forbidden characters
      *
-     * SECURITY FIX: Implements validation that was marked as TODO in the code.
-     * According to RFC 9113:
-     * - Header names must not contain uppercase letters (should be lowercase)
-     * - Neither name nor value may contain NUL (0x00), CR (0x0D), or LF (0x0A)
-     * - Values may contain TAB (0x09) but no other control characters (0x00-0x1F)
-     * - Names must be valid token strings (no separators like : , ; etc.)
+     * HeaderValidator checks both parts of each regular field.
+     * The name must be a nonempty lowercase token.
+     * A value may contain an internal tab. Leading or trailing
+     * spaces and tabs are invalid, as are other control bytes.
+     * The validator also rejects DEL.
+     * Pseudo-headers have a separate path.
      */
     [[nodiscard]] static bool
     is_valid_header_field(const std::string &name, const std::string &value) noexcept {
@@ -383,7 +383,7 @@ public:
 
     /**
      * @brief Handle preface complete event
-     * @param event Preface complete event
+     * The event is a marker with no payload.
      */
     void
     on(qb::protocol::http2::PrefaceCompleteEvent /*event*/) {
@@ -924,8 +924,8 @@ public:
                     break;
 
                 case Http2SettingIdentifier::SETTINGS_ENABLE_CONNECT_PROTOCOL:
-                    // Implementation specific - store for extended CONNECT support
-                    // For now, just accept the value (already validated)
+                    // The settings validator has already checked this value.
+                    // The server has no extended CONNECT state to update here.
                     break;
 
                 default:
@@ -1063,7 +1063,7 @@ public:
 
     /**
      * @brief Handle PUSH_PROMISE frame (error case for server)
-     * @param pp_event PUSH_PROMISE frame event
+     * The frame type alone is enough to reject the request.
      */
     void
     on(Http2FrameData<PushPromiseFrame> /*pp_event*/) {
@@ -1274,7 +1274,7 @@ public:
             pong_frame.header.type  = static_cast<uint8_t>(FrameType::PING);
             pong_frame.header.flags = FLAG_ACK;
             pong_frame.header.set_stream_id(0);
-            // pong_frame.header.set_payload_length(HTTP2_PING_PAYLOAD_SIZE); // Length is implicit from PingFrame
+            // The PING writer takes the payload length from the opaque data.
             pong_frame.payload.opaque_data = ping_event.payload.opaque_data; // Echo opaque data
 
             if (!this->queue_control_reply(pong_frame)) [[unlikely]] {
@@ -1299,16 +1299,16 @@ public:
             this->send_goaway_and_close(ErrorCode::PROTOCOL_ERROR, "PRIORITY frame on stream 0 from client");
             return;
         }
-        // Any stream state (RFC 9113 §6.3); a self-dependency is ignored: RFC 9113 deprecates priority signals (§5.3.2).
-        // Store it in stream context if stream exists.
+        // A nonzero stream ID can carry PRIORITY in any state.
+        // Keep the supplied priority information on an existing stream.
         auto it = _server_streams.find(stream_id);
         if (it != _server_streams.end()) {
             it->second.priority_info = priority_event.payload.priority_data;
-            // TODO: Application/IO_Handler could be notified to adjust response sending priorities
-            // based on this explicit PRIORITY frame. This is an application integration point.
+            // This handler only updates the stored metadata.
+            // It sends no notification to the application.
         } else {
-            // PRIORITY for an unknown/closed stream. If it's for a stream ID we *could* create (new client stream),
-            // one could create a placeholder. For now, ignore if stream not found.
+            // A priority hint alone does not open a stream.
+            // Leave the stream table unchanged.
         }
     }
 
@@ -1484,11 +1484,11 @@ public:
             }
             Http2ServerStream &current_stream = after_body->second;
             if (current_stream.state == Http2StreamConcreteState::CLOSED) {
-                this->try_close_stream_context(stream_id); // Corrected call
+                this->try_close_stream_context(stream_id); // The body send closed the stream.
             }
         } else { // No body
             if (stream.state == Http2StreamConcreteState::CLOSED) {
-                this->try_close_stream_context(stream_id); // Corrected call
+                this->try_close_stream_context(stream_id); // No body remains to send.
             }
         }
 
@@ -1849,10 +1849,10 @@ public:
      *         INVALID_PROMISED_REQUEST for a request §8.4 does not allow, PEER_HEADER_LIST_SIZE_EXCEEDED for one past
      *         the client's SETTINGS_MAX_HEADER_LIST_SIZE (§6.5.2, Huly QB-1240), CONNECTION_INACTIVE once a GOAWAY was
      *         received (§6.8) or sent, the shutdown notice included -- each a refusal a retry cannot change, judged
-     *         first -- and last PEER_CONCURRENCY_LIMIT_REACHED, which only has to wait: the pushed streams the client's
-     *         SETTINGS_MAX_CONCURRENT_STREAMS counts -- those a response opened, not those reserved (§5.1.2) -- fill it
-     *         (Huly QB-1202). A promise made under it reserves its stream; its response (send_response()) waits for
-     *         room while the limit has none.
+     *         first. PEER_CONCURRENCY_LIMIT_REACHED can mean either that the server holds its limit of pushes
+     *         including reservations, or that open pushes fill the concurrency limit set by the client.
+     *         A promise reserves a stream. Its response waits for room under the client limit
+     *         before opening that stream.
      */
     [[nodiscard]] std::optional<PushPromiseFailureReason>
     send_push_promise(uint32_t associated_stream_id, uint32_t promised_stream_id, qb::http::Request promised_request) {
@@ -1877,13 +1877,13 @@ public:
         // A PUSH_PROMISE goes on a stream the client opened (RFC 9113 §8.4): a pushed stream was accepted (Huly QB-1191).
         auto it_assoc_stream = (associated_stream_id & 1u) != 0u ? _server_streams.find(associated_stream_id) : _server_streams.end();
         if (it_assoc_stream == _server_streams.end()) {
-            // QB_LOG_WARN_PA(this->getName(), "Server: PUSH_PROMISE for non-existent associated stream " << associated_stream_id);
+            // The associated stream must exist and have an odd ID.
             return PushPromiseFailureReason::INVALID_ASSOCIATED_STREAM;
         }
 
         if (it_assoc_stream->second.state != Http2StreamConcreteState::OPEN
             && it_assoc_stream->second.state != Http2StreamConcreteState::HALF_CLOSED_REMOTE) {
-            // QB_LOG_WARN_PA(this->getName(), "Server: PUSH_PROMISE on associated stream " << associated_stream_id << " not in valid state.");
+            // Only OPEN and HALF_CLOSED_REMOTE allow a promise here.
             return PushPromiseFailureReason::INVALID_ASSOCIATED_STREAM;
         }
 
@@ -1943,7 +1943,7 @@ public:
         // Emplace the stream
         auto emp_res = _server_streams.emplace(promised_stream_id, std::move(promised_stream));
         if (!emp_res.second) {
-            // QB_LOG_ERROR_PA(this->getName(), "Server: Failed to emplace promised stream " << promised_stream_id << " context.");
+            // The stream ID was already in use. No promise has been written.
             return PushPromiseFailureReason::INTERNAL_ERROR;
         }
 
@@ -1960,8 +1960,8 @@ public:
         if (!this->send_push_promise_with_continuation(associated_stream_id, promised_stream_id, std::move(encoded_headers))
             || !this->ok()) {                          // Check if the send operation itself failed (e.g. underlying transport error)
             _server_streams.erase(promised_stream_id); // Clean up if send failed
-            // The not_ok() might have been set by the transport, leading to CONNECTION_INACTIVE on next attempt
-            return PushPromiseFailureReason::CONNECTION_INACTIVE; // Or a more generic send error
+            // The caller receives the same result for a failed write and a stopped connection.
+            return PushPromiseFailureReason::CONNECTION_INACTIVE; // The reservation is gone.
         }
         _last_promised_stream_id = promised_stream_id;
         LOG_HTTP_INFO_PA(associated_stream_id, "Server: Sending PUSH_PROMISE for promised_stream_id " << promised_stream_id);
@@ -2312,9 +2312,9 @@ private:
     initialize_our_settings_map() {
         _our_settings.clear();
         _our_settings[Http2SettingIdentifier::SETTINGS_HEADER_TABLE_SIZE] = hpack::HPACK_DEFAULT_MAX_TABLE_SIZE;
-        _our_settings[Http2SettingIdentifier::SETTINGS_ENABLE_PUSH]       = 0; // Server disables push by default
-        // Use lower default for DDoS protection (can be increased if needed)
-        _our_settings[Http2SettingIdentifier::SETTINGS_MAX_CONCURRENT_STREAMS] = 50; // Max streams we allow client to open (reduced from 100)
+        _our_settings[Http2SettingIdentifier::SETTINGS_ENABLE_PUSH]       = 0; // This is the setting sent to the client.
+        // The server limits the streams a client can open concurrently.
+        _our_settings[Http2SettingIdentifier::SETTINGS_MAX_CONCURRENT_STREAMS] = 50; // Client request limit.
         _our_settings[Http2SettingIdentifier::SETTINGS_INITIAL_WINDOW_SIZE]    = DEFAULT_SETTINGS_INITIAL_WINDOW_SIZE;
         _our_settings[Http2SettingIdentifier::SETTINGS_MAX_FRAME_SIZE]         = DEFAULT_SETTINGS_MAX_FRAME_SIZE;
         // The bound the decoder enforces (set in reset()), advertised: the default, unlimited, told clients a list of
@@ -2441,10 +2441,10 @@ private:
      */
     bool
     process_complete_header_block(Http2ServerStream &stream, bool is_trailers_block) {
-        // Debug: Log raw HPACK bytes (removed in production)
+        // Decode the assembled block before interpreting its fields.
 
-        // QB_LOG_TRACE_PA(this->getName(), "Stream " << stream.id << ": Processing complete header block (is_trailers=" << is_trailers_block <<
-        // ")");
+        // The same decoder handles initial headers and trailers.
+        // Each block has its own field and size checks.
         qb::http::Headers current_headers_decoded; // Decoded headers for this block
         bool              possibly_incomplete_hpack = false;
         bool              over_header_list_size     = false;
@@ -2683,12 +2683,12 @@ private:
                     fields_over_limits = true; // answered 431 once the section is known well-formed
                     continue;
                 }
-                // To the request's trailers(), and its header fields for 3.x (Huly QB-1073).
+                // Store the trailer in the trailer section and the request header map.
                 qb::http::detail::store_received_trailer(stream.assembled_request, name, value);
             }
 
-            // As per RFC 9113, a trailer section's final frame MUST contain END_STREAM.
-            // stream.end_stream_received should have been set by the on(HeadersFrame/ContinuationFrame) that had END_HEADERS and END_STREAM.
+            // The HEADERS frame that began the trailers must carry END_STREAM.
+            // A final CONTINUATION can supply END_HEADERS separately.
             if (!stream.end_stream_received) {
                 this->send_provoked_rst_stream(stream.id, ErrorCode::PROTOCOL_ERROR, "Trailers HEADERS block did not end the stream.");
                 return false;
@@ -2703,9 +2703,9 @@ private:
                 return false;
             }
 
-            // If the request headers and body (if any) were already processed and dispatched,
-            // these trailers are supplementary. The application might need a way to access them post-dispatch.
-            // If not yet dispatched (e.g. END_STREAM came only with trailers), dispatch now.
+            // These fields are already part of the assembled request.
+            // Dispatch it once after the trailer and length checks pass.
+            // The application receives the trailers with the request.
             if (stream.request_dispatched == false && stream.end_stream_received) {
                 this->dispatch_complete_request(stream.id, stream);
             }
@@ -2725,17 +2725,17 @@ private:
      */
     bool
     send_response_body(Http2ServerStream &stream, const qb::http::Response &http_response) {
-        // This function is called after initial HEADERS are sent.
-        // stream.response_to_send should already be populated by the calling send_response function.
-        // stream.send_buffer_offset should be 0 if this is the first attempt for this body.
+        // The initial headers are out. send_response() has saved the response
+        // and reset its body offset. If a window closes, the stream keeps
+        // the response and the offset needed to resume.
         const uint32_t stream_id = stream.id;
 
-        const auto &body_pipe     = http_response.body().raw(); // Use http_response passed in, which should be same as stream.response_to_send
+        const auto &body_pipe     = http_response.body().raw(); // Initial body bytes.
         std::size_t body_size     = body_pipe.size();
         const char *body_data_ptr = body_pipe.data();
 
-        // send_buffer_offset tracks progress within stream.response_to_send.body(), which is http_response.body()
-        // uint32_t sent_bytes_this_function_call = 0; // Tracks what this specific call achieves
+        // The offset counts bytes already queued across calls.
+        // Both the first attempt and a resumed write use it.
 
         // stream.is_trailers was set by send_response(): the response has a trailer section.
 
@@ -2749,8 +2749,8 @@ private:
         while (stream.send_buffer_offset < body_size) {
             if (stream.peer_window_size <= 0 || _connection_send_window <= 0) {
                 stream.has_pending_data_to_send = true; // Mark that body data remains unsent
-                // QB_LOG_DEBUG_PA(this->getName(), "Server Stream " << stream.id << ": Send body blocked by flow control. Offset: " <<
-                // stream.send_buffer_offset);
+                // Both windows must have credit before another DATA frame
+                // can be sent. Keep the offset for the next attempt.
                 return true; // Successfully buffered/marked pending, not a protocol error
             }
 
@@ -2764,8 +2764,8 @@ private:
 
             if (chunk_size == 0 && (body_size - stream.send_buffer_offset) > 0) {
                 stream.has_pending_data_to_send = true;
-                // QB_LOG_DEBUG_PA(this->getName(), "Server Stream " << stream.id << ": Send body blocked by zero chunk_size. Offset: " <<
-                // stream.send_buffer_offset);
+                // No bytes fit in this chunk.
+                // Keep the remaining body pending.
                 return true;
             }
             if (chunk_size == 0 && body_size == 0 && stream.send_buffer_offset == 0) { // Empty body case
@@ -2806,7 +2806,7 @@ private:
             if (header_to_send.flags & FLAG_END_STREAM) {
                 stream.end_stream_sent = true;
                 stream.state           = Http2StreamConcreteState::HALF_CLOSED_LOCAL;
-                // QB_LOG_DEBUG_PA(this->getName(), "Server Stream " << stream.id << ": END_STREAM sent with DATA in send_response_body.");
+                // The last DATA frame closed the local side.
             }
 
             if (stream.end_stream_sent && !stream.is_trailers) {
@@ -2814,8 +2814,8 @@ private:
             }
         }
 
-        // After loop: if all body is sent (offset == size) and there are trailers, trailers will be handled by try_send_pending_data or a
-        // dedicated trailer send call. If not all body is sent, has_pending_data_to_send is already true.
+        // Record whether any body bytes remain.
+        // Trailers have a separate flag and can follow an empty body.
         if (stream.send_buffer_offset == body_size) {
             stream.has_pending_data_to_send = false; // All *body* data processed by this function or was empty.
                                                      // If trailers are present, `is_trailers` will trigger next step.
@@ -2823,11 +2823,11 @@ private:
             stream.has_pending_data_to_send = true; // Still more body data to send later.
         }
 
-        // If trailers are expected and all body data has been sent by this function.
-        // The actual sending of trailers is usually handled by try_send_pending_data_for_stream or a subsequent call.
+        // Send any trailers as soon as the body is complete.
+        // They end the stream even when the body was empty.
         if (stream.send_buffer_offset == body_size && stream.is_trailers && !stream.end_stream_sent) {
-            // QB_LOG_DEBUG_PA(this->getName(), "Server Stream " << stream_id_param << ": Body fully processed in send_response_body, trailers
-            // are pending."); At this point, try_send_pending_data_for_stream will pick up trailer sending.
+            // Sending trailers can close and erase the stream.
+            // Look it up again by ID before using it.
             try_send_pending_data_for_stream(stream_id, stream);
             auto after_trailers = _server_streams.find(stream_id);
             if (after_trailers == _server_streams.end()) {
@@ -2842,7 +2842,7 @@ private:
 
         if (stream.end_stream_sent && stream.end_stream_received) {
             stream.state = Http2StreamConcreteState::CLOSED;
-            // this->try_close_stream_context(stream.id); // Let send_response or try_send_pending handle final close context
+            // send_response() checks for a closed stream after this call returns.
         }
         return true; // Successfully sent what it could or marked pending
     }
@@ -2865,13 +2865,13 @@ private:
 
         if (this->ok() && this->_connection_active) {
             LOG_HTTP_DEBUG_PA(stream_id, "ServerHttp2Protocol: Dispatching complete request to application layer");
-            // Assemble qb::http::Request from stream.assembled_request
-            // The pseudo-headers should have already populated method and URI components.
-            // Body should be in stream.assembled_request.body()
-            // Trailers in stream.assembled_request.trailers() (and its header fields, Huly QB-1073)
-            // Create a final qb::http::Request object.
-            // For simplicity, let's assume stream.assembled_request is already mostly a qb::http::Request.
-            // If it's a different intermediate struct, copy/move to qb::http::Request here.
+            // The stream owns the request that the application will receive.
+            // Its method and URI come from the pseudo-headers.
+            // DATA frames supply the body, and the final header block
+            // can supply trailers. There is no separate request to build.
+            //
+            // Check the method and path, set the protocol version and parse
+            // the cookies before moving the request to the handler.
 
             // Ensure mandatory fields are present if not checked earlier during header processing
             if (stream.assembled_request.method() == qb::http::Method::Value::UNINITIALIZED || stream.assembled_request.uri().path().empty()) {
@@ -3212,14 +3212,14 @@ private:
     void
     try_send_pending_data_for_stream(uint32_t stream_id_param, Http2ServerStream &stream, bool one_frame = false) {
         if (!this->ok() || !_connection_active) {
-            // QB_LOG_WARN_PA(this->getName(), "Server Stream " << stream_id_param << ": Connection not OK or inactive in
-            // try_send_pending_data.");
+            // A stopped connection cannot resume a response.
+            // Leave its queued data alone.
             return;
         }
 
         if (stream.state != Http2StreamConcreteState::OPEN && stream.state != Http2StreamConcreteState::HALF_CLOSED_REMOTE) {
-            // QB_LOG_DEBUG_PA(this->getName(), "Server Stream " << stream_id_param << ": Attempt to send pending data but stream not in OPEN or
-            // HALF_CLOSED_LOCAL state. Current state: " << static_cast<int>(stream.state));
+            // Only OPEN and HALF_CLOSED_REMOTE allow more output.
+            // In both states the local side is still open.
             return;
         }
 
@@ -3239,8 +3239,8 @@ private:
 
             while (stream.send_buffer_offset < total_body_size) {
                 if (stream.peer_window_size <= 0 || this->_connection_send_window <= 0) {
-                    // QB_LOG_DEBUG_PA(this->getName(), "Server Stream " << stream_id_param << ": Send pending body blocked by flow control.
-                    // PeerWin: " << stream.peer_window_size << " ConnWin: " << this->_connection_send_window);
+                    // Either window can stop a resumed send.
+                    // Keep the offset until credit is available.
                     stream.has_pending_data_to_send = true; // Ensure it's still marked
                     return;                                 // Blocked, will retry later
                 }
@@ -3249,8 +3249,8 @@ private:
                     {static_cast<uint32_t>(stream.peer_window_size), static_cast<uint32_t>(this->_connection_send_window),
                      this->FramerBase::get_peer_max_frame_size(), one_frame ? turn_octets : std::numeric_limits<uint32_t>::max()});
                 if (max_chunk_size == 0) {
-                    // QB_LOG_DEBUG_PA(this->getName(), "Server Stream " << stream_id_param << ": Max chunk size is 0 for pending body, cannot
-                    // send.");
+                    // The chunk limit leaves no room for DATA.
+                    // The body stays pending.
                     stream.has_pending_data_to_send = true; // Still effectively blocked
                     return;
                 }
@@ -3265,9 +3265,9 @@ private:
                 if (current_chunk_size == 0 && remaining_body_to_send == 0)
                     break; // All body sent
 
-                // START PADDING LOGIC MODIFICATION FOR SERVER DATA FRAMES
+                // The sender builds the DATA payload from the body slice below.
                 uint8_t pad_length_s  = 0;
-                bool    add_padding_s = false; // Use the debug flag
+                bool    add_padding_s = false; // There is no runtime switch here.
 
                 if (add_padding_s && current_chunk_size > 0) {
                     uint32_t max_payload_without_pad_field_s = this->FramerBase::get_peer_max_frame_size() - 1;
@@ -3292,7 +3292,7 @@ private:
                 // Populate payload directly with data chunk
                 data_frame_event.payload.data_payload.assign(body_data_ptr + stream.send_buffer_offset,
                                                              body_data_ptr + stream.send_buffer_offset + current_chunk_size);
-                // END PADDING LOGIC MODIFICATION FOR SERVER DATA FRAMES
+                // The payload contains exactly current_chunk_size bytes.
 
                 body_fully_sent_or_empty = (stream.send_buffer_offset + current_chunk_size == total_body_size);
 
@@ -3313,7 +3313,7 @@ private:
                 stream.peer_window_size -= current_chunk_size;
                 this->_connection_send_window -= current_chunk_size;
                 response_data_written(stream);
-                // REVERTED PADDING LOGIC (flow control decrement)
+                // The frame header consumes no window credit.
 
                 if (data_frame_event.header.flags & FLAG_END_STREAM) {
                     stream.state                    = Http2StreamConcreteState::HALF_CLOSED_LOCAL;
@@ -3334,7 +3334,7 @@ private:
 
         // Part 2: Handle trailers if all body data is sent, trailers are expected, and END_STREAM not yet sent
         if (body_fully_sent_or_empty && stream.is_trailers && !stream.end_stream_sent) {
-            // QB_LOG_DEBUG_PA(this->getName(), "Server Stream " << stream_id_param << ": All body sent, proceeding to send trailers.");
+            // The trailer block ends the response even when it has no fields.
 
             // Exactly the fields the `trailer` header announces, which send_response() kept out of
             // the leading HEADERS (Huly QB-1058), then the response's trailers() (Huly QB-1073).
@@ -3352,22 +3352,22 @@ private:
                 stream.state           = Http2StreamConcreteState::HALF_CLOSED_LOCAL;
                 stream.end_stream_sent = true;
                 stream.is_trailers     = false; // Trailers have been handled
-                // QB_LOG_DEBUG_PA(this->getName(), "Server Stream " << stream_id_param << ": Trailers sent with END_STREAM.");
+                // The local side has finished sending trailers.
             } else {
-                // QB_LOG_ERROR_PA(this->getName(), "Server Stream " << stream_id_param << ": Send failed for trailers frame.");
-                // If send failed, stream.end_stream_sent remains false, stream.is_trailers remains true.
-                // The stream will be re-attempted or errored out by other mechanisms.
+                // The write failed. Leave the trailer and end flags unchanged.
+                // Return before the close check below, which requires
+                // a successful END_STREAM.
                 return;
             }
         }
 
         // Final check for stream closure
         if (stream.end_stream_sent) {
-            // QB_LOG_DEBUG_PA(this->getName(), "Server Stream " << stream_id_param << ": END_STREAM is sent. Current state: " <<
-            // static_cast<int>(stream.state) << ", end_stream_received: " << stream.end_stream_received);
+            // A local end alone leaves the remote side open.
+            // Once both sides have ended the stream can be retired.
             if (stream.state == Http2StreamConcreteState::HALF_CLOSED_LOCAL && stream.end_stream_received) {
                 stream.state = Http2StreamConcreteState::CLOSED;
-                // QB_LOG_DEBUG_PA(this->getName(), "Server Stream " << stream_id_param << ": State changed to CLOSED.");
+                // Both ends have now been recorded.
             }
             try_close_stream_context(stream_id_param);
         }
@@ -3604,7 +3604,7 @@ private:
      *        with a RST_STREAM of that stream and the connection closed without a GOAWAY (Huly QB-1270).
      * @param reason Error code
      * @param message Error description
-     * @param stream_id_context The frame's stream, 0 for stream 0
+     * The frame layer supplies a stream ID, which this connection error handler ignores.
      */
     void
     handle_framer_detected_error(ErrorCode reason, const std::string &message, uint32_t /*stream_id_context*/) {
@@ -3649,7 +3649,7 @@ private:
      *
      * Server-specific implementation to check if graceful shutdown can complete.
      *
-     * @param last_known_stream_id Last stream ID from GOAWAY
+     * The caller supplies a stream ID. The drain checks the remaining stream table directly.
      * @return true if all relevant streams are closed
      */
     [[nodiscard]] bool
@@ -3669,7 +3669,7 @@ private:
             }
             return true;
         }
-        return false; // Not in graceful shutdown or no streams to check in that context
+        return false; // A graceful shutdown has not started.
     }
 
     /**

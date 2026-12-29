@@ -677,11 +677,11 @@ llm/qbm-http.llm.md	src/qbm/http/redirect.h:236-361	3d9b7146483a	REQUEST(Request
 llm/qbm-http.llm.md	src/qbm/http/redirect.h:26-44	fe4a7a7db897	struct RedirectOptions {
 llm/qbm-http.llm.md	src/qbm/http/redirect.h:98-181	a84cba3d3bb2	launch(Request &request) {
 llm/qbm-http.llm.md	src/qbm/http/routing/async_task.h:103-126	4c8620673d9e	struct RouteNameArena {
-llm/qbm-http.llm.md	src/qbm/http/routing/context.h:1481-1593	1a1b952debe8	cancel() noexcept {
+llm/qbm-http.llm.md	src/qbm/http/routing/context.h:1481-1593	d3ce589bb751	cancel() noexcept {
 llm/qbm-http.llm.md	src/qbm/http/routing/context.h:1672-1672	1cb1402a3eb0	begin_stream() {
 llm/qbm-http.llm.md	src/qbm/http/routing/context.h:1825-1843	151d15ddf8d6	stream_beginning() const noexcept {
 llm/qbm-http.llm.md	src/qbm/http/routing/context.h:1850-1850	17b122ebc9ea	[[nodiscard]] std::shared_ptr<sse::Stream<SessionType>> begin_sse();
-llm/qbm-http.llm.md	src/qbm/http/routing/context.h:254-309	84ea5354d7d4	execute_hook_internal(HookPoint point) {
+llm/qbm-http.llm.md	src/qbm/http/routing/context.h:254-309	42ec6e9536fe	execute_hook_internal(HookPoint point) {
 llm/qbm-http.llm.md	src/qbm/http/routing/context.h:376-387	59e1173846c2	answer_watched_internal() {
 llm/qbm-http.llm.md	src/qbm/http/routing/context.h:735-735	8b64ffe0c86d	route_pattern() const noexcept {
 llm/qbm-http.llm.md	src/qbm/http/routing/context.h:859-862	24ecdf29b78c	add_lifecycle_hook(LifecycleHook hook_fn) {

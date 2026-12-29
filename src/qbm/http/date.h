@@ -86,9 +86,9 @@ namespace date {
 /**
  * @brief Parses a cookie date string into a `std::chrono::system_clock::time_point`.
  *
- * While RFC 6265 specifies that cookie dates should follow HTTP-date syntax, parsers
- * are often more lenient. This implementation currently uses the same parsing logic
- * as `parse_http_date` but could be adapted for stricter or more lenient RFC 6265 rules.
+ * Accepts the same formats as `parse_http_date`.
+ * Both functions use the same parser and return an empty optional
+ * when the input does not match a supported format.
  *
  * @param str The cookie date string_view to parse.
  * @return An `std::optional<std::chrono::system_clock::time_point>` if successful, `std::nullopt` otherwise.

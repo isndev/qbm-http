@@ -15,7 +15,7 @@
 #include "./date.h"    // For qb::http::date::parse_http_date, format_http_date
 #include "./utility.h" // For qb::http::utility::iequals, is_control
 
-#include <algorithm> // For std::find_if_not, std::transform
+#include <algorithm> // std::all_of and std::any_of
 // PERFORMANCE FIX: Removed <sstream> - no longer using std::ostringstream
 #include <stdexcept> // For std::runtime_error
 

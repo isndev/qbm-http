@@ -107,10 +107,10 @@ enum class AsyncTaskResult {
 };
 
 /**
- * @brief Callback to signal the completion of an asynchronous task.
+ * @see Context::complete for signaling the outcome of a task.
  */
-// template <typename Session> // This type alias seems unused with the new IAsyncTask model
-// using AsyncTaskCompletionCallback = std::function<void(Context<Session>& ctx, AsyncTaskResult result)>;
+// Handlers receive the context and report their result through it.
+// Middleware can also use the continuation described below.
 
 /**
  * @brief Defines the function signature for a user-defined HTTP route handler.
@@ -145,9 +145,9 @@ using RouteHandlerFn = std::function<void(std::shared_ptr<Context<SessionType>> 
  *
  * @tparam SessionType The type of the session object associated with the request context.
  * @param ctx A `std::shared_ptr<Context<SessionType>>` for the current request.
- * @param next A `std::function<void()>` callback. Invoking this function passes control to the
- *             next task in the processing chain. Middleware is responsible for eventually calling
- *             `ctx->complete()` with an appropriate result (often `AsyncTaskResult::CONTINUE` after `next()`).
+ * @param next One-shot continuation. Calling it signals CONTINUE for a pending
+ *             request. Complete the context yourself only if you skip next().
+ *             Repeated calls to next() are ignored.
  */
 template <typename SessionType>
 using MiddlewareHandlerFn = std::function<void(std::shared_ptr<Context<SessionType>> ctx, std::function<void()> next)>;
@@ -156,9 +156,9 @@ using MiddlewareHandlerFn = std::function<void(std::shared_ptr<Context<SessionTy
 // C++20/23 Concepts for Modern Template Constraints
 // ============================================================================
 
-// NOTE: route/middleware *callable* matching is done by the coroutine concepts in coro_task.h
-// (CoroRouteHandler / CoroMiddlewareHandler) — sync handlers convert directly to RouteHandlerFn /
-// MiddlewareHandlerFn (std::function) at the call boundary, so no extra concept is needed for them.
+// coro_task.h checks synchronous handlers with SyncRouteHandler and
+// SyncMiddleware. It uses CoroRouteHandler and CoroMiddlewareHandler
+// for callables that return a coroutine task.
 
 /**
  * @brief Concept for types that derive from a specific base class.

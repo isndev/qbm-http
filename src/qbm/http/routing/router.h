@@ -18,7 +18,7 @@
 #include <functional>  // For std::function (used in RouteHandlerFn, MiddlewareHandlerFn)
 #include <memory>      // For std::shared_ptr, std::make_shared, std::weak_ptr
 #include <string>      // For std::string
-#include <type_traits> // For std::enable_if_t, std::is_base_of_v
+#include <type_traits> // std::remove_cvref_t and std::is_member_function_pointer_v
 #include <utility>     // For std::forward, std::move
 #include <vector>      // For std::vector (used by some underlying components)
 
@@ -44,7 +44,7 @@ namespace qb::http {
  * - Applying middleware at global, group, or controller levels.
  * - Customizing 404 (Not Found) and general error handling.
  *
- * Routes must be defined and then `compile()` must be called before the router can process requests.
+ * The first request compiles the routes if the caller has not already done so.
  * Incoming requests are processed via the `route()` method.
  *
  * @tparam SessionType The type of the session object associated with the request `Context`.
@@ -80,9 +80,9 @@ public:
     /**
      * @brief Constructs a new `Router` instance.
      * Initializes the internal `RouterCore` and a root `RouteGroup`.
-     * The `on_request_finalized_cb` passed to `RouterCore` is a placeholder here;
-     * typically, a server implementation would provide a callback that uses the session
-     * from the context to send the response.
+     * The core receives a callback that hands the response to the session.
+     * It runs any pending pre-send hooks and uses send_response(ctx)
+     * or writes the response through the session output operator.
      */
     Router();
 
@@ -302,8 +302,8 @@ public:
 
     /**
      * @brief Finalizes all route definitions and compiles them into an efficient structure for matching.
-     * This method **must** be called after all routes, groups, controllers, and middleware
-     * have been defined and before the router is used to process any requests.
+     * Call this to compile before the first request. The router also compiles
+     * on demand when its route table is marked out of date.
      * Calling `compile()` again will recompile all routes.
      */
     void compile();
@@ -335,8 +335,8 @@ public:
 
     /**
      * @brief Clears all defined routes, groups, controllers, middleware, and custom handlers.
-     * Resets the router to its initial state. After clearing, `compile()` must be called again
-     * if new routes are defined before the router can process requests.
+     * Clearing installs a new root group and marks the routes for compilation.
+     * The next route() call compiles them unless compile() runs first.
      */
     void clear(); // not noexcept: re-creates the root group / default handlers (allocates)
 };
@@ -380,10 +380,10 @@ Router<SessionType>::Router()
             } else {
                 (*session_ptr) << ctx.response();
             }
-            // POST_RESPONSE_SEND hook would typically be called after this, by the session or IO layer upon write completion.
+            // The session controls when POST_RESPONSE_SEND runs.
         } else {
-            // Log warning if session is null: session might have disconnected before response could be sent.
-            // This would typically be handled by a proper logging framework.
+            // The session is gone. There is no recipient for the response
+            // and no pre-send hook to run here.
         }
     }))
     , _root_group(std::make_shared<RouteGroup<SessionType>>("")) { // Root group has an empty path prefix
@@ -619,9 +619,9 @@ Router<SessionType>::route(std::shared_ptr<SessionType> session, qb::http::Reque
         }
         return core->route_request(std::move(session), std::move(request));
     }
-    // Should not happen if constructor succeeded, but return nullptr as a fallback.
-    // Or, throw an exception indicating router is not properly initialized.
-    // For now, returning nullptr if _router_core is somehow null.
+    // The constructor creates the core. This fallback returns an empty
+    // context if there is no core to route the request. The caller
+    // can check the result before retaining it.
     return nullptr;
 }
 

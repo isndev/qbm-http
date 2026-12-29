@@ -20,7 +20,7 @@
 #include "./async_task.h"
 #include "./custom_route.h" // For ICustomRoute
 #include "./handler_node.h"
-#include "./types.h" // Contains the corrected RouteHandlerFn using std::shared_ptr<Context<SessionType>>
+#include "./types.h" // RouteHandlerFn
 
 #include <functional>
 #include <memory>
@@ -36,9 +36,9 @@ class RouterCore;
 template <typename SessionType>
 class Route;
 
-// RouteHandlerFn is now taken from ./types.h and should be the std::shared_ptr version
-// template <typename SessionType>
-// using RouteHandlerFn = std::function<void(std::shared_ptr<Context<SessionType>> ctx)>; // This line can be removed if types.h is correct
+// RouteHandlerFn in types.h passes a shared context to the handler.
+// The task below holds that callable and gives it the context
+// when the router reaches this route.
 
 /**
  * @brief Adapts a lambda-based route handler (`RouteHandlerFn`) to the `IAsyncTask` interface.
@@ -85,8 +85,8 @@ public:
     /**
      * @brief Executes the stored route handler lambda.
      * The lambda is responsible for calling `ctx->complete()`.
-     * If the lambda throws, this method catches the exception, sets a 500 error on the response,
-     * and calls `ctx->complete(AsyncTaskResult::ERROR)`.
+     * A thrown exception triggers a 500 response and AsyncTaskResult::ERROR only
+     * while the context is pending and no stream owns the response.
      * @param ctx The shared context for the HTTP request.
      */
     void

@@ -15,9 +15,9 @@
  */
 #pragma once
 
-#include <algorithm> // For std::find_if
+#include <algorithm> // std::max for the output window
 #include <charconv>  // std::from_chars: a declared Content-Length against min_size_to_compress (Huly QB-1208)
-#include <chrono>    // For std::chrono::seconds etc.
+#include <chrono>    // No duration types are used here.
 #include <cstdint>   // std::uint8_t: the coder's bytes (Huly QB-1208)
 #include <memory>    // For std::shared_ptr
 #include <stdexcept> // For std::runtime_error (used by Body compression)
@@ -30,7 +30,7 @@
 #include "../request.h"                 // For qb::http::Request (used by Context)
 #include "../response.h"                // For qb::http::Response (used by Context)
 #include "../routing/middleware.h"      // For IMiddleware, Context, AsyncTaskResult, HookPoint
-#include "../types.h"                   // For qb::http::status constants and qb::http::method
+#include "../types.h"                   // HTTP status codes
 #include "../utility.h"                 // For qb::http::utility::split_string, ::iequals
 
 namespace qb::http {
@@ -316,12 +316,12 @@ public:
                         try {
                             compress_response_body(ctx_ref, options_snapshot);
                         } catch (const std::runtime_error &) {
-                            // Log error, but don't modify response further at this critical stage.
-                            // Or, strip Content-Encoding if partially set before error?
-                            // For now, just log (if logging is available).
-                            // std::cerr << "CompressionMiddleware: Error compressing response: " << e.what() << std::endl;
+                            // Compression is optional. Continue without retrying.
+                            // The compressor prepares the coded bytes separately
+                            // and cleans up the length and encoding if setting
+                            // either header throws.
                         } catch (const std::exception &) {
-                            // std::cerr << "CompressionMiddleware: Generic error compressing response: " << e.what() << std::endl;
+                            // Other standard exceptions also leave the hook without a retry.
                         }
                     } else if (ctx_ref.stream_beginning()) {
                         // The body will come through a stream (Huly QB-86): coded on the fly, piece by piece (Huly QB-1208).

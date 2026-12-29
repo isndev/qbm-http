@@ -14,7 +14,7 @@
  */
 #pragma once
 
-#include <chrono>     // For std::chrono::high_resolution_clock, duration_cast, milliseconds
+#include <chrono>     // std::chrono::steady_clock, duration_cast and milliseconds
 #include <functional> // For std::function
 #include <memory>     // For std::shared_ptr, std::make_shared
 #include <stdexcept>  // For std::invalid_argument
@@ -23,7 +23,7 @@
 
 #include "../response.h"           // For qb::http::Response (used by Context in hook)
 #include "../routing/middleware.h" // For IMiddleware, Context, AsyncTaskResult, HookPoint
-// Request.h is not directly needed as Context provides access to request if necessary
+// The context provides the request interface from request.h.
 
 namespace qb::http {
 /**
@@ -75,8 +75,8 @@ public:
     /**
      * @brief Processes the incoming request by recording its start time in the context.
      * It then registers a lifecycle hook to be executed at `HookPoint::PRE_RESPONSE_SEND`.
-     * This hook calculates the total request duration, invokes the user-provided callback with this duration,
-     * and adds an `X-Response-Time` header to the outgoing response.
+     * At that point it sets the header using fractional milliseconds, then calls the callback
+     * with the elapsed time in whole milliseconds.
      * Finally, it calls `ctx->complete(AsyncTaskResult::CONTINUE)` to pass control to the next task.
      * @param ctx The shared `Context` for the current request.
      */
@@ -111,11 +111,11 @@ public:
                         // but log for debugging purposes.
                         LOG_HTTP_WARN("TimingMiddleware [" << middleware_name << "]: Exception in user callback suppressed");
                     }
-                    // Optionally remove the start time from the context, though usually not critical here.
-                    // ctx_ref.remove(key);
+                    // The context keeps the start time under the instance key.
+                    // A later process() call with the same name replaces it.
                 } else {
-                    // Start time not found in context - this indicates an issue with context propagation
-                    // or an unexpected state. Log if possible.
+                    // Without the start time there is no duration to report.
+                    // Skip both the header and the callback.
                 }
             }
         });

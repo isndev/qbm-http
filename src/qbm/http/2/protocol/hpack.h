@@ -26,9 +26,9 @@
 
 #include <array> // For static table
 #include <cstdint>
-#include <memory> // For std::unique_ptr
+#include <memory> // No pointer factory. Callers hold the encoder and decoder by value.
 #include <optional>
-#include <stdexcept> // For std::runtime_error in integer decoding potentially
+#include <stdexcept> // std::invalid_argument for a rejected header list
 #include <string>
 #include <string_view>
 #include <utility> // For std::pair
@@ -175,7 +175,7 @@ namespace static_table_detail {
  *
  * HPACK names are case-sensitive (all lowercase per RFC 7541) so we hash
  * the bytes verbatim. The hash is not a cryptographic one; its only job
- * is to spread 61 short names across the index table.
+ * is to spread the distinct static field names across the index table.
  */
 constexpr std::uint32_t
 name_hash(std::string_view s) noexcept {
@@ -187,9 +187,9 @@ name_hash(std::string_view s) noexcept {
     return h;
 }
 
-/// Power-of-two table size; 128 slots keeps the load factor below 0.5
-/// for the 61 static-table entries (~40 unique names), so probe chains
-/// stay extremely short.
+/// The index has 128 slots. Its 52 distinct names fill less than half
+/// of them. Duplicate names in the 61 static entries share a slot
+/// that points to the first occurrence.
 constexpr std::size_t kNameIndexCapacity = 128;
 constexpr std::size_t kNameIndexMask     = kNameIndexCapacity - 1;
 

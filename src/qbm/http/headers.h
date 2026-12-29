@@ -20,7 +20,7 @@
 
 #include <string>      // For std::string
 #include <string_view> // For std::string_view
-#include <type_traits> // For std::is_constructible_v, std::is_same_v
+#include <type_traits> // std::is_array_v and std::is_convertible_v
 #include <utility>     // For std::pair, std::move, std::forward
 #include <vector>      // For std::vector (used to store multiple header values)
 
@@ -99,9 +99,9 @@ using headers_map = qb::icase_unordered_map<std::vector<std::string>>;
 
 // QB_VERSION is published by qb's CMake as a PUBLIC compile definition (see
 // qb/cmake/qbConfig.cmake), so it reaches every consumer of the qb targets through both the
-// BUILD_INTERFACE and the INSTALL_INTERFACE. Failing the build here is deliberate: the value
-// below used to be a hand-written "qb/2.6.0" literal in two places, which silently became a lie
-// the moment the framework version moved. A hard error is what stops that from happening again.
+// BUILD_INTERFACE and the INSTALL_INTERFACE. Client requests share the same
+// version string as the linked framework. Stop the build if the definition
+// is missing so that a fallback value cannot go stale.
 #if !defined(QB_VERSION)
 #error \
     "qbm-http requires QB_VERSION. Link the qb targets (qb::io / qb::core) so their usage requirements apply, rather than adding qbm's include directories by hand."
@@ -113,8 +113,8 @@ using headers_map = qb::icase_unordered_map<std::vector<std::string>>;
  * Derived at compile time from the framework version, so it cannot drift from the version
  * actually shipped. Callers that set their own `User-Agent` are never overridden.
  *
- * @return `"qb/"` followed by `QB_VERSION` (e.g. `qb/3.0.0`). Deliberately not restated as a
- *         literal here: a doc comment naming a version is the same drift this constant removes.
+ * The value starts with `"qb/"` and ends with the framework version
+ * from `QB_VERSION`.
  */
 inline constexpr std::string_view default_user_agent = "qb/" QB_VERSION;
 
@@ -579,8 +579,8 @@ public:
      * @brief Checks if the number of headers exceeds a security limit.
      * @param max_headers Maximum allowed number of unique header names.
      * @return `true` if the header count exceeds the limit, `false` otherwise.
-     * @note This is useful for DoS protection. Typical limit is 100 headers (RFC recommendation).
-     * @see qb::http::protocol_limits::MAX_HEADERS_COUNT for the default recommended limit.
+     * @note Each name counts once, regardless of how many values it has.
+     * The HTTP/1.1 parser separately limits field pairs as it reads them.
      */
     [[nodiscard]] bool
     exceeds_header_limit(std::size_t max_headers = 100) const noexcept {

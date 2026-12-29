@@ -23,7 +23,7 @@
 #include "../request.h"            // For qb::http::Request
 #include "../response.h"           // For qb::http::Response
 #include "../routing/middleware.h" // For IMiddleware, Context, AsyncTaskResult, HookPoint
-#include "../types.h"              // For qb::http::status, http_method_to_string, std::to_string(qb::http::status)
+#include "../types.h"              // std::to_string for the method and status
 #include "./request_id.h"          // For qb::http::request_id_slot (the "[id] " prefix)
 
 namespace qb::http {
@@ -193,8 +193,8 @@ private:
      */
     [[nodiscard]] std::string
     format_request_info(const Request &request) const {
-        // Assumes request.uri().path() returns a type convertible to std::string or string_view
-        // and http_method_to_string is available and returns std::string.
+        // Format the method and the path, separated by a space.
+        // The path excludes the query string.
         return std::to_string(request.method()) + " " + std::string(request.uri().path());
     }
 

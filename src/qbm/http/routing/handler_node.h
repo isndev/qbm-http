@@ -20,7 +20,7 @@
 // #include "../types.h" // For qb::http::method - Not directly used here but by derived classes like Route
 
 #include <memory>  // For std::weak_ptr, std::shared_ptr, std::enable_shared_from_this
-#include <sstream> // For std::ostringstream in build_full_path
+#include <sstream> // No stream needed. build_full_path calls join_paths.
 #include <string>  // For std::string
 #include <vector>  // For std::vector (middleware tasks)
 
@@ -129,8 +129,8 @@ join_paths(const std::string &parent, const std::string &segment) {
  * This class uses `std::enable_shared_from_this` to allow nodes to safely obtain
  * `std::shared_ptr` instances of themselves, typically for setting parent-child relationships.
  *
- * @tparam SessionType The session type used by the `Context` and `IAsyncTask`,
- *                     propagated throughout the routing system.
+ * @tparam Session Session type shared by the request context
+ *                 and the tasks in the routing tree.
  */
 template <typename Session>
 class IHandlerNode : public std::enable_shared_from_this<IHandlerNode<Session>> {

@@ -33,9 +33,9 @@ constexpr std::array<const char *, 12> MONTH_NAMES_LONG = {"January", "February"
 
 constexpr std::array<const char *, 7> DAY_NAMES = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
 
-// constexpr std::array<const char*, 7> DAY_NAMES_LONG = {
-//     "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"
-// };
+// Formatting uses the short weekday names above.
+// The RFC 850 parser skips the text before the comma.
+// It needs no table of long weekday names.
 
 /**
  * @brief Convert a string month name to its numeric value (0-11)
@@ -427,9 +427,9 @@ parse_http_date(std::string const &str) noexcept {
  */
 std::optional<std::chrono::system_clock::time_point>
 parse_cookie_date(std::string_view const str) noexcept {
-    // For now, cookie date parsing is the same as HTTP date parsing
-    // In a production system, we would implement the more lenient
-    // RFC 6265 cookie date parsing algorithm
+    // Cookie dates use the HTTP date parser. It recognizes the RFC 1123,
+    // RFC 850 and asctime formats. A date that matches none of them
+    // leaves the optional empty.
     return parse_http_date(str);
 }
 

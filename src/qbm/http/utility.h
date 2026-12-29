@@ -13,12 +13,12 @@
  */
 #pragma once
 
-#include <algorithm>   // For std::equal, std::find_first_of, std::find_if, std::mismatch, std::next, std::distance
+#include <algorithm>   // std::find_first_of, std::find_if and std::min
 #include <cstddef>     // For std::size_t
-#include <iterator>    // For std::forward_iterator_tag
+#include <iterator>    // std::forward_iterator_tag, std::distance and std::next
 #include <string>      // For std::string
 #include <string_view> // For std::string_view
-#include <type_traits> // For std::enable_if_t, std::is_invocable_v
+#include <type_traits> // std::enable_if_t and std::is_invocable_r_v
 #include <vector>      // For std::vector
 
 namespace qb::http {

@@ -37,7 +37,7 @@
  * get_async(qb::http::Request r, qb::duration timeout = qb::duration::zero()) {
  *     return qb::http::async::make_awaiter<qb::http::async::Reply>(
  *         [req = std::move(r), timeout](auto complete) mutable {
- *             qb::http::async::GET(std::move(req),
+ *             qb::http::GET(std::move(req),
  *                 [complete](qb::http::async::Reply&& reply) {
  *                     complete(std::move(reply));
  *                 },
@@ -46,7 +46,7 @@
  * }
  *
  * // Blocking entry point (tests, main):
- * auto reply = qb::http::run_sync(get_async(Request{"http://api/x"}));
+ * auto reply = qb::http::run_sync(get_async(qb::http::Request{"http://api/x"}));
  * @endcode
  *
  * @author qb - C++ Actor Framework
@@ -232,9 +232,9 @@ public:
  * @brief Convenience alias over `http_awaiter` with a type-erased `std::function` operation.
  *
  * Using `std::function` here keeps the return type spellable in public
- * headers (e.g. as the return of `qb::http::GET(Request, double)`), at
- * the cost of one small-buffer-optimised allocation per call. Hot paths
- * can still use `http_awaiter<T, Lambda>` directly for zero-alloc.
+ * headers such as the declaration of `qb::http::GET(Request, qb::duration, bool)`.
+ * The operation may need storage for captures. For a concrete callable
+ * type, use `http_awaiter<T, Lambda>` directly.
  */
 template <typename T>
 using awaiter = http_awaiter<T, std::function<void(std::function<void(T &&)>)>>;
