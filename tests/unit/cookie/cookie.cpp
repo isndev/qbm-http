@@ -112,24 +112,24 @@ TEST_F(CookieTest, ToHeader) {
     EXPECT_EQ("test=value; Max-Age=3600; Domain=example.com; Path=/; Secure; HttpOnly; SameSite=None", cookie.to_header());
 }
 
-// Test spécifique pour SameSite::NOT_SET
+// SameSite::NOT_SET
 TEST_F(CookieTest, SameSiteNotSet) {
     Cookie cookie("test", "value");
 
-    // Par défaut, same_site ne devrait pas être défini
+    // By default, same_site is not set
     EXPECT_FALSE(cookie.same_site().has_value());
 
-    // Définir puis réinitialiser
+    // Set it, then put it back
     cookie.same_site(SameSite::Lax);
     EXPECT_TRUE(cookie.same_site().has_value());
     cookie.same_site(SameSite::NOT_SET);
     EXPECT_FALSE(cookie.same_site().has_value());
 
-    // Vérifier que l'attribut n'apparaît pas dans l'en-tête
+    // The header does not carry the attribute
     EXPECT_EQ("test=value; Path=/", cookie.to_header());
 }
 
-// Test pour vérifier le comportement avec des caractères spéciaux
+// Special characters
 TEST_F(CookieTest, SpecialCharacters) {
     Cookie cookie("test", "value with spaces and !@#$%^&*()");
 
@@ -140,15 +140,15 @@ TEST_F(CookieTest, SpecialCharacters) {
     EXPECT_EQ("value with spaces and !@#$%^&*()", result->value());
 }
 
-// Test pour vérifier la priorité entre Max-Age et Expires
+// Max-Age against Expires
 TEST_F(CookieTest, MaxAgeAndExpires) {
     Cookie cookie("test", "value");
 
-    // Définir une expiration dans le passé
+    // An expiry in the past
     auto past = std::chrono::system_clock::now() - std::chrono::hours(24);
     cookie.expires(past);
 
-    // Mais définir max-age dans le futur
+    // And a max-age in the future
     cookie.max_age(std::chrono::seconds(3600));
 
     // Both attributes must appear, and the serialization is fully deterministic:
@@ -158,12 +158,12 @@ TEST_F(CookieTest, MaxAgeAndExpires) {
     EXPECT_EQ(header, "test=value; " + expected_expires + "; Max-Age=3600; Path=/");
 }
 
-// Test pour vérifier SameSite=None avec Secure (bonne pratique)
+// SameSite=None with Secure (good practice)
 TEST_F(CookieTest, SameSiteNoneRequiresSecure) {
     Cookie cookie("test", "value");
     cookie.same_site(SameSite::None);
 
-    // Bonnes pratiques: SameSite=None devrait toujours avoir Secure=true
+    // Good practice: SameSite=None always goes with Secure=true
     cookie.secure(true);
 
     std::string header = cookie.to_header();
@@ -171,7 +171,7 @@ TEST_F(CookieTest, SameSiteNoneRequiresSecure) {
     EXPECT_TRUE(header.find("Secure") != std::string::npos);
 }
 
-// Test pour les valeurs vides
+// Empty values
 TEST_F(CookieTest, EmptyValues) {
     Cookie cookie("test", "");
     EXPECT_EQ("", cookie.value());
@@ -184,44 +184,44 @@ TEST_F(CookieTest, EmptyValues) {
     EXPECT_EQ("", result->value());
 }
 
-// Test pour les domaines avec point initial
+// Domains that begin with a dot
 TEST_F(CookieTest, DomainWithLeadingDot) {
     Cookie cookie("test", "value");
     cookie.domain(".example.com");
 
-    // Vérifier que le domaine est bien enregistré
+    // The domain is kept
     EXPECT_EQ(".example.com", cookie.domain());
 
-    // Vérifier que le domaine est correctement inclus dans l'en-tête
+    // The header carries the domain
     std::string header = cookie.to_header();
     EXPECT_TRUE(header.find("Domain=.example.com") != std::string::npos);
 }
 
-// Test pour la méthode serialize()
+// serialize()
 TEST_F(CookieTest, Serialize) {
     Cookie cookie("test", "value");
 
-    // serialize() ne doit retourner que name=value, sans les attributs
+    // serialize() gives name=value alone, without the attributes
     EXPECT_EQ("test=value", cookie.serialize());
 
-    // Avec des caractères spéciaux
+    // With special characters
     Cookie cookie2("test2", "value with spaces");
     EXPECT_EQ("test2=value with spaces", cookie2.serialize());
 }
 
-// Test pour les limites de taille
+// Size limits
 TEST_F(CookieTest, SizeLimits) {
-    // Créer un cookie avec un nom à la limite
+    // A cookie whose name is at the limit
     std::string long_name(1024, 'a'); // COOKIE_NAME_MAX = 1024
     Cookie      cookie(long_name, "value");
     EXPECT_EQ(long_name, cookie.name());
 
-    // Valeur longue mais dans les limites
+    // A long value, within the limits
     std::string long_value(1024, 'b'); // Moins que COOKIE_VALUE_MAX
     cookie.value(long_value);
     EXPECT_EQ(long_value, cookie.value());
 
-    // Le cookie devrait être correctement formé
+    // The cookie is well formed
     std::string header = cookie.to_header();
     EXPECT_TRUE(header.find(long_name + "=" + long_value) == 0);
 }
@@ -630,7 +630,7 @@ TEST(CookieIntegration, ResponseRemoveCookie) {
     EXPECT_EQ(0, cookie->max_age().value());
 }
 
-// Test pour update_cookie_headers()
+// update_cookie_headers()
 TEST(CookieIntegration, UpdateAllCookieHeaders) {
     Response response;
 
@@ -638,11 +638,11 @@ TEST(CookieIntegration, UpdateAllCookieHeaders) {
     response.add_cookie("test1", "value1");
     response.add_cookie("test2", "value2");
 
-    // Modifier directement sans mettre à jour les en-têtes
+    // Change it directly, without updating the headers
     Cookie *cookie = response.cookie("test1");
     cookie->value("modified");
 
-    // L'en-tête ne devrait pas être mis à jour
+    // The header is not updated
     bool found_modified = false;
     for (const auto &header : response.headers()["Set-Cookie"]) {
         if (header.find("test1=modified") == 0) {
@@ -652,10 +652,10 @@ TEST(CookieIntegration, UpdateAllCookieHeaders) {
     }
     EXPECT_FALSE(found_modified);
 
-    // Mettre à jour tous les en-têtes
+    // Update every header
     response.update_cookie_headers();
 
-    // Maintenant l'en-tête devrait être mis à jour
+    // The header is updated now
     found_modified = false;
     for (const auto &header : response.headers()["Set-Cookie"]) {
         if (header.find("test1=modified") == 0) {
@@ -666,18 +666,18 @@ TEST(CookieIntegration, UpdateAllCookieHeaders) {
     EXPECT_TRUE(found_modified);
 }
 
-// Test pour remove_cookie avec domaine et chemin spécifiques
+// remove_cookie() with a domain and a path
 TEST(CookieIntegration, RemoveCookieWithDomainAndPath) {
     Response response;
 
-    // Ajouter un cookie avec domaine et chemin
+    // Add a cookie with a domain and a path
     auto &cookie = response.add_cookie("test", "value");
     cookie.domain("example.com").path("/admin");
 
-    // Supprimer avec le même domaine et chemin
+    // Remove it with the same domain and path
     response.remove_cookie("test", "example.com", "/admin");
 
-    // Vérifier que le cookie a été correctement supprimé/expiré
+    // The cookie is removed, that is expired
     auto removed = response.cookie("test");
     ASSERT_NE(nullptr, removed);
     EXPECT_EQ("", removed->value());
